@@ -73,7 +73,10 @@ class IsaAController {
                    const std::vector<std::vector<int>>& shell_maps, const IsaFixedDensity& density,
                    const std::vector<IsaNoTailGrid>& grids, const IsaAControllerOptions& options);
     /// Inspect the actual performance-policy decision without exposing cached buffers.
-    bool prepared_cache_enabled() const { return !prepared_.empty(); }
+    bool prepared_cache_enabled() const {
+        return !prepared_.empty() && static_cast<bool>(prepared_[0].basis_values);
+    }
+    bool prepared_density_cache_enabled() const { return !prepared_.empty(); }
     /// Independent rerunnable snapshot, omitting transient preparation. The original is unchanged.
     std::shared_ptr<IsaAController> without_prepared_cache() const;
     IsaAControllerState initialize(const IsaSweepState& coefficients) const;

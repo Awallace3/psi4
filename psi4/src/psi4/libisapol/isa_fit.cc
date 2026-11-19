@@ -135,6 +135,10 @@ IsaAFitProvider::IsaAFitProvider(const IsaExplicitBasis& atomic, const IsaFixedD
     }
 }
 IsaAFitData IsaAFitProvider::assemble(const IsaAFitSamples& samples, const IsaAFitOptions& options) const {
+    return assemble_impl(samples,options,nullptr);
+}
+IsaAFitData IsaAFitProvider::assemble_impl(const IsaAFitSamples& samples, const IsaAFitOptions& options,
+                                         const std::vector<double>* fixed_density) const {
     const size_t n = samples.points.size();
     input_require(n > 0 && n <= static_cast<size_t>(std::numeric_limits<int>::max()), "Fit samples require a nonempty bounded point set");
     auto check = [](const std::vector<double>& v, size_t size) {
@@ -161,7 +165,8 @@ IsaAFitData IsaAFitProvider::assemble(const IsaAFitSamples& samples, const IsaAF
         data.radius_squared.push_back(r2);
     }
     data.overlap = atomic_.overlap(options.w_eps,options.s_block_only);
-    data.density = density_.evaluate(samples.points,samples.density_sites);
+    if (fixed_density) check(*fixed_density,n);
+    data.density = fixed_density ? *fixed_density : density_.evaluate(samples.points,samples.density_sites);
     data.basis_values = atomic_.evaluate(samples.points);
     return data;
 }

@@ -105,7 +105,8 @@ def test_controller_cache_fallback_and_thread_exact_trajectory(grid_kind, s_bloc
         c, s, *_ = setup(0, grid_kind, s_block)
         reference = c.run(c.initialize(s))
     # 1 byte is a nonzero failed-admission budget, not just a disable switch.
-    for cache_bytes, nt in [(1, 2), (192*1024**2, 1), (192*1024**2, 4)]:
+    density_limit = 8*1024**2 + 2*(513+512)*8
+    for cache_bytes, nt in [(1, 2), (density_limit, 1), (density_limit, 4), (192*1024**2, 1), (192*1024**2, 4)]:
         with threads(nt):
             c, s, *_ = setup(cache_bytes, grid_kind, s_block)
             actual = c.run(c.initialize(s))
@@ -123,6 +124,39 @@ def test_cache_admission_accounts_for_construction_peak():
     assert exact.prepared_cache_enabled
     np.testing.assert_array_equal(snapshot(below.run(below.initialize(state))),
                                   snapshot(exact.run(exact.initialize(other_state))))
+
+
+def test_density_only_cache_admission_and_release():
+    limit = 8*1024**2 + 2*(513+512)*8
+    below, state, *_ = setup(limit-1)
+    cached, _, *_ = setup(limit)
+    assert not below.prepared_density_cache_enabled
+    assert not below.prepared_cache_enabled
+    assert cached.prepared_density_cache_enabled
+    assert not cached.prepared_cache_enabled
+    light = cached.without_prepared_cache()
+    assert not light.prepared_density_cache_enabled
+    assert not light.prepared_cache_enabled
+    expected = snapshot(below.run(below.initialize(state)))
+    for controller in (cached, light):
+        result = controller.run(controller.initialize(state))
+        np.testing.assert_array_equal(snapshot(result), expected)
+        result.history[0].raw_sweep.fits[0].metric.np[:] = 9.
+        result.history[0].raw_sweep.fits[0].rhs.np[:] = 8.
+        np.testing.assert_array_equal(snapshot(controller.run(controller.initialize(state))), expected)
+    assert cached.prepared_density_cache_enabled
+
+
+def test_density_only_cache_owns_grid_and_screen_samples():
+    limit = 8*1024**2 + 2*(513+512)*8
+    cached, state, grids, *_ = setup(limit)
+    initial = cached.initialize(state)
+    expected = snapshot(cached.run(initial))
+    grids[0].points = [[99., 99., 99.]]
+    grids[0].weights = [0.]
+    grids[0].density_sites = []
+    grids[1].density_sites = [0]
+    np.testing.assert_array_equal(snapshot(cached.run(initial)), expected)
 
 
 def test_cacheless_snapshot_releases_preparation_without_mutating_original():

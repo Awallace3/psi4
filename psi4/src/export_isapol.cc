@@ -949,6 +949,8 @@ void export_isapol(py::module& m) {
              "atomic"_a, "shape"_a, "shell_maps"_a, "density"_a, "grids"_a, "options"_a)
         .def_property_readonly("prepared_cache_enabled", &IsaAController::prepared_cache_enabled,
                                "Whether the bounded immutable preparation was admitted")
+        .def_property_readonly("prepared_density_cache_enabled", &IsaAController::prepared_density_cache_enabled,
+                               "Whether immutable density samples are cached, with or without basis collocation")
         .def("without_prepared_cache", &IsaAController::without_prepared_cache,
              "Return an independent rerunnable controller without retained preparation")
         .def("initialize", &IsaAController::initialize, "coefficients"_a)

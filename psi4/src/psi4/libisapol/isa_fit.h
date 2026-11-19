@@ -104,6 +104,9 @@ class IsaAFitProvider {
     IsaAFitResult fit(const IsaAFitSamples& samples, const IsaAFitOptions& options) const;
    private:
     friend class IsaASweep;
+    // Internal immutable sweep preparation; never a caller-supplied density API.
+    IsaAFitData assemble_impl(const IsaAFitSamples& samples, const IsaAFitOptions& options,
+                             const std::vector<double>* fixed_density) const;
     IsaExplicitBasis atomic_;
     IsaFixedDensity density_;
     std::array<double, 3> centre_;

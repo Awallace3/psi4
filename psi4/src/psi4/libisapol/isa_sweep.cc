@@ -48,18 +48,36 @@ std::vector<IsaAFitData> IsaASweep::prepare(const std::vector<IsaNoTailGrid>& gr
     constexpr size_t budget = 192 * 1024 * 1024, scratch = 8 * 1024 * 1024;
     const size_t available = std::min(budget,max_bytes);
     if (available < scratch) return {};
-    size_t remaining = (available-scratch)/sizeof(double);
-    for (size_t a = 0; a < grids.size(); ++a) {
-        const size_t nf = atomic_sizes_[a], np = grids[a].points.size();
-        if (nf > remaining / nf / 2) return {};
-        remaining -= 2*nf*nf;
-        if (nf > remaining/3) return {};
-        remaining -= 3*nf;
-        if (np > remaining/(nf+12)) return {};
-        remaining -= np*(nf+12);
-    }
+    auto admits = [&](bool full) {
+        size_t remaining = (available-scratch)/sizeof(double);
+        for (size_t a = 0; a < grids.size(); ++a) {
+            const size_t nf = atomic_sizes_[a], np = grids[a].points.size();
+            if (!full) {
+                // Density-only payload plus 4 KiB/atom metadata margin. The
+                // usual uncached assembly workspace is charged by its caller.
+                if (remaining < 512 || np > remaining-512) return false;
+                remaining -= np+512;
+                continue;
+            }
+            if (nf > remaining / nf / 2) return false;
+            remaining -= 2*nf*nf;
+            if (nf > remaining/3) return false;
+            remaining -= 3*nf;
+            if (np > remaining/(nf+12)) return false;
+            remaining -= np*(nf+12);
+        }
+        return true;
+    };
+    const bool full = admits(true);
+    if (!full && !admits(false)) return {};
     std::vector<IsaAFitData> prepared;
     for (size_t a = 0; a < grids.size(); ++a) {
+        if (!full) {
+            IsaAFitData data;
+            data.density = providers_[a].density_.evaluate(grids[a].points,grids[a].density_sites);
+            prepared.push_back(std::move(data));
+            continue;
+        }
         IsaAFitSamples samples;
         samples.points = grids[a].points;
         samples.weights = grids[a].weights;
@@ -84,6 +102,7 @@ IsaNoTailSweepResult IsaASweep::run_prepared(const IsaSweepState& old, const std
     sweep_require(tails.size() == n && apply_tail.size() == n, "Sweep tail policy count mismatch");
     sweep_require(grids.size() == n && old.atomic_coefficients.size() == n && old.shape_coefficients.size() == n,
                   "Sweep grid/state atom count mismatch");
+    sweep_require(prepared.empty() || prepared.size() == n, "Sweep preparation atom count mismatch");
     // Validate all old state before computing any atom. Nothing is mutated or
     // partially published if a later atom fails its sampling or solve checks.
     std::vector<IsaGaussianShape> gaussians;
@@ -115,7 +134,8 @@ IsaNoTailSweepResult IsaASweep::run_prepared(const IsaSweepState& old, const std
         }
         sweep_require(seen[a], "Sweep shape neighbours must include the selected atom");
         IsaAFitSamples samples;
-        if (prepared.empty()) {
+        const bool full = !prepared.empty() && static_cast<bool>(prepared[a].basis_values);
+        if (!full) {
             samples.points = grid.points; samples.weights = grid.weights; samples.density_sites = grid.density_sites;
         }
         samples.previous = old.atomic_coefficients[a];
@@ -148,6 +168,9 @@ IsaNoTailSweepResult IsaASweep::run_prepared(const IsaSweepState& old, const std
         IsaAFitResult fit;
         if (prepared.empty()) {
             fit = providers_[a].fit(samples,options);
+        } else if (!full) {
+            auto data = providers_[a].assemble_impl(samples,options,&prepared[a].density);
+            fit = isa_a_fit_step(data,options);
         } else {
             auto data = prepared[a]; // Private matrices shared read-only; vectors owned per call.
             data.shape = std::move(samples.shape); data.shape_sum = std::move(samples.shape_sum);
