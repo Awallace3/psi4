@@ -110,9 +110,17 @@ size_t available_doubles() {
 FDDS_Dispersion::FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
                                  std::map<std::string, SharedMatrix> matrix_cache,
                                  std::map<std::string, SharedVector> vector_cache, bool is_hybrid, bool is_lrc,
-                                 double omega)
-    : primary_(primary), auxiliary_(auxiliary), matrix_cache_(matrix_cache), vector_cache_(vector_cache),
-      is_hybrid_(is_hybrid), is_lrc_(is_lrc), omega_(omega) {
+                                 double omega, std::vector<double> exchange_weights)
+    : primary_(primary),
+      auxiliary_(auxiliary),
+      matrix_cache_(matrix_cache),
+      vector_cache_(vector_cache),
+      is_hybrid_(is_hybrid),
+      is_lrc_(is_lrc),
+      omega_(omega),
+      weights_(std::move(exchange_weights)) {
+    if (fused() && (!is_hybrid_ || weights_.size() != 2 || (!is_lrc_ && weights_[1] != 0.0)))
+        throw PSIEXCEPTION("FDDS fixed exchange requires a hybrid and compatible (alpha,beta) weights.");
 
     // ==> Check incoming cache <==
     std::vector<std::string> matrix_cache_check = {"Cocc_A", "Cvir_A", "Cocc_B", "Cvir_B"};
@@ -394,7 +402,7 @@ FDDS_Dispersion::FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_
         // the product tensors are released only after both passes.
         form_X_impl(dfh_, dfh_, monomer);
         if (is_lrc_) form_X_impl(dfh_w_, dfh_, monomer);
-        release_X_products(monomer);
+        if (!fused()) release_X_products(monomer);  // fused packing still needs Q
         timer_off("FDDS: Form X");
 
         timer_on("FDDS: Form Y");
@@ -408,6 +416,10 @@ FDDS_Dispersion::FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_
         timer_on("FDDS: Combine XY");
         combine_XY_impl(dfh_, monomer);
         if (is_lrc_) combine_XY_impl(dfh_w_, monomer);
+        if (fused()) {
+            pack_fused(monomer, false);
+            release_X_products(monomer);
+        }
         timer_off("FDDS: Combine XY");
 
         // Pass 2: precompute frequency-independent N(PQ) = (Y - X)(PQ) for all
@@ -418,11 +430,12 @@ FDDS_Dispersion::FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_
         if (is_lrc_) form_YPQ_impl(dfh_w_, monomer);
         {
             const std::string pq_ra_name = (monomer == "A" ? "PQraQ" : "PQsbQ");
-            dfh_->release_tensor(pq_ra_name);
-            if (is_lrc_) dfh_w_->release_tensor(pq_ra_name);
+            dfh_->release_tensor(fused() ? "U" + pq_ra_name : pq_ra_name);
+            if (is_lrc_ && !fused()) dfh_w_->release_tensor(pq_ra_name);
         }
         form_NPQ_from_YPQ_impl(dfh_, monomer);
         if (is_lrc_) form_NPQ_from_YPQ_impl(dfh_w_, monomer);
+        if (fused()) pack_fused(monomer, true);
         timer_off("FDDS: Form NPQ");
     };
 
@@ -766,6 +779,8 @@ SharedMatrix FDDS_Dispersion::form_unc_amplitude(std::string monomer, double ome
 
 std::map<std::string, SharedMatrix> FDDS_Dispersion::form_aux_matrices(std::string monomer, double omega,
                                                                        double x_alpha, double x_beta) {
+    if (fused() && (x_alpha != weights_[0] || x_beta != weights_[1]))
+        throw PSIEXCEPTION("FDDS exchange coefficients differ from the fixed setup weights.");
 
     // => Configuration <= //
     SharedVector eps_occ, eps_vir;
@@ -852,10 +867,14 @@ std::map<std::string, SharedMatrix> FDDS_Dispersion::form_aux_matrices(std::stri
     // => Target <= //    
     std::map<std::string, SharedMatrix> ret;
     ret["amp"] = std::make_shared<Matrix>("amp", naux, naux); // Uncoupled amplitude
-    ret["K1LD"] = std::make_shared<Matrix>("K1LD", naux, naux);
-    ret["K2LD"] = std::make_shared<Matrix>("K2LD", naux, naux);
+    if (fused()) {
+        ret["K"] = std::make_shared<Matrix>("K", naux, naux);
+    } else {
+        ret["K1LD"] = std::make_shared<Matrix>("K1LD", naux, naux);
+        ret["K2LD"] = std::make_shared<Matrix>("K2LD", naux, naux);
+        ret["K21L"] = std::make_shared<Matrix>("K21L", naux, naux);
+    }
     ret["K2L"] = std::make_shared<Matrix>("K2L", naux, naux);
-    ret["K21L"] = std::make_shared<Matrix>("K21L", naux, naux);
 
     // Zero out matrices
     
@@ -869,10 +888,10 @@ std::map<std::string, SharedMatrix> FDDS_Dispersion::form_aux_matrices(std::stri
     double** arQLDp = arQLD->pointer();
 
     double** ampp = ret["amp"]->pointer();
-    double** K1LDp = ret["K1LD"]->pointer();
-    double** K2LDp = ret["K2LD"]->pointer();
+    double** K1LDp = fused() ? nullptr : ret["K1LD"]->pointer();
+    double** K2LDp = fused() ? nullptr : ret["K2LD"]->pointer();
     double** K2Lp = ret["K2L"]->pointer();
-    double** K21Lp = ret["K21L"]->pointer();
+    double** K21Lp = fused() ? nullptr : ret["K21L"]->pointer();
 
     // => Master Loop <= //
 
@@ -900,6 +919,15 @@ std::map<std::string, SharedMatrix> FDDS_Dispersion::form_aux_matrices(std::stri
 
         // amp = B^T L D B
         C_DGEMM('T', 'N', naux, naux, navir, 1.0, arQLDp[0], naux, workp[0], naux, 1.0, ampp[0], naux);
+
+        if (fused()) {
+            dfh_->fill_tensor("FNB" + arQ_name, work, {astart, astart + nablock});
+            C_DGEMM('T', 'N', naux, naux, navir, 1.0, arQLp[0], naux, workp[0], naux, 1.0, K2Lp[0], naux);
+            dfh_->fill_tensor("S" + arQ_name, work, {astart, astart + nablock});
+            C_DGEMM('T', 'N', naux, naux, navir, -1.0, arQLp[0], naux, workp[0], naux, 1.0, ret.at("K")->pointer()[0],
+                    naux);
+            continue;
+        }
 
         if (x_alpha != 0.0) {
             // K1LD += alpha * B^T L D (P0 Q)
@@ -1002,7 +1030,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
 
     size_t doubles = available_doubles();
     const size_t fixed = (size_t)nthread * nvir * nvir;
-    const size_t per_occ = 8 * nvir * naux;
+    const size_t per_occ = (fused() ? 6 : 8) * nvir * naux;
     long long int rem = doubles - (long long int)fixed;
     if (rem < 0)
         throw PSIEXCEPTION(
@@ -1013,7 +1041,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     if (maxo < 1)
         throw PSIEXCEPTION(too_little_memory("FDDS_Dispersion::form_X()",
                                              "the fixed storage plus one occupied block, "
-                                             "nthread * nvir^2 + 8 * nvir * naux",
+                                             "nthread * nvir^2 plus one occupied block",
                                              fixed + per_occ, doubles, true));
 
     // => Tensor Slices <= //
@@ -1022,7 +1050,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     auto aprR = std::make_shared<Matrix>("aprR", maxo * nvir, naux); // ([a']r|R)
     auto arQ = std::make_shared<Matrix>("arQ", maxo * nvir, naux); // ([a']r'|Q)
     auto QarQ = std::make_shared<Matrix>("QarQ", maxo * nvir, naux); // ([a']r'|Q|Q)
-    auto DQarQ = std::make_shared<Matrix>("DQarQ", maxo * nvir, naux); // D([a']r') * ([a']r'|Q|Q)
+    auto DQarQ = fused() ? nullptr : std::make_shared<Matrix>("DQarQ", maxo * nvir, naux);  // D([a']r') * ([a']r'|Q|Q)
     auto Vrr = std::make_shared<Matrix>("Vrr", nvir, nvir); // ([a']r|[a]r') single layer
 
     // => Target <= //
@@ -1033,8 +1061,8 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     exch_dfh->add_disk_tensor(QXarQ_name, std::make_tuple(nocc, nvir, naux)); // (ar|QX|Q) to disk
     auto QXarQ = std::make_shared<Matrix>("QXarQ", maxo * nvir, naux); // ([a]r|QX|Q)
 
-    exch_dfh->add_disk_tensor(XDQarQ_name, std::make_tuple(nocc, nvir, naux)); // (ar|X D|Q) to disk
-    auto XDQarQ = std::make_shared<Matrix>("XDQarQ", maxo * nvir, naux); // ([a]r|X D|Q)
+    if (!fused()) exch_dfh->add_disk_tensor(XDQarQ_name, std::make_tuple(nocc, nvir, naux));
+    auto XDQarQ = fused() ? nullptr : std::make_shared<Matrix>("XDQarQ", maxo * nvir, naux);  // ([a]r|X D|Q)
 
     // => Pointers <= //
 
@@ -1042,11 +1070,11 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     double** aprRp = aprR->pointer();
     double** arQp = arQ->pointer();
     double** QarQp = QarQ->pointer();
-    double** DQarQp = DQarQ->pointer();
+    double** DQarQp = fused() ? nullptr : DQarQ->pointer();
     double** Vrrp = Vrr->pointer();
     double** XarQp = XarQ->pointer();
     double** QXarQp = QXarQ->pointer();
-    double** XDQarQp = XDQarQ->pointer();
+    double** XDQarQp = fused() ? nullptr : XDQarQ->pointer();
     double* eoccp = eps_occ->pointer();
     double* evirp = eps_vir->pointer();
 
@@ -1059,7 +1087,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
         exch_dfh->fill_tensor(arR_name, arR, {astart, astart + nablock});
         XarQ->zero();
         QXarQ->zero();
-        XDQarQ->zero();
+        if (!fused()) XDQarQ->zero();
 
         for (size_t apstart = 0; apstart < nocc; apstart += maxo) {
             size_t napblock = (apstart + maxo >= nocc ? nocc - apstart : maxo);        
@@ -1072,6 +1100,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
             prod_dfh->fill_tensor(arQ_name, arQ, {apstart, apstart + napblock});
             prod_dfh->fill_tensor(QarQ_name, QarQ, {apstart, apstart + napblock});
 
+            if (!fused()) {
 #pragma omp parallel for collapse(2)
             for (size_t ap = 0; ap < napblock; ap++) {
                 for (size_t rp = 0; rp < nvir; rp++) {
@@ -1082,6 +1111,7 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
                         DQarQp[row][Q] = dval * QarQp[row][Q];
                     }
                 }
+            }
             }
 
             size_t naap = nablock * napblock;
@@ -1097,13 +1127,15 @@ void FDDS_Dispersion::form_X_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
                 C_DGEMM('N', 'T', nvir, nvir, naux, 1.0, aprRp[ap * nvir], naux, arRp[a * nvir], naux, 0.0, Vrrp[0], nvir);
                 C_DGEMM('N', 'N', nvir, naux, nvir, 1.0, Vrrp[0], nvir, arQp[ap * nvir], naux, 1.0, XarQp[a * nvir], naux);
                 C_DGEMM('N', 'N', nvir, naux, nvir, 1.0, Vrrp[0], nvir, QarQp[ap * nvir], naux, 1.0, QXarQp[a * nvir], naux);
-                C_DGEMM('N', 'N', nvir, naux, nvir, 1.0, Vrrp[0], nvir, DQarQp[ap * nvir], naux, 1.0, XDQarQp[a * nvir], naux);
+                if (!fused())
+                    C_DGEMM('N', 'N', nvir, naux, nvir, 1.0, Vrrp[0], nvir, DQarQp[ap * nvir], naux, 1.0,
+                            XDQarQp[a * nvir], naux);
             }
         }
 
         exch_dfh->write_disk_tensor(XarQ_name, XarQ, {astart, astart + nablock});
         exch_dfh->write_disk_tensor(QXarQ_name, QXarQ, {astart, astart + nablock});
-        exch_dfh->write_disk_tensor(XDQarQ_name, XDQarQ, {astart, astart + nablock});
+        if (!fused()) exch_dfh->write_disk_tensor(XDQarQ_name, XDQarQ, {astart, astart + nablock});
     }
 }
 
@@ -1172,7 +1204,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
                               true));
 
     size_t kov = std::max(size_t{1}, nvir / nocc) + 1; // Keep virtual blocks nonempty when v < o.
-    const size_t per_occ = (kov * kov + 6 * kov + 1) * nocc * naux;
+    const size_t per_occ = (kov * kov + (fused() ? 4 : 6) * kov + 1) * nocc * naux;
     size_t maxo = rem / per_occ;
     size_t maxv = maxo * (kov - 1); 
     maxo = (maxo > nocc ? nocc : maxo);
@@ -1180,7 +1212,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     if (maxo < 1)
         throw PSIEXCEPTION(too_little_memory("FDDS_Dispersion::form_Y()",
                                              "the fixed storage plus one occupied block, "
-                                             "nthread * nocc * nvir + (kov^2 + 6 * kov + 1) * nocc * naux",
+                                             "nthread * nocc * nvir plus one occupied block",
                                              fixed + per_occ, doubles, true));
 
     // => Tensor Slices <= //
@@ -1189,7 +1221,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     auto rrR = std::make_shared<Matrix>("rrR", maxv * nvir, naux); // ([r']r|R)
     auto raQ = std::make_shared<Matrix>("raQ", maxv * nocc, naux); // ([r']a'|Q)
     auto QraQ = std::make_shared<Matrix>("QraQ", maxv * nocc, naux); // ([r']a'|Q|Q)
-    auto DQraQ = std::make_shared<Matrix>("DQraQ", maxv * nocc, naux); // D([a']r') * ([r']a'|Q|Q)
+    auto DQraQ = fused() ? nullptr : std::make_shared<Matrix>("DQraQ", maxv * nocc, naux);  // D([a']r') * ([r']a'|Q|Q)
     auto Vra = std::make_shared<Matrix>("Vra", nvir, nocc); // ([r']r|[a]a') single layer
 
     // => Target <= //
@@ -1200,8 +1232,8 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     exch_dfh->add_disk_tensor(QYarQ_name, std::make_tuple(nocc, nvir, naux)); // (ar|QY|Q) to disk
     auto QYarQ = std::make_shared<Matrix>("QYarQ", maxo * nvir, naux); // ([a]r|QY|Q)
 
-    exch_dfh->add_disk_tensor(YDQarQ_name, std::make_tuple(nocc, nvir, naux)); // (ar|Y D|Q) to disk
-    auto YDQarQ = std::make_shared<Matrix>("YDQarQ", maxo * nvir, naux); // ([a]r|Y D|Q)
+    if (!fused()) exch_dfh->add_disk_tensor(YDQarQ_name, std::make_tuple(nocc, nvir, naux));
+    auto YDQarQ = fused() ? nullptr : std::make_shared<Matrix>("YDQarQ", maxo * nvir, naux);  // ([a]r|Y D|Q)
 
     // => Pointers <= //
 
@@ -1209,11 +1241,11 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
     double** rrRp = rrR->pointer();
     double** raQp = raQ->pointer();
     double** QraQp = QraQ->pointer();
-    double** DQraQp = DQraQ->pointer();
+    double** DQraQp = fused() ? nullptr : DQraQ->pointer();
     double** Vrap = Vra->pointer();
     double** YarQp = YarQ->pointer();
     double** QYarQp = QYarQ->pointer();
-    double** YDQarQp = YDQarQ->pointer();
+    double** YDQarQp = fused() ? nullptr : YDQarQ->pointer();
     double* eoccp = eps_occ->pointer();
     double* evirp = eps_vir->pointer();
 
@@ -1226,7 +1258,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
         exch_dfh->fill_tensor(aaR_name, aaR, {astart, astart + nablock});
         YarQ->zero();
         QYarQ->zero();
-        YDQarQ->zero();
+        if (!fused()) YDQarQ->zero();
 
         for (size_t rstart = 0; rstart < nvir; rstart += maxv) {
             size_t nrblock = (rstart + maxv >= nvir ? nvir - rstart : maxv);        
@@ -1239,6 +1271,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
             prod_dfh->fill_tensor(raQ_name, raQ, {rstart, rstart + nrblock});
             prod_dfh->fill_tensor(QraQ_name, QraQ, {rstart, rstart + nrblock});
 
+            if (!fused()) {
 #pragma omp parallel for collapse(2)
             for (size_t rp = 0; rp < nrblock; rp++) {
                 for (size_t ap = 0; ap < nocc; ap++) {
@@ -1249,6 +1282,7 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
                         DQraQp[row][Q] = dval * QraQp[row][Q];
                     }
                 }
+            }
             }
 
             size_t nar = nablock * nrblock;
@@ -1263,13 +1297,15 @@ void FDDS_Dispersion::form_Y_impl(std::shared_ptr<DFHelper> exch_dfh, std::share
                 C_DGEMM('N', 'T', nvir, nocc, naux, 1.0, rrRp[r * nvir], naux, aaRp[a * nocc], naux, 0.0, Vrap[0], nocc);
                 C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, raQp[r * nocc], naux, 1.0, YarQp[a * nvir], naux);
                 C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, QraQp[r * nocc], naux, 1.0, QYarQp[a * nvir], naux);
-                C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, DQraQp[r * nocc], naux, 1.0, YDQarQp[a * nvir], naux);
+                if (!fused())
+                    C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, DQraQp[r * nocc], naux, 1.0,
+                            YDQarQp[a * nvir], naux);
             }
         }
 
         exch_dfh->write_disk_tensor(YarQ_name, YarQ, {astart, astart + nablock});
         exch_dfh->write_disk_tensor(QYarQ_name, QYarQ, {astart, astart + nablock});
-        exch_dfh->write_disk_tensor(YDQarQ_name, YDQarQ, {astart, astart + nablock});
+        if (!fused()) exch_dfh->write_disk_tensor(YDQarQ_name, YDQarQ, {astart, astart + nablock});
     }
 }
 
@@ -1339,9 +1375,9 @@ void FDDS_Dispersion::combine_XY_impl(std::shared_ptr<DFHelper> exch_dfh, const 
     double* bufB_flat = bufB->pointer()[0];
 
     exch_dfh->add_disk_tensor(NBarQ_name, std::make_tuple(nocc, nvir, naux));
-    exch_dfh->add_disk_tensor(NDQarQ_name, std::make_tuple(nocc, nvir, naux));
+    if (!fused()) exch_dfh->add_disk_tensor(NDQarQ_name, std::make_tuple(nocc, nvir, naux));
     exch_dfh->add_disk_tensor(PQarQ_name, std::make_tuple(nocc, nvir, naux));
-    exch_dfh->add_disk_tensor(PQraQ_name, std::make_tuple(nvir, nocc, naux));
+    if (!fused()) exch_dfh->add_disk_tensor(PQraQ_name, std::make_tuple(nvir, nocc, naux));
 
     for (size_t astart = 0; astart < nocc; astart += maxo) {
         size_t nablock = (astart + maxo >= nocc ? nocc - astart : maxo);
@@ -1354,16 +1390,19 @@ void FDDS_Dispersion::combine_XY_impl(std::shared_ptr<DFHelper> exch_dfh, const 
         exch_dfh->write_disk_tensor(NBarQ_name, bufA, {astart, astart + nablock});
 
         // NDQ = (Y - X) D Q
-        exch_dfh->fill_tensor(YDQarQ_name, bufA, {astart, astart + nablock});
-        exch_dfh->fill_tensor(XDQarQ_name, bufB, {astart, astart + nablock});
-        C_DAXPY(navir * naux, -1.0, bufB_flat, 1, bufAp[0], 1);
-        exch_dfh->write_disk_tensor(NDQarQ_name, bufA, {astart, astart + nablock});
+        if (!fused()) {
+            exch_dfh->fill_tensor(YDQarQ_name, bufA, {astart, astart + nablock});
+            exch_dfh->fill_tensor(XDQarQ_name, bufB, {astart, astart + nablock});
+            C_DAXPY(navir * naux, -1.0, bufB_flat, 1, bufAp[0], 1);
+            exch_dfh->write_disk_tensor(NDQarQ_name, bufA, {astart, astart + nablock});
+        }
 
         // PQ = (X + Y) Q, plus transposed (r, a, Q) layout for Pass 2 of Y
         exch_dfh->fill_tensor(QXarQ_name, bufA, {astart, astart + nablock});
         exch_dfh->fill_tensor(QYarQ_name, bufB, {astart, astart + nablock});
         C_DAXPY(navir * naux, 1.0, bufB_flat, 1, bufAp[0], 1);
         exch_dfh->write_disk_tensor(PQarQ_name, bufA, {astart, astart + nablock});
+        if (fused()) continue;
 
 #pragma omp parallel for collapse(2)
         for (size_t a = 0; a < nablock; a++) {
@@ -1378,8 +1417,83 @@ void FDDS_Dispersion::combine_XY_impl(std::shared_ptr<DFHelper> exch_dfh, const 
     exch_dfh->release_tensor(YarQ_name);
     exch_dfh->release_tensor(QXarQ_name);
     exch_dfh->release_tensor(QYarQ_name);
-    exch_dfh->release_tensor(XDQarQ_name);
-    exch_dfh->release_tensor(YDQarQ_name);
+    if (!fused()) {
+        exch_dfh->release_tensor(XDQarQ_name);
+        exch_dfh->release_tensor(YDQarQ_name);
+    }
+}
+
+// Prepare pass 2 with just one RHS U = DQ - T, T = (alpha P0 + beta Pw)Q.
+// After pass 2, combine N0 U and Nw U into S = DT + NU, keeping lambda outside.
+void FDDS_Dispersion::pack_fused(const std::string& monomer, bool finish) {
+    const std::string ar = monomer == "A" ? "arQ" : "bsQ";
+    const std::string ra = monomer == "A" ? "raQ" : "sbQ";
+    auto eo = vector_cache_.at("eps_occ_" + monomer);
+    auto ev = vector_cache_.at("eps_vir_" + monomer);
+    const size_t o = eo->dim(0), v = ev->dim(0), q = auxiliary_->nbf();
+    const size_t memory = available_doubles();
+    const size_t block = std::min(o, memory / (2 * v * q));
+    if (!block)
+        throw PSIEXCEPTION(too_little_memory("FDDS_Dispersion::pack_fused()", "2 * nvir * naux", 2 * v * q, memory));
+    auto a = std::make_shared<Matrix>(block * v, q);
+    auto b = std::make_shared<Matrix>(block * v, q);
+    auto ap = a->pointer(), bp = b->pointer();
+    const auto shape = std::make_tuple(o, v, q);
+    if (!finish) {
+        dfh_->add_disk_tensor("FNB" + ar, shape);
+        dfh_->add_disk_tensor("UPQ" + ar, shape);
+        dfh_->add_disk_tensor("UPQ" + ra, std::make_tuple(v, o, q));
+    }
+    if (!finish) dfh_->add_disk_tensor("S" + ar, shape);  // initially DT
+    for (size_t i = 0; i < o; i += block) {
+        const size_t n = std::min(block, o - i);
+        auto weighted = [&](const std::string& name) {
+            dfh_->fill_tensor(name, a, {i, i + n});
+            C_DSCAL(n * v * q, weights_[0], ap[0], 1);
+            if (is_lrc_) {
+                dfh_w_->fill_tensor(name, b, {i, i + n});
+                C_DAXPY(n * v * q, weights_[1], bp[0], 1, ap[0], 1);
+            }
+        };
+        if (finish) {
+            weighted("NPQ" + ar);  // pass 2 acted on U
+            dfh_->fill_tensor("S" + ar, b, {i, i + n});
+            C_DAXPY(n * v * q, 1.0, bp[0], 1, ap[0], 1);
+            dfh_->write_disk_tensor("S" + ar, a, {i, i + n});
+            continue;
+        }
+        weighted("NB" + ar);
+        dfh_->write_disk_tensor("FNB" + ar, a, {i, i + n});
+        weighted("PQ" + ar);
+        dfh_->fill_tensor("Q" + ar, b, {i, i + n});
+#pragma omp parallel for collapse(2)
+        for (size_t j = 0; j < n; ++j) {
+            for (size_t r = 0; r < v; ++r) {
+                const double d = ev->get(r) - eo->get(i + j);
+                const size_t row = j * v + r;
+                for (size_t k = 0; k < q; ++k) {
+                    bp[row][k] = d * bp[row][k] - ap[row][k];
+                    ap[row][k] *= d;
+                }
+            }
+        }
+        dfh_->write_disk_tensor("S" + ar, a, {i, i + n});
+        dfh_->write_disk_tensor("UPQ" + ar, b, {i, i + n});
+#pragma omp parallel for collapse(2)
+        for (size_t j = 0; j < n; ++j)
+            for (size_t r = 0; r < v; ++r) std::copy_n(bp[j * v + r], q, ap[r * n + j]);
+        dfh_->write_disk_tensor("UPQ" + ra, ap[0], {0, v}, {i, i + n}, {0, q});
+    }
+    for (auto helper : {dfh_, dfh_w_}) {
+        if (!helper) continue;
+        if (finish)
+            helper->release_tensor("NPQ" + ar);
+        else {
+            helper->release_tensor("NB" + ar);
+            helper->release_tensor("PQ" + ar);
+        }
+    }
+    if (finish) dfh_->release_tensor("UPQ" + ar);
 }
 
 void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const std::string& monomer) {
@@ -1406,6 +1520,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
         throw PSIEXCEPTION("FDDS_Dispersion::form_YPQ: Monomer must be A or B!");
     }
 
+    const bool split_rhs = is_lrc_ && !fused();
     size_t nocc = eps_occ->dim(0);
     size_t nvir = eps_vir->dim(0);
     size_t naux = auxiliary_->nbf();
@@ -1424,7 +1539,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
                               true));
 
     size_t kov = std::max(size_t{1}, nvir / nocc) + 1;
-    const size_t ntargets = is_lrc_ ? 2 : 1;
+    const size_t ntargets = split_rhs ? 2 : 1;
     const size_t per_occ = (kov * kov + 2 * ntargets * kov + 1) * nocc * naux;
     size_t maxo = rem / per_occ;
     size_t maxv = maxo * (kov - 1);
@@ -1446,7 +1561,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
     std::shared_ptr<Matrix> PQraQ_w, YPQwarQ;
     double** PQraQp_w = nullptr;
     double** YPQwarQp = nullptr;
-    if (is_lrc_) {
+    if (split_rhs) {
         PQraQ_w = std::make_shared<Matrix>("PQraQ_w", maxv * nocc, naux);
         YPQwarQ = std::make_shared<Matrix>("YPQwarQ", maxo * nvir, naux);
         exch_dfh->add_disk_tensor(YPQwarQ_name, std::make_tuple(nocc, nvir, naux));
@@ -1466,7 +1581,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
         aaR->zero();
         exch_dfh->fill_tensor(aaR_name, aaR, {astart, astart + nablock});
         YPQarQ->zero();
-        if (is_lrc_) YPQwarQ->zero();
+        if (split_rhs) YPQwarQ->zero();
 
         for (size_t rstart = 0; rstart < nvir; rstart += maxv) {
             size_t nrblock = (rstart + maxv >= nvir ? nvir - rstart : maxv);
@@ -1474,8 +1589,8 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
             rrR->zero();
             PQraQ->zero();
             exch_dfh->fill_tensor(rrR_name, rrR, {rstart, rstart + nrblock});
-            dfh_->fill_tensor(PQraQ_name, PQraQ, {rstart, rstart + nrblock});
-            if (is_lrc_) {
+            dfh_->fill_tensor(fused() ? "U" + PQraQ_name : PQraQ_name, PQraQ, {rstart, rstart + nrblock});
+            if (split_rhs) {
                 PQraQ_w->zero();
                 dfh_w_->fill_tensor(PQraQ_name, PQraQ_w, {rstart, rstart + nrblock});
             }
@@ -1489,7 +1604,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
                         nocc);
                 C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, PQraQp[r * nocc], naux, 1.0,
                         YPQarQp[a * nvir], naux);
-                if (is_lrc_) {
+                if (split_rhs) {
                     C_DGEMM('N', 'N', nvir, naux, nocc, 1.0, Vrap[0], nocc, PQraQp_w[r * nocc], naux, 1.0,
                             YPQwarQp[a * nvir], naux);
                 }
@@ -1497,7 +1612,7 @@ void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const st
         }
 
         exch_dfh->write_disk_tensor(YPQarQ_name, YPQarQ, {astart, astart + nablock});
-        if (is_lrc_) exch_dfh->write_disk_tensor(YPQwarQ_name, YPQwarQ, {astart, astart + nablock});
+        if (split_rhs) exch_dfh->write_disk_tensor(YPQwarQ_name, YPQwarQ, {astart, astart + nablock});
     }
 
     // (aa|R) and (rr|R) are never read again; release the largest (vv|R) tensor now.
@@ -1531,6 +1646,7 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
         throw PSIEXCEPTION("FDDS_Dispersion::form_NPQ: Monomer must be A or B!");
     }
 
+    const bool split_rhs = is_lrc_ && !fused();
     size_t nocc = eps_occ->dim(0);
     size_t nvir = eps_vir->dim(0);
     size_t naux = auxiliary_->nbf();
@@ -1542,7 +1658,7 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
 
     size_t doubles = available_doubles();
     const size_t fixed = (size_t)nthread * nvir * nvir;
-    const size_t per_occ = (is_lrc_ ? 6 : 4) * nvir * naux;
+    const size_t per_occ = (split_rhs ? 6 : 4) * nvir * naux;
     long long int rem = doubles - (long long int)fixed;
     if (rem < 0)
         throw PSIEXCEPTION(too_little_memory("FDDS_Dispersion::form_NPQ()", "nthread * nvir^2 of fixed storage", fixed,
@@ -1566,7 +1682,7 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
     std::shared_ptr<Matrix> PQarQ_w, NPQwarQ;
     double** PQarQp_w = nullptr;
     double** NPQwarQp = nullptr;
-    if (is_lrc_) {
+    if (split_rhs) {
         PQarQ_w = std::make_shared<Matrix>("PQarQ_w", maxo * nvir, naux);
         NPQwarQ = std::make_shared<Matrix>("NPQwarQ", maxo * nvir, naux);
         exch_dfh->add_disk_tensor(NPQwarQ_name, std::make_tuple(nocc, nvir, naux));
@@ -1587,7 +1703,7 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
         exch_dfh->fill_tensor(arR_name, arR, {astart, astart + nablock});
         // Initialize with Y(PQ), then subtract X(PQ) to form N(PQ) = (Y - X)(PQ).
         exch_dfh->fill_tensor(YPQarQ_name, NPQarQ, {astart, astart + nablock});
-        if (is_lrc_) {
+        if (split_rhs) {
             exch_dfh->fill_tensor(YPQwarQ_name, NPQwarQ, {astart, astart + nablock});
         }
 
@@ -1597,8 +1713,8 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
             aprR->zero();
             PQarQ->zero();
             exch_dfh->fill_tensor(arR_name, aprR, {apstart, apstart + napblock});
-            dfh_->fill_tensor(PQarQ_name, PQarQ, {apstart, apstart + napblock});
-            if (is_lrc_) {
+            dfh_->fill_tensor(fused() ? "U" + PQarQ_name : PQarQ_name, PQarQ, {apstart, apstart + napblock});
+            if (split_rhs) {
                 PQarQ_w->zero();
                 dfh_w_->fill_tensor(PQarQ_name, PQarQ_w, {apstart, apstart + napblock});
             }
@@ -1612,7 +1728,7 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
                         nvir);
                 C_DGEMM('N', 'N', nvir, naux, nvir, -1.0, Vrrp[0], nvir, PQarQp[ap * nvir], naux, 1.0,
                         NPQarQp[a * nvir], naux);
-                if (is_lrc_) {
+                if (split_rhs) {
                     C_DGEMM('N', 'N', nvir, naux, nvir, -1.0, Vrrp[0], nvir, PQarQp_w[ap * nvir], naux, 1.0,
                             NPQwarQp[a * nvir], naux);
                 }
@@ -1620,12 +1736,12 @@ void FDDS_Dispersion::form_NPQ_from_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh,
         }
 
         exch_dfh->write_disk_tensor(NPQarQ_name, NPQarQ, {astart, astart + nablock});
-        if (is_lrc_) exch_dfh->write_disk_tensor(NPQwarQ_name, NPQwarQ, {astart, astart + nablock});
+        if (split_rhs) exch_dfh->write_disk_tensor(NPQwarQ_name, NPQwarQ, {astart, astart + nablock});
     }
 
     exch_dfh->release_tensor(arR_name);
     exch_dfh->release_tensor(YPQarQ_name);
-    if (is_lrc_) exch_dfh->release_tensor(YPQwarQ_name);
+    if (split_rhs) exch_dfh->release_tensor(YPQwarQ_name);
 }
 
 SharedMatrix FDDS_Dispersion::QR_impl(std::shared_ptr<DFHelper> dfh, std::string monomer) {

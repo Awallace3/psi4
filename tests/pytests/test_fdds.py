@@ -78,6 +78,17 @@ def test_fdds_storage_mode_parity(fdds_input, omega):
             for monomer in ("A", "B") for frequency in (0.0, 0.3)
         }
         del obj
+        weights = [0.25, 0.75 if is_lrc else 0.0]
+        obj = psi4.core.FDDS_Dispersion(primary, auxiliary, matrices, vectors, True, is_lrc, omega, weights)
+        for (monomer, frequency), split in results[label].items():
+            fast = _aux_matrices(obj, monomer, frequency, is_lrc)
+            assert fast.keys() == {"amp", "K", "K2L"}
+            for key in ("amp", "K2L", "K"):
+                expected = split[key] if key != "K" else -split["K1LD"] - split["K2LD"] + split["K21L"]
+                np.testing.assert_allclose(fast[key], expected, rtol=1.e-10, atol=1.e-11)
+        with pytest.raises(RuntimeError, match="fixed setup weights"):
+            obj.form_aux_matrices("A", 0.3, 0.5, weights[1])
+        del obj
     ref_results = results["store_incore_split"]
     for label, res in results.items():
         if label == "store_incore_split":
@@ -335,8 +346,9 @@ def test_fdds_dimer_dispersion_full_and_rank_deficient_parity(functional):
     ((H2O)2/cc-pVDZ: ~3.5x-4.1x error reduction over the buggy LDN/NLP ordering).
     """
     from psi4.driver.procrouting.sapt import sapt_mp2_terms as prod
+    from unittest.mock import patch
 
-    def _run_dimer(mol_str, basis, ri_basis, max_rel_err):
+    def _run_dimer(mol_str, basis, ri_basis, max_rel_err, chi_rtol=1.e-10, energy_atol=1.e-12):
         psi4.core.clean()
         psi4.core.clean_options()
         psi4.core.clean_variables()
@@ -372,9 +384,30 @@ def test_fdds_dimer_dispersion_full_and_rank_deficient_parity(functional):
             "eps_vir_B": wfnB.epsilon_a_subset("AO", "VIR"),
             "D_B": wfnB.Da(),
         }
-        res = prod.df_fdds_dispersion(
-            prim, aux, cache, is_hybrid, x_alpha, x_beta, is_lrc, omega, leg_points=10, leg_lambda=0.3, do_print=False
-        )
+        # Check *raw* A/B susceptibilities, before symmetrization or integration
+        # could suppress an ordering error. Also compare final dimer energies.
+        reference = []
+        sym = prod._symmetrize
+        for fused in (False, True):
+            def check(mat):
+                if fused:
+                    split = reference.pop(0)
+                    assert np.linalg.norm(mat - split) <= chi_rtol * np.linalg.norm(split)
+                else:
+                    reference.append(mat.copy())
+                return sym(mat)
+
+            with patch.object(prod, "_symmetrize", check):
+                res = prod.df_fdds_dispersion(
+                    prim, aux, cache, is_hybrid, x_alpha, x_beta, is_lrc, omega, leg_points=10,
+                    leg_lambda=0.3, do_print=False, fused_exchange=fused
+                )
+            if not fused:
+                assert len(reference) == 4 * 10
+                ref_energy = res
+        assert not reference
+        for key in res:
+            assert res[key] == pytest.approx(ref_energy[key], abs=energy_atol, rel=1.e-10)
         e_fdds = res["Disp20"]
 
         setup_A = _dense_monomer_tddft_setup(wfnA, aux, x_alpha, x_beta, omega)
@@ -436,4 +469,9 @@ def test_fdds_dimer_dispersion_full_and_rank_deficient_parity(functional):
         "cc-pvdz",
         "cc-pvdz-ri",
         rank_def_bounds[functional],
+        # The water dimer's projected solve amplifies changes at roundoff in K.
+        # Even regrouping just the three split blocks changes raw chi by up to
+        # 5e-8 and E_disp by 3e-11 Eh (HF); keep the full-rank limits above.
+        chi_rtol=5.e-7 if functional == "hf" else 5.e-8,
+        energy_atol=2.e-10 if functional == "hf" else 1.e-11,
     )

@@ -68,6 +68,11 @@ class FDDS_Dispersion {
      bool is_hybrid_;
      bool is_lrc_;
      double omega_;
+     // Empty: retain individually addressable exchange terms. Otherwise fix
+     // (alpha,beta) at construction and cache their signed feedback sum.
+     std::vector<double> weights_;
+     bool fused() const { return !weights_.empty(); }
+     void pack_fused(const std::string& monomer, bool finish);
 
      // QR factorization result
      SharedMatrix R_A_, R_B_;
@@ -93,7 +98,8 @@ class FDDS_Dispersion {
      */
      FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
                      std::map<std::string, SharedMatrix> matrix_cache, std::map<std::string, SharedVector> vector_cache,
-                     bool is_hybrid, bool is_lrc = false, double omega = 0.0);
+                     bool is_hybrid, bool is_lrc = false, double omega = 0.0,
+                     std::vector<double> exchange_weights = {});
 
     ~FDDS_Dispersion();
 
@@ -122,6 +128,7 @@ class FDDS_Dispersion {
      * @return ret["K2LD"]  K2(lambda * d) = B^T L (Y-X) D Q
      * @return ret["K2L"]  K2(lambda) = B^T L (Y-X) B
      * @return ret["K21L"]  K21(lambda) = B^T L (Y-X) (Y+X) Q
+     * With fixed exchange_weights, returns amp, K2L, and signed K = -K1LD-K2LD+K21L instead.
      */
      std::map<std::string, SharedMatrix> form_aux_matrices(std::string monomer, double omega, double x_alpha = 1.0,
                                                            double x_beta = 0.0);
