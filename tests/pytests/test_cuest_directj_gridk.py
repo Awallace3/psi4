@@ -327,6 +327,27 @@ def test_cuest_gridk_rejects_bad_fit_cutoffs(water, option, value, message):
         _builder(primary, aux)
 
 
+def test_cuest_gridk_fit_inherits_s_tolerance_unless_overridden(water):
+    _, primary, aux = water
+    # Force a visible rank difference on a small basis. Keep the input density
+    # fixed so that a change in SCF orbitals cannot explain the difference in K.
+    psi4.set_options({"cuest_k_build": "grid", "s_tolerance": 0.1})
+    pairs = _pairs(primary.nbf(), True)[:1]
+
+    def fitted_k():
+        jk = _builder(primary, aux, do_j=False)
+        try:
+            return _compute(jk, pairs)[1][0]
+        finally:
+            jk.finalize()
+
+    inherited = fitted_k()
+    psi4.set_options({"cuest_gridk_fit_ortho_cutoff": 0.1})
+    np.testing.assert_allclose(fitted_k(), inherited, atol=1.e-11, rtol=0)
+    psi4.set_options({"cuest_gridk_fit_ortho_cutoff": 1.e-8})
+    assert np.max(np.abs(fitted_k() - inherited)) > 1.e-6
+
+
 def test_cuest_gridk_workspace_does_not_change_result(water):
     """The scratch budget only changes tiling inside cuEST, never K."""
     _, primary, aux = water

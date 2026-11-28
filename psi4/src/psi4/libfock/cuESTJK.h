@@ -102,6 +102,7 @@ class PSI_API cuESTJK : public JK {
     /// Variable Grid-K scratch budget from CUEST_GRIDK_WORKSPACE_MB, in bytes.
     size_t gridk_workspace_bytes() const;
     double directj_density_threshold() const;
+    double gridk_fit_ortho_cutoff() const;
     void prepare_auxiliary_basis();
     void query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc, const double* density, double* coulomb);
     void compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb);

@@ -213,9 +213,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     not change the result. This is not a cap on total device memory: plans, AO
     matrices and fixed SDK workspace come on top. !expert -*/
     options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
-    /*- Absolute cutoff on the overlap eigenvalues for the canonical
-    orthogonalization behind |globals__cuest_k_build| GRID_FIT. Must be positive. !expert -*/
-    options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-6);
+    /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
+    (GRID or GRID_FIT). Defaults to |scf__s_tolerance| so the fit follows the
+    SCF linear-dependence threshold. Set a positive value to override the fit
+    alone; this does not change the SCF orbital space or the quadrature grid. !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-7);
     /*- Cutoff on the eigenvalues of the quadrature overlap in the orthonormalized
     basis (unity for an exact grid) for |globals__cuest_k_build| GRID_FIT; directions
     below it are left out of the fit. Must be in (0, 1). !expert -*/
