@@ -214,9 +214,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     matrices and fixed SDK workspace come on top. !expert -*/
     options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
     /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
-    (GRID or GRID_FIT). Defaults to |scf__s_tolerance| so the fit follows the
-    SCF linear-dependence threshold. Set a positive value to override the fit
-    alone; this does not change the SCF orbital space or the quadrature grid. !expert -*/
+    (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;
+    changing this cutoff affects only the exchange fit, not the SCF orbital
+    space or the quadrature grid. !expert -*/
     options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-7);
     /*- Cutoff on the eigenvalues of the quadrature overlap in the orthonormalized
     basis (unity for an exact grid) for |globals__cuest_k_build| GRID_FIT; directions

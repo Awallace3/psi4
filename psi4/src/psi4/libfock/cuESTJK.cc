@@ -127,8 +127,8 @@ void cuESTJK::preiterations()
         if (uses_overlap_fit(options_.get_str("CUEST_K_BUILD"))) {
             const auto cutoff = options_.get_double("CUEST_GRIDK_FIT_CUTOFF");
             if (!(cutoff > 0.0 && cutoff < 1.0)) throw PSIEXCEPTION("CUEST_GRIDK_FIT_CUTOFF must be in (0, 1).");
-            if (!(gridk_fit_ortho_cutoff() > 0.0))
-                throw PSIEXCEPTION("CUEST_GRIDK_FIT_ORTHO_CUTOFF must be positive (defaults to S_TOLERANCE).");
+            if (!(options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF") > 0.0))
+                throw PSIEXCEPTION("CUEST_GRIDK_FIT_ORTHO_CUTOFF must be positive.");
         }
     }
 
@@ -317,12 +317,6 @@ double cuESTJK::directj_density_threshold() const {
         options_.get_double("CUEST_DIRECTJ_DENSITY_THRESHOLD") : pq_threshold_;
 }
 
-double cuESTJK::gridk_fit_ortho_cutoff() const {
-    return options_["CUEST_GRIDK_FIT_ORTHO_CUTOFF"].has_changed()
-               ? options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF")
-               : options_.get_double("S_TOLERANCE");
-}
-
 size_t cuESTJK::gridk_workspace_bytes() const {
     const auto mb = options_.get_int("CUEST_GRIDK_WORKSPACE_MB");
     if (mb <= 0) throw PSIEXCEPTION("CUEST_GRIDK_WORKSPACE_MB must be positive.");
@@ -428,7 +422,7 @@ void cuESTJK::build_gridk_plan() {
     if (fit) {
         const cuestGridKIntPlanParametersFittingAlgorithm_t algorithm =
             CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ALGORITHM_OVERLAP_SYMMETRIC;
-        const double ortho_cutoff = gridk_fit_ortho_cutoff();
+        const double ortho_cutoff = options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF");
         const double fit_cutoff = options_.get_double("CUEST_GRIDK_FIT_CUTOFF");
         CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params,
                                              CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ALGORITHM, &algorithm,
