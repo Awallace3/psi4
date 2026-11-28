@@ -73,6 +73,7 @@ class FDDS_Dispersion {
      std::vector<double> weights_;
      bool fused() const { return !weights_.empty(); }
      void pack_fused(const std::string& monomer, bool finish);
+     bool try_panel_exchange(const std::string& monomer);
 
      // QR factorization result
      SharedMatrix R_A_, R_B_;

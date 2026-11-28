@@ -42,6 +42,7 @@
 #include "psi4/libpsi4util/memory_ledger.h"
 
 #include <iomanip>
+#include <climits>
 
 // OMP
 #ifdef _OPENMP
@@ -394,6 +395,8 @@ FDDS_Dispersion::FDDS_Dispersion(std::shared_ptr<BasisSet> primary, std::shared_
         timer_on("FDDS: QR");
         (monomer == "A" ? R_A_ : R_B_) = QR(monomer);
         timer_off("FDDS: QR");
+
+        if (fused() && try_panel_exchange(monomer)) return;
 
         // Pass 1: form X and Y acting on B, Q, and D*Q.
         // Keep (ar|R), (aa|R), (rr|R) alive until Pass 2 applies N = Y - X to PQ.
@@ -1494,6 +1497,103 @@ void FDDS_Dispersion::pack_fused(const std::string& monomer, bool finish) {
         }
     }
     if (finish) dfh_->release_tensor("UPQ" + ar);
+}
+
+// Build rectangular panels of the two exchange operators with BLAS-3.
+// This is the same DF approximation as the streamed X/Y loops. No frequency
+// factor is moved, and no inversion, rank threshold, or quadrature is changed.
+bool FDDS_Dispersion::try_panel_exchange(const std::string& monomer) {
+    const bool a = monomer == "A";
+    const std::string ar = a ? "arQ" : "bsQ";
+    auto eo = vector_cache_.at("eps_occ_" + monomer);
+    auto ev = vector_cache_.at("eps_vir_" + monomer);
+    const size_t o = eo->dim(0), v = ev->dim(0), q = auxiliary_->nbf(), n = o * v;
+    const size_t channels = is_lrc_ ? 2 : 1;
+    // GEMM uses int dimensions and leading dimensions. Reserve space for
+    // Matrix bookkeeping / allocator overhead and both resident QR factors.
+    if (!o || !v || !q || n > INT_MAX || v*v > INT_MAX || o*o > INT_MAX) return false;
+    const size_t budget = available_doubles() * 9 / 10;
+    const double fixed_est = (channels * (double(o)*o + n + double(v)*v) + 3.*n + 2.*q)*q;
+    const double slice_est = double(v)*(4.*n + q);
+    if (fixed_est + slice_est > budget) return false; // Existing low-memory path.
+    const size_t free = budget - size_t(fixed_est);
+    const bool cache_n = double(n)*n + slice_est <= free;
+    const size_t block = std::min({o, (free - (cache_n ? n*n : 0)) / size_t(slice_est),
+                                  std::max(size_t{1}, (16UL << 20) / (n*v))});
+    if (!block) return false;
+    timer_on("FDDS: panel exchange");
+    auto mat = [](size_t rows, size_t cols) { return std::make_shared<Matrix>(rows, cols); };
+    std::vector<SharedMatrix> oo, ov, vv;
+    for (size_t c=0; c<channels; ++c) {
+        const auto h = c ? dfh_w_ : dfh_;
+        oo.push_back(mat(o*o,q)); ov.push_back(mat(n,q)); vv.push_back(mat(v*v,q));
+        h->fill_tensor(a ? "aaR" : "bbR", oo.back());
+        h->fill_tensor(a ? "arR" : "bsR", ov.back());
+        h->fill_tensor(a ? "rrR" : "ssR", vv.back());
+    }
+    auto B=mat(n,q), U=mat(n,q), S=mat(n,q);
+    dfh_->fill_tensor(ar,B);
+    dfh_->fill_tensor("Q"+ar,U); // Q until T=PQ is complete
+    const size_t rows=block*v;
+    auto x=mat(rows,n), y=mat(rows,n), p=mat(rows,n), nb=mat(rows,q);
+    auto minus=mat(cache_n ? n : rows,n);
+    dfh_->add_disk_tensor("FNB"+ar,{o,v,q});
+    dfh_->add_disk_tensor("S"+ar,{o,v,q});
+    for (int pass=0; pass<2; ++pass) {
+        for (size_t i0=0; i0<o; i0+=block) {
+            const size_t ni=std::min(block,o-i0), m=ni*v;
+            auto nm=minus->pointer()+(cache_n ? i0*v : 0);
+            if (pass==0 || !cache_n) {
+                for (size_t c=0; c<channels; ++c) {
+                    // X(ir,js)=(is|jr), Y(ir,js)=(ij|rs), each with its own fitting metric.
+                    C_DGEMM('N','T',m,n,q,weights_[c],ov[c]->pointer()[i0*v],q,ov[c]->pointer()[0],q,
+                            c ? 1.:0.,x->pointer()[0],n);
+                    C_DGEMM('N','T',ni*o,v*v,q,weights_[c],oo[c]->pointer()[i0*o],q,vv[c]->pointer()[0],q,
+                            c ? 1.:0.,y->pointer()[0],v*v);
+                }
+                auto xp=x->pointer(), pp=p->pointer(); auto yp=y->pointer()[0];
+#pragma omp parallel for collapse(2) schedule(static)
+                for (size_t i=0; i<ni; ++i) for (size_t j=0; j<o; ++j) {
+                    for (size_t rb=0; rb<v; rb+=16) for (size_t sb=0; sb<v; sb+=16)
+                        for (size_t r=rb; r<std::min(v,rb+16); ++r)
+                            for (size_t s=sb; s<std::min(v,sb+16); ++s) {
+                                double xv=xp[i*v+s][j*v+r], yv=yp[((i*o+j)*v+r)*v+s];
+                                nm[i*v+r][j*v+s]=yv-xv;
+                                if (!pass) pp[i*v+r][j*v+s]=yv+xv;
+                            }
+                }
+            }
+            if (!pass) {
+                C_DGEMM('N','N',m,q,n,1.,p->pointer()[0],n,U->pointer()[0],q,0.,S->pointer()[i0*v],q);
+                C_DGEMM('N','N',m,q,n,1.,nm[0],n,B->pointer()[0],q,0.,nb->pointer()[0],q);
+                dfh_->write_disk_tensor("FNB"+ar,nb,{i0,i0+ni});
+            } else {
+                C_DGEMM('N','N',m,q,n,1.,nm[0],n,U->pointer()[0],q,1.,S->pointer()[i0*v],q);
+            }
+        }
+        if (!pass) {
+            // U = DQ - T; S starts with DT. The next pass adds NU.
+            auto up=U->pointer(), sp=S->pointer();
+#pragma omp parallel for schedule(static)
+            for (size_t k=0; k<n; ++k) {
+                const double d=ev->get(k%v)-eo->get(k/v);
+                for (size_t t=0; t<q; ++t) {
+                    up[k][t]=d*up[k][t]-sp[k][t];
+                    sp[k][t]*=d;
+                }
+            }
+        }
+    }
+    dfh_->write_disk_tensor("S"+ar,S,{0,o});
+    release_X_products(monomer);
+    release_Y_products(monomer);
+    for (size_t c=0; c<channels; ++c) {
+        const auto h=c ? dfh_w_ : dfh_;
+        h->release_tensor(a ? "aaR" : "bbR"); h->release_tensor(a ? "arR" : "bsR");
+        h->release_tensor(a ? "rrR" : "ssR");
+    }
+    timer_off("FDDS: panel exchange");
+    return true;
 }
 
 void FDDS_Dispersion::form_YPQ_impl(std::shared_ptr<DFHelper> exch_dfh, const std::string& monomer) {
