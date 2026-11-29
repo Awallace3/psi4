@@ -158,6 +158,7 @@ def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
 
 
 @uusing("cuest")
+@uusing("dftd4")
 def test_fsapt_non_df_jk_rejects_dfmo():
     mol = psi4.geometry(_WATER_DIMER)
     psi4.set_options({
@@ -167,7 +168,7 @@ def test_fsapt_non_df_jk_rejects_dfmo():
         "fisapt_fsapt_filepath": "none",
     })
     with pytest.raises(RuntimeError, match="needs DF J and K"):
-        psi4.energy("sapt(dft)", molecule=mol)
+        psi4.energy("sapt(dft)-d4(i)", molecule=mol)
 
 
 @pytest.mark.saptdft
