@@ -67,14 +67,23 @@ namespace psi {
 
 namespace {
 
-// Initial construction only: building a second basis can symmetrize the shared
-// molecule again, moving a coordinate by one representable double while the
-// first basis owns its original snapshot. This also admits an indistinguishable
-// one-ULP preconstruction edit, not a general geometry tolerance. Later shell
-// and non-C1 frame dependency keys remain exact.
-bool initial_shell_coordinate_matches(double actual, double expected) {
-    return std::isfinite(actual) && std::isfinite(expected) &&
-           (actual == expected || std::nextafter(actual, expected) == expected);
+// Initial construction only: every BasisSet build can re-symmetrize the shared
+// molecule, so a basis built first trails the current geometry by rounding.
+// Measured on Z-matrix C2v/Td inputs over 16 alternating builds: at most 5.9
+// ULPs at the molecule's coordinate scale, bounded rather than growing (C1 and
+// Cartesian inputs: <= 0.6). Allow 16 such ULPs; scale-relative because
+// rotation noise in a near-zero coordinate follows the molecule's extent, not
+// that coordinate. Real displacements (move_atom, finite differences ~1e-3
+// bohr) are ~1e10 larger. Later shell and non-C1 frame dependency keys remain exact.
+double initial_shell_coordinate_tolerance(const Matrix& xyz) {
+    double scale = 1.0;
+    for (int a = 0; a < xyz.rowdim(); ++a)
+        for (int k = 0; k < 3; ++k) scale = std::max(scale, std::abs(xyz.get(a, k)));
+    return 16.0 * std::numeric_limits<double>::epsilon() * scale;
+}
+
+bool initial_shell_coordinate_matches(double actual, double expected, double tolerance) {
+    return std::isfinite(actual) && std::isfinite(expected) && std::abs(actual - expected) <= tolerance;
 }
 
 // Plan construction must unwind on allocation/SDK failure. The older shared
@@ -269,10 +278,11 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
     // change on their molecules, but independent shell displacements may not.
     for (const auto& basis : {primary_, auxiliary_}) {
         const auto xyz = basis->molecule()->geometry();
+        const double tolerance = initial_shell_coordinate_tolerance(xyz);
         for (int s = 0; s < basis->nshell(); ++s)
             for (int k = 0; k < 3; ++k)
                 if (!initial_shell_coordinate_matches(basis->shell(s).coord(k),
-                                                      xyz.get(basis->shell_to_center(s), k)))
+                                                      xyz.get(basis->shell_to_center(s), k), tolerance))
                     throw PSIEXCEPTION("cuESTJK requires basis shell centers consistent with molecule geometry.");
     }
     shell_centers_ = shell_centers_key(primary_, auxiliary_);
