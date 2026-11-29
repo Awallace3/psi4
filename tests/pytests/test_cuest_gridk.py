@@ -28,7 +28,7 @@ def gridk_system():
     """)
     psi4.set_options({
         "basis": "cc-pvdz", "df_basis_scf": "cc-pvdz-jkfit",
-        "scf_type": "df", "use_cuest": True, "cuest_gridk": True,
+        "scf_type": "df", "use_cuest": True, "cuest_k_build": "GRID",
         "cuest_xc": False, "cuest_mixed_precision": False,
         "dft_radial_points": 99, "dft_spherical_points": 590,
         "dft_pruning_scheme": "none",
@@ -36,7 +36,7 @@ def gridk_system():
     primary = psi4.core.BasisSet.build(mol, "ORBITAL", "cc-pvdz")
     aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz")
     yield mol, primary, aux
-    psi4.set_options({"cuest_gridk": False, "cuest_directj": False, "use_cuest": False})
+    psi4.set_options({"cuest_k_build": "DF", "cuest_j_build": "DF", "use_cuest": False})
 
 
 def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True):
@@ -54,7 +54,7 @@ def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True):
     except RuntimeError as exc:
         jk.finalize()
         if any(message in str(exc) for message in
-               ("CUEST_GRIDK requires cuEST", "CUEST_DIRECTJ requires cuEST")):
+               ("CUEST_K_BUILD GRID requires cuEST", "CUEST_J_BUILD DIRECT requires cuEST")):
             pytest.skip("Linked cuEST SDK predates the requested J/K API")
         raise
     return jk
@@ -109,7 +109,7 @@ def test_cuest_gridk_workspace_reuses_plan(gridk_system, tmp_path):
 def test_cuest_directj_jit_policy(gridk_system, tmp_path, symmetric):
     """Default/JIT/AOT produce four-center J; policy edits invalidate the plan."""
     _, primary, aux = gridk_system
-    psi4.set_options({"cuest_directj": True, "ints_tolerance": 0.0})
+    psi4.set_options({"cuest_j_build": "DIRECT", "ints_tolerance": 0.0})
     trace = tmp_path / "directj-jit.out"
     psi4.core.set_output_file(str(trace), False)
     pairs = _pairs(primary.nbf(), symmetric)
@@ -139,7 +139,7 @@ def test_cuest_gridk_exact_exchange(gridk_system, symmetric, operator, directj):
     """Grid quadrature is compared with four-center ERIs, not another Grid-K call."""
     _, primary, aux = gridk_system
     pairs = _pairs(primary.nbf(), symmetric)
-    psi4.set_options({"cuest_directj": directj})
+    psi4.set_options({"cuest_j_build": ("DIRECT" if directj else "DF")})
     mints = psi4.core.MintsHelper(primary)
     eri_full = np.asarray(mints.ao_eri()).reshape((primary.nbf(),) * 4)
     eri = operator[0] * eri_full
@@ -194,7 +194,7 @@ def test_cuest_gridk_plan_reuse_and_switch(gridk_system, tmp_path):
         psi4.set_options({"dft_radial_points": 100})
         _compute(jk, pairs)  # Detect a live grid-option edit without initialize().
         assert creations() == 4
-        psi4.set_options({"cuest_gridk": False})
+        psi4.set_options({"cuest_k_build": "DF"})
         j_df, k_df = _compute(jk, pairs)
         assert creations() == 5
         for ref, got in zip(j_ref, j_df):
@@ -208,7 +208,7 @@ def test_cuest_gridk_plan_reuse_and_switch(gridk_system, tmp_path):
                 np.testing.assert_allclose(got, ref, atol=1.e-8, rtol=0)
         finally:
             cpu.finalize()
-        psi4.set_options({"use_cuest": True, "cuest_gridk": True})
+        psi4.set_options({"use_cuest": True, "cuest_k_build": "GRID"})
         jk.initialize()
         assert creations() == 6
         jk.finalize()
@@ -258,7 +258,7 @@ def test_cuest_gridk_gradient_guard(gridk_system):
     probe = _builder(primary, aux)
     probe.finalize()
     psi4.set_options({"guess": "core", "reference": "rhf"})
-    with pytest.raises(RuntimeError, match="Analytic exchange gradients with CUEST_GRIDK"):
+    with pytest.raises(RuntimeError, match="Analytic exchange gradients with CUEST_K_BUILD GRID"):
         psi4.gradient("hf", molecule=mol)
 
 
@@ -271,7 +271,7 @@ def test_cuest_gridk_cpks(gridk_system, unrestricted, directj):
         mol.set_molecular_charge(1)
         mol.set_multiplicity(2)
     psi4.set_options({
-        "use_cuest": False, "cuest_gridk": False, "save_jk": True,
+        "use_cuest": False, "cuest_k_build": "DF", "save_jk": True,
         "reference": "uks" if unrestricted else "rks",
         "e_convergence": 1.e-11, "d_convergence": 1.e-10,
     })
@@ -296,7 +296,7 @@ def test_cuest_gridk_cpks(gridk_system, unrestricted, directj):
         reference_jk.initialize()
         wfn.set_jk(reference_jk)
     expected = [m.np.copy() for m in wfn.cphf_Hx(rhs)]
-    psi4.set_options({"scf_type": "df", "use_cuest": True, "cuest_gridk": True, "cuest_directj": directj})
+    psi4.set_options({"scf_type": "df", "use_cuest": True, "cuest_k_build": "GRID", "cuest_j_build": ("DIRECT" if directj else "DF")})
     if directj:
         # Density-dependent direct screening must be tighter than the requested
         # residual. At 1e-12 the old solver's recursive residual can hide a
@@ -328,7 +328,7 @@ def test_cuest_directj_switch_and_no_df_plan(gridk_system, tmp_path):
     _, primary, aux = gridk_system
     trace = tmp_path / "directj-plan.out"
     psi4.core.set_output_file(str(trace), False)
-    psi4.set_options({"cuest_directj": True})
+    psi4.set_options({"cuest_j_build": "DIRECT"})
     jk = _builder(primary, aux)
     pairs = _pairs(primary.nbf())
     try:
@@ -340,13 +340,13 @@ def test_cuest_directj_switch_and_no_df_plan(gridk_system, tmp_path):
         jk.initialize()
         psi4.core.flush_outfile()
         assert len(re.findall(r"cuESTJK plan created #\d+", trace.read_text())) == 1
-        psi4.set_options({"cuest_directj": False})
+        psi4.set_options({"cuest_j_build": "DF"})
         j_df, k_again = _compute(jk, pairs)
         psi4.core.flush_outfile()
         assert "Device memory, DF int plan:" in trace.read_text()
         for ref, got in zip(k_grid, k_again):
             np.testing.assert_allclose(got, ref, atol=1.e-10, rtol=0)
-        psi4.set_options({"cuest_directj": True})
+        psi4.set_options({"cuest_j_build": "DIRECT"})
         j_restored, _ = _compute(jk, pairs)
         for ref, got in zip(j_direct, j_restored):
             np.testing.assert_allclose(got, ref, atol=1.e-10, rtol=0)
@@ -361,7 +361,7 @@ def test_cuest_directj_switch_and_no_df_plan(gridk_system, tmp_path):
 def test_cuest_directj_task_combinations(gridk_system, gridk, do_j, do_k):
     """Direct-J is independent of DF-K versus Grid-K and of the task mask."""
     _, primary, aux = gridk_system
-    psi4.set_options({"cuest_directj": True, "cuest_gridk": gridk})
+    psi4.set_options({"cuest_j_build": "DIRECT", "cuest_k_build": ("GRID" if gridk else "DF")})
     jk = _builder(primary, aux, do_j=do_j, do_k=do_k)
     pairs = _pairs(primary.nbf())
     try:
@@ -394,7 +394,7 @@ def test_cuest_directj_task_combinations(gridk_system, gridk, do_j, do_k):
 def test_cuest_directj_antisymmetric_density(gridk_system):
     """J discards antisymmetric density, but nonsymmetric Grid-K must retain it."""
     _, primary, aux = gridk_system
-    psi4.set_options({"cuest_directj": True})
+    psi4.set_options({"cuest_j_build": "DIRECT"})
     left, right = _pairs(primary.nbf())[1]
     anti_left = np.column_stack((left, right))
     anti_right = np.column_stack((right, -left))
@@ -416,10 +416,10 @@ def test_cuest_directj_antisymmetric_density(gridk_system):
 
 def test_cuest_directj_gradient_guard(gridk_system):
     mol, primary, aux = gridk_system
-    psi4.set_options({"cuest_directj": True, "guess": "core", "reference": "rhf"})
+    psi4.set_options({"cuest_j_build": "DIRECT", "guess": "core", "reference": "rhf"})
     probe = _builder(primary, aux)
     probe.finalize()
-    with pytest.raises(RuntimeError, match="Analytic Coulomb gradients with CUEST_DIRECTJ"):
+    with pytest.raises(RuntimeError, match="Analytic Coulomb gradients with CUEST_J_BUILD DIRECT"):
         psi4.gradient("hf", molecule=mol)
 
 
@@ -432,17 +432,17 @@ def test_cuest_directj_gridk_unused_auxiliary(gridk_system, zero_aux):
                                    "JKFIT", "cc-pvdz", puream=0))
     if not zero_aux:
         assert not aux.has_puream()
-    psi4.set_options({"cuest_directj": True})
+    psi4.set_options({"cuest_j_build": "DIRECT"})
     jk = _builder(primary, aux)
     pairs = _pairs(primary.nbf())
     try:
         reference = _compute(jk, pairs)
-        psi4.set_options({"cuest_directj": False})
+        psi4.set_options({"cuest_j_build": "DF"})
         with pytest.raises(RuntimeError, match="spherical-harmonic auxiliary|same molecular centers"):
             jk.initialize()
         with pytest.raises(RuntimeError, match="not initialized"):
             _compute(jk, pairs)
-        psi4.set_options({"cuest_directj": True})
+        psi4.set_options({"cuest_j_build": "DIRECT"})
         jk.initialize()
         got = _compute(jk, pairs)
         for ref, result in zip(reference[0] + reference[1], got[0] + got[1]):

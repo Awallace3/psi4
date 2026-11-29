@@ -114,6 +114,9 @@ class PSI_API cuESTJK : public JK {
     cuestGridKNonsymmetricExchangeComputeParameters_t cuest_gridk_nonsym_exchange_params_ = nullptr;
     cuestWorkspace_t* cuest_gridk_plan_ws_ = nullptr;
     size_t gridk_plan_device_bytes_ = 0;
+    cuestOEIntPlan_t cuest_gridk_oeint_plan_ = nullptr;
+    cuestWorkspace_t* cuest_gridk_oeint_plan_ws_ = nullptr;
+    size_t gridk_oeint_plan_device_bytes_ = 0;
     void build_gridk_plan();
     void compute_gridk_JK();
 #endif
@@ -149,6 +152,7 @@ class PSI_API cuESTJK : public JK {
     void query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc, const double* density, double* coulomb);
     void compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb);
     size_t gridk_workspace_bytes() const;
+    double directj_density_threshold() const;
     /// Explicit basis/pair/integral-plan workspaces only, not SDK-owned caches
     /// or the molecular grid and external XC/solver buffers.
     size_t explicit_plan_device_bytes() const;

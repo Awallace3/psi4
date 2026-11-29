@@ -32,7 +32,7 @@ def _wavefunction(method="pbe0", unrestricted=False, directj=True, gridk=True,
         # The independent host -H spectrum is positive with SAD preparation.
         "scf_type": "df", "use_cuest": True, "save_jk": True,
         "guess": guess or ("sad" if unrestricted and not atom and not neutral_uhf else "core"),
-        "cuest_directj": directj, "cuest_gridk": gridk, "cuest_xc": gpu_xc,
+        "cuest_j_build": ("DIRECT" if directj else "DF"), "cuest_k_build": ("GRID" if gridk else "DF"), "cuest_xc": gpu_xc,
         "cuest_gridk_workspace_mb": gridk_workspace_mb,
         "cuest_device_cg": False, "cuest_mixed_precision": mixed_precision, "cuest_gemm_min_dim": 0,
         "dft_radial_points": 35, "dft_spherical_points": 110,

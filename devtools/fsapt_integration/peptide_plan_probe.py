@@ -80,7 +80,7 @@ def capture_orthogonalizer(core, captured):
 def option_receipt(core):
     keys = ("DF_FITTING_CONDITION", "INTS_TOLERANCE", "SCREENING",
             "CUEST_MIXED_PRECISION", "CUEST_DFK_SLICES", "CUEST_DFK_MODULI",
-            "CUEST_DIRECTJ", "CUEST_GRIDK")
+            "CUEST_J_BUILD", "CUEST_K_BUILD")
     options = core.get_options()
     module = options.get_current_module()
     try:

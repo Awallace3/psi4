@@ -95,6 +95,81 @@ def test_fsapt_d4i_external_fragment(functional, integrals, monkeypatch):
             np.testing.assert_allclose(wfn.variable(key).np, reference.variable(key).np, atol=2.e-7, rtol=0)
 
 
+_WATER_DIMER = """
+    0 1
+    O -0.702196054 -0.056060256  0.009942262
+    H -1.022193224  0.846775782 -0.011488714
+    H  0.257521062  0.042121496 -0.005218999
+    --
+    0 1
+    O  2.268880784  0.026340101 -0.000508029
+    H  2.645502399 -0.412039965  0.766632411
+    H  2.641145101 -0.449872874 -0.744894473
+    symmetry c1
+    units angstrom
+    no_reorient
+    no_com
+"""
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("dftd4")
+@using("cuest")
+@pytest.mark.parametrize("functional", ["HF", "PBE0"])
+@pytest.mark.parametrize("j_build,k_build", [("DF", "GRID"), ("DIRECT", "GRID"), ("DIRECT", "DF")])
+def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
+    """Direct-J / Grid-K F-SAPT: fragment terms come from per-orbital cuEST J/K builds,
+    sum to the scalar SAPT terms, and track the DF-JK partition within the grid error."""
+    mol = psi4.geometry(_WATER_DIMER)
+    options = {
+        "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True, "use_cuest": True,
+        "fisapt_fsapt_integral_algorithm": "AUTO",
+        "sapt_dft_functional": functional, "sapt_dft_do_dhf": True,
+        "sapt_dft_grac_compute": "ITERATIVE" if functional == "PBE0" else "NONE",
+        "sapt_dft_do_fsapt": "FISAPT", "sapt_dft_use_einsums": False,
+        "fisapt_fsapt_filepath": "none", "orbital_optimizer_package": "internal",
+        "dft_radial_points": 99, "dft_spherical_points": 590,
+    }
+    psi4.set_options(dict(options, cuest_j_build=j_build, cuest_k_build=k_build))
+    charges = {"B": [[0.1, 8, 1, 1], [-0.1, 8, -1, 0]]}
+    accepted = []
+    reuse = core.FISAPT.reuse_sapt_jk
+
+    def record_reuse(fisapt, jk):
+        accepted.append(reuse(fisapt, jk))
+        return accepted[-1]
+
+    monkeypatch.setattr(core.FISAPT, "reuse_sapt_jk", record_reuse)
+    _, wfn = psi4.energy("sapt(dft)-d4(i)", molecule=mol, external_potentials=charges, return_wfn=True)
+    assert accepted == [False]
+    sums = {
+        "ELST": wfn.variable("FSAPT_ELST_AB").np.sum(), "EXCH": wfn.variable("FSAPT_EXCH_AB").np.sum(),
+        "IND": wfn.variable("FSAPT_INDAB_AB").np.sum() + wfn.variable("FSAPT_INDBA_AB").np.sum(),
+    }
+    for term, total in sums.items():
+        assert total == pytest.approx(wfn.variable(f"SAPT {term} ENERGY"), abs=1.e-8, rel=0)
+
+    psi4.set_options({"cuest_j_build": "DF", "cuest_k_build": "DF"})
+    _, reference = psi4.energy("sapt(dft)-d4(i)", molecule=mol, external_potentials=charges, return_wfn=True)
+    for term in ("ELST_AB", "EXCH_AB", "INDAB_AB", "INDBA_AB"):
+        key = "FSAPT_" + term
+        np.testing.assert_allclose(wfn.variable(key).np, reference.variable(key).np, atol=2.e-5, rtol=0)
+
+
+@using("cuest")
+def test_fsapt_non_df_jk_rejects_dfmo():
+    mol = psi4.geometry(_WATER_DIMER)
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "use_cuest": True, "cuest_k_build": "GRID",
+        "fisapt_fsapt_integral_algorithm": "CUEST_DFMO", "sapt_dft_functional": "HF",
+        "sapt_dft_do_dhf": True, "sapt_dft_grac_compute": "NONE", "sapt_dft_do_fsapt": "FISAPT",
+        "fisapt_fsapt_filepath": "none",
+    })
+    with pytest.raises(RuntimeError, match="needs DF J and K"):
+        psi4.energy("sapt(dft)", molecule=mol)
+
+
 @pytest.mark.saptdft
 @pytest.mark.fsapt
 @uusing("dftd4")

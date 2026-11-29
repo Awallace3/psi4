@@ -224,46 +224,51 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         exchange. Saves device memory when the screened three-index AO cache would
         exceed the device capacity. Requires host-driven CPHF/CPKS. -*/
     options.add_bool("CUEST_DF_INTEGRAL_DIRECT", false);
-    /*- Use numerical grid-based exchange (Grid-K) instead of density-fitted
-    exchange in cuEST J/K builds, including nonsymmetric SAPT and CPHF/CPKS
-    densities. Coulomb remains density-fitted (DF-J + Grid-K). The exchange
-    grid uses the DFT grid options, independently of |globals__cuest_xc|.
-    Grid-K is a quadrature approximation: converge the grid for the desired
-    energy and response accuracy. Requires a cuEST library providing the
-    symmetric and nonsymmetric Grid-K APIs (included in cuEST 0.2.50).
-    Analytic exchange gradients are not implemented for this mode.
-    No effect unless a cuEST J/K builder is selected. -*/
-    options.add_bool("CUEST_GRIDK", false);
-    /*- Use cuEST integral-direct four-center Coulomb (J) instead of DF-J.
-    Combine with |globals__cuest_gridk| for Direct-J + Grid-K, including
-    nonsymmetric CPHF/CPKS response densities. Without Grid-K, exchange
-    remains density-fitted. Direct-J + Grid-K does not construct a DF
-    integral plan or GPU auxiliary basis. The existing JK factory still
-    accepts an auxiliary basis, but it is unused by that combination.
-    Requires cuEST's direct Coulomb API (included in 0.2.50).
-    Uses the SDK JIT default unless |globals__cuest_directj_jit| is set,
-    and |globals__ints_tolerance| screening.
-    Analytic Coulomb gradients are not implemented for this mode.
-    No effect unless a cuEST J/K builder is selected. -*/
-    options.add_bool("CUEST_DIRECTJ", false);
-    /*- Direct-J kernel selection. DEFAULT preserves the linked SDK's choice
-        (JIT on CUDA 13+, ahead-of-time kernels otherwise in cuEST 0.2.50).
-        ON and OFF explicitly select JIT or ahead-of-time kernels for validation
-        and tuning. ON requires a supporting CUDA toolkit/SDK; errors are not
-        silently converted to another mode. Does not enable Direct-J or change
-        its screening/precision. !expert -*/
+    /*- How cuEST J/K builds compute Coulomb. DF is density-fitted J with
+    |globals__df_basis_scf|. DIRECT is integral-direct four-center J (cuEST
+    Direct-J), screened with |globals__ints_tolerance|; it is exact for
+    symmetric and nonsymmetric densities. If |globals__cuest_k_build| is also
+    not DF, no DF integral plan is built and the auxiliary basis is unused.
+    DIRECT requires cuEST >= 0.3. Analytic Coulomb gradients are not
+    implemented for DIRECT. No effect unless a cuEST J/K builder is selected. -*/
+    options.add_str("CUEST_J_BUILD", "DF", "DF DIRECT");
+    /*- How cuEST J/K builds compute exchange (alpha K + beta wK, for symmetric
+    SCF densities and the nonsymmetric densities of SAPT and CPHF/CPKS).
+    DF is density-fitted K. GRID, GRID_FIT and GRID_RAW are seminumerical grid exchange
+    (cuEST Grid-K; Hohenstein, Alkan, Wu and Parrish, arXiv:2611.16420):
+    GRID (alias GRID_FIT) uses cuEST's symmetric overlap fit so the quadrature
+    reproduces the analytic overlap on the retained subspace. GRID_RAW uses unfitted collocation.
+    This is the overlap fit only, not an SAD difference-density correction. The exchange grid
+    follows the DFT grid options (|globals__dft_grid_name| SG0 or SG1, or
+    |globals__dft_radial_points| and |globals__dft_spherical_points|); converge
+    the exchange quadrature for the property of interest. Requires
+    cuEST >= 0.3. Analytic exchange gradients are not implemented for any grid
+    mode. No effect unless a cuEST J/K builder is selected. -*/
+    options.add_str("CUEST_K_BUILD", "DF", "DF GRID GRID_FIT GRID_RAW");
+    /*- Kernel selection for |globals__cuest_j_build| DIRECT. DEFAULT keeps the cuEST SDK's choice (JIT on
+    CUDA 13+, ahead-of-time kernels otherwise). ON and OFF force JIT or
+    ahead-of-time kernels; neither changes screening or precision. !expert -*/
     options.add_str("CUEST_DIRECTJ_JIT", "DEFAULT", "DEFAULT ON OFF");
-    /*- Variable Grid-K device scratch budget in decimal MB, shared by ordinary
-        JK builds and device CPHF/CPKS. Must be positive. Smaller values permit
-        more internal tiling and may increase compute cost; they do not change the
-        grid, screening, precision, or exchange operator. This is NOT a total
-        device-memory cap: fixed SDK overhead, Direct-J scratch, plans, AO
-        matrices, and XC/solver buffers are additional. Does not limit DF-K
-        or enable Grid-K. Use 8000 to reproduce the former 8 GB variable budget.
-        The SDK may reject budgets below its minimum required workspace.
-        The default favors bounded memory over a large scratch allocation.
-        !expert -*/
+    /*- Density-weighted Schwarz threshold for DIRECT Coulomb. When not set,
+    follows INTS_TOLERANCE, which still controls the AO pair list. Zero disables
+    the additional density-weighted screening. !expert -*/
+    options.add_double("CUEST_DIRECTJ_DENSITY_THRESHOLD", 1.0e-14);
+    /*- AO collocation screening threshold for all Grid-K modes. !expert -*/
+    options.add_double("CUEST_GRIDK_COLLOCATION_THRESHOLD", 1.0e-18);
+    /*- Variable device scratch budget for all Grid-K modes, in decimal MB. Must
+    be positive. Smaller values make cuEST tile more and may run slower; they do
+    not change the result. This is not a cap on total device memory: plans, AO
+    matrices and fixed SDK workspace come on top. !expert -*/
     options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
+    /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
+    (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;
+    changing this cutoff affects only the exchange fit, not the SCF orbital
+    space or the quadrature grid. !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-7);
+    /*- Cutoff on the eigenvalues of the quadrature overlap in the orthonormalized
+    basis (unity for an exact grid) for |globals__cuest_k_build| GRID_FIT; directions
+    below it are left out of the fit. Must be in (0, 1). !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_CUTOFF", 1.0e-2);
     /*- Keep SCF DIIS history and projected error/Gram/extrapolation work on
         the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
         optimization, with DIIS_MAX_VECS between 1 and 128. Retains Psi4's conditioned small host coefficient solve

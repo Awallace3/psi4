@@ -11,7 +11,7 @@ scf_iterator = importlib.import_module("psi4.driver.procrouting.scf_proc.scf_ite
 pytestmark = [pytest.mark.psi, pytest.mark.api, pytest.mark.quick]
 
 
-@pytest.mark.parametrize("option", ["CUEST_GRIDK", "CUEST_DIRECTJ", "CUEST_DEVICE_CG", "CUEST_RESPONSE_PROFILE", "CUEST_DIIS"])
+@pytest.mark.parametrize("option", ["CUEST_DEVICE_CG", "CUEST_RESPONSE_PROFILE", "CUEST_DIIS"])
 def test_cuest_gridk_option_default(option):
     """Register the opt-in even in CPU-only builds; DF-K remains the default."""
     psi4.core.clean_options()
@@ -21,6 +21,19 @@ def test_cuest_gridk_option_default(option):
         assert psi4.core.get_global_option(option)
     finally:
         psi4.set_options({option: False})
+
+
+@pytest.mark.parametrize("option,value", [("CUEST_J_BUILD", "DIRECT"), ("CUEST_K_BUILD", "GRID"),
+                                          ("CUEST_K_BUILD", "GRID_RAW")])
+def test_cuest_jk_build_option_default(option, value):
+    """Register the J/K builders even in CPU-only builds; DF stays the default."""
+    psi4.core.clean_options()
+    assert psi4.core.get_global_option(option) == "DF"
+    try:
+        psi4.set_options({option: value})
+        assert psi4.core.get_global_option(option) == value
+    finally:
+        psi4.set_options({option: "DF"})
 
 
 def test_cuest_response_symmetric_k_default():

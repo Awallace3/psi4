@@ -227,7 +227,7 @@ def scf_case(method, unrestricted, gridk, gpu_diis, initial="NONE", maxiter=100,
         "reference": ("uhf" if unrestricted else "rhf") if method == "hf" else
                      ("uks" if unrestricted else "rks"),
         "scf_type": "df", "guess": "sad", "use_cuest": True, "cuest_xc": True,
-        "cuest_directj": gridk, "cuest_gridk": gridk, "cuest_gridk_workspace_mb": 64,
+        "cuest_j_build": ("DIRECT" if gridk else "DF"), "cuest_k_build": ("GRID" if gridk else "DF"), "cuest_gridk_workspace_mb": 64,
         "cuest_diis": gpu_diis, "scf_initial_accelerator": initial,
         "diis_max_vecs": 4, "diis_start": 3,
         "cuest_mixed_precision": False, "ints_tolerance": 0.0,

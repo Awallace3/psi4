@@ -734,10 +734,12 @@ For a compatible bare-K plan borrowed from SAPT, response scales the result
 to the functional's weight without changing the shared plan. An incompatible
 range-separated mixture raises an error rather than using incorrect weights.
 
-Set |globals__cuest_gridk| to true to select **DF-J + Grid-K** instead of
+Set |globals__cuest_k_build| to ``GRID`` to select **DF-J + Grid-K** instead of
 DF-JK for cuEST builds. This includes the nonsymmetric exchange contractions
-used by SAPT and CPKS. The option defaults to false and requires cuEST's
-Grid-K APIs (included in the 0.2.50 SDK). Grid-K integrates exchange on its
+used by SAPT and CPKS. ``GRID`` (alias ``GRID_FIT``) applies cuEST's symmetric
+overlap fit (|globals__cuest_gridk_fit_ortho_cutoff|, |globals__cuest_gridk_fit_cutoff|);
+``GRID_RAW`` uses unfitted collocation. The option defaults to ``DF`` and requires
+cuEST >= 0.3. Grid-K integrates exchange on its
 own GPU grid using the ``DFT_RADIAL_POINTS``, ``DFT_SPHERICAL_POINTS``,
 ``DFT_RADIAL_SCHEME``, ``DFT_PRUNING_SCHEME``, and other DFT grid settings.
 It works with either setting of ``CUEST_XC``. The plan is reused until the
@@ -768,22 +770,22 @@ workspaces, not opaque SDK caches or the molecular grid.
 ``orbital_panel_device_bytes`` report separate resident staging categories.
 These categories are not a measured device peak.
 
-Set |globals__cuest_directj| to true as well for **Direct-J + Grid-K**.
+Set |globals__cuest_j_build| to ``DIRECT`` as well for **Direct-J + Grid-K**.
 Coulomb then uses cuEST's integral-direct four-center builder, including
 general signed CPKS densities. No DF integral plan or GPU auxiliary basis
 is constructed for this combination; the existing JK factory still accepts
 an auxiliary basis, which is unused by these kernels. With Grid-K disabled,
-``CUEST_DIRECTJ true`` instead selects Direct-J + DF-K and retains the DF
-plan for exchange. Both options default to false and do not change native
+``CUEST_J_BUILD DIRECT`` instead selects Direct-J + DF-K and retains the DF
+plan for exchange. Both options default to ``DF`` and do not change native
 CPU ``SCF_TYPE DIRECT`` routing. Select the cuEST builder with
 ``SCF_TYPE DF`` and ``USE_CUEST true``.
 
-Direct-J preserves the SDK's kernel-selection default (JIT on CUDA 13+
-in cuEST 0.2.50). |globals__cuest_directj_jit| can explicitly select ``ON``
+Direct-J preserves the SDK's kernel-selection default (JIT on CUDA 13+). |globals__cuest_directj_jit| can explicitly select ``ON``
 or ``OFF`` for matched-input comparisons; the default is ``DEFAULT``.
 Changing it invalidates the Direct-J plan. Unsupported JIT requests raise
-an error, not a silent fallback. Pair and density-weighted Schwarz screening
-are controlled by ``INTS_TOLERANCE`` (or the JK cutoff setter).
+an error, not a silent fallback. Pair screening is controlled by ``INTS_TOLERANCE`` (or the JK cutoff
+setter); density-weighted Schwarz screening follows it unless
+|globals__cuest_directj_density_threshold| is set.
 Density-dependent screening can set a floor on the true CPKS residual:
 use a tighter integral cutoff than the requested response accuracy, and
 check convergence against a tighter cutoff (zero disables screening).
@@ -897,7 +899,7 @@ In builds with cuEST support, ``USE_CUEST true`` and ``SCF_TYPE DF`` route
 molecular J/K through cuEST. With |globals__cuest_sad| (default true), the
 atomic J/K builds used by SAD, SADNO, HUCKEL, and MODHUCKEL
 guesses also use cuEST, including the internal and OpenOrbitalOptimizer SAD
-solvers. |globals__cuest_gridk| also selects Grid-K for these cuEST atomic
+solvers. |globals__cuest_k_build| also selects Grid-K for these cuEST atomic
 builds. The atomic calculations retain bare HF exchange and their original
 occupations and convergence criteria. The SAD fitting basis must be spherical;
 the driver constructs it that way even for Cartesian orbital functions.

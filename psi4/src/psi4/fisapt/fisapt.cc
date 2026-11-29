@@ -5420,17 +5420,26 @@ void FISAPT::flocalize() {
 }
 
 namespace {
+bool fsapt_non_df_jk(Options& options) {
+    return options.get_str("CUEST_J_BUILD") != "DF" || options.get_str("CUEST_K_BUILD") != "DF";
+}
+
 bool use_orbital_jk(Options& options, size_t nao, size_t na, size_t nb, size_t naux, size_t memory) {
     auto algorithm = options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM");
     bool available = false;
 #ifdef USING_cuEST
-    available = options.get_bool("USE_CUEST") && options.get_str("FISAPT_LINK_ASSIGNMENT") == "C" &&
-                !options.get_bool("CUEST_DIRECTJ") && !options.get_bool("CUEST_GRIDK");
+    available = options.get_bool("USE_CUEST") && options.get_str("FISAPT_LINK_ASSIGNMENT") == "C";
 #endif
+    // Direct-J / Grid-K JK builds have no DF tensor to share: fragment terms then
+    // go through per-orbital cuEST J/K builds (CUEST_JK), never DFMO or host DF.
+    const bool non_df = available && fsapt_non_df_jk(options);
+    if (non_df && (algorithm == "CUEST_DFMO" || algorithm == "CUEST_DFMO_DIRECT" || algorithm == "DF"))
+        throw PSIEXCEPTION("FISAPT_FSAPT_INTEGRAL_ALGORITHM " + algorithm +
+                           " needs DF J and K; use AUTO or CUEST_JK with CUEST_J_BUILD DIRECT or CUEST_K_BUILD GRID.");
     const bool explicit_gpu = algorithm == "CUEST_JK" || algorithm == "CUEST_DFMO" || algorithm == "CUEST_DFMO_DIRECT";
     if (explicit_gpu && !available)
-        throw PSIEXCEPTION("FISAPT CUEST_JK requires DF Coulomb and exchange on cuEST with C link assignment.");
-    return available && (explicit_gpu ||
+        throw PSIEXCEPTION("FISAPT CUEST_JK requires cuEST J/K with C link assignment.");
+    return available && (explicit_gpu || non_df ||
                          (algorithm == "AUTO" && na * (nao - na) + nb * (nao - nb) > memory / naux));
 }
 
@@ -5900,7 +5909,8 @@ void FISAPT::fexch() {
     auto b_proj = scf::cpscf::doublet(options_, CvirA, Sbr, false, true);
     auto a_proj = scf::cpscf::doublet(options_, CvirB, Sas, false, true);
 #ifdef USING_cuEST
-    if (!dfh_->is_initialized() && options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK") {
+    if (!dfh_->is_initialized() && options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK" &&
+        !fsapt_non_df_jk(options_)) {
         outfile->Printf("    F-SAPT exchange: tiled cuEST DFMO orbital-pair dots\n");
         auto gpu = fragment_plan_;
         if (!gpu) gpu = std::dynamic_pointer_cast<cuESTJK>(

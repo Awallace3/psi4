@@ -79,6 +79,8 @@ bool initial_shell_coordinate_matches(double actual, double expected) {
 
 // Plan construction must unwind on allocation/SDK failure. The older shared
 // workspace helper exits on OOM and cannot provide that recovery contract.
+bool uses_overlap_fit(const std::string& k_build) { return k_build == "GRID" || k_build == "GRID_FIT"; }
+
 bool release_plan_workspace(cuestWorkspace_t* ws) noexcept {
     if (!ws) return true;
     bool ok = true;
@@ -251,7 +253,7 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
     // this check, a Cartesian aux basis fails deep inside cuEST with an
     // opaque "status code" error out of preiterations()/cuestDFIntPlan*.
     if (!auxiliary->has_puream() &&
-        !(options.get_bool("CUEST_DIRECTJ") && options.get_bool("CUEST_GRIDK"))) {
+        !(options.get_str("CUEST_J_BUILD") == "DIRECT" && options.get_str("CUEST_K_BUILD") != "DF")) {
         throw PSIEXCEPTION("cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
                            "the auxiliary basis set '" + auxiliary->name() +
                            "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
@@ -280,7 +282,7 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
     // The zero-AO placeholder is a unit s function, not a zero-sized basis,
     // and has no molecular point group. Auxiliary symmetry is irrelevant when
     // Direct-J + Grid-K constructs neither a DF plan nor a GPU auxiliary basis.
-    auxiliary_symmetry_ = options.get_bool("CUEST_DIRECTJ") && options.get_bool("CUEST_GRIDK")
+    auxiliary_symmetry_ = (options.get_str("CUEST_J_BUILD") == "DIRECT" && options.get_str("CUEST_K_BUILD") != "DF")
                               ? "" : auxiliary_->molecule()->schoenflies_symbol();
     molecular_frame_ = molecular_frame_key(primary_, auxiliary_);
 }
@@ -321,14 +323,25 @@ std::string cuESTJK::current_plan_key() const {
     key_value(key, options_.get_bool("CUEST_MIXED_PRECISION"));
     key_value(key, options_.get_int("CUEST_DFK_SLICES"));
     key_value(key, options_.get_int("CUEST_DFK_MODULI"));
-    key_value(key, options_.get_bool("CUEST_GRIDK"));
-    key_value(key, options_.get_bool("CUEST_DIRECTJ"));
-    if (options_.get_bool("CUEST_DIRECTJ") && do_J_) {
+    const auto j_build = options_.get_str("CUEST_J_BUILD");
+    const auto k_build = options_.get_str("CUEST_K_BUILD");
+    for (const auto& value : {j_build, k_build}) {
+        key_value(key, value.size());
+        key.append(value);
+    }
+    if (j_build == "DIRECT" && do_J_) {
         const auto jit = options_.get_str("CUEST_DIRECTJ_JIT");
         key_value(key, jit.size());
         key.append(jit);
+        key_double(key, directj_density_threshold());
     }
-    if (options_.get_bool("CUEST_GRIDK") && (do_K_ || do_wK_)) {
+    if (k_build != "DF" && (do_K_ || do_wK_)) {
+        key_double(key, options_.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD"));
+        key_value(key, options_.get_int("CUEST_GRIDK_WORKSPACE_MB"));
+        if (uses_overlap_fit(k_build)) {
+            key_double(key, options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF"));
+            key_double(key, options_.get_double("CUEST_GRIDK_FIT_CUTOFF"));
+        }
         // Keep the exchange quadrature tied to the live DFT grid options, not
         // to CUEST_XC or the lifetime of a separate VBase/XC grid.
         for (const auto* name : {"DFT_RADIAL_SCHEME", "DFT_PRUNING_SCHEME", "DFT_GRID_NAME",
@@ -406,19 +419,31 @@ void cuESTJK::preiterations()
 void cuESTJK::build_cuest_plan(const std::string& key) {
     cuest_common::SCFProfileTimer total("cuEST JK plan total");
     cuest_common::SCFProfileTimer phase("cuEST JK plan validation");
-    gridk_ = options_.get_bool("CUEST_GRIDK");
-    directj_ = options_.get_bool("CUEST_DIRECTJ");
-    if (gridk_) (void)gridk_workspace_bytes();  // Validate before allocating plans.
+    gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
+    directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
 #ifndef PSI_CUEST_HAS_GRIDK
     if (gridk_)
-        throw PSIEXCEPTION("CUEST_GRIDK requires the Grid-K preview API supported by this implementation; "
-                          "the configured SDK's API is incompatible. DF-JK remains available.");
+        throw PSIEXCEPTION("CUEST_K_BUILD GRID requires cuEST's Grid-K API (cuEST >= 0.3), which the cuEST this "
+                          "Psi4 was built against does not provide. DF-JK remains available.");
 #endif
 #ifndef PSI_CUEST_HAS_DIRECTJ
     if (directj_)
-        throw PSIEXCEPTION("CUEST_DIRECTJ requires the Direct-J preview API supported by this implementation; "
-                          "the configured SDK's API is incompatible. DF-JK remains available.");
+        throw PSIEXCEPTION("CUEST_J_BUILD DIRECT requires cuEST's Direct-J API (cuEST >= 0.3), which the cuEST this "
+                          "Psi4 was built against does not provide. DF-JK remains available.");
 #endif
+    if (directj_ && !(options_.get_double("CUEST_DIRECTJ_DENSITY_THRESHOLD") >= 0.0))
+        throw PSIEXCEPTION("CUEST_DIRECTJ_DENSITY_THRESHOLD must be nonnegative.");
+    if (gridk_) {
+        (void)gridk_workspace_bytes();  // Validate before allocating plans.
+        if (!(options_.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD") >= 0.0))
+            throw PSIEXCEPTION("CUEST_GRIDK_COLLOCATION_THRESHOLD must be nonnegative.");
+        if (uses_overlap_fit(options_.get_str("CUEST_K_BUILD"))) {
+            const auto cutoff = options_.get_double("CUEST_GRIDK_FIT_CUTOFF");
+            if (!(cutoff > 0.0 && cutoff < 1.0)) throw PSIEXCEPTION("CUEST_GRIDK_FIT_CUTOFF must be in (0, 1).");
+            if (!(options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF") > 0.0))
+                throw PSIEXCEPTION("CUEST_GRIDK_FIT_ORTHO_CUTOFF must be positive.");
+        }
+    }
     if (needs_df_plan() && !auxiliary_->has_puream())
         throw PSIEXCEPTION("cuESTJK requires a spherical-harmonic auxiliary basis for density fitting.");
     if (options_.get_int("CUEST_DFK_SLICES") <= 0 || options_.get_int("CUEST_DFK_MODULI") <= 0)
@@ -661,7 +686,7 @@ void cuESTJK::query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc,
             cuest_handle, cuest_directj_plan_, cuest_directj_params_, desc, 1, density, coulomb));
         return;
 #else
-        throw PSIEXCEPTION("CUEST_DIRECTJ is unavailable in this cuEST build.");
+        throw PSIEXCEPTION("CUEST_J_BUILD DIRECT is unavailable in this cuEST build.");
 #endif
     }
     CHECK_CUEST(cuestDFCoulombComputeWorkspaceQuery(
@@ -678,7 +703,7 @@ void cuESTJK::compute_coulomb(cuestWorkspace_t* scratch, const double* density, 
             cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, density, coulomb));
         return;
 #else
-        throw PSIEXCEPTION("CUEST_DIRECTJ is unavailable in this cuEST build.");
+        throw PSIEXCEPTION("CUEST_J_BUILD DIRECT is unavailable in this cuEST build.");
 #endif
     }
     CHECK_CUEST(cuestDFCoulombCompute(
@@ -713,34 +738,94 @@ void cuESTJK::build_directj_plan() {
             CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_,
             CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_JIT_USAGE_MODE, &jit, sizeof(jit)));
     }
+    // The AO pair list follows INTS_TOLERANCE; the density-weighted Schwarz
+    // screen follows it too unless CUEST_DIRECTJ_DENSITY_THRESHOLD is set.
+    const double threshold = directj_density_threshold();
     CHECK_CUEST(cuestParametersConfigure(
         CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_,
-        CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_SCHWARZ_THRESHOLD, &pq_threshold_, sizeof(double)));
+        CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_DENSITY_SCHWARZ_THRESHOLD, &threshold, sizeof(double)));
 }
 #endif
 
 #ifdef PSI_CUEST_HAS_GRIDK
 void cuESTJK::build_gridk_plan() {
+    // The exchange quadrature follows the DFT_* grid options; it is a separate
+    // GPU-resident grid from any XC grid.
     gridk_grid_ = std::make_unique<DFTGrid>(primary_->molecule(), primary_, options_, true);
-    PlanParameters<cuestGridKIntPlanParameters_t> params(CUEST_GRIDKINTPLAN_PARAMETERS);
-    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
-                CUEST_GRIDKINTPLAN_PARAMETERS_EXCHANGE_FRACTION, &omega_alpha_, sizeof(double)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
-                CUEST_GRIDKINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION, &omega_beta_, sizeof(double)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
-                CUEST_GRIDKINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &omega_, sizeof(double)));
 
-    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    // Same operator convention as the DF plan: alpha / r + beta erf(omega r) / r.
+    // A non-LRC functional still carries x_beta = 1 with omega = 0; do not hand
+    // cuEST a long-range fraction without a range-separation parameter.
+    double alpha = omega_alpha_;
+    double beta = (omega_ == 0.0) ? 0.0 : omega_beta_;
+    double omega = (beta == 0.0 && std::isfinite(omega_)) ? 0.0 : omega_;
+
+    PlanParameters<cuestGridKIntPlanParameters_t> params(CUEST_GRIDKINTPLAN_PARAMETERS);
+    const double collocation = options_.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD");
+    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                CUEST_GRIDKINTPLAN_PARAMETERS_THRESHOLD_COLLOCATION, &collocation, sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                CUEST_GRIDKINTPLAN_PARAMETERS_EXCHANGE_FRACTION, &alpha, sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                CUEST_GRIDKINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION, &beta, sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                CUEST_GRIDKINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &omega, sizeof(double)));
+
+    // Overlap fit: dress the collocation so the quadrature reproduces the
+    // analytic overlap on the retained subspace, removing most of the grid error.
+    const bool fit = uses_overlap_fit(options_.get_str("CUEST_K_BUILD"));
+    if (fit) {
+        const cuestGridKIntPlanParametersFittingAlgorithm_t algorithm =
+            CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ALGORITHM_OVERLAP_SYMMETRIC;
+        const double ortho_cutoff = options_.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF");
+        const double fit_cutoff = options_.get_double("CUEST_GRIDK_FIT_CUTOFF");
+        CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                    CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ALGORITHM, &algorithm, sizeof(algorithm)));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                    CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ORTHOGONALIZATION_CUTOFF, &ortho_cutoff, sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_GRIDKINTPLAN_PARAMETERS, params.get(),
+                    CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_CUTOFF, &fit_cutoff, sizeof(double)));
+    }
+
+    // cuEST 0.3 builds Grid-K on a one-electron integral plan (overlap for the fit).
+    {
+        PlanParameters<cuestOEIntPlanParameters_t> oe_params(CUEST_OEINTPLAN_PARAMETERS);
+        cuestWorkspaceDescriptor_t persistent{}, temporary{};
+        CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, cuest_pair_list_,
+                                                       oe_params.get(), &persistent, &temporary, nullptr));
+        gridk_oeint_plan_device_bytes_ = persistent.deviceBufferSizeInBytes;
+        cuest_gridk_oeint_plan_ws_ = plan_workspace(persistent).release();
+        auto scratch = plan_workspace(temporary);
+        CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, cuest_primary_basis_, cuest_pair_list_, oe_params.get(),
+                                         cuest_gridk_oeint_plan_ws_, scratch.get(), &cuest_gridk_oeint_plan_));
+        release_plan_scratch(scratch);
+        oe_params.close();
+    }
+
+    cuestWorkspaceDescriptor_t variable{}, persistent{}, temporary{};
+    variable.deviceBufferSizeInBytes = gridk_workspace_bytes();
     CHECK_CUEST(cuestGridKIntPlanCreateWorkspaceQuery(
-        cuest_handle, cuest_primary_basis_, cuest_pair_list_, gridk_grid_->cuest_grid(),
-        params.get(), &persistent, &temporary, nullptr));
-    gridk_plan_device_bytes_ = persistent.deviceBufferSizeInBytes;
+        cuest_handle, gridk_grid_->cuest_grid(), cuest_gridk_oeint_plan_, params.get(), &variable,
+        &persistent, &temporary, nullptr));
+    gridk_plan_device_bytes_ = persistent.deviceBufferSizeInBytes + gridk_oeint_plan_device_bytes_;
     cuest_gridk_plan_ws_ = plan_workspace(persistent).release();
     auto scratch = plan_workspace(temporary);
     CHECK_CUEST(cuestGridKIntPlanCreate(
-        cuest_handle, cuest_primary_basis_, cuest_pair_list_, gridk_grid_->cuest_grid(),
-        params.get(), cuest_gridk_plan_ws_, scratch.get(), &cuest_gridk_plan_));
+        cuest_handle, gridk_grid_->cuest_grid(), cuest_gridk_oeint_plan_, params.get(), &variable,
+        cuest_gridk_plan_ws_, scratch.get(), &cuest_gridk_plan_));
     release_plan_scratch(scratch);
+    if (fit && print_) {
+        uint64_t nmo = 0;
+        double lo = 0.0, hi = 0.0;
+        CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_, CUEST_GRIDKINTPLAN_FITTING_NUM_MO,
+                               &nmo, sizeof(nmo)));
+        CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
+                               CUEST_GRIDKINTPLAN_FITTING_MIN_EIGENVALUE, &lo, sizeof(lo)));
+        CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
+                               CUEST_GRIDKINTPLAN_FITTING_MAX_EIGENVALUE, &hi, sizeof(hi)));
+        outfile->Printf("    Grid-K overlap fit: %llu of %d functions retained, quadrature overlap eigenvalues [%.3e, %.3e]\n\n",
+                        static_cast<unsigned long long>(nmo), primary_->nbf(), lo, hi);
+    }
     params.close();
     CHECK_CUEST(cuestParametersCreate(CUEST_GRIDKSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
                                      reinterpret_cast<void**>(&cuest_gridk_exchange_params_)));
@@ -1042,6 +1127,14 @@ bool cuESTJK::destroy_cuest_objects() noexcept {
     if (!release_plan_workspace(cuest_gridk_plan_ws_)) cleanup_failed_ = true;
     cuest_gridk_plan_ws_ = nullptr;
     gridk_plan_device_bytes_ = 0;
+    if (cuest_gridk_oeint_plan_) {
+        if (cuestOEIntPlanDestroy(cuest_gridk_oeint_plan_) != CUEST_STATUS_SUCCESS)
+            return !(cleanup_failed_ = true);
+        cuest_gridk_oeint_plan_ = nullptr;
+    }
+    if (!release_plan_workspace(cuest_gridk_oeint_plan_ws_)) cleanup_failed_ = true;
+    cuest_gridk_oeint_plan_ws_ = nullptr;
+    gridk_oeint_plan_device_bytes_ = 0;
 #endif
     if (cuest_df_plan_) {
         if (cuestDFIntPlanDestroy(cuest_df_plan_) != CUEST_STATUS_SUCCESS)
@@ -1128,6 +1221,11 @@ void cuESTJK::set_omega_beta(double beta) {
     rebuild_cuest_plan();
 }
 
+double cuESTJK::directj_density_threshold() const {
+    return options_["CUEST_DIRECTJ_DENSITY_THRESHOLD"].has_changed()
+               ? options_.get_double("CUEST_DIRECTJ_DENSITY_THRESHOLD") : pq_threshold_;
+}
+
 size_t cuESTJK::gridk_workspace_bytes() const {
     try {
         return cuest_workspace::gridk_variable_bytes(options_.get_int("CUEST_GRIDK_WORKSPACE_MB"));
@@ -1160,9 +1258,12 @@ void cuESTJK::print_header() const {
         cuestMathMode_t math_mode;
         CHECK_CUEST(cuestGetMathMode(cuest_handle, &math_mode));
         outfile->Printf("  ==> cuESTJK: GPU-Accelerated %s Matrices <==\n\n",
-                        options_.get_bool("CUEST_DIRECTJ")
-                            ? (options_.get_bool("CUEST_GRIDK") ? "Direct-J + Grid-K" : "Direct-J + DF-K")
-                            : (options_.get_bool("CUEST_GRIDK") ? "DF-J + Grid-K" : "Density-Fitted J/K"));
+                        options_.get_str("CUEST_J_BUILD") == "DIRECT"
+                            ? (options_.get_str("CUEST_K_BUILD") != "DF" ? "Direct-J + Grid-K" : "Direct-J + DF-K")
+                            : (options_.get_str("CUEST_K_BUILD") != "DF" ? "DF-J + Grid-K" : "Density-Fitted J/K"));
+        if (options_.get_str("CUEST_K_BUILD") != "DF")
+            outfile->Printf("    Grid-K exchange:       %11s\n",
+                            uses_overlap_fit(options_.get_str("CUEST_K_BUILD")) ? "overlap fit" : "raw");
         if (integral_direct()) outfile->Printf("    Integral-direct DF-J and tiled DFMO exchange\n");
         outfile->Printf("    J tasked:              %11s\n", (do_J_ ? "Yes" : "No"));
         outfile->Printf("    K tasked:              %11s\n", (do_K_ ? "Yes" : "No"));

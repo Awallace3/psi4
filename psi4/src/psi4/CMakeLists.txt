@@ -104,43 +104,50 @@ int main() {
     auto query = &cuestXCNonsymmetricDensityComputeWorkspaceQuery;
     return (compute && query && type) ? 0 : 1;
 }" PSI4_CUEST_HAS_NONSYMMETRIC_XC)
-  # Header guards alone cannot identify these optional preview APIs: cuEST
-  # 0.3 retains the headers but changes Grid-K construction and Direct-J
-  # screening. Keep DF-JK available; reject optional modes until their actual
-  # API is supported, rather than guessing argument or threshold semantics.
+  # Grid-K exchange and Direct-J Coulomb use the cuEST 0.3 entry points;
+  # probe their exact signatures rather than header presence. An SDK that
+  # fails a probe still provides DF-J/DF-K, and requesting the missing mode
+  # raises at run time.
   check_cxx_source_compiles("
 #include <cuest.h>
 #include <type_traits>
-using Create = cuestStatus_t (*)(cuestHandle_t, cuestAOBasis_t,
-    cuestAOPairList_t, cuestMolecularGrid_t, cuestGridKIntPlanParameters_t,
+using Create = cuestStatus_t (*)(cuestHandle_t, cuestMolecularGrid_t, cuestOEIntPlan_t,
+    cuestGridKIntPlanParameters_t, const cuestWorkspaceDescriptor_t*,
     cuestWorkspace_t*, cuestWorkspace_t*, cuestGridKIntPlan_t*);
-using Query = cuestStatus_t (*)(cuestHandle_t, cuestAOBasis_t,
-    cuestAOPairList_t, cuestMolecularGrid_t, cuestGridKIntPlanParameters_t,
+using Query = cuestStatus_t (*)(cuestHandle_t, cuestMolecularGrid_t, cuestOEIntPlan_t,
+    cuestGridKIntPlanParameters_t, const cuestWorkspaceDescriptor_t*,
     cuestWorkspaceDescriptor_t*, cuestWorkspaceDescriptor_t*, cuestGridKIntPlan_t*);
 static_assert(std::is_same<decltype(&cuestGridKIntPlanCreate), Create>::value, \"Grid-K create API\");
 static_assert(std::is_same<decltype(&cuestGridKIntPlanCreateWorkspaceQuery), Query>::value, \"Grid-K query API\");
-int main() { return 0; }
-" PSI4_CUEST_HAS_PREVIEW_GRIDK)
+int main() {
+    auto sym = &cuestGridKSymmetricExchangeCompute;
+    auto nonsym = &cuestGridKNonsymmetricExchangeCompute;
+    const auto fit = CUEST_GRIDKINTPLAN_PARAMETERS_FITTING_ALGORITHM_OVERLAP_SYMMETRIC;
+    const auto threshold = CUEST_GRIDKINTPLAN_PARAMETERS_THRESHOLD_COLLOCATION;
+    const auto nmo = CUEST_GRIDKINTPLAN_FITTING_NUM_MO;
+    return (sym && nonsym && fit >= 0 && nmo >= 0 && threshold >= 0) ? 0 : 1;
+}
+" PSI4_CUEST_HAS_GRIDK_API)
   check_cxx_source_compiles("
 #include <cuest.h>
 int main() {
     auto create = &cuestDirectIntPlanCreate;
     auto compute = &cuestDirectCoulombCompute;
     auto query = &cuestDirectCoulombComputeWorkspaceQuery;
-    const auto threshold = CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_SCHWARZ_THRESHOLD;
+    const auto threshold = CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_DENSITY_SCHWARZ_THRESHOLD;
     const auto jit = CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_JIT_USAGE_MODE;
     return (create && compute && query && threshold >= 0 && jit >= 0) ? 0 : 1;
 }
-" PSI4_CUEST_HAS_PREVIEW_DIRECTJ)
+" PSI4_CUEST_HAS_DIRECTJ_API)
   unset(CMAKE_REQUIRED_LIBRARIES)
   foreach(_mode GRIDK DIRECTJ)
-    if(PSI4_CUEST_HAS_PREVIEW_${_mode})
+    if(PSI4_CUEST_HAS_${_mode}_API)
       target_compile_definitions(psi4_optional_deps INTERFACE PSI_CUEST_HAS_${_mode})
-      # These switches control cuESTJK class members, including for plugins.
+      # These switch cuESTJK class members, so plugins must see them too.
       target_compile_definitions(core INTERFACE PSI_CUEST_HAS_${_mode})
-      message(STATUS "cuEST ${_mode} preview API supported")
+      message(STATUS "cuEST ${_mode} API found: CUEST_${_mode} enabled")
     else()
-      message(STATUS "cuEST ${_mode} API unsupported: optional mode disabled; DF-JK remains available")
+      message(STATUS "cuEST ${_mode} API not found: CUEST_${_mode} unavailable; DF-JK remains available")
     endif()
   endforeach()
   if(PSI4_CUEST_HAS_NONSYMMETRIC_XC)
