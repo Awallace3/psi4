@@ -31,11 +31,13 @@ _options = {
 @pytest.mark.quick
 @uusing("cuest")
 @uusing("cuda_cc8")
-@pytest.mark.parametrize("omega,atol", [
-    pytest.param(None, 1.0e-10, id="hf"),
-    # cuEST and MemDFJK long-range exchange differ beyond 1e-10 for symmetric densities too
-    pytest.param((0.157706, 0.842294, 0.3), 1.0e-4, id="range_separated"),
-])
+@pytest.mark.parametrize(
+    "omega,atol",
+    [
+        pytest.param(None, 1.0e-10, id="hf"),
+        # cuEST and MemDFJK long-range exchange differ beyond 1e-10 for symmetric densities too
+        pytest.param((0.157706, 0.842294, 0.3), 1.0e-4, id="range_separated"),
+    ])
 @pytest.mark.parametrize("symmetric", [
     pytest.param(True, id="symmetric"),
     pytest.param(False, id="nonsymmetric"),
