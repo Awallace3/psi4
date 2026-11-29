@@ -85,7 +85,7 @@ def test_cuest_gridk_invalid_workspace(gridk_system, budget):
         _builder(primary, aux)
 
 
-def test_cuest_gridk_workspace_reuses_plan(gridk_system, tmp_path):
+def test_cuest_gridk_workspace_budget_rebuilds_plan(gridk_system, tmp_path):
     _, primary, aux = gridk_system
     trace = tmp_path / "gridk-budget.out"
     psi4.core.set_output_file(str(trace), False)
@@ -98,7 +98,9 @@ def test_cuest_gridk_workspace_reuses_plan(gridk_system, tmp_path):
         for ref, out in zip(expected[0] + expected[1], got[0] + got[1]):
             np.testing.assert_allclose(out, ref, atol=1.e-10, rtol=0)
         psi4.core.flush_outfile()
-        assert len(re.findall(r"cuESTJK plan created #\d+", trace.read_text())) == 1
+        # cuEST 0.3 sizes the Grid-K plan from the variable budget, so a new
+        # budget is a new plan; the results must not depend on it.
+        assert len(re.findall(r"cuESTJK plan created #\d+", trace.read_text())) == 2
         assert "Grid-K variable budget" in trace.read_text()
         assert "J scratch query" in trace.read_text() and "Grid-K scratch query" in trace.read_text()
     finally:

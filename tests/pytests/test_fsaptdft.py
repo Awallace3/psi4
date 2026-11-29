@@ -115,7 +115,7 @@ _WATER_DIMER = """
 @pytest.mark.saptdft
 @pytest.mark.fsapt
 @uusing("dftd4")
-@using("cuest")
+@uusing("cuest")
 @pytest.mark.parametrize("functional", ["HF", "PBE0"])
 @pytest.mark.parametrize("j_build,k_build", [("DF", "GRID"), ("DIRECT", "GRID"), ("DIRECT", "DF")])
 def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
@@ -157,7 +157,7 @@ def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
         np.testing.assert_allclose(wfn.variable(key).np, reference.variable(key).np, atol=2.e-5, rtol=0)
 
 
-@using("cuest")
+@uusing("cuest")
 def test_fsapt_non_df_jk_rejects_dfmo():
     mol = psi4.geometry(_WATER_DIMER)
     psi4.set_options({
