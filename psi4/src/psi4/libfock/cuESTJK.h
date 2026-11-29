@@ -72,6 +72,7 @@ class PSI_API cuESTJK : public JK {
     void initialize_df_occupied(int count);
     void compute_df_occupied();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
+    cuestDFNonsymmetricExchangeComputeParameters_t cuest_nonsymmetric_exchange_compute_params_ = nullptr;
     bool gridk_ = false, directj_ = false;
 
     std::string name() override { return "cuESTJK"; }
