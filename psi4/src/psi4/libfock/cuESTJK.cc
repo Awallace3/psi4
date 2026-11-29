@@ -68,6 +68,7 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
       cuest_df_plan_(nullptr),
       cuest_coulomb_compute_params_(nullptr),
       cuest_exchange_compute_params_(nullptr),
+      cuest_nonsymmetric_exchange_compute_params_(nullptr),
       initialized_(false) 
 {
     cuest_common::ensure_cuest_initialized();
@@ -175,6 +176,7 @@ void cuESTJK::preiterations()
     // Create J/K parameters
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&cuest_coulomb_compute_params_)));
     CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&cuest_exchange_compute_params_)));
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&cuest_nonsymmetric_exchange_compute_params_)));
 
     // Set J & K compute parameters
     CHECK_CUEST(cuestParametersConfigure(
@@ -226,6 +228,10 @@ void cuESTJK::destroy_cuest_objects() {
     if (cuest_exchange_compute_params_) {
         CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_exchange_compute_params_));
         cuest_exchange_compute_params_ = nullptr;
+    }
+    if (cuest_nonsymmetric_exchange_compute_params_) {
+        CHECK_CUEST(cuestParametersDestroy(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_nonsymmetric_exchange_compute_params_));
+        cuest_nonsymmetric_exchange_compute_params_ = nullptr;
     }
 }
 
@@ -291,15 +297,41 @@ void cuESTJK::compute_JK() {
             int nocc = C_left_ao_[N]->ncol();
             if (nocc == 0) continue;
  
-            CHECK_CUEST(cuestDFSymmetricExchangeComputeWorkspaceQuery(
-                cuest_handle,
-                cuest_df_plan_,
-                cuest_exchange_compute_params_,
-                variableBufferSize,
-                k_temp_desc,
-                static_cast<uint64_t>(nocc),
-                nullptr,
-                d_K));
+            if (lr_symmetric_) {
+                CHECK_CUEST(cuestDFSymmetricExchangeComputeWorkspaceQuery(
+                    cuest_handle,
+                    cuest_df_plan_,
+                    cuest_exchange_compute_params_,
+                    variableBufferSize,
+                    k_temp_desc,
+                    static_cast<uint64_t>(nocc),
+                    nullptr,
+                    d_K));
+            } else {
+                CHECK_CUEST(cuestParametersConfigure(
+                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                    cuest_nonsymmetric_exchange_compute_params_,
+                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_SLICE_COUNT,
+                    &dfk_slices_,
+                    sizeof(uint64_t)));
+                CHECK_CUEST(cuestParametersConfigure(
+                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                    cuest_nonsymmetric_exchange_compute_params_,
+                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_MODULUS_COUNT,
+                    &dfk_moduli_,
+                    sizeof(uint64_t)));
+                CHECK_CUEST(cuestDFNonsymmetricExchangeComputeWorkspaceQuery(
+                    cuest_handle,
+                    cuest_df_plan_,
+                    cuest_nonsymmetric_exchange_compute_params_,
+                    variableBufferSize,
+                    k_temp_desc,
+                    1,
+                    static_cast<uint64_t>(nocc),
+                    nullptr,
+                    nullptr,
+                    d_K));
+            }
             max_host = std::max(max_host, k_temp_desc->hostBufferSizeInBytes);
             max_device = std::max(max_device, k_temp_desc->deviceBufferSizeInBytes);
         }
@@ -343,32 +375,50 @@ void cuESTJK::compute_JK() {
                 size_t c_bytes = static_cast<size_t>(nocc) * nbf * sizeof(double);
  
                 auto tt0 = clock::now();
-                std::vector<double> C_row_major(nocc * nbf);
-                double** Cp = C_left_ao_[N]->pointer();
-                for (int i = 0; i < nocc; i++) {
-                    for (int mu = 0; mu < nbf; mu++) {
-                        C_row_major[i * nbf + mu] = Cp[mu][i];
+                size_t nC = lr_symmetric_ ? 1 : 2;
+                std::vector<double> C_row_major(nC * nocc * nbf);
+                for (size_t side = 0; side < nC; side++) {
+                    double** Cp = (side == 0 ? C_left_ao_[N] : C_right_ao_[N])->pointer();
+                    double* dst = C_row_major.data() + side * nocc * nbf;
+                    for (int i = 0; i < nocc; i++) {
+                        for (int mu = 0; mu < nbf; mu++) {
+                            dst[i * nbf + mu] = Cp[mu][i];
+                        }
                     }
                 }
                 auto tt1 = clock::now();
                 ms_transpose += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
  
                 cudaFree(d_C);
-                cudaMalloc(reinterpret_cast<void**>(&d_C), c_bytes);
+                cudaMalloc(reinterpret_cast<void**>(&d_C), nC * c_bytes);
  
                 auto tk0 = clock::now();
-                cudaMemcpy(d_C, C_row_major.data(), c_bytes, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_C, C_row_major.data(), nC * c_bytes, cudaMemcpyHostToDevice);
                 auto tk1 = clock::now();
  
-                CHECK_CUEST(cuestDFSymmetricExchangeCompute(
-                    cuest_handle,
-                    cuest_df_plan_,
-                    cuest_exchange_compute_params_,
-                    variableBufferSize,
-                    temporaryJKWorkspace,
-                    static_cast<uint64_t>(nocc),
-                    d_C,
-                    d_K));
+                if (lr_symmetric_) {
+                    CHECK_CUEST(cuestDFSymmetricExchangeCompute(
+                        cuest_handle,
+                        cuest_df_plan_,
+                        cuest_exchange_compute_params_,
+                        variableBufferSize,
+                        temporaryJKWorkspace,
+                        static_cast<uint64_t>(nocc),
+                        d_C,
+                        d_K));
+                } else {
+                    CHECK_CUEST(cuestDFNonsymmetricExchangeCompute(
+                        cuest_handle,
+                        cuest_df_plan_,
+                        cuest_nonsymmetric_exchange_compute_params_,
+                        variableBufferSize,
+                        temporaryJKWorkspace,
+                        1,
+                        static_cast<uint64_t>(nocc),
+                        d_C,
+                        d_C + static_cast<size_t>(nocc) * nbf,
+                        d_K));
+                }
                 cudaDeviceSynchronize();
                 auto tk2 = clock::now();
  
