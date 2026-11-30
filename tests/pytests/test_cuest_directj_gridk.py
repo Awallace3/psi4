@@ -121,7 +121,7 @@ def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
 
 
 @pytest.mark.parametrize("route", COMPOSITES)
-@pytest.mark.parametrize("method", ["hf", "pbe0", "wb97x"])
+@pytest.mark.parametrize("method", ["hf", "pbe0", "wb97x", "lc-wpbe"])
 def test_cuest_composite_scf_parity(water, route, method):
     mol, _, _ = water
     psi4.set_options({"scf_type": route, "save_jk": True, "e_convergence": 1.e-10,
