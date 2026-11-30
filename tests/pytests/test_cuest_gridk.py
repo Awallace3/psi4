@@ -416,6 +416,24 @@ def test_cuest_directj_antisymmetric_density(gridk_system):
         jk.finalize()
 
 
+def test_cuest_directj_density_screen_is_relative(gridk_system):
+    """CPKS applies J to search directions that shrink as CG converges. With an
+    absolute density screen, J(aD)/a drifted 1e-3 from J(D) at a = 1e-6 and the
+    SAPT induction solver stalled at a 1e-6 residual."""
+    _, primary, aux = gridk_system
+    psi4.set_options({"cuest_j_build": "DIRECT"})
+    left, right = _pairs(primary.nbf())[1]
+    scales = (1.0, 1.e-4, 1.e-8, 1.e-12)
+    jk = _builder(primary, aux)
+    try:
+        j, _ = _compute(jk, [(scale * left, right) for scale in scales])
+        reference = np.max(np.abs(j[0]))
+        for scale, got in zip(scales[1:], j[1:]):
+            np.testing.assert_allclose(got / scale, j[0], atol=1.e-12 * reference, rtol=0)
+    finally:
+        jk.finalize()
+
+
 def test_cuest_directj_gradient_guard(gridk_system):
     mol, primary, aux = gridk_system
     psi4.set_options({"cuest_j_build": "DIRECT", "guess": "core", "reference": "rhf"})

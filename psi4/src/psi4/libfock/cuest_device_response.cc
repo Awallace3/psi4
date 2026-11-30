@@ -120,6 +120,7 @@ void CuestJKDeviceResponse::compute(std::size_t actual_rhs) {
 #ifdef PSI_CUEST_HAS_DIRECTJ
         CuestResponseProfile profile(jk_.options_.get_bool("CUEST_RESPONSE_PROFILE"), "cuEST response: J");
         for (const auto& batch : batches) {
+            jk_.scale_directj_screen(view_.density + batch.first*n2, batch.count);
             CHECK_CUEST(cuestDirectCoulombCompute(
                 cuest_handle, jk_.cuest_directj_plan_, jk_.cuest_directj_params_, work_,
                 batch.count, view_.density + batch.first*n2, view_.coulomb + batch.first*n2));

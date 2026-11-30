@@ -709,6 +709,7 @@ void cuESTJK::compute_coulomb(cuestWorkspace_t* scratch, const double* density, 
 #ifdef PSI_CUEST_HAS_DIRECTJ
         // J depends only on the symmetric part of D; the cuEST J API accepts
         // general signed densities. K continues to receive the full D.
+        scale_directj_screen(density, 1);
         CHECK_CUEST(cuestDirectCoulombCompute(
             cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, density, coulomb));
         return;
@@ -1230,6 +1231,32 @@ void cuESTJK::set_omega_beta(double beta) {
     omega_beta_ = beta;
     rebuild_cuest_plan();
 }
+
+#ifdef PSI_CUEST_HAS_DIRECTJ
+void cuESTJK::scale_directj_screen(const double* densities, size_t count) {
+    // The density-weighted Schwarz screen is absolute. CPKS applies J to search
+    // directions that shrink as CG converges, so a fixed threshold dropped a
+    // growing fraction of J (1e-3 relative at max|D| = 1e-6) and SAPT induction
+    // stalled at a 1e-6 residual. Scale it by max|D| below 1 so it is relative
+    // for small densities; SCF densities (max|D| >= 1) keep the threshold as set.
+    const size_t n = count * primary_->nbf() * primary_->nbf();
+    double largest = 0.0;
+    if (n > 0 && n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+        int index = 0;
+        if (cudaDeviceSynchronize() != cudaSuccess ||
+            cublasIdamax(cublas_handle, static_cast<int>(n), densities, 1, &index) != CUBLAS_STATUS_SUCCESS ||
+            (index > 0 && cudaMemcpy(&largest, densities + index - 1, sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess))
+            throw PSIEXCEPTION("cuESTJK Direct-J: cannot read the density magnitude.");
+        largest = std::abs(largest);
+    }
+    const double scale = std::isfinite(largest) && n <= static_cast<size_t>(std::numeric_limits<int>::max())
+                             ? std::min(1.0, largest) : 1.0;
+    const double threshold = directj_density_threshold() * scale;
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_,
+        CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_DENSITY_SCHWARZ_THRESHOLD, &threshold, sizeof(double)));
+}
+#endif
 
 double cuESTJK::directj_density_threshold() const {
     return options_["CUEST_DIRECTJ_DENSITY_THRESHOLD"].has_changed()
