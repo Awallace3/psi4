@@ -27,6 +27,7 @@
  */
 
 #include "jk.h"
+#include "cuESTSplit.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/libfock/cubature.h"
 #include "psi4/libfock/points.h"
@@ -99,6 +100,27 @@ void CompositeJK::common_init() {
         set_cutoff(0.0);
     } else {
         set_cutoff(options_.get_double("INTS_TOLERANCE"));
+    }
+
+    if (is_cuest_type(jk_type)) {
+#if !defined(USING_cuEST) || !defined(PSI_CUEST_HAS_GRIDK)
+        throw PSIEXCEPTION("cuEST composite JK requires a build with the cuEST Grid-K API.");
+#else
+#ifndef PSI_CUEST_HAS_DIRECTJ
+        if (j_type == "CUESTDIRECTJ") throw PSIEXCEPTION("CUESTDIRECTJ requires the cuEST Direct-J API.");
+#endif
+        if (incfock_) throw PSIEXCEPTION("cuEST composite JK does not support INCFOCK.");
+        if (options_["CUEST_J_BUILD"].has_changed() &&
+            (options_.get_str("CUEST_J_BUILD") == "DIRECT") != (j_type == "CUESTDIRECTJ"))
+            throw PSIEXCEPTION("CUEST_J_BUILD conflicts with SCF_TYPE=" + jk_type);
+        auto mode = options_.get_str("CUEST_K_BUILD");
+        if (options_["CUEST_K_BUILD"].has_changed() && mode == "DF")
+            throw PSIEXCEPTION("CUEST_K_BUILD DF conflicts with CUESTGRIDK.");
+        cuest_components_ = true;
+        j_algo_ = std::make_shared<cuest_split::Component>(primary_, options_, j_type, false);
+        k_algo_ = std::make_shared<cuest_split::Component>(primary_, options_, k_type, mode != "GRID_RAW");
+        return;  // GPU plans use their own screening; no host ERI engines.
+#endif
     }
 
     // pre-construct per-thread TwoBodyAOInt objects for computing 3- and 4-index ERIs
@@ -226,7 +248,17 @@ void CompositeJK::print_header() const {
     }
 }
 
-void CompositeJK::preiterations() {}
+void CompositeJK::preiterations() {
+#ifdef USING_cuEST
+    if (cuest_components_ && (do_J_ || do_K_)) {
+        auto pairs = cuest_split::make_pairs(primary_, cutoff_);
+        cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
+        if (do_J_) static_cast<cuest_split::Component&>(*j_algo_).initialize(pairs, auxiliary_, exchange, print_);
+        if (do_K_) static_cast<cuest_split::Component&>(*k_algo_).initialize(pairs, nullptr, exchange, print_);
+        cuest_split::configure_math(options_);
+    }
+#endif
+}
 
 void CompositeJK::incfock_setup() {
     if (do_incfock_iter_) {
@@ -259,6 +291,15 @@ void CompositeJK::incfock_postiter() {
 }
 
 void CompositeJK::compute_JK() {
+#ifdef USING_cuEST
+    if (cuest_components_) {
+        // Grid-K already includes alpha K + beta wK. It writes K, not wK.
+        auto* j = do_J_ ? static_cast<cuest_split::Component&>(*j_algo_).operation() : nullptr;
+        auto* k = do_K_ ? static_cast<cuest_split::Component&>(*k_algo_).operation() : nullptr;
+        cuest_split::build(D_ao_, lr_symmetric_, j, J_ao_, k, K_ao_, bench_);
+        return;
+    }
+#endif
     // wK not supported in CompositeJK yet
     // range-separated semi-numerical exchange needs https://github.com/psi4/psi4/pull/2473
     if (do_wK_) throw PSIEXCEPTION("CompositeJK algorithms do not support wK integrals yet!");
@@ -357,7 +398,14 @@ void CompositeJK::compute_JK() {
     if (initial_iteration_) initial_iteration_ = false;
 }
 
-void CompositeJK::postiterations() {}
+void CompositeJK::postiterations() {
+#ifdef USING_cuEST
+    if (cuest_components_) {
+        static_cast<cuest_split::Component&>(*k_algo_).finalize();
+        static_cast<cuest_split::Component&>(*j_algo_).finalize();
+    }
+#endif
+}
 
 // => Method-specific knobs go here <= //
 

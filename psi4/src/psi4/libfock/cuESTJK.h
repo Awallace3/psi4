@@ -36,6 +36,7 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include "cuESTSplit.h"
 #include <memory>
 // PSI_CUEST_HAS_GRIDK / PSI_CUEST_HAS_DIRECTJ come from compile probes in
 // psi4/src/psi4/CMakeLists.txt and are exported with core for plugin ABI
@@ -61,50 +62,10 @@ class PSI_API cuESTJK : public JK {
     uint64_t dfk_slices_;
     uint64_t dfk_moduli_;
 
-    bool initialized_;
-
-    cuestAOBasis_t cuest_primary_basis_;
-    cuestAOBasis_t cuest_auxiliary_basis_;
-    cuestAOPairList_t cuest_pair_list_;
-    cuestDFIntPlan_t cuest_df_plan_;
-
-    cuestDFCoulombComputeParameters_t cuest_coulomb_compute_params_;
-    cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_;
-
-    cuestWorkspace_t* cuest_pair_list_ws_ptr_ = nullptr;
-    cuestWorkspace_t* cuest_dfint_plan_ws_ptr_ = nullptr;
-
-    /// CUEST_K_BUILD == GRID / CUEST_J_BUILD == DIRECT as read by the last preiterations().
-    bool gridk_ = false;
-    bool directj_ = false;
-#ifdef PSI_CUEST_HAS_DIRECTJ
-    cuestDirectIntPlan_t cuest_directj_plan_ = nullptr;
-    cuestDirectCoulombComputeParameters_t cuest_directj_params_ = nullptr;
-    cuestWorkspace_t* cuest_directj_plan_ws_ = nullptr;
-    void build_directj_plan();
-#endif
-#ifdef PSI_CUEST_HAS_GRIDK
-    // The grid must outlive the Grid-K plan.
-    std::unique_ptr<DFTGrid> gridk_grid_;
-    cuestGridKIntPlan_t cuest_gridk_plan_ = nullptr;
-    cuestGridKSymmetricExchangeComputeParameters_t cuest_gridk_exchange_params_ = nullptr;
-    cuestGridKNonsymmetricExchangeComputeParameters_t cuest_gridk_nonsym_exchange_params_ = nullptr;
-    cuestWorkspace_t* cuest_gridk_plan_ws_ = nullptr;
-    // Grid-K takes its basis, coordinates and AO pairs (and, for the overlap
-    // fit, S) from a one-electron plan; it must outlive the Grid-K plan.
-    cuestOEIntPlan_t cuest_gridk_oeint_plan_ = nullptr;
-    cuestWorkspace_t* cuest_gridk_oeint_plan_ws_ = nullptr;
-    void build_gridk_plan();
-    void compute_gridk_JK();
-#endif
-    /// A DF integral plan is needed unless both J and K come from the direct/grid paths.
-    bool needs_df_plan() const { return (do_J_ && !directj_) || (do_K_ && !gridk_); }
-    /// Variable Grid-K scratch budget from CUEST_GRIDK_WORKSPACE_MB, in bytes.
-    size_t gridk_workspace_bytes() const;
-    double directj_density_threshold() const;
-    void prepare_auxiliary_basis();
-    void query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc, const double* density, double* coulomb);
-    void compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb);
+    std::shared_ptr<cuest_split::DFPlan> df_;
+    std::shared_ptr<cuest_split::Operation> coulomb_, grid_;
+    cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
+    bool gridk_ = false, directj_ = false;
 
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
@@ -113,11 +74,6 @@ class PSI_API cuESTJK : public JK {
     void compute_JK() override;
     void postiterations() override;
 
-    cuestAOBasis_t build_cuest_basis(std::shared_ptr<BasisSet> basis,
-                                     std::vector<cuestAOShell_t>& shells_out,
-                                     cuestWorkspace_t& persistent_ws);
-    void allocate_workspace(cuestWorkspaceDescriptor_t& desc, cuestWorkspace_t& ws);
-    void free_workspace(cuestWorkspace_t& ws);
     void destroy_cuest_objects();
 
    public:
@@ -141,7 +97,7 @@ class PSI_API cuESTJK : public JK {
     /// Is J built by integral-direct four-center Coulomb (CUEST_J_BUILD DIRECT) rather than DF?
     bool uses_directj() const { return directj_; }
 
-    cuestDFIntPlan_t cuest_df_plan() { return cuest_df_plan_; }
+    cuestDFIntPlan_t cuest_df_plan() { return df_ ? df_->plan : nullptr; }
 };
 
 #endif // USING_cuEST

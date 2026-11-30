@@ -52,6 +52,7 @@
 #include "psi4/libmints/mintshelper.h"
 #include "psi4/psi4-dec.h"
 #include "psi4/libfock/v.h"
+#include "psi4/libfock/jk.h"
 #include "psi4/libfunctional/superfunctional.h"
 #include "psi4/libdisp/dispersion.h"
 #include "psi4/libscf_solver/hf.h"
@@ -244,6 +245,8 @@ SharedMatrix SCFDeriv::compute_gradient()
 
     double alpha = functional_->x_alpha();
     double beta = functional_->x_beta();
+    if (CompositeJK::is_cuest_type(options_.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK.");
     
 #ifndef USING_cuEST
     std::shared_ptr<JKGrad> jk = JKGrad::build_JKGrad(1, mintshelper_);

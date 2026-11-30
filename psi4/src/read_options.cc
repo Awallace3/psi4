@@ -244,8 +244,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_str("QC_MODULE", "", "CCENERGY DETCI DFMP2 FNOCC OCC CCT3 BUILTIN MRCC F12");
     /*- What algorithm to use for the SCF computation. See Table :ref:`SCF
     Convergence & Algorithm <table:conv_scf>` for default algorithm for
-    different calculation types. -*/
-    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST");
+    different calculation types. CUESTDFJ+CUESTGRIDK and CUESTDIRECTJ+CUESTGRIDK
+    explicitly select GPU operators independently of USE_CUEST (which also
+    affects non-JK work). Grid exchange defaults to the overlap fit; set
+    CUEST_K_BUILD GRID_RAW to disable fitting. Explicit contradictory J/K
+    selectors, incremental Fock, and analytic derivatives are unsupported. -*/
+    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST CUESTDFJ+CUESTGRIDK CUESTDIRECTJ+CUESTGRIDK");
 #ifdef USING_OpenOrbitalOptimizer
     /*- Orbital optimizer package to use for SCF. If compiled with OpenOrbitalOptimizer support, change this to use it or the internal code. -*/
     options.add_str("ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL OOO OPENORBITALOPTIMIZER");

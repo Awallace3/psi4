@@ -202,7 +202,7 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
         return jk;
 
     /// handle composite methods
-    } else if (is_composite) {
+    } else if (is_composite || CompositeJK::is_cuest_type(jk_type)) {
         auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options);
         // INTS_TOLERANCE handling in CompositeJK::common_init() to better account for behavior when SCREENING=NONE
 

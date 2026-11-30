@@ -1254,6 +1254,7 @@ class PSI_API MemDFJK : public JK {
  */
 class PSI_API CompositeJK : public JK {
    protected:
+    bool cuest_components_ = false;
 
     /// The number of threads to be used for integral computation
     int nthreads_;
@@ -1328,6 +1329,15 @@ class PSI_API CompositeJK : public JK {
     /// Destructor
     ~CompositeJK() override;
 
+    static bool is_cuest_type(const std::string& type) {
+        return type == "CUESTDFJ+CUESTGRIDK" || type == "CUESTDIRECTJ+CUESTGRIDK";
+    }
+    bool exchange_is_prescaled() const override { return cuest_components_; }
+    void set_do_wK(bool value) override {
+        JK::set_do_wK(value);
+        if (cuest_components_ && value) do_K_ = true;
+    }
+
     bool do_incfock_iter() { return do_incfock_iter_; }
 
     /**
@@ -1368,4 +1378,3 @@ class PSI_API CompositeJK : public JK {
 }
 
 #endif
-
