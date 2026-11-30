@@ -7,6 +7,20 @@ import psi4
 
 pytestmark = [pytest.mark.psi, pytest.mark.api]
 
+
+@pytest.mark.parametrize("route", ["DFDIRJ+CUESTGRIDK", "CUESTDFJ+LINK", "CUESTDIRECTJ+DF"])
+def test_cuest_composite_rejects_mixed_selectors(route):
+    with pytest.raises(RuntimeError, match="SCF_TYPE|valid"):
+        psi4.core.set_global_option("SCF_TYPE", route)
+
+
+@pytest.mark.skipif(psi4.addons("cuest"), reason="requires SDK-free build")
+def test_cuest_composite_requires_sdk(mols):
+    psi4.set_options({"scf_type": "CUESTDIRECTJ+CUESTGRIDK"})
+    primary = psi4.core.BasisSet.build(mols["h2o"], "ORBITAL", "sto-3g")
+    with pytest.raises(RuntimeError, match="requires a build with the cuEST Grid-K API"):
+        psi4.core.JK.build_JK(primary, psi4.core.BasisSet.zero_ao_basis_set())
+
 @pytest.fixture
 def mols():
     return {

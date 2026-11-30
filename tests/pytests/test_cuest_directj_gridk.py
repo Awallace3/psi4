@@ -45,10 +45,10 @@ def water():
     psi4.core.clean_options()
 
 
-def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True):
+def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True, name="cuESTJK"):
     """A cuESTJK for alpha / r + beta erf(omega r) / r; skips if the SDK lacks the API."""
     jk = psi4.core.JK.build_JK(primary, aux)
-    assert jk.name() == "cuESTJK"
+    assert jk.name() == name
     jk.set_do_J(do_j)
     jk.set_do_K(do_k)
     jk.set_do_wK(do_k and operator[1] != 0)
@@ -84,6 +84,81 @@ def _compute(jk, pairs):
 
 def _density(left, right):
     return left @ (left if right is None else right).T
+
+
+COMPOSITES = ["CUESTDFJ+CUESTGRIDK", "CUESTDIRECTJ+CUESTGRIDK"]
+
+
+@pytest.mark.parametrize("route", COMPOSITES)
+@pytest.mark.parametrize("mode", ["grid_fit", "grid_raw"])
+@pytest.mark.parametrize("do_j,do_k", [(True, True), (True, False), (False, True), (False, False)])
+def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
+    """Reuse each JK for symmetric and signed nonsymmetric batches, including rank zero."""
+    _, primary, aux = water
+    psi4.set_options({"scf_type": route, "use_cuest": False, "cuest_k_build": mode})
+    operator = (0.2, 0.6, 0.3)
+    batches = [_pairs(primary.nbf(), sym) for sym in (True, False)]
+
+    def run(name, aux):
+        jk = _builder(primary, aux, operator, do_j, do_k, name)
+        try:
+            return [_compute(jk, pairs) for pairs in batches]
+        finally:
+            jk.finalize()
+
+    needs_df = route.startswith("CUESTDFJ") and do_j
+    native = run(route, aux if needs_df else psi4.core.BasisSet.zero_ao_basis_set())
+    psi4.set_options({"scf_type": "df", "use_cuest": True,
+                      "cuest_j_build": "df" if route.startswith("CUESTDFJ") else "direct"})
+    legacy = run("cuESTJK", aux)
+    for actual, ref in zip(native, legacy):
+        for tasked, got, want in zip((do_j, do_k), actual, ref):
+            assert len(got) == len(want) == (len(batches[0]) if tasked else 0)
+            np.testing.assert_allclose(got, want, atol=1.e-10, rtol=0)
+    if do_k:
+        signed_k = native[1][1][1]
+        assert np.max(np.abs(signed_k - signed_k.T)) > 1.e-3
+
+
+@pytest.mark.parametrize("route", COMPOSITES)
+@pytest.mark.parametrize("method", ["hf", "pbe0", "wb97x"])
+def test_cuest_composite_scf_parity(water, route, method):
+    mol, _, _ = water
+    psi4.set_options({"scf_type": route, "save_jk": True, "e_convergence": 1.e-10,
+                      "d_convergence": 1.e-8})
+    # A broken basis name must never be resolved on the direct route.
+    if route.startswith("CUESTDIRECTJ"):
+        psi4.set_options({"df_basis_scf": "not-a-basis"})
+    e, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+    assert wfn.jk().name() == route
+    del wfn
+    psi4.core.clean()
+    psi4.set_options({"scf_type": "df", "cuest_k_build": "grid_fit", "df_basis_scf": "cc-pvdz-jkfit",
+                      "cuest_j_build": "df" if route.startswith("CUESTDFJ") else "direct"})
+    ref, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+    assert wfn.jk().name() == "cuESTJK"
+    assert e == pytest.approx(ref, abs=1.e-9, rel=0)
+
+
+@pytest.mark.parametrize("route", COMPOSITES)
+def test_cuest_composite_derivative_guard(water, route):
+    mol, _, _ = water
+    psi4.set_options({"scf_type": route})
+    with pytest.raises(RuntimeError, match="Analytic derivatives are not supported for cuEST composite JK"):
+        psi4.gradient("hf", molecule=mol, dertype=1)
+
+
+@pytest.mark.parametrize("route,opts,message", [
+    (COMPOSITES[0], {"cuest_j_build": "direct"}, "CUEST_J_BUILD conflicts"),
+    (COMPOSITES[1], {"cuest_j_build": "df"}, "CUEST_J_BUILD conflicts"),
+    (COMPOSITES[0], {"cuest_k_build": "df"}, "CUEST_K_BUILD DF conflicts"),
+    (COMPOSITES[1], {"incfock": True}, "does not support INCFOCK"),
+])
+def test_cuest_composite_conflict(water, route, opts, message):
+    _, primary, aux = water
+    psi4.set_options({"scf_type": route, **opts})
+    with pytest.raises(RuntimeError, match=message):
+        psi4.core.JK.build_JK(primary, aux)
 
 
 @pytest.mark.parametrize("symmetric", [True, False], ids=["sym", "nonsym"])
