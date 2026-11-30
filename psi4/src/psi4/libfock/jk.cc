@@ -76,13 +76,9 @@ JK::~JK() {}
 std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
                                  Options& options, std::string jk_type) {
 
-    // check if algorithm is composite
-    std::array<std::string, 3> composite_algos = { "DFDIRJ", "COSX", "LINK" };
-    bool is_composite = std::any_of(
-      composite_algos.cbegin(),
-      composite_algos.cend(),
-      [&](std::string composite_algo) { return jk_type.find(composite_algo) != std::string::npos; }
-    );
+    // Do not accept arbitrary mixtures of host and device components.
+    bool is_composite = jk_type == "DFDIRJ" || jk_type == "DFDIRJ+COSX" || jk_type == "DFDIRJ+LINK" ||
+                        jk_type == "DFDIRJ+SNLINK" || CompositeJK::is_cuest_type(jk_type);
 
     // exit calculation if density screening is selected for incompatible JK algo
     bool do_density_screen = options.get_str("SCREENING") == "DENSITY";
@@ -202,8 +198,8 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
         return jk;
 
     /// handle composite methods
-    } else if (is_composite || CompositeJK::is_cuest_type(jk_type)) {
-        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options);
+    } else if (is_composite) {
+        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options, jk_type);
         // INTS_TOLERANCE handling in CompositeJK::common_init() to better account for behavior when SCREENING=NONE
 
         if (options["SCREENING"].has_changed()) jk->set_csam(options.get_str("SCREENING") == "CSAM");

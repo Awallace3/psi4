@@ -54,15 +54,20 @@ using namespace psi;
 
 namespace psi {
 
-CompositeJK::CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options) : JK(primary), auxiliary_(auxiliary), options_(options) {
+CompositeJK::CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
+    : CompositeJK(primary, auxiliary, options, options.get_str("SCF_TYPE")) {}
+
+CompositeJK::CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
+                         Options& options, const std::string& type)
+    : JK(primary), auxiliary_(auxiliary), options_(options) {
     timer_on("CompositeJK: Setup");
-    common_init(); 
+    common_init(type);
     timer_off("CompositeJK: Setup");
 }
 
 CompositeJK::~CompositeJK() {}
 
-void CompositeJK::common_init() {
+void CompositeJK::common_init(const std::string& jk_type) {
 
     // => General Setup <= //
 
@@ -83,7 +88,6 @@ void CompositeJK::common_init() {
     computed_shells_per_iter_["Quartets"] = {};
     
     // derive separate J+K algorithms from scf_type
-    auto jk_type = options_.get_str("SCF_TYPE");
     auto j_type = jk_type.substr(0, jk_type.find("+"));
     auto k_type = jk_type.substr(jk_type.find("+") + 1, jk_type.length());
 
@@ -193,6 +197,11 @@ void CompositeJK::common_init() {
 }
 
 void CompositeJK::set_do_K(bool do_K) {
+    if (cuest_components_) {
+        requested_k_ = do_K;
+        do_K_ = do_K || do_wK_;
+        return;
+    }
     // if doing K, we need an associated composite K build algorithm
     if (do_K && k_algo_ == nullptr) {
         std::string error_message = "No composite K build algorithm was specified, but K matrix is required for current method! Please specify a composite K build algorithm by setting SCF_TYPE to ";
