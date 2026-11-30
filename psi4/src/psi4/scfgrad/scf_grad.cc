@@ -84,6 +84,9 @@ namespace scfgrad {
 SCFDeriv::SCFDeriv(std::shared_ptr<scf::HF> ref_wfn, Options& options) :
     Wavefunction(options)
 {
+    if (CompositeJK::is_cuest_type(ref_wfn->scf_type()) || CompositeJK::is_cuest_type(options.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK; "
+                           "use finite differences of energies (dertype=0).");
     shallow_copy(ref_wfn);
     common_init();
     functional_ = ref_wfn->functional();
@@ -245,8 +248,6 @@ SharedMatrix SCFDeriv::compute_gradient()
 
     double alpha = functional_->x_alpha();
     double beta = functional_->x_beta();
-    if (CompositeJK::is_cuest_type(options_.get_str("SCF_TYPE")))
-        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK.");
     
 #ifndef USING_cuEST
     std::shared_ptr<JKGrad> jk = JKGrad::build_JKGrad(1, mintshelper_);

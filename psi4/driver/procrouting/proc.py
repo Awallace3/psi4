@@ -2878,7 +2878,7 @@ def run_scf_gradient(name, **kwargs):
     # across finalization so compute_gradient() can access it.
     optstash_jk = None
     if core.get_option('SCF', 'USE_CUEST') and \
-            'DF' in core.get_global_option('SCF_TYPE') and \
+            core.get_global_option('SCF_TYPE') in ('DF', 'DISK_DF', 'MEM_DF') and \
             not core.get_option('SCF', 'SAVE_JK'):
         optstash_jk = p4util.OptionsState(['SCF', 'SAVE_JK'])
         core.set_local_option('SCF', 'SAVE_JK', True)
