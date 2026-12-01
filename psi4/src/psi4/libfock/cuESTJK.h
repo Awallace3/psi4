@@ -171,6 +171,8 @@ class PSI_API cuESTJK : public JK {
     void set_condition(double condition) { condition_ = condition; }
     // An explicit setter takes precedence over the live INTS_TOLERANCE option.
     void set_cutoff(double cutoff) override;
+    /// Shell-pair / density Schwarz threshold the current plan screens with.
+    double pair_threshold() const { return pq_threshold_; }
     void set_do_wK(bool do_wK) override {
         do_wK_ = do_wK;
         do_K_ = do_K_ || do_wK;  // cuEST returns full- and long-range exchange together in K.

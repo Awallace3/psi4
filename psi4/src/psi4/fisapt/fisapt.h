@@ -70,6 +70,8 @@ class FISAPT {
 
     /// Scalar SAPT owns finalization. Fragment tasks only borrow its fitted integrals.
     std::shared_ptr<cuESTJK> fragment_plan_;
+    /// Screening threshold of the scalar SAPT cuEST JK (negative: none offered).
+    double sapt_jk_cutoff_ = -1.0;
 
     /// Map of scalars
     std::map<std::string, double> scalars_;

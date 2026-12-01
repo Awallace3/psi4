@@ -157,6 +157,31 @@ def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
         np.testing.assert_allclose(wfn.variable(key).np, reference.variable(key).np, atol=2.e-5, rtol=0)
 
 
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("dftd4")
+@uusing("cuest")
+def test_fsapt_non_df_jk_inherits_screening():
+    """Per-orbital Direct-J / Grid-K builds inherit the SAPT JK's 1e-12 screening
+    (FISAPT INTS_TOLERANCE defaults to 0, which left them unscreened and ~1000x slower
+    on CDK2); the explicit unscreened build gives the same fragment terms."""
+    mol = psi4.geometry(_WATER_DIMER)
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True, "use_cuest": True,
+        "cuest_j_build": "DIRECT", "cuest_k_build": "GRID", "fisapt_fsapt_integral_algorithm": "AUTO",
+        "sapt_dft_functional": "HF", "sapt_dft_do_dhf": True, "sapt_dft_grac_compute": "NONE",
+        "sapt_dft_do_fsapt": "FISAPT", "sapt_dft_use_einsums": False, "fisapt_fsapt_filepath": "none",
+        "dft_radial_points": 99, "dft_spherical_points": 590,
+    })
+    terms = ("ELST_AB", "EXCH_AB", "INDAB_AB", "INDBA_AB")
+    _, screened = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
+    screened = {t: screened.variable("FSAPT_" + t).np.copy() for t in terms}
+    psi4.set_options({"fisapt__ints_tolerance": 0.0})
+    _, unscreened = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
+    for term in terms:
+        np.testing.assert_allclose(screened[term], unscreened.variable("FSAPT_" + term).np, atol=1.e-8, rtol=0)
+
+
 @uusing("cuest")
 @uusing("dftd4")
 def test_fsapt_non_df_jk_rejects_dfmo():

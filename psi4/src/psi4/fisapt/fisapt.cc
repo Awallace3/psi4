@@ -5444,10 +5444,19 @@ bool use_orbital_jk(Options& options, size_t nao, size_t na, size_t nb, size_t n
 }
 
 std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, const std::shared_ptr<BasisSet>& auxiliary,
-                                    Options& options, size_t memory, bool exchange) {
+                                    Options& options, size_t memory, bool exchange, double inherited = -1.0) {
     auto jk = JK::build_JK(primary, auxiliary, options, std::string("DISK_DF"));
     jk->set_memory(memory);
 #ifdef USING_cuEST
+    // FISAPT defaults INTS_TOLERANCE to 0. A Direct-J / Grid-K plan built with it
+    // screens nothing: on CDK2 each per-orbital J took ~2.5 min on an H200, over
+    // 3900x the 1e-12-screened build. Like a reused DF plan, inherit the scalar
+    // SAPT JK's screening unless FISAPT INTS_TOLERANCE is set explicitly.
+    if (inherited >= 0.0 && fsapt_non_df_jk(options) && !options["INTS_TOLERANCE"].has_changed()) {
+        jk->set_cutoff(inherited);
+        outfile->Printf("    F-SAPT orbital %s screening: %.1e (inherited from the SAPT JK)\n",
+                        exchange ? "K" : "J", inherited);
+    }
     if (options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT") {
         auto gpu = std::dynamic_pointer_cast<cuESTJK>(jk);
         if (!gpu) throw PSIEXCEPTION("F-SAPT integral-direct DFMO requires cuEST JK.");
@@ -5462,14 +5471,14 @@ std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, co
 
 void with_orbital_jk(const std::shared_ptr<cuESTJK>& cached, const std::shared_ptr<BasisSet>& primary,
                      const std::shared_ptr<BasisSet>& auxiliary, Options& options, size_t memory,
-                     bool exchange, const std::function<void(JK&)>& visit) {
+                     bool exchange, double inherited, const std::function<void(JK&)>& visit) {
 #ifdef USING_cuEST
     if (cached) {
         cached->with_fragment_task(exchange, visit);
         return;
     }
 #endif
-    auto jk = orbital_jk_plan(primary, auxiliary, options, memory, exchange);
+    auto jk = orbital_jk_plan(primary, auxiliary, options, memory, exchange, inherited);
     visit(*jk);
     jk->finalize();
 }
@@ -5522,6 +5531,7 @@ bool FISAPT::reuse_sapt_jk(std::shared_ptr<JK> jk) {
 #ifdef USING_cuEST
     const auto algorithm = options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM");
     auto plan = std::dynamic_pointer_cast<cuESTJK>(jk);
+    sapt_jk_cutoff_ = plan ? plan->pair_threshold() : -1.0;
     if (plan && options_.get_str("FISAPT_LINK_ASSIGNMENT") == "C" &&
         (algorithm == "AUTO" || algorithm == "CUEST_JK" || algorithm == "CUEST_DFMO") &&
         plan->matches_fragment_plan(primary_, reference_->get_basisset("DF_BASIS_SCF"))) {
@@ -5661,7 +5671,7 @@ void FISAPT::felst() {
         bool from_a = na <= nb;
         const auto& target = from_a ? L0B : L0A;
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
-                        false, [&](JK& jk) {
+                        false, sapt_jk_cutoff_, [&](JK& jk) {
             visit_orbital_jk(jk, from_a ? L0A : L0B, nullptr, [&](int i, SharedMatrix j) {
                 auto jl = scf::cpscf::doublet(options_, j, target, false, false);
                 for (int k = 0; k < target->ncol(); ++k) {
@@ -5930,7 +5940,7 @@ void FISAPT::fexch() {
         const auto& target_l = from_a ? b_proj : LoccA;
         const auto& target_r = from_a ? LoccB : a_proj;
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
-                        true, [&](JK& jk) {
+                        true, sapt_jk_cutoff_, [&](JK& jk) {
             visit_orbital_jk(jk, from_a ? LoccA : b_proj, from_a ? a_proj : LoccB, [&](int i, SharedMatrix k) {
                 auto kr = scf::cpscf::doublet(options_, k, target_r, false, false);
                 for (int j = 0; j < target_l->ncol(); ++j) {
@@ -6112,7 +6122,7 @@ void FISAPT::find() {
     if (!dfh_->is_initialized()) {
         outfile->Printf("    F-SAPT induction: cuEST localized-orbital Coulomb potentials\n");
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
-                        false, [&](JK& jk) {
+                        false, sapt_jk_cutoff_, [&](JK& jk) {
             auto write_sources = [&](const char* tensor, size_t offset, const SharedMatrix& source,
                                      const SharedMatrix& occ, const SharedMatrix& vir) {
                 visit_orbital_jk(jk, source, nullptr, [&](int i, SharedMatrix j) {
