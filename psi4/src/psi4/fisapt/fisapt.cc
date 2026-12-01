@@ -5450,11 +5450,11 @@ std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, co
 #ifdef USING_cuEST
     // FISAPT defaults INTS_TOLERANCE to 0. A Direct-J / Grid-K plan built with it
     // screens nothing: on CDK2 each per-orbital J took ~2.5 min on an H200, over
-    // 3900x the 1e-12-screened build. Like a reused DF plan, inherit the scalar
-    // SAPT JK's screening unless FISAPT INTS_TOLERANCE is set explicitly.
+    // 3900x the 1e-12-screened build. Like a reused DF plan, screen with the SCF
+    // threshold (set by the driver) unless FISAPT INTS_TOLERANCE is set explicitly.
     if (inherited >= 0.0 && fsapt_non_df_jk(options) && !options["INTS_TOLERANCE"].has_changed()) {
         jk->set_cutoff(inherited);
-        outfile->Printf("    F-SAPT orbital %s screening: %.1e (inherited from the SAPT JK)\n",
+        outfile->Printf("    F-SAPT orbital %s screening: %.1e (SCF INTS_TOLERANCE)\n",
                         exchange ? "K" : "J", inherited);
     }
     if (options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT") {
@@ -5531,7 +5531,6 @@ bool FISAPT::reuse_sapt_jk(std::shared_ptr<JK> jk) {
 #ifdef USING_cuEST
     const auto algorithm = options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM");
     auto plan = std::dynamic_pointer_cast<cuESTJK>(jk);
-    sapt_jk_cutoff_ = plan ? plan->pair_threshold() : -1.0;
     if (plan && options_.get_str("FISAPT_LINK_ASSIGNMENT") == "C" &&
         (algorithm == "AUTO" || algorithm == "CUEST_JK" || algorithm == "CUEST_DFMO") &&
         plan->matches_fragment_plan(primary_, reference_->get_basisset("DF_BASIS_SCF"))) {

@@ -5385,7 +5385,8 @@ def run_fisapt(name, **kwargs):
     if "-d" in name.lower():
         core.set_local_option("FISAPT", "FISAPT_DO_FSAPT_DISP", False)
 
-    fisapt_wfn = core.FISAPT(ref_wfn)
+    from .sapt.saptdft_fisapt import set_scf_screening
+    fisapt_wfn = set_scf_screening(core.FISAPT(ref_wfn))
     from .sapt import fisapt_proc
     fisapt_wfn.compute_energy(jk_obj, external_potentials=kwargs.get("external_potentials", None))
 

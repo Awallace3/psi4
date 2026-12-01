@@ -162,9 +162,9 @@ def test_fsapt_d4i_non_df_jk(functional, j_build, k_build, monkeypatch):
 @uusing("dftd4")
 @uusing("cuest")
 def test_fsapt_non_df_jk_inherits_screening():
-    """Per-orbital Direct-J / Grid-K builds inherit the SAPT JK's 1e-12 screening
-    (FISAPT INTS_TOLERANCE defaults to 0, which left them unscreened and ~1000x slower
-    on CDK2); the explicit unscreened build gives the same fragment terms."""
+    """Per-orbital Direct-J / Grid-K builds screen with the SCF INTS_TOLERANCE (1e-12)
+    (FISAPT INTS_TOLERANCE defaults to 0, which left them unscreened and >1000x slower
+    on CDK2); an explicit FISAPT INTS_TOLERANCE 0 (unscreened) gives the same fragment terms."""
     mol = psi4.geometry(_WATER_DIMER)
     psi4.set_options({
         "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True, "use_cuest": True,

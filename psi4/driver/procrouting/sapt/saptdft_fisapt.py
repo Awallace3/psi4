@@ -92,7 +92,7 @@ def setup_fisapt_object(
         )
         wfn.set_basisset("MINAO", minao)
 
-    fisapt = core.FISAPT(wfn)
+    fisapt = set_scf_screening(core.FISAPT(wfn))
 
     # Used to slice arrays later if frozen core is requested
     nfrozen_A = wfn_A.basisset().n_frozen_core(
@@ -358,7 +358,7 @@ def drop_saptdft_variables(wfn, wfn_A, wfn_B, cache, scalars):
     scalars : dict
         SAPT energy components dictionary
     """
-    fisapt = core.FISAPT(wfn)
+    fisapt = set_scf_screening(core.FISAPT(wfn))
     # iterate through cache and scalars to set these labels for
     # fisapt_fdrop:
     cache_keys = {
@@ -403,3 +403,15 @@ def drop_saptdft_variables(wfn, wfn_A, wfn_B, cache, scalars):
         core.set_variable(label, pw_disp)
         wfn.set_variable(label, pw_disp)
     return wfn
+
+
+def set_scf_screening(fisapt):
+    """Screen per-orbital Direct-J / Grid-K fragment builds with the SCF threshold.
+
+    FISAPT INTS_TOLERANCE defaults to 0, which left those builds unscreened; an
+    explicitly set FISAPT INTS_TOLERANCE still takes precedence in C++.
+    """
+    threshold = 0.0 if core.get_option("SCF", "SCREENING") == "NONE" else core.get_option("SCF", "INTS_TOLERANCE")
+    core.get_option("FISAPT", "INTS_TOLERANCE")  # reading an option switches modules; leave FISAPT active
+    fisapt.set_orbital_jk_screening(threshold)
+    return fisapt

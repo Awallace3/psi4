@@ -522,6 +522,8 @@ void export_wavefunction(py::module& m) {
         .def("set_vector", &fisapt::FISAPT::set_vector, "Set internal vectors by dictionary")
         .def("set_scalar", &fisapt::FISAPT::set_scalar, "Set internal scalars by dictionary")
         .def("reuse_sapt_jk", &fisapt::FISAPT::reuse_sapt_jk, "Use compatible cached scalar DF integrals for fragment terms.")
+        .def("set_orbital_jk_screening", &fisapt::FISAPT::set_orbital_jk_screening,
+             "Screen per-orbital Direct-J / Grid-K fragment builds with this (SCF) threshold.")
         .def("set_cpks_monomers", &fisapt::FISAPT::set_cpks_monomers,
              "Use these monomers' response Hessians for FISAPT_FSAPT_IND_XC_RESPONSE.")
         .def("set_matrix", &fisapt::FISAPT::set_matrix, "Set internal matrices by dictionary");

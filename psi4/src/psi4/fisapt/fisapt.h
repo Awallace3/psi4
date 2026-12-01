@@ -70,7 +70,7 @@ class FISAPT {
 
     /// Scalar SAPT owns finalization. Fragment tasks only borrow its fitted integrals.
     std::shared_ptr<cuESTJK> fragment_plan_;
-    /// Screening threshold of the scalar SAPT cuEST JK (negative: none offered).
+    /// SCF screening threshold for per-orbital Direct-J / Grid-K builds (negative: unset).
     double sapt_jk_cutoff_ = -1.0;
 
     /// Map of scalars
@@ -148,6 +148,8 @@ class FISAPT {
     /// Localize
     void flocalize();
     bool reuse_sapt_jk(std::shared_ptr<JK> jk);
+    /// Screen per-orbital Direct-J / Grid-K fragment builds like the SCF (FISAPT INTS_TOLERANCE overrides).
+    void set_orbital_jk_screening(double threshold) { sapt_jk_cutoff_ = threshold; }
     /// Electrostatics
     void felst();
     /// Exchange
