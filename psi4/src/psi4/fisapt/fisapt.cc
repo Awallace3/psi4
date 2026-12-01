@@ -5476,23 +5476,45 @@ void with_orbital_jk(const std::shared_ptr<cuESTJK>& cached, const std::shared_p
 
 // J[L_i L_i^T] gives the orbital Coulomb potential. With right coefficients,
 // K[L_i R_i^T] gives the mixed exchange operator for this single orbital pair.
-void visit_orbital_jk(JK& jk, const SharedMatrix& left, const SharedMatrix& right,
+// Non-DF (Direct-J / Grid-K) builds take `block` orbitals per JK call so cuEST
+// can share integral work across them; DF builds gain nothing and keep one.
+void visit_orbital_jk(JK& jk, const SharedMatrix& left, const SharedMatrix& right, size_t block,
                       const std::function<void(int, SharedMatrix)>& consume) {
     jk.C_left().clear();
     jk.C_right().clear();
-    auto column = std::make_shared<Matrix>("Left orbital", left->nrow(), 1);
-    jk.C_left().push_back(column);
-    SharedMatrix rcolumn;
-    if (right) {
-        rcolumn = std::make_shared<Matrix>("Right orbital", right->nrow(), 1);
-        jk.C_right().push_back(rcolumn);
-    }
-    for (int i = 0; i < left->ncol(); ++i) {
-        C_DCOPY(left->nrow(), &left->pointer()[0][i], left->ncol(), column->pointer()[0], 1);
-        if (right) C_DCOPY(right->nrow(), &right->pointer()[0][i], right->ncol(), rcolumn->pointer()[0], 1);
+    const int norb = left->ncol();
+    block = std::max<size_t>(1, std::min<size_t>(block, std::max(norb, 1)));
+    std::vector<SharedMatrix> lcols, rcols;
+    for (int i = 0; i < norb; i += static_cast<int>(block)) {
+        const int count = std::min<int>(static_cast<int>(block), norb - i);
+        if (static_cast<int>(lcols.size()) != count) {
+            jk.C_left().clear();
+            jk.C_right().clear();
+            lcols.clear();
+            rcols.clear();
+            for (int n = 0; n < count; ++n) {
+                lcols.push_back(std::make_shared<Matrix>("Left orbital", left->nrow(), 1));
+                jk.C_left().push_back(lcols.back());
+                if (right) {
+                    rcols.push_back(std::make_shared<Matrix>("Right orbital", right->nrow(), 1));
+                    jk.C_right().push_back(rcols.back());
+                }
+            }
+        }
+        for (int n = 0; n < count; ++n) {
+            C_DCOPY(left->nrow(), &left->pointer()[0][i + n], left->ncol(), lcols[n]->pointer()[0], 1);
+            if (right) C_DCOPY(right->nrow(), &right->pointer()[0][i + n], right->ncol(), rcols[n]->pointer()[0], 1);
+        }
         jk.compute();
-        consume(i, right ? jk.K().front() : jk.J().front());
+        for (int n = 0; n < count; ++n) consume(i + n, right ? jk.K()[n] : jk.J()[n]);
     }
+}
+
+// Orbitals per JK call for the per-orbital F-SAPT potentials.
+size_t orbital_jk_block(Options& options) {
+    if (!fsapt_non_df_jk(options)) return 1;
+    const int requested = options.get_int("CUEST_GRIDK_JK_BATCH_SIZE");
+    return requested > 0 ? static_cast<size_t>(requested) : 32;
 }
 
 // Reuse the one-electron plan while visiting the nuclei of both fragments.
@@ -5662,7 +5684,7 @@ void FISAPT::felst() {
         const auto& target = from_a ? L0B : L0A;
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
                         false, [&](JK& jk) {
-            visit_orbital_jk(jk, from_a ? L0A : L0B, nullptr, [&](int i, SharedMatrix j) {
+            visit_orbital_jk(jk, from_a ? L0A : L0B, nullptr, orbital_jk_block(options_), [&](int i, SharedMatrix j) {
                 auto jl = scf::cpscf::doublet(options_, j, target, false, false);
                 for (int k = 0; k < target->ncol(); ++k) {
                     double e = C_DDOT(nn, &target->pointer()[0][k], target->ncol(), &jl->pointer()[0][k], target->ncol());
@@ -5931,7 +5953,7 @@ void FISAPT::fexch() {
         const auto& target_r = from_a ? LoccB : a_proj;
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
                         true, [&](JK& jk) {
-            visit_orbital_jk(jk, from_a ? LoccA : b_proj, from_a ? a_proj : LoccB, [&](int i, SharedMatrix k) {
+            visit_orbital_jk(jk, from_a ? LoccA : b_proj, from_a ? a_proj : LoccB, orbital_jk_block(options_), [&](int i, SharedMatrix k) {
                 auto kr = scf::cpscf::doublet(options_, k, target_r, false, false);
                 for (int j = 0; j < target_l->ncol(); ++j) {
                     double value = C_DDOT(target_l->nrow(), &target_l->pointer()[0][j], target_l->ncol(),
@@ -6115,7 +6137,7 @@ void FISAPT::find() {
                         false, [&](JK& jk) {
             auto write_sources = [&](const char* tensor, size_t offset, const SharedMatrix& source,
                                      const SharedMatrix& occ, const SharedMatrix& vir) {
-                visit_orbital_jk(jk, source, nullptr, [&](int i, SharedMatrix j) {
+                visit_orbital_jk(jk, source, nullptr, orbital_jk_block(options_), [&](int i, SharedMatrix j) {
                     auto esp = scf::cpscf::triplet(options_, occ, j, vir, true, false, false);
                     esp->scale(2.0);
                     dfh_->write_disk_tensor(tensor, esp, {offset + i, offset + i + 1});

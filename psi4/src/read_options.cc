@@ -304,6 +304,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         Zero uses the full AO tile; one retains device residency but uses serial
         SDK calls, for benchmarking batching against the same operator. !expert -*/
     options.add_int("CUEST_RESPONSE_BATCH_SIZE", 0);
+    /*- Maximum densities per cuEST Direct-J / Grid-K call when a JK object is
+        handed several densities at once (e.g. the per-orbital F-SAPT potentials).
+        Zero sizes the batch automatically from free device memory; one restores
+        a separate SDK call per density. !expert -*/
+    options.add_int("CUEST_GRIDK_JK_BATCH_SIZE", 0);
     /*- Maximum RHS per resident CPHF/CPKS AO tile. Zero retains the automatic
         256 MiB staging bound and maximum of eight RHS. Values 1 through 8
         explicitly bound the tile for correctness tests and measured tuning;
