@@ -220,7 +220,7 @@ def execute(args):
                 "--inputs", str(inputs), "--inputs-sha256", inputs_sha,
                 "--system", system, "--block-size", "24", "--factor-cache-bytes", "0",
                 "--scf-convergence", "10", "--scf-density-convergence", str(dconv),
-            ], timeout=7200)
+            ], timeout=args.fsapt_timeout)
             doc = json.loads((out_dir / "result.json").read_text())
             rec = json.loads(receipt.read_text())
             return {
@@ -229,12 +229,21 @@ def execute(args):
                 "energy_Eh": doc["energy_Eh"],
             }
 
-        run_stage("fsapt1_fsapt", stage_fsapt1)
-        run_stage("peptide_sapt0", lambda: stage_sapt0("peptide"))
-        run_stage("peptide_fsapt", lambda: stage_fsapt_inst("peptide", 12))
-        run_stage("nanotube_sapt0", lambda: stage_sapt0("nanotube"))
-        run_stage("nanotube_fsapt", lambda: stage_fsapt_inst("nanotube", 10))
-        run_stage("protein83_sapt0", lambda: stage_sapt0("protein83"))
+        available = {
+            "fsapt1_fsapt": stage_fsapt1,
+            "peptide_sapt0": lambda: stage_sapt0("peptide"),
+            "peptide_fsapt": lambda: stage_fsapt_inst("peptide", 12),
+            "nanotube_sapt0": lambda: stage_sapt0("nanotube"),
+            "nanotube_fsapt": lambda: stage_fsapt_inst("nanotube", 10),
+            "protein83_sapt0": lambda: stage_sapt0("protein83"),
+            "protein83_fsapt": lambda: stage_fsapt_inst("protein83", 12),
+        }
+        selected = [s.strip() for s in args.stages.split(",") if s.strip()]
+        unknown = [s for s in selected if s not in available]
+        if unknown:
+            raise ValueError(f"Unknown stage(s): {unknown}; valid: {sorted(available)}")
+        for name in selected:
+            run_stage(name, available[name])
 
         all_ok = all(v.get("status") == "PASS" for v in report["stages"].values())
         report["status"] = "PASS_CPU16_SUITE" if all_ok else "PARTIAL_CPU16_SUITE"
@@ -257,4 +266,15 @@ if __name__ == "__main__":
     p.add_argument("--sapt0-inputs", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument(
+        "--stages",
+        default="fsapt1_fsapt,peptide_sapt0,peptide_fsapt,nanotube_sapt0,nanotube_fsapt,protein83_sapt0",
+        help="Comma-separated list of stages to run (e.g. protein83_fsapt).",
+    )
+    p.add_argument(
+        "--fsapt-timeout",
+        type=int,
+        default=7200,
+        help="Per-stage wall timeout in seconds for instrumented F-SAPT0 stages.",
+    )
     execute(p.parse_args())
