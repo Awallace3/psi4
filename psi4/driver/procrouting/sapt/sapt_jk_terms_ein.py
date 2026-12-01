@@ -2380,6 +2380,9 @@ def find(
     nAt = nA + na1 + 1
     WAbs_all = core.Matrix("WAbs_all", nAt * nb, ns)
     dfh.fill_tensor("WAbs", WAbs_all)
+    # Release FIND DFHelper tensors (Aar/Abs/WBar/WAbs) before any coupled CPHF
+    # JK allocation so MemDFJK gets full in-core headroom on large systems.
+    dfh.clear_all()
     WbAs = np.ascontiguousarray(np.transpose(WAbs_all.np, (1, 0, 2)))
     denomB = 1.0 / (_arr(eps_occ_B)[:, None] - _arr(eps_vir_B)[None, :])
 
@@ -2468,7 +2471,7 @@ def find(
                 ind,exind,diagnostics = partition_response(
                     core,dimer_wfn.basisset(),aux_basis,_arr(co),_arr(cv),_arr(eo),_arr(ev),
                     sources,_arr(rotation),_arr(target),_arr(target_x),
-                    memory_doubles=max(1,int(core.get_memory())//16))
+                    memory_doubles=max(1,int(core.get_memory())//12))
                 coupled[side] = ind,exind
                 direction = "A<-B" if side=="AB" else "A->B"
                 for prefix,values in (("Ind20,r",ind),("Exch-Ind20,r",exind)):
@@ -2566,7 +2569,6 @@ def find(
     #     cache["sIndu_AB"] = sIndu_AB
     #     cache["sIndu_BA"] = sIndu_BA
 
-    dfh.clear_all()
     return cache
 
 
