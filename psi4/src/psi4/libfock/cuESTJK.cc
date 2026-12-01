@@ -877,6 +877,30 @@ void cuESTJK::compute_gridk_JK() {
         }
     }
 
+    // Direct-J screens every density of a call with one threshold scaled by the
+    // smallest max|D| (scale_directj_screen). Start a new call when a density's
+    // max|D| differs 100x from the first of the call, so one tiny density cannot
+    // strip the screening from the rest.
+    std::vector<double> magnitude(ndensity, 0.0);
+    if (directj_ && do_J_)
+        for (size_t n = 0; n < ndensity; ++n) {
+            const double* d = D_ao_[n]->get_pointer();
+            const size_t m = static_cast<size_t>(D_ao_[n]->rowdim()) * D_ao_[n]->coldim();
+            for (size_t i = 0; i < m; ++i) magnitude[n] = std::max(magnitude[n], std::abs(d[i]));
+        }
+    const auto density_groups = [&](size_t limit) {
+        std::vector<std::pair<size_t, size_t>> out;
+        for (size_t n = 0; n < ndensity; ++n) {
+            const bool fresh = out.empty() || out.back().second == limit ||
+                               (magnitude[n] > 0.0 && magnitude[out.back().first] > 0.0 &&
+                                (magnitude[n] > 100.0 * magnitude[out.back().first] ||
+                                 100.0 * magnitude[n] < magnitude[out.back().first]));
+            if (fresh) out.emplace_back(n, 1);
+            else ++out.back().second;
+        }
+        return out;
+    };
+    std::vector<std::pair<size_t, size_t>> groups;
     cuestWorkspaceDescriptor_t j_desc{}, k_desc{}, variable{};
     variable.deviceBufferSizeInBytes = budget;
     cuestWorkspaceDescriptor_t matrix_desc{};
@@ -913,8 +937,12 @@ void cuESTJK::compute_gridk_JK() {
         d_K = do_K_ ? reinterpret_cast<double*>(exchange->deviceBuffer) : nullptr;
         j_desc = cuestWorkspaceDescriptor_t{};
         k_desc = cuestWorkspaceDescriptor_t{};
-        query(batch);
-        if (ndensity % batch) query(ndensity % batch);
+        groups = density_groups(batch);
+        std::vector<size_t> counts;
+        for (const auto& g : groups) counts.push_back(g.second);
+        std::sort(counts.begin(), counts.end());
+        counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+        for (size_t c : counts) query(c);
         const size_t scratch_bytes = std::max(j_desc.deviceBufferSizeInBytes, k_desc.deviceBufferSizeInBytes);
         if (requested || batch == 1 || !have_dev || per_density * batch + scratch_bytes <= free_bytes / 2) break;
         batch = (batch + 1) / 2;
@@ -941,8 +969,7 @@ void cuESTJK::compute_gridk_JK() {
                         jk_temp_device_bytes_ * cuest_common::to_gib);
     }
     auto scratch = plan_workspace(total);
-    for (size_t first = 0; first < ndensity; first += batch) {
-        const size_t count = std::min(batch, ndensity - first);
+    for (const auto& [first, count] : groups) {
         for (size_t n = 0; n < count; ++n)
             check_cuda(cudaMemcpy(d_D + n * nbf * nbf, D_ao_[first + n]->get_pointer(), bytes,
                                   cudaMemcpyHostToDevice));
@@ -1292,18 +1319,25 @@ void cuESTJK::scale_directj_screen(const double* densities, size_t count) {
     // growing fraction of J (1e-3 relative at max|D| = 1e-6) and SAPT induction
     // stalled at a 1e-6 residual. Scale it by max|D| below 1 so it is relative
     // for small densities; SCF densities (max|D| >= 1) keep the threshold as set.
-    const size_t n = count * primary_->nbf() * primary_->nbf();
-    double largest = 0.0;
-    if (n > 0 && n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
-        int index = 0;
-        if (cudaDeviceSynchronize() != cudaSuccess ||
-            cublasIdamax(cublas_handle, static_cast<int>(n), densities, 1, &index) != CUBLAS_STATUS_SUCCESS ||
-            (index > 0 && cudaMemcpy(&largest, densities + index - 1, sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess))
+    // One threshold serves every density of a call, so take the smallest nonzero
+    // per-density max|D|: each density is screened at least as tightly as alone.
+    const size_t n2 = static_cast<size_t>(primary_->nbf()) * primary_->nbf();
+    double smallest = std::numeric_limits<double>::infinity();
+    if (n2 > 0 && n2 <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+        if (cudaDeviceSynchronize() != cudaSuccess)
             throw PSIEXCEPTION("cuESTJK Direct-J: cannot read the density magnitude.");
-        largest = std::abs(largest);
+        for (size_t d = 0; d < count; ++d) {
+            int index = 0;
+            double largest = 0.0;
+            if (cublasIdamax(cublas_handle, static_cast<int>(n2), densities + d * n2, 1, &index) != CUBLAS_STATUS_SUCCESS ||
+                (index > 0 && cudaMemcpy(&largest, densities + d * n2 + index - 1, sizeof(double),
+                                         cudaMemcpyDeviceToHost) != cudaSuccess))
+                throw PSIEXCEPTION("cuESTJK Direct-J: cannot read the density magnitude.");
+            largest = std::abs(largest);
+            if (largest > 0.0) smallest = std::min(smallest, largest);
+        }
     }
-    const double scale = std::isfinite(largest) && n <= static_cast<size_t>(std::numeric_limits<int>::max())
-                             ? std::min(1.0, largest) : 1.0;
+    const double scale = std::isfinite(smallest) ? std::min(1.0, smallest) : 1.0;
     const double threshold = directj_density_threshold() * scale;
     CHECK_CUEST(cuestParametersConfigure(
         CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_,
