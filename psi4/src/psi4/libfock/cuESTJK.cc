@@ -689,36 +689,34 @@ void cuESTJK::build_cuest_plan(const std::string& key) {
 }
 
 void cuESTJK::query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc,
-                                      const double* density, double* coulomb, size_t count) {
+                                      const double* density, double* coulomb) {
     if (directj_) {
 #ifdef PSI_CUEST_HAS_DIRECTJ
         CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(
-            cuest_handle, cuest_directj_plan_, cuest_directj_params_, desc, count, density, coulomb));
+            cuest_handle, cuest_directj_plan_, cuest_directj_params_, desc, 1, density, coulomb));
         return;
 #else
         throw PSIEXCEPTION("CUEST_J_BUILD DIRECT is unavailable in this cuEST build.");
 #endif
     }
-    if (count != 1) throw PSIEXCEPTION("cuESTJK: DF Coulomb takes one density per call.");
     CHECK_CUEST(cuestDFCoulombComputeWorkspaceQuery(
         cuest_handle, cuest_df_plan_, cuest_coulomb_compute_params_, desc, density, coulomb));
 }
 
-void cuESTJK::compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb, size_t count) {
+void cuESTJK::compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb) {
     CuestResponseProfile profile(options_.get_bool("CUEST_RESPONSE_PROFILE"), "cuEST response: J");
     if (directj_) {
 #ifdef PSI_CUEST_HAS_DIRECTJ
         // J depends only on the symmetric part of D; the cuEST J API accepts
         // general signed densities. K continues to receive the full D.
-        scale_directj_screen(density, count);
+        scale_directj_screen(density, 1);
         CHECK_CUEST(cuestDirectCoulombCompute(
-            cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, count, density, coulomb));
+            cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, density, coulomb));
         return;
 #else
         throw PSIEXCEPTION("CUEST_J_BUILD DIRECT is unavailable in this cuEST build.");
 #endif
     }
-    if (count != 1) throw PSIEXCEPTION("cuESTJK: DF Coulomb takes one density per call.");
     CHECK_CUEST(cuestDFCoulombCompute(
         cuest_handle, cuest_df_plan_, cuest_coulomb_compute_params_, scratch, density, coulomb));
 }
@@ -852,111 +850,62 @@ void cuESTJK::compute_gridk_JK() {
     const auto start = clock::now();
     const size_t nbf = primary_->nbf();
     const size_t bytes = nbf * nbf * sizeof(double);
-    const size_t ndensity = D_ao_.size();
     const auto budget = gridk_workspace_bytes();
     const auto check_cuda = [](cudaError_t status) {
         if (status != cudaSuccess)
             throw PSIEXCEPTION(std::string("cuESTJK Grid-K CUDA error: ") + cudaGetErrorString(status));
     };
-    // Several densities (e.g. per-orbital F-SAPT potentials) go to cuEST in
-    // one call so the SDK can share integral work across them. Direct-J needs
-    // the batch count; DF-J still takes one density per call.
-    const int requested = options_.get_int("CUEST_GRIDK_JK_BATCH_SIZE");
-    if (requested < 0) throw PSIEXCEPTION("CUEST_GRIDK_JK_BATCH_SIZE must be nonnegative.");
-    const size_t per_density = bytes * (1 + size_t(do_J_) + size_t(do_K_));
-    size_t free_bytes = 0, total_bytes = 0;
-    const bool have_dev = cuest_common::device_memory(&free_bytes, &total_bytes);
-    size_t batch = 1;
-    if (directj_ || !do_J_) {
-        if (requested) {
-            batch = std::min<size_t>(requested, ndensity);
-        } else {
-            // Staging for the batch stays within 2 GiB and an eighth of free memory.
-            const size_t staging = have_dev ? std::min<size_t>(size_t(2) << 30, free_bytes / 8) : size_t(256) << 20;
-            batch = std::max<size_t>(1, std::min(ndensity, staging / per_density));
-        }
-    }
+    // Bound staging to one density regardless of the number of CPKS right-hand
+    // sides. The queried scratch is shared by J, K, and all densities.
+    cuestWorkspaceDescriptor_t matrix_desc{};
+    matrix_desc.deviceBufferSizeInBytes = bytes;
+    auto density = plan_workspace(matrix_desc);
+    auto coulomb = do_J_ ? plan_workspace(matrix_desc) : PlanWorkspace{};
+    auto exchange = do_K_ ? plan_workspace(matrix_desc) : PlanWorkspace{};
+    auto d_D = reinterpret_cast<double*>(density->deviceBuffer);
+    auto d_J = do_J_ ? reinterpret_cast<double*>(coulomb->deviceBuffer) : nullptr;
+    auto d_K = do_K_ ? reinterpret_cast<double*>(exchange->deviceBuffer) : nullptr;
 
     cuestWorkspaceDescriptor_t j_desc{}, k_desc{}, variable{};
     variable.deviceBufferSizeInBytes = budget;
-    cuestWorkspaceDescriptor_t matrix_desc{};
-    PlanWorkspace density, coulomb, exchange;
-    double *d_D = nullptr, *d_J = nullptr, *d_K = nullptr;
-    // Query the SDK scratch for both the full and the final partial batch; an
-    // automatic batch halves until staging plus scratch fits in half the free memory.
-    const auto query = [&](size_t count) {
-        cuestWorkspaceDescriptor_t j{}, k{};
-        if (do_J_) query_coulomb_workspace(&j, d_D, d_J, count);
-        if (do_K_) {
-            if (lr_symmetric_) {
-                CHECK_CUEST(cuestGridKSymmetricExchangeComputeWorkspaceQuery(
-                    cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, &k,
-                    count, d_D, d_K));
-            } else {
-                CHECK_CUEST(cuestGridKNonsymmetricExchangeComputeWorkspaceQuery(
-                    cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, &k,
-                    count, d_D, d_K));
-            }
+    if (do_J_) query_coulomb_workspace(&j_desc, d_D, d_J);
+    if (do_K_) {
+        if (lr_symmetric_) {
+            CHECK_CUEST(cuestGridKSymmetricExchangeComputeWorkspaceQuery(
+                cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, &k_desc,
+                1, d_D, d_K));
+        } else {
+            CHECK_CUEST(cuestGridKNonsymmetricExchangeComputeWorkspaceQuery(
+                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, &k_desc,
+                1, d_D, d_K));
         }
-        j_desc.hostBufferSizeInBytes = std::max(j_desc.hostBufferSizeInBytes, j.hostBufferSizeInBytes);
-        j_desc.deviceBufferSizeInBytes = std::max(j_desc.deviceBufferSizeInBytes, j.deviceBufferSizeInBytes);
-        k_desc.hostBufferSizeInBytes = std::max(k_desc.hostBufferSizeInBytes, k.hostBufferSizeInBytes);
-        k_desc.deviceBufferSizeInBytes = std::max(k_desc.deviceBufferSizeInBytes, k.deviceBufferSizeInBytes);
-    };
-    for (;;) {
-        matrix_desc.deviceBufferSizeInBytes = bytes * batch;
-        density = plan_workspace(matrix_desc);
-        coulomb = do_J_ ? plan_workspace(matrix_desc) : PlanWorkspace{};
-        exchange = do_K_ ? plan_workspace(matrix_desc) : PlanWorkspace{};
-        d_D = reinterpret_cast<double*>(density->deviceBuffer);
-        d_J = do_J_ ? reinterpret_cast<double*>(coulomb->deviceBuffer) : nullptr;
-        d_K = do_K_ ? reinterpret_cast<double*>(exchange->deviceBuffer) : nullptr;
-        j_desc = cuestWorkspaceDescriptor_t{};
-        k_desc = cuestWorkspaceDescriptor_t{};
-        query(batch);
-        if (ndensity % batch) query(ndensity % batch);
-        const size_t scratch_bytes = std::max(j_desc.deviceBufferSizeInBytes, k_desc.deviceBufferSizeInBytes);
-        if (requested || batch == 1 || !have_dev || per_density * batch + scratch_bytes <= free_bytes / 2) break;
-        batch = (batch + 1) / 2;
     }
     cuestWorkspaceDescriptor_t total{};
     total.hostBufferSizeInBytes = std::max(j_desc.hostBufferSizeInBytes, k_desc.hostBufferSizeInBytes);
     total.deviceBufferSizeInBytes = std::max(j_desc.deviceBufferSizeInBytes, k_desc.deviceBufferSizeInBytes);
     const bool report = jk_temp_device_bytes_ != total.deviceBufferSizeInBytes ||
-                        last_gridk_budget_bytes_ != budget || last_gridk_batch_ != batch;
+                        last_gridk_budget_bytes_ != budget;
     jk_temp_device_bytes_ = total.deviceBufferSizeInBytes;
     last_gridk_budget_bytes_ = budget;
-    last_gridk_batch_ = batch;
     if (print_ && report) {
         outfile->Printf("    Device memory, Grid-K variable budget: %8.3f [GiB]\n",
                         budget * cuest_common::to_gib);
-        outfile->Printf("    Densities per J/Grid-K call:   %8zu\n", batch);
         outfile->Printf("    Device memory, J scratch query: %8.3f [GiB]\n",
                         j_desc.deviceBufferSizeInBytes * cuest_common::to_gib);
         outfile->Printf("    Device memory, Grid-K scratch query: %8.3f [GiB]\n",
                         k_desc.deviceBufferSizeInBytes * cuest_common::to_gib);
         outfile->Printf("    Device memory, JK AO staging: %8.3f [GiB]\n",
-                        per_density * batch * cuest_common::to_gib);
+                        bytes * (1 + int(do_J_) + int(do_K_)) * cuest_common::to_gib);
         outfile->Printf("    Device memory, J/Grid-K shared scratch: %8.3f [GiB]\n\n",
                         jk_temp_device_bytes_ * cuest_common::to_gib);
     }
     auto scratch = plan_workspace(total);
-    for (size_t first = 0; first < ndensity; first += batch) {
-        const size_t count = std::min(batch, ndensity - first);
-        for (size_t n = 0; n < count; ++n)
-            check_cuda(cudaMemcpy(d_D + n * nbf * nbf, D_ao_[first + n]->get_pointer(), bytes,
-                                  cudaMemcpyHostToDevice));
+    for (size_t n = 0; n < D_ao_.size(); ++n) {
+        check_cuda(cudaMemcpy(d_D, D_ao_[n]->get_pointer(), bytes, cudaMemcpyHostToDevice));
         if (do_J_) {
-            if (directj_) {
-                compute_coulomb(scratch.get(), d_D, d_J, count);
-            } else {
-                for (size_t n = 0; n < count; ++n)
-                    compute_coulomb(scratch.get(), d_D + n * nbf * nbf, d_J + n * nbf * nbf);
-            }
+            compute_coulomb(scratch.get(), d_D, d_J);
             check_cuda(cudaDeviceSynchronize());
-            for (size_t n = 0; n < count; ++n)
-                check_cuda(cudaMemcpy(J_ao_[first + n]->get_pointer(), d_J + n * nbf * nbf, bytes,
-                                      cudaMemcpyDeviceToHost));
+            check_cuda(cudaMemcpy(J_ao_[n]->get_pointer(), d_J, bytes, cudaMemcpyDeviceToHost));
         }
         if (do_K_) {
             // A response density is signed and generally nonsymmetric. Never
@@ -965,17 +914,15 @@ void cuESTJK::compute_gridk_JK() {
             if (lr_symmetric_) {
                 CHECK_CUEST(cuestGridKSymmetricExchangeCompute(
                     cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable,
-                    scratch.get(), count, d_D, d_K));
+                    scratch.get(), 1, d_D, d_K));
             } else {
                 CHECK_CUEST(cuestGridKNonsymmetricExchangeCompute(
                     cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable,
-                    scratch.get(), count, d_D, d_K));
+                    scratch.get(), 1, d_D, d_K));
             }
             profile.stop();
             check_cuda(cudaDeviceSynchronize());
-            for (size_t n = 0; n < count; ++n)
-                check_cuda(cudaMemcpy(K_ao_[first + n]->get_pointer(), d_K + n * nbf * nbf, bytes,
-                                      cudaMemcpyDeviceToHost));
+            check_cuda(cudaMemcpy(K_ao_[n]->get_pointer(), d_K, bytes, cudaMemcpyDeviceToHost));
         }
     }
     // Check asynchronous kernel errors before releasing any of their buffers.

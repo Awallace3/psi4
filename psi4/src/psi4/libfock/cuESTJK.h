@@ -133,7 +133,6 @@ class PSI_API cuESTJK : public JK {
     size_t dfint_plan_device_bytes_;
     size_t jk_temp_device_bytes_;
     size_t last_gridk_budget_bytes_ = 0;
-    size_t last_gridk_batch_ = 0;
 
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
@@ -150,9 +149,8 @@ class PSI_API cuESTJK : public JK {
     void build_cuest_plan(const std::string& key);
     void compute_integral_direct_k(size_t nocc, const double* left, const double* right, double* exchange);
     bool needs_df_plan() const { return (do_J_ && !directj_) || ((do_K_ || do_wK_) && !gridk_); }
-    void query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc, const double* density, double* coulomb,
-                                 size_t count = 1);
-    void compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb, size_t count = 1);
+    void query_coulomb_workspace(cuestWorkspaceDescriptor_t* desc, const double* density, double* coulomb);
+    void compute_coulomb(cuestWorkspace_t* scratch, const double* density, double* coulomb);
     void scale_directj_screen(const double* densities, size_t count);
     size_t gridk_workspace_bytes() const;
     double directj_density_threshold() const;

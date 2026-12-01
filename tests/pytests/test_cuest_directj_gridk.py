@@ -177,34 +177,6 @@ def test_cuest_directj_gridk_single_task(water, do_j, do_k):
             np.testing.assert_allclose(got, np.einsum("prqs,rs->pq", eri, density), atol=GRIDK_ATOL["grid"], rtol=0)
 
 
-@pytest.mark.parametrize("batch", [1, 3, 0], ids=["serial", "partial", "auto"])
-@pytest.mark.parametrize("do_j,do_k", [(True, False), (False, True)], ids=["j_only", "k_only"])
-def test_cuest_directj_gridk_density_batches(water, do_j, do_k, batch):
-    """Several densities per Direct-J / Grid-K call (F-SAPT per-orbital potentials) match exact integrals."""
-    _, primary, aux = water
-    psi4.set_options({"cuest_k_build": "grid", "cuest_j_build": "direct", "ints_tolerance": 0.0,
-                      "cuest_gridk_jk_batch_size": batch})
-    eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
-    rng = np.random.default_rng(7)
-    nbf = primary.nbf()
-    # Seven rank-1 factors, as F-SAPT hands JK one localized orbital per density.
-    pairs = [(rng.normal(size=(nbf, 1)) / np.sqrt(nbf), -rng.normal(size=(nbf, 1)) / np.sqrt(nbf))
-             for _ in range(7)]
-    jk = _builder(primary, aux, do_j=do_j, do_k=do_k)
-    try:
-        coulomb, exchange = _compute(jk, pairs)
-    finally:
-        jk.finalize()
-    active = coulomb if do_j else exchange
-    assert len(active) == len(pairs)
-    for (left, right), got in zip(pairs, active):
-        density = _density(left, right)
-        if do_j:
-            np.testing.assert_allclose(got, np.einsum("pqrs,rs->pq", eri, density), atol=1.e-10, rtol=0)
-        if do_k:
-            np.testing.assert_allclose(got, np.einsum("prqs,rs->pq", eri, density), atol=GRIDK_ATOL["grid"], rtol=0)
-
-
 # Worst |E - E(PK)| allowed per Grid-K variant, in Eh.
 SCF_ATOL = {"grid_raw": 1.e-5, "grid": 1.e-5}
 
