@@ -79,6 +79,7 @@ if(TARGET cuEST::cuEST)
 
   # cuEST adds members to public Psi4 classes, so plugins must use the same ABI.
   target_compile_definitions(core INTERFACE USING_cuEST)
+
 endif()
 
 foreach(dir_name

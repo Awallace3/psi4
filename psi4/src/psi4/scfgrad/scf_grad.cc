@@ -52,6 +52,7 @@
 #include "psi4/libmints/mintshelper.h"
 #include "psi4/psi4-dec.h"
 #include "psi4/libfock/v.h"
+#include "psi4/libfock/jk.h"
 #include "psi4/libfunctional/superfunctional.h"
 #include "psi4/libdisp/dispersion.h"
 #include "psi4/libscf_solver/hf.h"
@@ -83,6 +84,9 @@ namespace scfgrad {
 SCFDeriv::SCFDeriv(std::shared_ptr<scf::HF> ref_wfn, Options& options) :
     Wavefunction(options)
 {
+    if (CompositeJK::is_cuest_type(ref_wfn->scf_type()) || CompositeJK::is_cuest_type(options.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK; "
+                           "use finite differences of energies (dertype=0).");
     shallow_copy(ref_wfn);
     common_init();
     functional_ = ref_wfn->functional();

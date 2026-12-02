@@ -790,6 +790,28 @@ The Cholesky-decomposition algorithm, ``SCF_TYPE = CD``, has no on-disk counterp
 ``SCF_SUBTYPE = AUTO`` and ``SCF_SUBTYPE = INCORE``, while ``SCF_SUBTYPE = OUT_OF_CORE`` (and any other
 ``SCF_SUBTYPE``) throws an exception. Use ``SCF_TYPE = DISK_DF`` if an out-of-core algorithm is needed.
 
+To use grid exchange with cuEST (SDK 0.3 or newer), select both the algorithm
+and its provider. For example::
+
+    set {
+        scf_type    DIRECTJ+GRIDK
+        use_cuest   true
+        scf_subtype AUTO
+    }
+
+``DIRECTJ+GRIDK`` uses four-center Coulomb without a JK fitting basis;
+``DFJ+GRIDK`` uses density-fitted Coulomb with a JK fitting basis (not CPU
+``DFDIRJ``). Neither pair has a CPU provider. Grid exchange uses the overlap
+fit by default, with an analytic overlap cutoff of ``1e-7`` independent of
+``S_TOLERANCE``. Select ``CUEST_K_BUILD=GRID_RAW`` for unfitted exchange.
+Explicitly contradictory ``CUEST_J_BUILD`` or ``CUEST_K_BUILD`` settings are
+rejected. The pairs support energies, not analytic derivatives or incremental
+Fock. For cuEST Direct-J only, ``SCF_SUBTYPE=JIT_ON`` or ``JIT_OFF`` overrides
+the SDK's default kernel choice. This also applies to the existing ``DF``
+route with ``USE_CUEST=true`` and ``CUEST_J_BUILD=DIRECT``. Ordinary ``DF``
+still defaults to DF-J/DF-K with either provider; bare ``DIRECT`` is not a
+grid-exchange selector.
+
 For some of these algorithms, Schwarz and/or density sieving can be used to
 identify negligible integral contributions in extended systems. To activate
 sieving, set the |scf__ints_tolerance| keyword to your desired cutoff
