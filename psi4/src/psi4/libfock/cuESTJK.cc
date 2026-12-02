@@ -1214,6 +1214,12 @@ void cuESTJK::set_cutoff(double cutoff) {
     rebuild_cuest_plan();
 }
 
+void cuESTJK::set_directj_density_threshold(double threshold) {
+    if (threshold < 0.0) throw PSIEXCEPTION("cuESTJK Direct-J density threshold must be nonnegative.");
+    directj_density_override_ = threshold;
+    rebuild_cuest_plan();
+}
+
 void cuESTJK::set_omega_alpha(double alpha) {
     if (alpha == omega_alpha_) return;
     omega_alpha_ = alpha;
@@ -1259,6 +1265,7 @@ void cuESTJK::scale_directj_screen(const double* densities, size_t count) {
 #endif
 
 double cuESTJK::directj_density_threshold() const {
+    if (directj_density_override_ >= 0.0) return directj_density_override_;
     return options_["CUEST_DIRECTJ_DENSITY_THRESHOLD"].has_changed()
                ? options_.get_double("CUEST_DIRECTJ_DENSITY_THRESHOLD") : pq_threshold_;
 }

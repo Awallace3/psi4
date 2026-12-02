@@ -5450,12 +5450,31 @@ std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, co
 #ifdef USING_cuEST
     // FISAPT defaults INTS_TOLERANCE to 0. A Direct-J / Grid-K plan built with it
     // screens nothing: on CDK2 each per-orbital J took ~2.5 min on an H200, over
-    // 3900x the 1e-12-screened build. Like a reused DF plan, screen with the SCF
-    // threshold (set by the driver) unless FISAPT INTS_TOLERANCE is set explicitly.
-    if (inherited >= 0.0 && fsapt_non_df_jk(options) && !options["INTS_TOLERANCE"].has_changed()) {
-        jk->set_cutoff(inherited);
-        outfile->Printf("    F-SAPT orbital %s screening: %.1e (SCF INTS_TOLERANCE)\n",
-                        exchange ? "K" : "J", inherited);
+    // 3900x the 1e-12-screened build. Like a reused DF plan, screen the shell-pair
+    // list with the SCF threshold (set by the driver) unless FISAPT INTS_TOLERANCE
+    // is set explicitly. The Direct-J density screen is tightened 100x on top of
+    // that (floor 1e-15); see the note in FISAPT::felst() for why.
+    if (fsapt_non_df_jk(options)) {
+        const bool from_scf = inherited >= 0.0 && !options["INTS_TOLERANCE"].has_changed();
+        const double pair = from_scf ? inherited : options.get_double("INTS_TOLERANCE");
+        if (from_scf) jk->set_cutoff(pair);
+        constexpr double tighten = 100.0, floor = 1.0e-15;
+        const double density = pair > 0.0 ? std::min(pair, std::max(pair / tighten, floor)) : 0.0;
+        const bool directj = !exchange && options.get_str("CUEST_J_BUILD") == "DIRECT";
+        if (directj) {
+            auto gpu = std::dynamic_pointer_cast<cuESTJK>(jk);
+            if (!gpu) throw PSIEXCEPTION("F-SAPT Direct-J orbital builds require cuEST JK.");
+            gpu->set_directj_density_threshold(density);
+            outfile->Printf("    F-SAPT orbital J screening: pair list %.1e (%s), Direct-J density %.1e\n", pair,
+                            from_scf ? "SCF INTS_TOLERANCE" : "FISAPT INTS_TOLERANCE", density);
+            if (pair > 0.0 && density != pair / tighten)
+                outfile->Printf("    Warning: F-SAPT Direct-J density screen tightened %.3gx, not %.0fx "
+                                "(floor %.0e); fragment ELST sums may drift from the scalar ELST.\n",
+                                pair / density, tighten, floor);
+        } else {
+            outfile->Printf("    F-SAPT orbital %s screening: pair list %.1e (%s)\n", exchange ? "K" : "J", pair,
+                            from_scf ? "SCF INTS_TOLERANCE" : "FISAPT INTS_TOLERANCE");
+        }
     }
     if (options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT") {
         auto gpu = std::dynamic_pointer_cast<cuESTJK>(jk);
@@ -5665,6 +5684,15 @@ void FISAPT::felst() {
     size_t nQ = dfh_->get_naux();
     SharedMatrix Elst10_3;
     if (fragment_plan_ || use_orbital_jk(options_, nn, na, nb, nQ, doubles_)) {
+        // Screening note: the Direct-J density screen drops a pair contribution when
+        // |D_ls| (mn|mn)^1/2 is below its threshold, which is not linear in D. The
+        // scalar ELST applies it once to the whole monomer density; here it applies
+        // per localized orbital, sum_b J_screened[D_b] != J_screened[sum_b D_b], and the
+        // pieces dropped across hundreds of orbitals add up (CDK2: fragment ELST sum
+        // 4.7e-6 Eh off the scalar ELST at 1e-12). The shell-pair list is density
+        // independent and cannot cause this, so orbital_jk_plan() keeps it at the SCF
+        // threshold for speed and tightens only the density screen 100x (nanotube:
+        // gap 1.0e-7 -> 7.9e-10 Eh at +2 s).
         outfile->Printf("    F-SAPT electrostatics: cuEST localized-orbital Coulomb potentials\n");
         Elst10_3 = std::make_shared<Matrix>("Orbital Coulomb interactions", na, nb);
         bool from_a = na <= nb;

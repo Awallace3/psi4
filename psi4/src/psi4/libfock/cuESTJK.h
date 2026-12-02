@@ -80,6 +80,8 @@ class PSI_API cuESTJK : public JK {
     uint64_t plan_creations_ = 0;
     bool cleanup_failed_ = false;
     bool cutoff_overridden_ = false;
+    // Direct-J density-weighted Schwarz threshold set by the caller; < 0 means unset.
+    double directj_density_override_ = -1.0;
 
     // Object-owned basis descriptors, rebuilt from current shell data. Do not
     // borrow BasisSet::cuest_basis(), whose descriptor is cached for its lifetime.
@@ -171,6 +173,9 @@ class PSI_API cuESTJK : public JK {
     void set_condition(double condition) { condition_ = condition; }
     // An explicit setter takes precedence over the live INTS_TOLERANCE option.
     void set_cutoff(double cutoff) override;
+    /// Direct-J density screen for this builder only; takes precedence over
+    /// CUEST_DIRECTJ_DENSITY_THRESHOLD and the pair-list cutoff.
+    void set_directj_density_threshold(double threshold);
     void set_do_wK(bool do_wK) override {
         do_wK_ = do_wK;
         do_K_ = do_K_ || do_wK;  // cuEST returns full- and long-range exchange together in K.
