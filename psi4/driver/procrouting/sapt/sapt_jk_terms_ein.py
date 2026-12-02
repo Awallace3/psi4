@@ -92,6 +92,21 @@ STAGE_DOUBLES = 1_000_000
 # nbf ~ 600 while still amortizing the backtransform over enough centers.
 NESP_BLOCK = 24
 
+
+def _select_dfhelper_method() -> str:
+    """Prefer Schwarz-screened sparse STORE for in-core F-SAPT DF transforms.
+
+    STORE avoids dense naux * nbf^2 allocation and is faster across 250-1,735 AOs.
+    Preserve streaming DIRECT_iaQ only when the user explicitly selects
+    SCF_SUBTYPE=OUT_OF_CORE so out-of-core runs do not stage a full AO file on disk.
+    """
+    if (
+        (core.has_global_option_changed("SCF_SUBTYPE") or core.has_option_changed("SCF", "SCF_SUBTYPE"))
+        and core.get_option("SCF", "SCF_SUBTYPE") == "OUT_OF_CORE"
+    ):
+        return "DIRECT_iaQ"
+    return "STORE"
+
 _EIN_TENSORS = (ein.RuntimeTensorD, ein.RuntimeTensorViewD)
 
 
@@ -1108,9 +1123,10 @@ def felst(
     # Note: In C++, doubles_ is the total memory budget in doubles
     # Here we use a reasonable default or get from options if available
     memory_doubles = core.get_memory() // 8
+    nthreads = core.get_num_threads()
     dfh.set_memory(memory_doubles)
-    dfh.set_method("DIRECT_iaQ")
-    dfh.set_nthreads(core.get_num_threads())
+    dfh.set_method(_select_dfhelper_method())
+    dfh.set_nthreads(nthreads)
     dfh.initialize()
     dfh.print_header()
 
@@ -1123,8 +1139,8 @@ def felst(
     dfh.add_space("b", L0B)
 
     # Add transformations for diagonal blocks (a,a|Q) and (b,b|Q)
-    dfh.add_transformation("Aaa", "a", "a")
-    dfh.add_transformation("Abb", "b", "b")
+    dfh.add_transformation("Aaa", "a", "a", "pqQ")
+    dfh.add_transformation("Abb", "b", "b", "pqQ")
 
     # Perform the transformation
     dfh.transform()
@@ -1367,8 +1383,8 @@ def fexch(
     dfh.add_space("b", LoccB)
     dfh.add_space("s", CvirB)
 
-    dfh.add_transformation("Aar", "a", "r")
-    dfh.add_transformation("Abs", "b", "s")
+    dfh.add_transformation("Aar", "a", "r", "pqQ")
+    dfh.add_transformation("Abs", "b", "s", "pqQ")
 
     dfh.transform()
 
@@ -2119,8 +2135,8 @@ def find(
     dfh.add_space("b", core.Matrix.from_array(Cocc_B))
     dfh.add_space("s", core.Matrix.from_array(Cvir_B))
 
-    dfh.add_transformation("Aar", "a", "r")
-    dfh.add_transformation("Abs", "b", "s")
+    dfh.add_transformation("Aar", "a", "r", "pqQ")
+    dfh.add_transformation("Abs", "b", "s", "pqQ")
 
     dfh.transform()
 
@@ -3170,14 +3186,16 @@ def fdisp0(
     # Here we use a reasonable default or get from options if available
     memory_doubles = core.get_memory() // 8
     orbital_memory = nrows * ncol
-    dfh.set_memory(memory_doubles - orbital_memory)
+    dfh_mem = max(0, memory_doubles - orbital_memory)
+    nthreads = core.get_num_threads()
+    dfh.set_memory(dfh_mem)
     # print set memory in GB
     core.print_out(
-        f"    Setting DFHelper memory to {(memory_doubles - orbital_memory) * 8 / 1e9:.3f} GB\n"
+        f"    Setting DFHelper memory to {dfh_mem * 8 / 1e9:.3f} GB\n"
     )
 
-    dfh.set_method("DIRECT_iaQ")
-    dfh.set_nthreads(core.get_num_threads())
+    dfh.set_method(_select_dfhelper_method())
+    dfh.set_nthreads(nthreads)
     dfh.initialize()
     dfh.print_header()
 
@@ -3197,16 +3215,16 @@ def fdisp0(
 
     # Add DF transformations
     # Format: (name, left_space, right_space) -> computes (left|right) integrals
-    dfh.add_transformation("Aar", "r", "a")  # (r|a) virtuals_A x occupied_A
-    dfh.add_transformation("Abs", "s", "b")  # (s|b) virtuals_B x occupied_B
-    dfh.add_transformation("Bas", "s1", "a")  # (s1|a) Cs1 x occupied_A
-    dfh.add_transformation("Bbr", "r1", "b")  # (r1|b) Cr1 x occupied_B
-    dfh.add_transformation("Cas", "s", "a2")  # (s|a2) virtuals_B x Ca2
-    dfh.add_transformation("Cbr", "r", "b2")  # (r|b2) virtuals_A x Cb2
-    dfh.add_transformation("Dar", "r3", "a")  # (r3|a) Cr3 x occupied_A
-    dfh.add_transformation("Dbs", "s3", "b")  # (s3|b) Cs3 x occupied_B
-    dfh.add_transformation("Ear", "r", "a4")  # (r|a4) virtuals_A x Ca4
-    dfh.add_transformation("Ebs", "s", "b4")  # (s|b4) virtuals_B x Cb4
+    dfh.add_transformation("Aar", "r", "a", "pqQ")  # (r|a) virtuals_A x occupied_A
+    dfh.add_transformation("Abs", "s", "b", "pqQ")  # (s|b) virtuals_B x occupied_B
+    dfh.add_transformation("Bas", "s1", "a", "pqQ")  # (s1|a) Cs1 x occupied_A
+    dfh.add_transformation("Bbr", "r1", "b", "pqQ")  # (r1|b) Cr1 x occupied_B
+    dfh.add_transformation("Cas", "s", "a2", "pqQ")  # (s|a2) virtuals_B x Ca2
+    dfh.add_transformation("Cbr", "r", "b2", "pqQ")  # (r|b2) virtuals_A x Cb2
+    dfh.add_transformation("Dar", "r3", "a", "pqQ")  # (r3|a) Cr3 x occupied_A
+    dfh.add_transformation("Dbs", "s3", "b", "pqQ")  # (s3|b) Cs3 x occupied_B
+    dfh.add_transformation("Ear", "r", "a4", "pqQ")  # (r|a4) virtuals_A x Ca4
+    dfh.add_transformation("Ebs", "s", "b4", "pqQ")  # (s|b4) virtuals_B x Cb4
 
     # Perform DF transformations
     dfh.transform()

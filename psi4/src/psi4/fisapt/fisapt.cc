@@ -68,6 +68,19 @@ namespace psi {
 
 namespace fisapt {
 
+namespace {
+std::string fisapt_dfhelper_method(Options& options) {
+    // Prefer Schwarz-screened sparse STORE for in-core FISAPT DF transforms:
+    // it avoids dense naux * nbf^2 allocation and is faster across 250-1,735 AOs.
+    // Preserve DIRECT_iaQ only when the user explicitly requests OUT_OF_CORE so
+    // out-of-core runs stream Q-blocks rather than staging a full AO file on disk.
+    if (options["SCF_SUBTYPE"].has_changed() && options.get_str("SCF_SUBTYPE") == "OUT_OF_CORE") {
+        return "DIRECT_iaQ";
+    }
+    return "STORE";
+}
+}  // namespace
+
 FISAPT::FISAPT(SharedWavefunction scf) : options_(Process::environment.options), reference_(scf) { common_init(); }
 FISAPT::FISAPT(SharedWavefunction scf, Options& options) : options_(options), reference_(scf) { common_init(); }
 FISAPT::~FISAPT() {}
@@ -4364,8 +4377,10 @@ void FISAPT::disp(std::map<std::string, SharedMatrix> matrix_cache, std::map<std
 
     // => Get integrals from DFHelper <= //
     auto dfh(std::make_shared<DFHelper>(primary_, auxiliary));
-    dfh->set_memory(doubles_ - Cs[0]->nrow() * ncol);
-    dfh->set_method("DIRECT_iaQ");
+    const size_t orbital_doubles = static_cast<size_t>(Cs[0]->nrow()) * ncol;
+    const size_t dfh_mem = (doubles_ > orbital_doubles) ? (doubles_ - orbital_doubles) : 0;
+    dfh->set_memory(dfh_mem);
+    dfh->set_method(fisapt_dfhelper_method(options_));
     dfh->set_nthreads(nT);
     dfh->initialize();
     dfh->print_header();
@@ -4383,16 +4398,16 @@ void FISAPT::disp(std::map<std::string, SharedMatrix> matrix_cache, std::map<std
     dfh->add_space("a4", Cs[10]);
     dfh->add_space("b4", Cs[11]);
 
-    dfh->add_transformation("Aar", "a", "r");
-    dfh->add_transformation("Abs", "b", "s");
-    dfh->add_transformation("Bas", "a", "s1");
-    dfh->add_transformation("Bbr", "b", "r1");
-    dfh->add_transformation("Cas", "a2", "s");
-    dfh->add_transformation("Cbr", "b2", "r");
-    dfh->add_transformation("Dar", "a", "r3");
-    dfh->add_transformation("Dbs", "b", "s3");
-    dfh->add_transformation("Ear", "a4", "r");
-    dfh->add_transformation("Ebs", "b4", "s");
+    dfh->add_transformation("Aar", "a", "r", "pqQ");
+    dfh->add_transformation("Abs", "b", "s", "pqQ");
+    dfh->add_transformation("Bas", "a", "s1", "pqQ");
+    dfh->add_transformation("Bbr", "b", "r1", "pqQ");
+    dfh->add_transformation("Cas", "a2", "s", "pqQ");
+    dfh->add_transformation("Cbr", "b2", "r", "pqQ");
+    dfh->add_transformation("Dar", "a", "r3", "pqQ");
+    dfh->add_transformation("Dbs", "b", "s3", "pqQ");
+    dfh->add_transformation("Ear", "a4", "r", "pqQ");
+    dfh->add_transformation("Ebs", "b4", "s", "pqQ");
 
     dfh->transform();
 
@@ -4847,8 +4862,10 @@ void FISAPT::sinf_disp(std::map<std::string, SharedMatrix> matrix_cache, std::ma
 
     // => Get integrals from DFHelper <= //
     auto dfh(std::make_shared<DFHelper>(primary_, auxiliary));
-    dfh->set_memory(doubles_ - Cs[0]->nrow() * ncol);
-    dfh->set_method("DIRECT_iaQ");
+    const size_t orbital_doubles = static_cast<size_t>(Cs[0]->nrow()) * ncol;
+    const size_t dfh_mem = (doubles_ > orbital_doubles) ? (doubles_ - orbital_doubles) : 0;
+    dfh->set_memory(dfh_mem);
+    dfh->set_method(fisapt_dfhelper_method(options_));
     dfh->set_nthreads(nT);
     dfh->initialize();
     dfh->print_header();
@@ -4864,16 +4881,16 @@ void FISAPT::sinf_disp(std::map<std::string, SharedMatrix> matrix_cache, std::ma
     dfh->add_space("r1", Cs[8]);
     dfh->add_space("s1", Cs[9]);
 
-    dfh->add_transformation("Aar", "a", "r");
-    dfh->add_transformation("Abs", "b", "s");
-    dfh->add_transformation("Bar", "a1", "r1");
-    dfh->add_transformation("Bbs", "b1", "s1");
-    dfh->add_transformation("Cbr", "b2", "r1");
-    dfh->add_transformation("Cas", "a2", "s1");
-    dfh->add_transformation("Das", "a1", "s1");
-    dfh->add_transformation("Dbr", "b1", "r1");
-    dfh->add_transformation("Ebs", "b2", "s1");
-    dfh->add_transformation("Ear", "a2", "r1");
+    dfh->add_transformation("Aar", "a", "r", "pqQ");
+    dfh->add_transformation("Abs", "b", "s", "pqQ");
+    dfh->add_transformation("Bar", "a1", "r1", "pqQ");
+    dfh->add_transformation("Bbs", "b1", "s1", "pqQ");
+    dfh->add_transformation("Cbr", "b2", "r1", "pqQ");
+    dfh->add_transformation("Cas", "a2", "s1", "pqQ");
+    dfh->add_transformation("Das", "a1", "s1", "pqQ");
+    dfh->add_transformation("Dbr", "b1", "r1", "pqQ");
+    dfh->add_transformation("Ebs", "b2", "s1", "pqQ");
+    dfh->add_transformation("Ear", "a2", "r1", "pqQ");
 
     dfh->transform();
 
@@ -5640,9 +5657,9 @@ void FISAPT::felst() {
 #endif
 
     // => Get integrals from DFHelper <= //
-    dfh_ = std::make_shared<DFHelper>(primary_, reference_->get_basisset("DF_BASIS_SCF"));
+    auto auxiliary = reference_->get_basisset("DF_BASIS_SCF");
+    dfh_ = std::make_shared<DFHelper>(primary_, auxiliary);
     dfh_->set_memory(doubles_);
-    dfh_->set_method("DIRECT_iaQ");
     dfh_->set_nthreads(nT);
     size_t nQ = dfh_->get_naux();
     SharedMatrix Elst10_3;
@@ -5651,7 +5668,7 @@ void FISAPT::felst() {
         Elst10_3 = std::make_shared<Matrix>("Orbital Coulomb interactions", na, nb);
         bool from_a = na <= nb;
         const auto& target = from_a ? L0B : L0A;
-        with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
+        with_orbital_jk(fragment_plan_, primary_, auxiliary, options_, doubles_,
                         false, [&](JK& jk) {
             visit_orbital_jk(jk, from_a ? L0A : L0B, nullptr, [&](int i, SharedMatrix j) {
                 auto jl = scf::cpscf::doublet(options_, j, target, false, false);
@@ -5662,13 +5679,14 @@ void FISAPT::felst() {
             });
         });
     } else {
+        dfh_->set_method(fisapt_dfhelper_method(options_));
         dfh_->initialize();
         dfh_->print_header();
         dfh_->add_space("a", L0A);
         dfh_->add_space("b", L0B);
 
-        dfh_->add_transformation("Aaa", "a", "a");
-        dfh_->add_transformation("Abb", "b", "b");
+        dfh_->add_transformation("Aaa", "a", "a", "pqQ");
+        dfh_->add_transformation("Abb", "b", "b", "pqQ");
 
         dfh_->transform();
 
@@ -5938,8 +5956,8 @@ void FISAPT::fexch() {
         dfh_->add_space("b", LoccB);
         dfh_->add_space("b_proj", b_proj);
         dfh_->add_space("a_proj", a_proj);
-        dfh_->add_transformation("Bab", "a", "b_proj");
-        dfh_->add_transformation("Bba", "a_proj", "b");
+        dfh_->add_transformation("Bab", "a", "b_proj", "pqQ");
+        dfh_->add_transformation("Bba", "a_proj", "b", "pqQ");
         dfh_->transform();
         auto forward = std::make_shared<Matrix>("Bab row", nb, nQ);
         auto reverse = std::make_shared<Matrix>("Bba row", nb, nQ);
@@ -6119,8 +6137,8 @@ void FISAPT::find() {
         dfh_->add_space("r", Cvir_A);
         dfh_->add_space("b", Cocc_B);
         dfh_->add_space("s", Cvir_B);
-        dfh_->add_transformation("Aar", "a", "r");
-        dfh_->add_transformation("Abs", "b", "s");
+        dfh_->add_transformation("Aar", "a", "r", "pqQ");
+        dfh_->add_transformation("Abs", "b", "s", "pqQ");
 
         dfh_->transform();
 
@@ -7035,8 +7053,10 @@ void FISAPT::fdisp() {
     }
 
     auto dfh(std::make_shared<DFHelper>(primary_, auxiliary));
-    dfh->set_memory(doubles_ - Cs[0]->nrow() * ncol);
-    dfh->set_method("DIRECT_iaQ");
+    const size_t orbital_doubles = static_cast<size_t>(Cs[0]->nrow()) * ncol;
+    const size_t dfh_mem = (doubles_ > orbital_doubles) ? (doubles_ - orbital_doubles) : 0;
+    dfh->set_memory(dfh_mem);
+    dfh->set_method(fisapt_dfhelper_method(options_));
     dfh->set_nthreads(nT);
     dfh->initialize();
     dfh->print_header();
@@ -7055,16 +7075,16 @@ void FISAPT::fdisp() {
     dfh->add_space("b4", Cs[11]);
 
 
-    dfh->add_transformation("Aar", "r", "a");
-    dfh->add_transformation("Abs", "s", "b");
-    dfh->add_transformation("Bas", "s1", "a");
-    dfh->add_transformation("Bbr", "r1", "b");
-    dfh->add_transformation("Cas", "s", "a2");
-    dfh->add_transformation("Cbr", "r", "b2");
-    dfh->add_transformation("Dar", "r3", "a");
-    dfh->add_transformation("Dbs", "s3", "b");
-    dfh->add_transformation("Ear", "r", "a4");
-    dfh->add_transformation("Ebs", "s", "b4");
+    dfh->add_transformation("Aar", "r", "a", "pqQ");
+    dfh->add_transformation("Abs", "s", "b", "pqQ");
+    dfh->add_transformation("Bas", "s1", "a", "pqQ");
+    dfh->add_transformation("Bbr", "r1", "b", "pqQ");
+    dfh->add_transformation("Cas", "s", "a2", "pqQ");
+    dfh->add_transformation("Cbr", "r", "b2", "pqQ");
+    dfh->add_transformation("Dar", "r3", "a", "pqQ");
+    dfh->add_transformation("Dbs", "s3", "b", "pqQ");
+    dfh->add_transformation("Ear", "r", "a4", "pqQ");
+    dfh->add_transformation("Ebs", "s", "b4", "pqQ");
 
     // => Additional quantities needed for parallel/perpendicular link orbital spin coupling (but not for their average)  <= //
 
@@ -7115,14 +7135,14 @@ void FISAPT::fdisp() {
         dfh->add_space("x4", Cs[18]);
         dfh->add_space("y4", Cs[19]);
 
-        dfh->add_transformation("BYas", "y1", "a");
-        dfh->add_transformation("BXbr", "x1", "b");
-        dfh->add_transformation("CXas", "s", "x2");
-        dfh->add_transformation("CYbr", "r", "y2");
-        dfh->add_transformation("DXar", "x3", "a");
-        dfh->add_transformation("DYbs", "y3", "b");
-        dfh->add_transformation("EXar", "r", "x4");
-        dfh->add_transformation("EYbs", "s", "y4");
+        dfh->add_transformation("BYas", "y1", "a", "pqQ");
+        dfh->add_transformation("BXbr", "x1", "b", "pqQ");
+        dfh->add_transformation("CXas", "s", "x2", "pqQ");
+        dfh->add_transformation("CYbr", "r", "y2", "pqQ");
+        dfh->add_transformation("DXar", "x3", "a", "pqQ");
+        dfh->add_transformation("DYbs", "y3", "b", "pqQ");
+        dfh->add_transformation("EXar", "r", "x4", "pqQ");
+        dfh->add_transformation("EYbs", "s", "y4", "pqQ");
 
 // now ready for DF transformation in both cases
         dfh->transform();
