@@ -35,7 +35,7 @@ __all__ = [
     "OptionsState",
 ]
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Iterator, List, Optional
 
 from psi4 import core
@@ -185,6 +185,6 @@ def OptionsStateCM(osd) -> Iterator[None]:
     collected state when exiting the with-statement.
 
     """
-    oso = OptionsState(osd)
-    yield
-    oso.restore()
+    with ExitStack() as cleanup:
+        cleanup.callback(OptionsState(osd).restore)
+        yield

@@ -488,9 +488,7 @@ def _core_jk_build(
 
     """
 
-    optstash = optproc.OptionsState(["SCF_TYPE"])
-
-    try:
+    with optproc.OptionsStateCM(["SCF_TYPE"]):
         if jk_type is not None:
             core.set_global_option("SCF_TYPE", jk_type)
         if aux is None:
@@ -503,8 +501,6 @@ def _core_jk_build(
         if (do_wK is None) or (memory is None):
             return core.JK.build_JK(orbital_basis, aux)
         return core.JK.build_JK(orbital_basis, aux, bool(do_wK), int(memory))
-    finally:
-        optstash.restore()
 
 
 core.JK.build = _core_jk_build

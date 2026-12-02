@@ -38,6 +38,7 @@ import subprocess
 import sys
 import warnings
 import time
+from contextlib import ExitStack
 from typing import Dict, List, Union
 
 import numpy as np
@@ -1918,15 +1919,11 @@ def scf_helper(name, post_scf=True, **kwargs):
             ref_wfn.set_variable("-D Energy", disp_energy)
         # A basis-cast guess can switch the entire preliminary SCF to DF.
         # Its J builder must not inherit a kernel override for the final SCF.
-        guess_policy = None
-        if castdf and core.get_option("SCF", "SCF_SUBTYPE") in ("JIT_ON", "JIT_OFF"):
-            guess_policy = p4util.OptionsState(["SCF", "SCF_SUBTYPE"])
-            core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
-        try:
+        with ExitStack() as guess_scope:
+            if castdf and core.get_option("SCF", "SCF_SUBTYPE") in ("JIT_ON", "JIT_OFF"):
+                guess_scope.enter_context(p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]))
+                core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
             ref_wfn.compute_energy()
-        finally:
-            if guess_policy is not None:
-                guess_policy.restore()
 
     # cast clean-up
     if cast:

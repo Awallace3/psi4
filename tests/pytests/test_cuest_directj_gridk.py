@@ -5,6 +5,8 @@ MintsHelper, never against another cuEST call. Coverage includes SCF densities a
 signed, nonsymmetric densities of the kind SAPT and CPHF/CPKS hand to JK.
 """
 
+from contextlib import ExitStack, contextmanager
+
 import numpy as np
 import pytest
 import psi4
@@ -42,6 +44,7 @@ def water():
     psi4.core.clean_options()
 
 
+@contextmanager
 def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True, name="cuESTJK"):
     """Build a JK for alpha / r + beta erf(omega r) / r."""
     jk = psi4.core.JK.build_JK(primary, aux)
@@ -53,7 +56,9 @@ def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True, name=
     jk.set_omega_beta(operator[1])
     jk.set_omega(operator[2])
     jk.initialize()
-    return jk
+    with ExitStack() as cleanup:
+        cleanup.callback(jk.finalize)
+        yield jk
 
 
 def _pairs(nbf, symmetric):
@@ -92,11 +97,8 @@ def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
     batches = [_pairs(primary.nbf(), sym) for sym in (True, False)]
 
     def run(name, aux):
-        jk = _builder(primary, aux, operator, do_j, do_k, name)
-        try:
+        with _builder(primary, aux, operator, do_j, do_k, name) as jk:
             return [_compute(jk, pairs) for pairs in batches]
-        finally:
-            jk.finalize()
 
     needs_df = route.startswith("DFJ") and do_j
     native = run(route, aux if needs_df else psi4.core.BasisSet.zero_ao_basis_set())
@@ -189,11 +191,8 @@ def test_cuest_directj_matches_four_center_coulomb(water, symmetric):
     psi4.set_options({"cuest_j_build": "direct", "ints_tolerance": 0.0})
     eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
     pairs = _pairs(primary.nbf(), symmetric)
-    jk = _builder(primary, aux, do_k=False)
-    try:
+    with _builder(primary, aux, do_k=False) as jk:
         coulomb, _ = _compute(jk, pairs)
-    finally:
-        jk.finalize()
     max_err = 0.0
     for (left, right), got in zip(pairs, coulomb):
         expected = np.einsum("pqrs,rs->pq", eri, _density(left, right))
@@ -228,11 +227,8 @@ def test_cuest_gridk_matches_four_center_exchange(water, operator, directj, symm
     if operator[1]:
         operator_eri = operator_eri + operator[1] * np.asarray(mints.ao_erf_eri(operator[2])).reshape(eri.shape)
     pairs = _pairs(primary.nbf(), symmetric)
-    jk = _builder(primary, aux, operator)
-    try:
+    with _builder(primary, aux, operator) as jk:
         coulomb, exchange = _compute(jk, pairs)
-    finally:
-        jk.finalize()
     max_err = 0.0
     for (left, right), got_j, got_k in zip(pairs, coulomb, exchange):
         density = _density(left, right)
@@ -258,11 +254,8 @@ def test_cuest_directj_gridk_single_task(water, do_j, do_k):
     psi4.set_options({"cuest_k_build": "grid", "cuest_j_build": "direct", "ints_tolerance": 0.0})
     eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
     pairs = _pairs(primary.nbf(), False)
-    jk = _builder(primary, aux, do_j=do_j, do_k=do_k)
-    try:
+    with _builder(primary, aux, do_j=do_j, do_k=do_k) as jk:
         coulomb, exchange = _compute(jk, pairs)
-    finally:
-        jk.finalize()
     active = coulomb if do_j else exchange
     assert len(active) == len(pairs)
     for (left, right), got in zip(pairs, active):
@@ -322,10 +315,8 @@ def test_cuest_automatic_scf_grid_alias(water):
 
 def test_cuest_directj_gridk_ignores_auxiliary_basis(water):
     """With both direct modes no DF plan is built: the auxiliary basis cannot affect the energy."""
-    mol, primary, aux = water
-    probe_aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz")
+    mol, _, _ = water
     psi4.set_options({"cuest_k_build": "grid", "cuest_j_build": "direct"})
-    _builder(primary, probe_aux).finalize()
     energies = {}
     for df_basis in ("cc-pvdz-jkfit", "def2-universal-jkfit"):
         psi4.core.clean()
@@ -341,11 +332,8 @@ def test_cuest_directj_kernel_policy(water, jit):
                       "cuest_directj_density_threshold": 0.0})
     eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
     pairs = _pairs(primary.nbf(), True)
-    jk = _builder(primary, aux)  # mixed Direct-J + default DF-K
-    try:
+    with _builder(primary, aux) as jk:  # mixed Direct-J + default DF-K
         j, k = _compute(jk, pairs)
-    finally:
-        jk.finalize()
     np.testing.assert_allclose(j[0], np.einsum("pqrs,rs->pq", eri, _density(*pairs[0])), atol=1.e-10, rtol=0)
     # This K is deliberately DF, not four-center. Contract the fitted integrals
     # independently so the reference tests the chosen algorithm, not its fitting error.
@@ -367,11 +355,8 @@ def test_cuest_gridk_pruned_exchange(water, grid):
                       "cuest_gridk_fit_ortho_cutoff": 1.e-7, "cuest_gridk_fit_cutoff": 1.e-3, **grid})
     eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
     pairs = _pairs(primary.nbf(), True)
-    jk = _builder(primary, aux, do_j=False)
-    try:
+    with _builder(primary, aux, do_j=False) as jk:
         _, k = _compute(jk, pairs)
-    finally:
-        jk.finalize()
     np.testing.assert_allclose(k[1], np.einsum("prqs,rs->pq", eri, _density(*pairs[1])), atol=5.e-4, rtol=0)
 
 
@@ -382,8 +367,8 @@ def test_cuest_gridk_pruned_exchange(water, grid):
 def test_cuest_rejects_negative_screening(water, option, selection):
     _, primary, aux = water
     psi4.set_options({option: -1.0, **selection})
-    with pytest.raises(RuntimeError, match=option.upper() + " must be nonnegative"):
-        _builder(primary, aux)
+    with pytest.raises(RuntimeError, match=option.upper() + " must be nonnegative"), _builder(primary, aux):
+        pass
 
 
 @pytest.mark.parametrize("option,value,message", [
@@ -395,7 +380,6 @@ def test_cuest_directj_gridk_gradient_refused(water, option, value, message):
     """No analytic gradient exists for either mode; refuse instead of returning a DF gradient."""
     mol, primary, aux = water
     psi4.set_options({option: value})
-    _builder(primary, aux).finalize()
     with pytest.raises(RuntimeError, match=message):
         psi4.gradient("hf", molecule=mol)
 
@@ -404,8 +388,8 @@ def test_cuest_directj_gridk_gradient_refused(water, option, value, message):
 def test_cuest_gridk_rejects_nonpositive_workspace(water, budget):
     _, primary, aux = water
     psi4.set_options({"cuest_k_build": "grid", "cuest_gridk_workspace_mb": budget})
-    with pytest.raises(RuntimeError, match="CUEST_GRIDK_WORKSPACE_MB must be positive"):
-        _builder(primary, aux)
+    with pytest.raises(RuntimeError, match="CUEST_GRIDK_WORKSPACE_MB must be positive"), _builder(primary, aux):
+        pass
 
 
 @pytest.mark.parametrize("option,value,message", [
@@ -416,8 +400,8 @@ def test_cuest_gridk_rejects_nonpositive_workspace(water, budget):
 def test_cuest_gridk_rejects_bad_fit_cutoffs(water, option, value, message):
     _, primary, aux = water
     psi4.set_options({"cuest_k_build": "grid_fit", option: value})
-    with pytest.raises(RuntimeError, match=message):
-        _builder(primary, aux)
+    with pytest.raises(RuntimeError, match=message), _builder(primary, aux):
+        pass
 
 
 def test_cuest_gridk_fit_cutoff_independent_of_s_tolerance(water):
@@ -428,11 +412,8 @@ def test_cuest_gridk_fit_cutoff_independent_of_s_tolerance(water):
     pairs = _pairs(primary.nbf(), True)[:1]
 
     def fitted_k():
-        jk = _builder(primary, aux, do_j=False)
-        try:
+        with _builder(primary, aux, do_j=False) as jk:
             return _compute(jk, pairs)[1][0]
-        finally:
-            jk.finalize()
 
     assert psi4.core.get_global_option("CUEST_GRIDK_FIT_ORTHO_CUTOFF") == 1.e-7
     default = fitted_k()
@@ -449,10 +430,7 @@ def test_cuest_gridk_workspace_does_not_change_result(water):
     results = []
     for budget in (16, 256):
         psi4.set_options({"cuest_k_build": "grid", "cuest_gridk_workspace_mb": budget})
-        jk = _builder(primary, aux)
-        try:
+        with _builder(primary, aux) as jk:
             results.append(_compute(jk, pairs))
-        finally:
-            jk.finalize()
     for small, large in zip(results[0][0] + results[0][1], results[1][0] + results[1][1]):
         np.testing.assert_allclose(small, large, atol=1.e-12, rtol=0)

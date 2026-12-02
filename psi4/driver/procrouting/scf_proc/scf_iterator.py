@@ -29,6 +29,7 @@
 The SCF iteration functions
 """
 import time
+from contextlib import ExitStack
 import numpy as np
 
 from psi4 import core
@@ -238,15 +239,11 @@ def scf_initialize(self):
         core.print_out("\n  ==> Pre-Iterations <==\n\n")
 
         # force SCF_SUBTYPE to AUTO during SCF guess
-        optstash = p4util.OptionsState(["SCF", "SCF_SUBTYPE"])
-        core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
-
-        core.timer_on("HF: Guess")
-        try:
+        with p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]), ExitStack() as timer:
+            core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
+            core.timer_on("HF: Guess")
+            timer.callback(core.timer_off, "HF: Guess")
             self.guess()
-        finally:
-            core.timer_off("HF: Guess")
-            optstash.restore()
         _t4 = time.perf_counter()
 
         # Print out initial docc/socc/etc data
