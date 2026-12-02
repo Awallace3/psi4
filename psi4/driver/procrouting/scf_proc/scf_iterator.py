@@ -242,11 +242,12 @@ def scf_initialize(self):
         core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
 
         core.timer_on("HF: Guess")
-        self.guess()
-        core.timer_off("HF: Guess")
+        try:
+            self.guess()
+        finally:
+            core.timer_off("HF: Guess")
+            optstash.restore()
         _t4 = time.perf_counter()
-
-        optstash.restore()
 
         # Print out initial docc/socc/etc data
         if self.get_print():

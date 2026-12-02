@@ -1450,7 +1450,8 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
         wfn._disp_functor = _disp_functor
 
     # Set the DF basis sets
-    df_needed = core.get_global_option("SCF_TYPE") in ["DF", "MEM_DF", "DISK_DF", "DFJ+GRIDK"]
+    df_needed = core.get_global_option("SCF_TYPE") in ["DF", "MEM_DF", "DISK_DF"]
+    df_needed |= core.get_global_option("SCF_TYPE") == "DFJ+GRIDK" and core.get_option("SCF", "USE_CUEST")
     df_needed |= "DFDIRJ" in core.get_global_option("SCF_TYPE")
     df_needed |= (core.get_global_option("SCF_TYPE") == "DIRECT" and core.get_option("SCF", "DF_SCF_GUESS"))
     if df_needed:
@@ -1915,7 +1916,17 @@ def scf_helper(name, post_scf=True, **kwargs):
         if hasattr(ref_wfn, "_disp_functor"):
             disp_energy = ref_wfn._disp_functor.compute_energy(ref_wfn.molecule())
             ref_wfn.set_variable("-D Energy", disp_energy)
-        ref_wfn.compute_energy()
+        # A basis-cast guess can switch the entire preliminary SCF to DF.
+        # Its J builder must not inherit a kernel override for the final SCF.
+        guess_policy = None
+        if castdf and core.get_option("SCF", "SCF_SUBTYPE") in ("JIT_ON", "JIT_OFF"):
+            guess_policy = p4util.OptionsState(["SCF", "SCF_SUBTYPE"])
+            core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
+        try:
+            ref_wfn.compute_energy()
+        finally:
+            if guess_policy is not None:
+                guess_policy.restore()
 
     # cast clean-up
     if cast:

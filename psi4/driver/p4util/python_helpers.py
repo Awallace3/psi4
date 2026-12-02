@@ -494,7 +494,8 @@ def _core_jk_build(
         if jk_type is not None:
             core.set_global_option("SCF_TYPE", jk_type)
         if aux is None:
-            if core.get_global_option("SCF_TYPE") in ("DF", "DFJ+GRIDK"):
+            scf_type = core.get_global_option("SCF_TYPE")
+            if scf_type == "DF" or (scf_type == "DFJ+GRIDK" and core.get_option("SCF", "USE_CUEST")):
                 aux = core.BasisSet.build(orbital_basis.molecule(), "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"),
                                           "JKFIT", orbital_basis.name(), orbital_basis.has_puream())
             else:

@@ -168,10 +168,13 @@ def test_cuest_rejects_misplaced_subtype(water, route, opts):
 @pytest.mark.parametrize("jit", ["jit_on", "jit_off"])
 def test_directj_gridk_jit_with_sad_guess(water, jit):
     mol, _, _ = water
-    psi4.set_options({"scf_type": "DIRECTJ+GRIDK", "guess": "sad", "sad_scf_type": "pk",
+    psi4.set_options({"scf_type": "DIRECTJ+GRIDK", "guess": "sad", "sad_scf_type": "df",
                       "scf_subtype": jit, "save_jk": True})
+    if jit == "jit_on":
+        psi4.set_options({"basis_guess": "3-21g", "df_basis_guess": "cc-pvdz-jkfit"})
     energy, wfn = psi4.energy("hf", molecule=mol, return_wfn=True)
     assert wfn.jk().name() == "DIRECTJ+GRIDK"
+    assert psi4.core.get_option("SCF", "SCF_SUBTYPE") == jit.upper()
     del wfn
     psi4.core.clean()
     psi4.set_options({"scf_subtype": "auto"})
