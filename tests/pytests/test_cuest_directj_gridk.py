@@ -171,7 +171,8 @@ def test_directj_gridk_jit_with_sad_guess(water, jit):
     psi4.set_options({"scf_type": "DIRECTJ+GRIDK", "guess": "sad", "sad_scf_type": "df",
                       "scf_subtype": jit, "save_jk": True})
     if jit == "jit_on":
-        psi4.set_options({"basis_guess": "3-21g", "df_basis_guess": "cc-pvdz-jkfit"})
+        # The temporary cuEST DF route requires a spherical JKFIT basis.
+        psi4.set_options({"basis_guess": "def2-svp", "df_basis_guess": "def2-universal-jkfit", "puream": True})
     energy, wfn = psi4.energy("hf", molecule=mol, return_wfn=True)
     assert wfn.jk().name() == "DIRECTJ+GRIDK"
     assert psi4.core.get_option("SCF", "SCF_SUBTYPE") == jit.upper()
