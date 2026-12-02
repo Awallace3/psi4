@@ -107,19 +107,17 @@ void CompositeJK::common_init(const std::string& jk_type) {
     }
 
     if (is_cuest_type(jk_type)) {
-#if !defined(USING_cuEST) || !defined(PSI_CUEST_HAS_GRIDK)
-        throw PSIEXCEPTION("cuEST composite JK requires a build with the cuEST Grid-K API.");
+#ifndef USING_cuEST
+        throw PSIEXCEPTION(jk_type + " requires a build with cuEST >= 0.3 and USE_CUEST=true.");
 #else
-#ifndef PSI_CUEST_HAS_DIRECTJ
-        if (j_type == "CUESTDIRECTJ") throw PSIEXCEPTION("CUESTDIRECTJ requires the cuEST Direct-J API.");
-#endif
+        if (!options_.get_bool("USE_CUEST")) throw PSIEXCEPTION(jk_type + " requires USE_CUEST=true.");
         if (incfock_) throw PSIEXCEPTION("cuEST composite JK does not support INCFOCK.");
         if (options_["CUEST_J_BUILD"].has_changed() &&
-            (options_.get_str("CUEST_J_BUILD") == "DIRECT") != (j_type == "CUESTDIRECTJ"))
+            (options_.get_str("CUEST_J_BUILD") == "DIRECT") != (j_type == "DIRECTJ"))
             throw PSIEXCEPTION("CUEST_J_BUILD conflicts with SCF_TYPE=" + jk_type);
         auto mode = options_.get_str("CUEST_K_BUILD");
         if (options_["CUEST_K_BUILD"].has_changed() && mode == "DF")
-            throw PSIEXCEPTION("CUEST_K_BUILD DF conflicts with CUESTGRIDK.");
+            throw PSIEXCEPTION("CUEST_K_BUILD DF conflicts with GRIDK.");
         cuest_components_ = true;
         j_algo_ = std::make_shared<cuest_split::Component>(primary_, options_, j_type, false);
         k_algo_ = std::make_shared<cuest_split::Component>(primary_, options_, k_type, mode != "GRID_RAW");

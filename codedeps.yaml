@@ -1614,13 +1614,13 @@ data:
     repository: null
     cmake:
       name: cuEST
-      constraint: "0.2.1"
+      constraint: "0.3"
       target: cuEST::cuEST
       components: null
     conda:
       channel: conda-forge
       name: libcuest-dev
-      constraint: ">=0.2.1"
+      constraint: ">=0.3"
       aux_build_names:
         - cuda-nvcc
         - libcublas-dev
@@ -1636,4 +1636,3 @@ data:
         #  unix: ${CONDA_PREFIX}/lib/cmake/gauxc
         //CMAKE_INSIST_FIND_PACKAGE_cuEST: true
         #//CMAKE_DISABLE_FIND_PACKAGE_gauxc: true
-

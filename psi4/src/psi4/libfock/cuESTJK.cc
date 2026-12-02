@@ -147,18 +147,6 @@ cuESTJK::~cuESTJK() { destroy_cuest_objects(); }
 void cuESTJK::preiterations() {
     gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
-#ifndef PSI_CUEST_HAS_GRIDK
-    if (gridk_)
-        throw PSIEXCEPTION(
-            "CUEST_K_BUILD GRID requires cuEST's Grid-K API (cuEST >= 0.3), which the cuEST this "
-            "Psi4 was built against does not provide. DF-K remains available.");
-#endif
-#ifndef PSI_CUEST_HAS_DIRECTJ
-    if (directj_)
-        throw PSIEXCEPTION(
-            "CUEST_J_BUILD DIRECT requires cuEST's Direct-J API (cuEST >= 0.3), which the cuEST this "
-            "Psi4 was built against does not provide. DF-J remains available.");
-#endif
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_);
     cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
     if ((do_J_ && !directj_) || (do_K_ && !gridk_)) df_ = cuest_split::make_df(pairs, auxiliary_, exchange);

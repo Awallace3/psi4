@@ -198,10 +198,6 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     cuEST >= 0.3. Analytic exchange gradients are not implemented for any grid
     mode. No effect unless a cuEST J/K builder is selected. -*/
     options.add_str("CUEST_K_BUILD", "DF", "DF GRID GRID_FIT GRID_RAW");
-    /*- Kernel selection for |globals__cuest_j_build| DIRECT. DEFAULT keeps the cuEST SDK's choice (JIT on
-    CUDA 13+, ahead-of-time kernels otherwise). ON and OFF force JIT or
-    ahead-of-time kernels; neither changes screening or precision. !expert -*/
-    options.add_str("CUEST_DIRECTJ_JIT", "DEFAULT", "DEFAULT ON OFF");
     /*- Density-weighted Schwarz threshold for DIRECT Coulomb. When not set,
     follows INTS_TOLERANCE, which still controls the AO pair list. Zero disables
     the additional density-weighted screening. !expert -*/
@@ -244,12 +240,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_str("QC_MODULE", "", "CCENERGY DETCI DFMP2 FNOCC OCC CCT3 BUILTIN MRCC F12");
     /*- What algorithm to use for the SCF computation. See Table :ref:`SCF
     Convergence & Algorithm <table:conv_scf>` for default algorithm for
-    different calculation types. CUESTDFJ+CUESTGRIDK and CUESTDIRECTJ+CUESTGRIDK
-    explicitly select GPU operators independently of USE_CUEST (which also
-    affects non-JK work). Grid exchange defaults to the overlap fit; set
+    different calculation types. DFJ+GRIDK and DIRECTJ+GRIDK
+    select Coulomb and grid exchange algorithms; their only implemented
+    provider requires USE_CUEST=true. Grid exchange defaults to the overlap fit; set
     CUEST_K_BUILD GRID_RAW to disable fitting. Explicit contradictory J/K
     selectors, incremental Fock, and analytic derivatives are unsupported. -*/
-    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST CUESTDFJ+CUESTGRIDK CUESTDIRECTJ+CUESTGRIDK");
+    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST DFJ+GRIDK DIRECTJ+GRIDK");
 #ifdef USING_OpenOrbitalOptimizer
     /*- Orbital optimizer package to use for SCF. If compiled with OpenOrbitalOptimizer support, change this to use it or the internal code. -*/
     options.add_str("ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL OOO OPENORBITALOPTIMIZER");
@@ -1569,8 +1565,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 	        can have ``INCORE`` and ``OUT_OF_CORE`` selected; and ``SCF_TYPE=PK``  can have ``INCORE``,
 	        ``OUT_OF_CORE``, ``YOSHIMINE_OUT_OF_CORE``, and ``REORDER_OUT_OF_CORE`` selected.
 	        ``SCF_TYPE=CD`` has no out-of-core sub-algorithm, so it accepts only ``AUTO`` and
-	        ``INCORE``; any other value raises an exception. !expert -*/
-	    options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE");
+	        ``INCORE``; any other value raises an exception. For cuEST integral-direct J,
+            ``AUTO`` keeps the SDK's kernel policy; ``JIT_ON`` and ``JIT_OFF``
+            force JIT or ahead-of-time kernels without changing screening or precision. !expert -*/
+        options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE JIT_ON JIT_OFF");
         /*- Keep JK object for later use? -*/
         options.add_bool("SAVE_JK", false);
         /*- Memory safety factor for allocating JK -*/

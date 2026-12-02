@@ -1116,7 +1116,7 @@ def _validate_soscf():
     enabled = core.get_option('SCF', 'SOSCF')
 
     if enabled:
-        if core.get_global_option("SCF_TYPE") in ("CUESTDFJ+CUESTGRIDK", "CUESTDIRECTJ+CUESTGRIDK"):
+        if core.get_global_option("SCF_TYPE") in ("DFJ+GRIDK", "DIRECTJ+GRIDK"):
             core.print_out("\nWARNING: SOSCF disabled for cuEST composite JK\n")
             return False
         if core.get_option('SCF', 'USE_CUEST'):

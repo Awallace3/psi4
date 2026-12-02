@@ -105,7 +105,6 @@ static size_t gridk_workspace_bytes(Options& options) {
     return static_cast<size_t>(mb) * size_t(1000000);
 }
 
-#ifdef PSI_CUEST_HAS_DIRECTJ
 struct Direct final : Operation {
     std::shared_ptr<Pairs> pairs;
     cuestDirectIntPlan_t cuest_directj_plan_ = nullptr;
@@ -151,10 +150,10 @@ struct Direct final : Operation {
 
         CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS,
                                           reinterpret_cast<void**>(&cuest_directj_params_)));
-        // DEFAULT keeps the SDK's own choice (JIT on CUDA 13+, ahead-of-time otherwise).
-        const auto jit_policy = options.get_str("CUEST_DIRECTJ_JIT");
-        if (jit_policy != "DEFAULT") {
-            const cuestJITUsageMode_t jit = jit_policy == "ON" ? CUEST_JIT_USAGE_MODE_ON : CUEST_JIT_USAGE_MODE_OFF;
+        // AUTO leaves the policy unset so the SDK chooses.
+        const auto jit_policy = options.get_str("SCF_SUBTYPE");
+        if (jit_policy == "JIT_ON" || jit_policy == "JIT_OFF") {
+            const cuestJITUsageMode_t jit = jit_policy == "JIT_ON" ? CUEST_JIT_USAGE_MODE_ON : CUEST_JIT_USAGE_MODE_OFF;
             CHECK_CUEST(cuestParametersConfigure(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_,
                                                  CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS_JIT_USAGE_MODE, &jit,
                                                  sizeof(jit)));
@@ -168,20 +167,14 @@ struct Direct final : Operation {
                                              &threshold, sizeof(double)));
     }
 };
-#endif
 
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs> pairs, Options& options) {
-#ifdef PSI_CUEST_HAS_DIRECTJ
     auto plan = std::make_shared<Direct>();
     plan->pairs = std::move(pairs);
     plan->initialize(options);
     return plan;
-#else
-    throw PSIEXCEPTION("CUEST_J_BUILD DIRECT requires cuEST Direct-J API");
-#endif
 }
 
-#ifdef PSI_CUEST_HAS_GRIDK
 struct Grid final : Operation {
     std::shared_ptr<Pairs> pairs;
     // The grid must outlive the Grid-K plan.
@@ -342,18 +335,13 @@ struct Grid final : Operation {
                                           reinterpret_cast<void**>(&cuest_gridk_nonsym_exchange_params_)));
     }
 };
-#endif
 
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& options, Exchange exchange, bool fit,
                                      int print) {
-#ifdef PSI_CUEST_HAS_GRIDK
     auto plan = std::make_shared<Grid>();
     plan->pairs = std::move(pairs);
     plan->initialize(options, exchange, fit, print);
     return plan;
-#else
-    throw PSIEXCEPTION("CUEST_K_BUILD GRID requires cuEST Grid-K API");
-#endif
 }
 
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
@@ -408,11 +396,11 @@ Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::s
     : SplitJK(primary, options), type_(std::move(type)), fit_(fit) {}
 
 void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange, int print) {
-    if (type_ == "CUESTDFJ")
+    if (type_ == "DFJ")
         op_ = make_df(pairs, aux, exchange);
-    else if (type_ == "CUESTDIRECTJ")
+    else if (type_ == "DIRECTJ")
         op_ = make_direct(pairs, options_);
-    else if (type_ == "CUESTGRIDK")
+    else if (type_ == "GRIDK")
         op_ = make_grid(pairs, options_, exchange, fit_, print);
     else
         throw PSIEXCEPTION("Unknown cuEST component " + type_);
@@ -424,7 +412,7 @@ Operation* Component::operation() const {
 }
 
 void Component::print_header() const {
-    if (type_ == "CUESTGRIDK")
+    if (type_ == "GRIDK")
         outfile->Printf("    cuEST Grid-K: %s; scratch budget %d MB\n", fit_ ? "overlap fit" : "raw",
                         options_.get_int("CUEST_GRIDK_WORKSPACE_MB"));
 }

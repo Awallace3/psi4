@@ -1333,7 +1333,7 @@ class PSI_API CompositeJK : public JK {
     ~CompositeJK() override;
 
     static bool is_cuest_type(const std::string& type) {
-        return type == "CUESTDFJ+CUESTGRIDK" || type == "CUESTDIRECTJ+CUESTGRIDK";
+        return type == "DFJ+GRIDK" || type == "DIRECTJ+GRIDK";
     }
     bool exchange_is_prescaled() const override { return cuest_components_; }
     void set_do_wK(bool value) override {

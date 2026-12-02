@@ -26,9 +26,6 @@ no_com
 # A dense, unpruned grid so the Grid-K quadrature error sits well under the tolerances.
 GRID = {"dft_radial_points": 99, "dft_spherical_points": 590, "dft_pruning_scheme": "none"}
 
-UNSUPPORTED = ("CUEST_K_BUILD GRID requires cuEST", "CUEST_J_BUILD DIRECT requires cuEST")
-
-
 @pytest.fixture
 def water():
     psi4.core.clean()
@@ -46,7 +43,7 @@ def water():
 
 
 def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True, name="cuESTJK"):
-    """A cuESTJK for alpha / r + beta erf(omega r) / r; skips if the SDK lacks the API."""
+    """Build a JK for alpha / r + beta erf(omega r) / r."""
     jk = psi4.core.JK.build_JK(primary, aux)
     assert jk.name() == name
     jk.set_do_J(do_j)
@@ -55,12 +52,7 @@ def _builder(primary, aux, operator=(1.0, 0.0, 0.0), do_j=True, do_k=True, name=
     jk.set_omega_alpha(operator[0])
     jk.set_omega_beta(operator[1])
     jk.set_omega(operator[2])
-    try:
-        jk.initialize()
-    except RuntimeError as exc:
-        if any(message in str(exc) for message in UNSUPPORTED):
-            pytest.skip("linked cuEST SDK does not provide the Direct-J/Grid-K API (needs cuEST >= 0.3)")
-        raise
+    jk.initialize()
     return jk
 
 
@@ -86,7 +78,7 @@ def _density(left, right):
     return left @ (left if right is None else right).T
 
 
-COMPOSITES = ["CUESTDFJ+CUESTGRIDK", "CUESTDIRECTJ+CUESTGRIDK"]
+COMPOSITES = ["DFJ+GRIDK", "DIRECTJ+GRIDK"]
 
 
 @pytest.mark.parametrize("route", COMPOSITES)
@@ -95,7 +87,7 @@ COMPOSITES = ["CUESTDFJ+CUESTGRIDK", "CUESTDIRECTJ+CUESTGRIDK"]
 def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
     """Reuse each JK for symmetric and signed nonsymmetric batches, including rank zero."""
     _, primary, aux = water
-    psi4.set_options({"scf_type": route, "use_cuest": False, "cuest_k_build": mode})
+    psi4.set_options({"scf_type": route, "use_cuest": True, "cuest_k_build": mode})
     operator = (0.2, 0.6, 0.3)
     batches = [_pairs(primary.nbf(), sym) for sym in (True, False)]
 
@@ -106,10 +98,10 @@ def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
         finally:
             jk.finalize()
 
-    needs_df = route.startswith("CUESTDFJ") and do_j
+    needs_df = route.startswith("DFJ") and do_j
     native = run(route, aux if needs_df else psi4.core.BasisSet.zero_ao_basis_set())
     psi4.set_options({"scf_type": "df", "use_cuest": True,
-                      "cuest_j_build": "df" if route.startswith("CUESTDFJ") else "direct"})
+                      "cuest_j_build": "df" if route.startswith("DFJ") else "direct"})
     legacy = run("cuESTJK", aux)
     for actual, ref in zip(native, legacy):
         for tasked, got, want in zip((do_j, do_k), actual, ref):
@@ -127,14 +119,14 @@ def test_cuest_composite_scf_parity(water, route, method):
     psi4.set_options({"scf_type": route, "save_jk": True, "e_convergence": 1.e-10,
                       "d_convergence": 1.e-8})
     # A broken basis name must never be resolved on the direct route.
-    if route.startswith("CUESTDIRECTJ"):
+    if route.startswith("DIRECTJ"):
         psi4.set_options({"df_basis_scf": "not-a-basis"})
     e, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
     assert wfn.jk().name() == route
     del wfn
     psi4.core.clean()
     psi4.set_options({"scf_type": "df", "cuest_k_build": "grid_fit", "df_basis_scf": "cc-pvdz-jkfit",
-                      "cuest_j_build": "df" if route.startswith("CUESTDFJ") else "direct"})
+                      "cuest_j_build": "df" if route.startswith("DFJ") else "direct"})
     ref, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
     assert wfn.jk().name() == "cuESTJK"
     assert e == pytest.approx(ref, abs=1.e-9, rel=0)
@@ -159,6 +151,31 @@ def test_cuest_composite_conflict(water, route, opts, message):
     psi4.set_options({"scf_type": route, **opts})
     with pytest.raises(RuntimeError, match=message):
         psi4.core.JK.build_JK(primary, aux)
+
+
+@pytest.mark.parametrize("route,opts", [
+    ("DFJ+GRIDK", {"scf_subtype": "jit_on"}),
+    ("DF", {"cuest_j_build": "df", "scf_subtype": "jit_off"}),
+    ("DIRECTJ+GRIDK", {"scf_subtype": "incore"}),
+])
+def test_cuest_rejects_misplaced_subtype(water, route, opts):
+    _, primary, aux = water
+    psi4.set_options(opts)
+    with pytest.raises(RuntimeError, match="SCF_SUBTYPE="):
+        psi4.core.JK.build(primary, aux=aux, jk_type=route)
+
+
+@pytest.mark.parametrize("jit", ["jit_on", "jit_off"])
+def test_directj_gridk_jit_with_sad_guess(water, jit):
+    mol, _, _ = water
+    psi4.set_options({"scf_type": "DIRECTJ+GRIDK", "guess": "sad", "sad_scf_type": "pk",
+                      "scf_subtype": jit, "save_jk": True})
+    energy, wfn = psi4.energy("hf", molecule=mol, return_wfn=True)
+    assert wfn.jk().name() == "DIRECTJ+GRIDK"
+    del wfn
+    psi4.core.clean()
+    psi4.set_options({"scf_subtype": "auto"})
+    assert energy == pytest.approx(psi4.energy("hf", molecule=mol), abs=1.e-9, rel=0)
 
 
 @pytest.mark.parametrize("symmetric", [True, False], ids=["sym", "nonsym"])
@@ -274,8 +291,6 @@ def test_cuest_directj_gridk_scf_energy(water, method, reference, k_build):
 
     psi4.core.clean()
     psi4.set_options({"use_cuest": True, "scf_type": "df", "cuest_j_build": "direct", "cuest_k_build": k_build})
-    probe = _builder(primary, aux)  # skip cleanly if the SDK lacks the API
-    probe.finalize()
     e_gpu, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
 
     print(f"{method}/{reference} {k_build}: E(Direct-J+Grid-K) - E(PK) = {e_gpu - e_ref:+.3e} Eh")
@@ -286,7 +301,6 @@ def test_cuest_automatic_scf_grid_alias(water):
     """Without an explicit SCF_TYPE the energy driver must select cuESTJK, with GRID fitted."""
     mol, primary, aux = water
     psi4.set_options({"cuest_j_build": "direct", "cuest_k_build": "grid"})
-    _builder(primary, aux).finalize()  # capability check for older SDKs
     energies = {}
     for selector in ("grid", "grid_fit", "grid_raw"):
         psi4.core.clean()
@@ -316,10 +330,10 @@ def test_cuest_directj_gridk_ignores_auxiliary_basis(water):
     assert energies["cc-pvdz-jkfit"] == pytest.approx(energies["def2-universal-jkfit"], abs=1.e-10)
 
 
-@pytest.mark.parametrize("jit", ["on", "off"])
+@pytest.mark.parametrize("jit", ["auto", "jit_on", "jit_off"])
 def test_cuest_directj_kernel_policy(water, jit):
     _, primary, aux = water
-    psi4.set_options({"cuest_j_build": "direct", "cuest_directj_jit": jit,
+    psi4.set_options({"cuest_j_build": "direct", "scf_subtype": jit,
                       "cuest_directj_density_threshold": 0.0})
     eri = np.asarray(psi4.core.MintsHelper(primary).ao_eri()).reshape((primary.nbf(),) * 4)
     pairs = _pairs(primary.nbf(), True)

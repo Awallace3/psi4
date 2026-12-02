@@ -38,9 +38,6 @@
 #include <cuest.h>
 #include "cuESTSplit.h"
 #include <memory>
-// PSI_CUEST_HAS_GRIDK / PSI_CUEST_HAS_DIRECTJ come from compile probes in
-// psi4/src/psi4/CMakeLists.txt and are exported with core for plugin ABI
-// consistency. Both modes need the cuEST 0.3 Grid-K and Direct-J entry points.
 #endif
 
 namespace psi {

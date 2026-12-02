@@ -8,18 +8,30 @@ import psi4
 pytestmark = [pytest.mark.psi, pytest.mark.api]
 
 
-@pytest.mark.parametrize("route", ["DFDIRJ+CUESTGRIDK", "CUESTDFJ+LINK", "CUESTDIRECTJ+DF"])
+@pytest.mark.parametrize("route", ["DFDIRJ+GRIDK", "DFJ+LINK", "DIRECTJ+DF", "CUESTDFJ+CUESTGRIDK",
+                                   "CUESTDIRECTJ+CUESTGRIDK"])
 def test_cuest_composite_rejects_mixed_selectors(route):
     with pytest.raises(RuntimeError, match="SCF_TYPE|valid"):
         psi4.core.set_global_option("SCF_TYPE", route)
 
 
-@pytest.mark.skipif(psi4.addons("cuest"), reason="requires SDK-free build")
-def test_cuest_composite_requires_sdk(mols):
-    psi4.set_options({"scf_type": "CUESTDIRECTJ+CUESTGRIDK"})
+@pytest.mark.parametrize("route", ["DFJ+GRIDK", "DIRECTJ+GRIDK"])
+@pytest.mark.parametrize("provider", [False, True])
+def test_cuest_composite_requires_provider(mols, route, provider):
+    if provider and psi4.addons("cuest"):
+        pytest.skip("missing-provider guard; positive path tested with cuEST")
+    psi4.set_options({"use_cuest": provider})
     primary = psi4.core.BasisSet.build(mols["h2o"], "ORBITAL", "sto-3g")
-    with pytest.raises(RuntimeError, match="requires a build with the cuEST Grid-K API"):
-        psi4.core.JK.build_JK(primary, psi4.core.BasisSet.zero_ao_basis_set())
+    with pytest.raises(RuntimeError, match="requires .*USE_CUEST=true"):
+        psi4.core.JK.build(primary, jk_type=route, aux=psi4.core.BasisSet.zero_ao_basis_set())
+
+
+@pytest.mark.parametrize("route", ["PK", "DF", "DIRECT", "DFDIRJ+COSX"])
+def test_cpu_rejects_directj_jit(mols, route):
+    psi4.set_options({"scf_subtype": "jit_on", "use_cuest": False})
+    primary = psi4.core.BasisSet.build(mols["h2o"], "ORBITAL", "cc-pvdz")
+    with pytest.raises(RuntimeError, match="JIT_ON requires cuEST Direct-J"):
+        psi4.core.JK.build(primary, jk_type=route)
 
 @pytest.fixture
 def mols():
