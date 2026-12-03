@@ -46,6 +46,7 @@
 #include "psi4/libpsi4util/process.h"
 #include "psi4/libqt/qt.h"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -2606,6 +2607,11 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
     const size_t bench_chunk = std::getenv("DLPNO_ATERM_CHUNK") ? std::stoull(std::getenv("DLPNO_ATERM_CHUNK")) : AUX_CHUNK_DOUBLES;
     std::vector<double> bench_load(nthreads, 0.0), bench_aterm(nthreads, 0.0), bench_pair(nthreads, 0.0);
     std::vector<double> bench_maxdiff(nthreads, 0.0), bench_maxabs(nthreads, 0.0);
+    // per-term thread time: 0 K, 1 S_ij, 2 B+F'' loop, 3 E, 4 C, 5 D, 6 G
+    std::vector<std::array<double, 7>> bench_term(nthreads);
+    for (auto& a : bench_term) a.fill(0.0);
+    auto bench_now = [] { return std::chrono::steady_clock::now(); };
+    auto bench_sec = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     auto bench_loop_t0 = std::chrono::steady_clock::now();
 
     // Compute residual for doubles amplitude
@@ -2632,10 +2638,12 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         int pair_idx = (i > j) ? ji : ij;
 
         if (i <= j) {
+            auto bt_k0 = bench_now();
             // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
             auto K_ij = linalg::doublet(i_Qa_t1_[ij], i_Qa_t1_[ji], true, false); // (Q, a) (Q, b) -> (a, b)
             R_iajb[ij]->add(K_ij);
             if (i != j) R_iajb[ji]->add(K_ij->transpose());
+            bench_term[bench_thread][0] += bench_sec(bt_k0, bench_now());
 
             // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
             // The T1-dressing of Qab is done on the fly, as this intermediate is only used once (Jiang Eq. 93)
@@ -2682,6 +2690,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             // This intermediate is computed if the "semi-direct" algorithm is used for the PNO overlap matrices
             // The rows of this intermediate contains an extended PAO domain of ij, while the columns are transformed
             // to the PNO space of ij
+            auto bt_s0 = bench_now();
             SharedMatrix S_ij;
             std::vector<int> pair_ext_domain;
             if (low_memory_overlap_) {
@@ -2700,6 +2709,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
 
             // => These two intermediates involve the expensive S(a_{kl}, a_{ij}) PNO projection matrices
 
+            auto bt_b0 = bench_now();
+            bench_term[bench_thread][1] += bench_sec(bt_s0, bt_b0);
             // B_{ij}^{ab} = t_{kl}^{ab} * \beta_{ij}^{kl} (Jiang Eq. 77)
             auto B_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
             B_ij->zero();
@@ -2733,6 +2744,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             } // end k_ij
             R_iajb[ij]->add(B_ij);
             if (i != j) R_iajb[ji]->add(B_ij->transpose());
+            auto bt_e0 = bench_now();
+            bench_term[bench_thread][2] += bench_sec(bt_b0, bt_e0);
 
             // E_{ij}^{ab} = t_{ij}^{ac} F_{bc}'' (Jiang Eq. 80)
             // For the residual contribution, this needs to be symmetrized
@@ -2742,8 +2755,10 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
 
             R_iajb[ij]->add(E_ij);
             if (i != j) R_iajb[ji]->add(E_ij->transpose());
+            bench_term[bench_thread][3] += bench_sec(bt_e0, bench_now());
         } // end if
         
+        auto bt_c0 = bench_now();
         // C_{ij}^{ab} = [-\gamma_{ki}^{ac} - (i k | a_{ij} c_{kj})] t_{kj}^{bc} (Jiang Eq. 78)
         auto C_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
         C_ij->zero();
@@ -2764,6 +2779,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         C_ij_total->scale(0.5);
         C_ij_total->add(C_ij->transpose());
         Rn_iajb[ij]->add(C_ij_total);
+        auto bt_d0 = bench_now();
+        bench_term[bench_thread][4] += bench_sec(bt_c0, bt_d0);
 
         // D_{ij}^{ab} = 0.5 [\delta_{ik}^{ac} + 2 (i a_{ij} | k c_{jk}) - (i k | a_{ij} c_{jk})] u_{jk}^{bc}  (Jiang Eq. 79)
         auto D_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
@@ -2786,6 +2803,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         }
         D_ij->scale(0.5);
         Rn_iajb[ij]->add(D_ij);
+        auto bt_g0 = bench_now();
+        bench_term[bench_thread][5] += bench_sec(bt_d0, bt_g0);
 
         // G_{ij}^{ab} = -t_{ik}^{ab} F_{kj}'' (Jiang Eq. 81)
         auto G_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
@@ -2801,6 +2820,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             G_ij->subtract(T_ik);
         }
         Rn_iajb[ij]->add(G_ij);
+        bench_term[bench_thread][6] += bench_sec(bt_g0, bench_now());
         bench_pair[bench_thread] += std::chrono::duration<double>(std::chrono::steady_clock::now() - bench_pair_t0).count();
     } // end ij
 
@@ -2813,6 +2833,10 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         }
         outfile->Printf("  @ATERM algo=%s threads=%d chunk=%zu load_tsum=%.4f aterm_tsum=%.4f pairloop_tsum=%.4f pairloop_wall=%.4f maxdiff=%.3e maxabsA=%.3e\n",
                         bench_check ? "check" : (bench_old ? "old" : "new"), nthreads, bench_chunk, s_load, s_aterm, s_pair, loop_wall, mdiff, mabs);
+        std::array<double, 7> tt{};
+        for (int t = 0; t < nthreads; ++t)
+            for (int x = 0; x < 7; ++x) tt[x] += bench_term[t][x];
+        outfile->Printf("  @R2TERMS K=%.4f Sij=%.4f BF=%.4f E=%.4f C=%.4f D=%.4f G=%.4f\n", tt[0], tt[1], tt[2], tt[3], tt[4], tt[5], tt[6]);
     }
 
 
