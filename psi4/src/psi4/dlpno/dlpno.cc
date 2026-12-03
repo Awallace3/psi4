@@ -1535,6 +1535,10 @@ class DlpnoCublasMathGuard {
 
         CHECK_CUDA(cudaMemcpyAsync(d_U.get(), full_metric->pointer()[0], jhalf_bytes,
                                    cudaMemcpyHostToDevice, stream_handle));
+        // Zero cuSOLVER workspace so sytrd4_gpu padding reads remain initcheck-clean.
+        CHECK_CUDA(cudaMemsetAsync(d_W.get(), 0, naux * sizeof(double), stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_work.get(), 0, static_cast<size_t>(lwork) * sizeof(double), stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_info.get(), 0, sizeof(int), stream_handle));
         CHECK_CUSOLVER(cusolverDnDsyevd(
             cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
             static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
