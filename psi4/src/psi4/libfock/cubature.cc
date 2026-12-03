@@ -3099,7 +3099,6 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
 
     if (scheme_ == SBECKE) {
         constexpr double invRCut = 0.2;
-        constexpr double kSubnormalFloor = 1e-280;
         for (int i = 0; i < natom; ++i) {
             const double di = dist[i];
             double pi = prod[i];
@@ -3115,14 +3114,11 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
                 const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                 const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
                 pi *= (1.0 - p3) * 0.5;
-                if (pi < kSubnormalFloor) pi = 0.0;
-                double pj = prod[j] * ((1.0 + p3) * 0.5);
-                prod[j] = (pj >= kSubnormalFloor) ? pj : 0.0;
+                prod[j] *= (1.0 + p3) * 0.5;
             }
             prod[i] = pi;
         }
     } else {
-        constexpr double kSubnormalFloor = 1e-280;
         for (int i = 0; i < natom; ++i) {
             const double di = dist[i];
             double pi = prod[i];
@@ -3135,9 +3131,7 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
                 const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                 const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
                 pi *= (1.0 - p3) * 0.5;
-                if (pi < kSubnormalFloor) pi = 0.0;
-                double pj = prod[j] * ((1.0 + p3) * 0.5);
-                prod[j] = (pj >= kSubnormalFloor) ? pj : 0.0;
+                prod[j] *= (1.0 + p3) * 0.5;
             }
             prod[i] = pi;
         }
@@ -3163,11 +3157,11 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
         return;
     }
 
-    // Evaluate 8 grid points simultaneously across the upper triangle (j > i):
-    // each point lane k = 0..7 is completely independent, eliminating the scalar
-    // loop-carried FP multiplication chain so -O3 -march=native auto-vectorizes cleanly
-    // (AVX2/AVX-512) with bit-for-bit exact per-point arithmetic.
-    constexpr int VEC = 8;
+    // Evaluate 16 grid points simultaneously across the upper triangle (j > i):
+    // each point lane k = 0..15 is independent and lives directly in contiguous L1-resident
+    // dist_blk / prod_blk rows (avoiding stack-array SROA scalarization), so #pragma omp simd
+    // emits packed SIMD FMA (SSE/AVX2/AVX-512) with bit-for-bit exact per-point arithmetic.
+    constexpr int VEC = 16;
     thread_local std::vector<double> dist_vec;
     thread_local std::vector<double> prod_vec;
     const size_t needed = static_cast<size_t>(natom) * VEC;
@@ -3200,6 +3194,7 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
             const double alx = ax[l], aly = ay[l], alz = az[l];
             double *__restrict dl = dist_blk + static_cast<size_t>(l) * VEC;
             double *__restrict pl = prod_blk + static_cast<size_t>(l) * VEC;
+#pragma omp simd
             for (int k = 0; k < VEC; ++k) {
                 const double dx = px[k] - alx;
                 const double dy = py[k] - aly;
@@ -3209,21 +3204,11 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
             }
         }
 
-        // Prevent IEEE-754 FP64 subnormal/denormal traps in prod_blk on large molecules:
-        // since s = (1 +/- p3)/2 is either 0.0 or >= 2^-54 (~5.55e-17), flushing prod < 1e-280
-        // to 0.0 guarantees prod * s >= 5.55e-297 >> 2.225e-308 (never subnormal!) with zero
-        // numerical impact (264 orders of magnitude below FP64 machine epsilon).
-        constexpr double kSubnormalFloor = 1e-280;
         if (scheme_ == SBECKE) {
             constexpr double invRCut = 0.2;
             for (int i = 0; i < natom; ++i) {
-                const double *__restrict di_ptr = dist_blk + static_cast<size_t>(i) * VEC;
-                double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
-                alignas(64) double di[VEC], pi[VEC];
-                for (int k = 0; k < VEC; ++k) {
-                    di[k] = di_ptr[k];
-                    pi[k] = pi_ptr[k];
-                }
+                const double *__restrict di = dist_blk + static_cast<size_t>(i) * VEC;
+                double *__restrict pi = prod_blk + static_cast<size_t>(i) * VEC;
                 const double *__restrict inv_i = inv_dist_[i];
                 const double *__restrict a_i = amatrix_[i];
                 for (int j = i + 1; j < natom; ++j) {
@@ -3231,6 +3216,7 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
                     const double a_ij = a_i[j];
                     const double *__restrict dj = dist_blk + static_cast<size_t>(j) * VEC;
                     double *__restrict pj = prod_blk + static_cast<size_t>(j) * VEC;
+#pragma omp simd
                     for (int k = 0; k < VEC; ++k) {
                         double mu = (di[k] - dj[k]) * inv_r;
                         mu = (mu < -1.0) ? -1.0 : ((mu > 1.0) ? 1.0 : mu);
@@ -3238,23 +3224,15 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
                         const double p1 = nu * (3.0 - nu * nu) * 0.5;
                         const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                         const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
-                        const double npi = pi[k] * ((1.0 - p3) * 0.5);
-                        const double npj = pj[k] * ((1.0 + p3) * 0.5);
-                        pi[k] = (npi >= kSubnormalFloor) ? npi : 0.0;
-                        pj[k] = (npj >= kSubnormalFloor) ? npj : 0.0;
+                        pi[k] *= (1.0 - p3) * 0.5;
+                        pj[k] *= (1.0 + p3) * 0.5;
                     }
                 }
-                for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
             }
         } else {
             for (int i = 0; i < natom; ++i) {
-                const double *__restrict di_ptr = dist_blk + static_cast<size_t>(i) * VEC;
-                double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
-                alignas(64) double di[VEC], pi[VEC];
-                for (int k = 0; k < VEC; ++k) {
-                    di[k] = di_ptr[k];
-                    pi[k] = pi_ptr[k];
-                }
+                const double *__restrict di = dist_blk + static_cast<size_t>(i) * VEC;
+                double *__restrict pi = prod_blk + static_cast<size_t>(i) * VEC;
                 const double *__restrict inv_i = inv_dist_[i];
                 const double *__restrict a_i = amatrix_[i];
                 for (int j = i + 1; j < natom; ++j) {
@@ -3262,27 +3240,27 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
                     const double a_ij = a_i[j];
                     const double *__restrict dj = dist_blk + static_cast<size_t>(j) * VEC;
                     double *__restrict pj = prod_blk + static_cast<size_t>(j) * VEC;
+#pragma omp simd
                     for (int k = 0; k < VEC; ++k) {
                         const double mu = (di[k] - dj[k]) * inv_ij;
                         const double nu = mu + a_ij * (1.0 - mu * mu);
                         const double p1 = nu * (3.0 - nu * nu) * 0.5;
                         const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                         const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
-                        const double npi = pi[k] * ((1.0 - p3) * 0.5);
-                        const double npj = pj[k] * ((1.0 + p3) * 0.5);
-                        pi[k] = (npi >= kSubnormalFloor) ? npi : 0.0;
-                        pj[k] = (npj >= kSubnormalFloor) ? npj : 0.0;
+                        pi[k] *= (1.0 - p3) * 0.5;
+                        pj[k] *= (1.0 + p3) * 0.5;
                     }
                 }
-                for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
             }
         }
 
         alignas(64) double denom[VEC];
+#pragma omp simd
         for (int k = 0; k < VEC; ++k) denom[k] = 0.0;
         for (int i = 0; i < natom; ++i) {
-            const double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
-            for (int k = 0; k < VEC; ++k) denom[k] += pi_ptr[k];
+            const double *__restrict pi = prod_blk + static_cast<size_t>(i) * VEC;
+#pragma omp simd
+            for (int k = 0; k < VEC; ++k) denom[k] += pi[k];
         }
         const double *__restrict num_ptr = prod_blk + static_cast<size_t>(A) * VEC;
         for (int k = 0; k < nb; ++k) {
