@@ -53,6 +53,10 @@
 #include <tuple>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 extern cublasHandle_t cublas_handle;
 extern cudaStream_t stream_handle;
 
@@ -1594,7 +1598,9 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
     std::vector<SharedMatrix>& Tt_iajb,
     const std::vector<SharedVector>& e_pno,
     const std::vector<int>& n_pno,
-    Options& options) {
+    Options& options,
+    double e_conv_override,
+    double r_conv_override) {
     using clock = std::chrono::steady_clock;
     auto secs_since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
@@ -1607,8 +1613,8 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
     cuest_common::ensure_cuest_initialized();
     CublasStateGuard cublas_guard;
 
-    const double e_conv = options.get_double("E_CONVERGENCE");
-    const double r_conv = options.get_double("R_CONVERGENCE");
+    const double e_conv = (e_conv_override > 0.0) ? e_conv_override : options.get_double("E_CONVERGENCE");
+    const double r_conv = (r_conv_override > 0.0) ? r_conv_override : options.get_double("R_CONVERGENCE");
     const int max_iter = options.get_int("DLPNO_MAXITER");
     const int diis_max_vecs = std::max(1, options.get_int("DIIS_MAX_VECS"));
 
@@ -2333,6 +2339,464 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         use_gpu_diis ? "GPU" : "host");
 
     return result;
+}
+
+void compute_pno_overlaps_batch_gpu(
+    const SharedMatrix& S_pao,
+    const std::vector<int>& unique_pairs,
+    const std::vector<std::vector<int>>& lmopair_to_paos,
+    const std::vector<SharedMatrix>& X_pno,
+    const std::vector<int>& n_pno,
+    const std::vector<std::pair<int, int>>& unique_u_edges,
+    Options& options,
+    std::vector<SharedMatrix>& out_overlaps) {
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+
+    const int n_upairs = static_cast<int>(unique_pairs.size());
+    const size_t n_req = unique_u_edges.size();
+    out_overlaps.clear();
+    out_overlaps.resize(n_req);
+    if (n_upairs == 0 || n_req == 0) {
+        return;
+    }
+
+    cuest_common::ensure_cuest_initialized();
+    CublasStateGuard cublas_guard;
+
+    const int nbf = S_pao->nrow();
+
+    struct BatchEdge {
+        int dst_u;
+        int src_u;
+        int n_d;
+        int n_s;
+        size_t orig_idx;
+    };
+
+    std::vector<std::vector<BatchEdge>> u_edges(n_upairs);
+    std::vector<int> src_has_edges(n_upairs, 0);
+    size_t total_active_edges = 0;
+    size_t total_ovl_elems = 0;
+
+    for (size_t e = 0; e < n_req; ++e) {
+        const int u = unique_u_edges[e].first;
+        const int v = unique_u_edges[e].second;
+        const int n_d = n_pno[unique_pairs[u]];
+        const int n_s = n_pno[unique_pairs[v]];
+        if (n_d <= 0 || n_s <= 0) {
+            out_overlaps[e] = std::make_shared<Matrix>(n_d, n_s);
+            continue;
+        }
+        u_edges[u].push_back({u, v, n_d, n_s, e});
+        src_has_edges[v] = 1;
+        ++total_active_edges;
+        total_ovl_elems += static_cast<size_t>(n_d) * static_cast<size_t>(n_s);
+    }
+
+    if (total_active_edges == 0) {
+        return;
+    }
+
+    std::vector<int> u_edge_start(n_upairs, 0), u_edge_end(n_upairs, 0);
+    std::vector<BatchEdge> flat_edges;
+    flat_edges.reserve(total_active_edges);
+    for (int u = 0; u < n_upairs; ++u) {
+        u_edge_start[u] = static_cast<int>(flat_edges.size());
+        auto& ue = u_edges[u];
+        std::sort(ue.begin(), ue.end(), [](const BatchEdge& a, const BatchEdge& b) {
+            return a.src_u < b.src_u;
+        });
+        flat_edges.insert(flat_edges.end(), ue.begin(), ue.end());
+        u_edge_end[u] = static_cast<int>(flat_edges.size());
+    }
+
+    // Pack compact X_pno and PAO indices for all unique pairs u.
+    std::vector<size_t> u_x_off(n_upairs, 0);
+    std::vector<int> u_pao_off(n_upairs, 0);
+    std::vector<int> u_npao(n_upairs, 0);
+    std::vector<int> u_np(n_upairs, 0);
+    size_t total_x_elems = 0;
+    size_t total_pao_idx = 0;
+    int max_np = 0;
+    int max_npao = 0;
+    for (int u = 0; u < n_upairs; ++u) {
+        const int ij = unique_pairs[u];
+        u_x_off[u] = total_x_elems;
+        u_pao_off[u] = static_cast<int>(total_pao_idx);
+        u_npao[u] = static_cast<int>(lmopair_to_paos[ij].size());
+        u_np[u] = n_pno[ij];
+        total_x_elems += static_cast<size_t>(u_npao[u]) * static_cast<size_t>(u_np[u]);
+        total_pao_idx += static_cast<size_t>(u_npao[u]);
+        max_np = std::max(max_np, u_np[u]);
+        max_npao = std::max(max_npao, u_npao[u]);
+    }
+
+    size_t free_bytes = 0;
+    const size_t budget = compute_gpu_budget(options, &free_bytes);
+    const size_t s_pao_bytes = static_cast<size_t>(nbf) * static_cast<size_t>(nbf) * sizeof(double);
+    const size_t x_compact_bytes = total_x_elems * sizeof(double) + total_pao_idx * sizeof(int);
+    const size_t min_chunk_bytes =
+        2 * static_cast<size_t>(nbf) * static_cast<size_t>(max_np) * sizeof(double) +
+        (static_cast<size_t>(max_npao) + static_cast<size_t>(max_np)) * static_cast<size_t>(max_np) * sizeof(double) +
+        (8ULL << 20);
+
+    if (s_pao_bytes + x_compact_bytes + min_chunk_bytes > budget) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST CCSD PNO Overlaps: minimum working set ("
+            << (s_pao_bytes + x_compact_bytes + min_chunk_bytes)
+            << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    auto t_upload0 = clock::now();
+    std::vector<double> h_X_pno(total_x_elems);
+    std::vector<int> h_pao_idx(total_pao_idx);
+    for (int u = 0; u < n_upairs; ++u) {
+        const int ij = unique_pairs[u];
+        const size_t elems = static_cast<size_t>(u_npao[u]) * static_cast<size_t>(u_np[u]);
+        if (elems > 0) {
+            std::memcpy(h_X_pno.data() + u_x_off[u], X_pno[ij]->pointer()[0], elems * sizeof(double));
+        }
+        const auto& paos = lmopair_to_paos[ij];
+        if (!paos.empty()) {
+            std::memcpy(h_pao_idx.data() + u_pao_off[u], paos.data(), paos.size() * sizeof(int));
+        }
+    }
+
+    GpuBuf<double> d_S_pao(static_cast<size_t>(nbf) * static_cast<size_t>(nbf), "DLPNO CCSD S_pao");
+    GpuBuf<double> d_X_pno(total_x_elems, "DLPNO CCSD compact X_pno");
+    GpuBuf<int> d_pao_idx(total_pao_idx, "DLPNO CCSD PAO indices");
+
+    CHECK_CUDA(cudaMemcpyAsync(d_S_pao.get(), S_pao->pointer()[0], s_pao_bytes,
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_X_pno.get(), h_X_pno.data(), total_x_elems * sizeof(double),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_pao_idx.get(), h_pao_idx.data(), total_pao_idx * sizeof(int),
+                               cudaMemcpyHostToDevice, stream_handle));
+
+    const size_t rem_ovl = (budget > s_pao_bytes + x_compact_bytes) ? (budget - s_pao_bytes - x_compact_bytes) : 0;
+    const size_t w_chunk_budget = std::min<size_t>(512ULL << 20, rem_ovl / 2);
+    const size_t max_chunk_cols =
+        std::max<size_t>(static_cast<size_t>(max_np),
+                         w_chunk_budget / std::max<size_t>(1, 2 * static_cast<size_t>(nbf) * sizeof(double)));
+    const size_t edge_scratch_budget =
+        std::max<size_t>((static_cast<size_t>(max_npao) + static_cast<size_t>(max_np)) *
+                             static_cast<size_t>(max_np) * sizeof(double),
+                         std::min<size_t>(256ULL << 20, (rem_ovl > w_chunk_budget ? (rem_ovl - w_chunk_budget) : 0) * 3 / 4));
+
+    const double t_upload_s = secs_since(t_upload0);
+    double t_sx_s = 0.0;
+    double t_xt_w_s = 0.0;
+    double t_d2h_s = 0.0;
+    size_t n_src_chunks = 0;
+    size_t n_fused_gemms = 0;
+
+    std::vector<int> u_edge_cursor = u_edge_start;
+
+    int v_start = 0;
+    while (v_start < n_upairs) {
+        int v_end = v_start;
+        size_t chunk_cols = 0;
+        std::vector<ScatterPairDesc> scatter_descs;
+        std::vector<int> v_col_off(n_upairs, -1);
+
+        while (v_end < n_upairs) {
+            if (!src_has_edges[v_end]) {
+                ++v_end;
+                continue;
+            }
+            const size_t np_v = static_cast<size_t>(u_np[v_end]);
+            if (!scatter_descs.empty() && chunk_cols + np_v > max_chunk_cols) {
+                break;
+            }
+            v_col_off[v_end] = static_cast<int>(chunk_cols);
+            scatter_descs.push_back({u_x_off[v_end], u_pao_off[v_end], u_npao[v_end], u_np[v_end],
+                                     static_cast<int>(chunk_cols)});
+            chunk_cols += np_v;
+            ++v_end;
+        }
+        if (scatter_descs.empty()) {
+            v_start = v_end;
+            continue;
+        }
+        ++n_src_chunks;
+
+        timer_on("cuEST CCSD Overlaps: S*X GEMM");
+        auto t0 = clock::now();
+        const size_t xw_elems = static_cast<size_t>(nbf) * chunk_cols;
+        GpuBuf<double> d_X_chunk(xw_elems, "DLPNO CCSD ovl X_chunk");
+        GpuBuf<double> d_W_chunk(xw_elems, "DLPNO CCSD ovl W_chunk");
+        GpuBuf<ScatterPairDesc> d_scatter_descs(scatter_descs.size(), "DLPNO CCSD scatter descs");
+
+        CHECK_CUDA(cudaMemsetAsync(d_X_chunk.get(), 0, xw_elems * sizeof(double), stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(d_scatter_descs.get(), scatter_descs.data(),
+                                   scatter_descs.size() * sizeof(ScatterPairDesc),
+                                   cudaMemcpyHostToDevice, stream_handle));
+
+        scatter_pno_to_full_colmajor_kernel<<<static_cast<unsigned int>(scatter_descs.size()), 256, 0, stream_handle>>>(
+            static_cast<int>(scatter_descs.size()), nbf,
+            d_scatter_descs.get(), d_pao_idx.get(), d_X_pno.get(), d_X_chunk.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        const double one = 1.0, zero = 0.0;
+        CHECK_CUBLAS(cublasDgemm(
+            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            nbf, static_cast<int>(chunk_cols), nbf,
+            &one, d_S_pao.get(), nbf,
+            d_X_chunk.get(), nbf,
+            &zero, d_W_chunk.get(), nbf));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        d_X_chunk.reset();
+        t_sx_s += secs_since(t0);
+        timer_off("cuEST CCSD Overlaps: S*X GEMM");
+
+        struct BatchDstSlice {
+            int u;
+            int e_beg;
+            int e_end;
+            int k_sub;
+            int npao_u;
+            int n_d;
+        };
+
+        std::vector<BatchDstSlice> slices;
+        slices.reserve(n_upairs);
+        for (int u = 0; u < n_upairs; ++u) {
+            int eb = u_edge_cursor[u];
+            int ee = eb;
+            while (ee < u_edge_end[u] && flat_edges[ee].src_u < v_end) {
+                ++ee;
+            }
+            u_edge_cursor[u] = ee;
+            if (eb == ee) continue;
+
+            int cur = eb;
+            while (cur < ee) {
+                int sub_end = cur;
+                int k_sub = 0;
+                while (sub_end < ee) {
+                    const int next_k = k_sub + flat_edges[sub_end].n_s;
+                    const size_t next_bytes =
+                        (static_cast<size_t>(u_npao[u]) + static_cast<size_t>(u_np[u])) *
+                        static_cast<size_t>(next_k) * sizeof(double);
+                    if (sub_end > cur && next_bytes > edge_scratch_budget) break;
+                    k_sub = next_k;
+                    ++sub_end;
+                }
+                slices.push_back({u, cur, sub_end, k_sub, u_npao[u], u_np[u]});
+                cur = sub_end;
+            }
+        }
+
+        size_t s_pos = 0;
+        while (s_pos < slices.size()) {
+            timer_on("cuEST CCSD Overlaps: Gather + X^T*W");
+            auto t1 = clock::now();
+
+            std::vector<BatchDstSlice> batch_slices;
+            size_t batch_w_elems = 0;
+            size_t batch_s_elems = 0;
+            size_t batch_edges = 0;
+            while (s_pos < slices.size()) {
+                const auto& sl = slices[s_pos];
+                const size_t w_el = static_cast<size_t>(sl.npao_u) * static_cast<size_t>(sl.k_sub);
+                const size_t s_el = static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
+                const size_t next_bytes = (batch_w_elems + w_el + batch_s_elems + s_el) * sizeof(double);
+                if (!batch_slices.empty() && next_bytes > edge_scratch_budget) {
+                    break;
+                }
+                batch_slices.push_back(sl);
+                batch_w_elems += w_el;
+                batch_s_elems += s_el;
+                batch_edges += static_cast<size_t>(sl.e_end - sl.e_beg);
+                ++s_pos;
+            }
+
+            std::sort(batch_slices.begin(), batch_slices.end(),
+                      [](const BatchDstSlice& a, const BatchDstSlice& b) {
+                          return std::make_tuple(a.n_d, a.k_sub, a.npao_u) <
+                                 std::make_tuple(b.n_d, b.k_sub, b.npao_u);
+                      });
+
+            const int scount = static_cast<int>(batch_slices.size());
+            n_fused_gemms += static_cast<size_t>(scount);
+
+            GpuBuf<double> d_W_gathered(batch_w_elems, "DLPNO CCSD ovl W_gathered");
+            GpuBuf<double> d_S_batch(batch_s_elems, "DLPNO CCSD ovl S_batch");
+
+            std::vector<GatherColEdgeDesc> gdescs;
+            gdescs.reserve(batch_edges);
+            struct EdgeUnpackDesc {
+                size_t orig_idx;
+                int n_d;
+                int n_s;
+                size_t s_batch_off;
+            };
+            std::vector<EdgeUnpackDesc> unpack_descs;
+            unpack_descs.reserve(batch_edges);
+
+            std::vector<OvlSliceMeta> h_ovl_metas[3];
+            std::vector<TileWorkItem> h_ovl_tiles[3];
+            std::vector<const double*> h_A_lg, h_B_lg;
+            std::vector<double*> h_C_lg;
+            std::vector<cublasOperation_t> transa_arr, transb_arr;
+            std::vector<int> m_arr, n_arr, k_arr, lda_arr, ldb_arr, ldc_arr, gsize_arr;
+            std::vector<double> alpha_arr, beta_arr;
+
+            size_t w_cursor = 0;
+            size_t s_cursor = 0;
+            for (int si = 0; si < scount; ++si) {
+                const auto& sl = batch_slices[si];
+                const size_t sl_w_off = w_cursor;
+                const size_t sl_s_off = s_cursor;
+                size_t local_col = 0;
+                for (int e = sl.e_beg; e < sl.e_end; ++e) {
+                    const auto& ed = flat_edges[e];
+                    gdescs.push_back({
+                        u_pao_off[sl.u],
+                        sl.npao_u,
+                        v_col_off[ed.src_u],
+                        ed.n_s,
+                        sl_w_off + local_col * static_cast<size_t>(sl.npao_u),
+                    });
+                    unpack_descs.push_back({
+                        ed.orig_idx,
+                        ed.n_d,
+                        ed.n_s,
+                        sl_s_off + local_col * static_cast<size_t>(sl.n_d),
+                    });
+                    local_col += static_cast<size_t>(ed.n_s);
+                }
+
+                const double* a_ptr = d_X_pno.get() + u_x_off[sl.u];
+                const double* b_ptr = d_W_gathered.get() + sl_w_off;
+                double* c_ptr = d_S_batch.get() + sl_s_off;
+                w_cursor += static_cast<size_t>(sl.npao_u) * static_cast<size_t>(sl.k_sub);
+                s_cursor += static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
+
+                if (sl.n_d <= 128) {
+                    const int ti = pick_tile_idx(sl.n_d, sl.k_sub);
+                    const int T = kTileSizes[ti];
+                    const int meta_id = static_cast<int>(h_ovl_metas[ti].size());
+                    h_ovl_metas[ti].push_back({a_ptr, b_ptr, c_ptr, sl.n_d, sl.k_sub, sl.npao_u});
+                    const int ntm = (sl.n_d + T - 1) / T;
+                    const int ntn = (sl.k_sub + T - 1) / T;
+                    for (int tn = 0; tn < ntn; ++tn) {
+                        for (int tm = 0; tm < ntm; ++tm) {
+                            h_ovl_tiles[ti].push_back({meta_id, static_cast<uint16_t>(tm), static_cast<uint16_t>(tn)});
+                        }
+                    }
+                } else {
+                    h_A_lg.push_back(a_ptr);
+                    h_B_lg.push_back(b_ptr);
+                    h_C_lg.push_back(c_ptr);
+                    if (!m_arr.empty() && m_arr.back() == sl.n_d && n_arr.back() == sl.k_sub &&
+                        k_arr.back() == sl.npao_u) {
+                        gsize_arr.back() += 1;
+                    } else {
+                        transa_arr.push_back(CUBLAS_OP_N);
+                        transb_arr.push_back(CUBLAS_OP_N);
+                        m_arr.push_back(sl.n_d);
+                        n_arr.push_back(sl.k_sub);
+                        k_arr.push_back(sl.npao_u);
+                        alpha_arr.push_back(1.0);
+                        beta_arr.push_back(0.0);
+                        lda_arr.push_back(sl.n_d);
+                        ldb_arr.push_back(sl.npao_u);
+                        ldc_arr.push_back(sl.n_d);
+                        gsize_arr.push_back(1);
+                    }
+                }
+            }
+
+            GpuBuf<GatherColEdgeDesc> d_gdescs(gdescs.size(), "DLPNO CCSD gather col descs");
+            CHECK_CUDA(cudaMemcpyAsync(d_gdescs.get(), gdescs.data(), gdescs.size() * sizeof(GatherColEdgeDesc),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            gather_w_colmajor_for_edges_kernel<<<static_cast<unsigned int>(gdescs.size()), 256, 0, stream_handle>>>(
+                static_cast<int>(gdescs.size()), nbf,
+                d_gdescs.get(), d_pao_idx.get(), d_W_chunk.get(), d_W_gathered.get());
+            CHECK_CUDA(cudaGetLastError());
+
+            GpuBuf<OvlSliceMeta> d_ovl_metas[3];
+            GpuBuf<TileWorkItem> d_ovl_tiles[3];
+            for (int ti = 0; ti < 3; ++ti) {
+                if (h_ovl_tiles[ti].empty()) continue;
+                d_ovl_metas[ti] = GpuBuf<OvlSliceMeta>(h_ovl_metas[ti].size(), "DLPNO CCSD ovl metas");
+                d_ovl_tiles[ti] = GpuBuf<TileWorkItem>(h_ovl_tiles[ti].size(), "DLPNO CCSD ovl tiles");
+                CHECK_CUDA(cudaMemcpyAsync(d_ovl_metas[ti].get(), h_ovl_metas[ti].data(),
+                                           h_ovl_metas[ti].size() * sizeof(OvlSliceMeta),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_ovl_tiles[ti].get(), h_ovl_tiles[ti].data(),
+                                           h_ovl_tiles[ti].size() * sizeof(TileWorkItem),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                launch_ovl_tiled(ti, static_cast<int>(h_ovl_tiles[ti].size()),
+                                 d_ovl_metas[ti].get(), d_ovl_tiles[ti].get());
+            }
+
+            GpuBuf<const double*> d_A_lg(h_A_lg.size(), "DLPNO CCSD ovl ptr A");
+            GpuBuf<const double*> d_B_lg(h_B_lg.size(), "DLPNO CCSD ovl ptr B");
+            GpuBuf<double*> d_C_lg(h_C_lg.size(), "DLPNO CCSD ovl ptr C");
+            if (!h_A_lg.empty()) {
+                CHECK_CUDA(cudaMemcpyAsync(d_A_lg.get(), h_A_lg.data(), h_A_lg.size() * sizeof(const double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_B_lg.get(), h_B_lg.data(), h_B_lg.size() * sizeof(const double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_C_lg.get(), h_C_lg.data(), h_C_lg.size() * sizeof(double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUBLAS(cublasDgemmGroupedBatched(
+                    cublas_handle,
+                    transa_arr.data(), transb_arr.data(),
+                    m_arr.data(), n_arr.data(), k_arr.data(),
+                    alpha_arr.data(),
+                    d_A_lg.get(), lda_arr.data(),
+                    d_B_lg.get(), ldb_arr.data(),
+                    beta_arr.data(),
+                    d_C_lg.get(), ldc_arr.data(),
+                    static_cast<int>(gsize_arr.size()),
+                    gsize_arr.data()));
+            }
+
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            t_xt_w_s += secs_since(t1);
+            timer_off("cuEST CCSD Overlaps: Gather + X^T*W");
+
+            auto t2 = clock::now();
+            std::vector<double> h_S_batch(batch_s_elems);
+            CHECK_CUDA(cudaMemcpyAsync(h_S_batch.data(), d_S_batch.get(),
+                                       batch_s_elems * sizeof(double),
+                                       cudaMemcpyDeviceToHost, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+            const size_t n_unpack = unpack_descs.size();
+#pragma omp parallel for schedule(static)
+            for (size_t ui = 0; ui < n_unpack; ++ui) {
+                const auto& ud = unpack_descs[ui];
+                auto mat = std::make_shared<Matrix>(ud.n_d, ud.n_s);
+                double** mp = mat->pointer();
+                const double* src = h_S_batch.data() + ud.s_batch_off;
+                for (int r = 0; r < ud.n_d; ++r) {
+                    for (int c = 0; c < ud.n_s; ++c) {
+                        mp[r][c] = src[static_cast<size_t>(c) * ud.n_d + r];
+                    }
+                }
+                out_overlaps[ud.orig_idx] = std::move(mat);
+            }
+            t_d2h_s += secs_since(t2);
+        }
+
+        v_start = v_end;
+    }
+
+    outfile->Printf(
+        "\n    cuEST CCSD PNO Overlaps summary: upload=%.3fs, S*X=%.3fs, gather+X^T*W=%.3fs, d2h+unpack=%.3fs\n"
+        "      unique_pairs=%d, unique_overlaps=%zu, fused_gemms=%zu, S_pno=%.3f GiB, src_chunks=%zu\n\n",
+        t_upload_s, t_sx_s, t_xt_w_s, t_d2h_s,
+        n_upairs, total_active_edges, n_fused_gemms,
+        static_cast<double>(total_ovl_elems * sizeof(double)) / (1024.0 * 1024.0 * 1024.0),
+        n_src_chunks);
 }
 
 struct DlpnoGpuDoi::Impl {

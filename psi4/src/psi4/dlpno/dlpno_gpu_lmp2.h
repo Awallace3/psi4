@@ -89,7 +89,9 @@ class DlpnoGpuLmp2 {
         std::vector<SharedMatrix>& Tt_iajb,
         const std::vector<SharedVector>& e_pno,
         const std::vector<int>& n_pno,
-        Options& options);
+        Options& options,
+        double e_conv_override = -1.0,
+        double r_conv_override = -1.0);
 
     void release() noexcept;
 
@@ -97,6 +99,22 @@ class DlpnoGpuLmp2 {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/**
+ * Compute arbitrary deduplicated PNO overlap matrices S(u, v) = X_pno[u]^T * S_pao * X_pno[v]
+ * on GPU using the chunked S_pao * X GEMM + coalesced gather + tiled {16, 24, 32} / cuBLAS engine.
+ * unique_u_edges[e] = {u, v} indexes into unique_pairs (canonical i <= j pair indices).
+ * Populates out_overlaps[e] with shape [n_pno[unique_pairs[u]], n_pno[unique_pairs[v]]].
+ */
+void compute_pno_overlaps_batch_gpu(
+    const SharedMatrix& S_pao,
+    const std::vector<int>& unique_pairs,
+    const std::vector<std::vector<int>>& lmopair_to_paos,
+    const std::vector<SharedMatrix>& X_pno,
+    const std::vector<int>& n_pno,
+    const std::vector<std::pair<int, int>>& unique_u_edges,
+    Options& options,
+    std::vector<SharedMatrix>& out_overlaps);
 
 struct DoiBlockSpan {
     int npts = 0;        // number of points in this grid block

@@ -247,6 +247,38 @@ __global__ void scatter_dfmo_tile_to_qia_kernel(
     }
 }
 
+// Gather DOI_uv-screened (u_local, v) PAO pairs from dense DFMO tile d_R_tile[naux, n_u, nbf]
+// into compact per-q output d_compact_out (one block per auxiliary function q).
+__global__ void gather_qab_tile_kernel(
+    int naux,
+    int n_u,
+    int nbf,
+    const double* __restrict__ d_R_tile,
+    const int* __restrict__ d_q_to_center,
+    const int* __restrict__ d_center_pair_off,
+    const int* __restrict__ d_center_pair_cnt,
+    const int* __restrict__ d_pair_u_local,
+    const int* __restrict__ d_pair_v,
+    const size_t* __restrict__ d_q_out_off,
+    double* __restrict__ d_compact_out) {
+    const int q = blockIdx.x;
+    if (q >= naux) return;
+
+    const int centerQ = d_q_to_center[q];
+    const int off = d_center_pair_off[centerQ];
+    const int cnt = d_center_pair_cnt[centerQ];
+    if (cnt <= 0) return;
+
+    const size_t q_base = static_cast<size_t>(q) * static_cast<size_t>(n_u) * static_cast<size_t>(nbf);
+    const size_t out_base = d_q_out_off[q];
+    for (int t = threadIdx.x; t < cnt; t += blockDim.x) {
+        const int u_loc = d_pair_u_local[off + t];
+        const int v = d_pair_v[off + t];
+        d_compact_out[out_base + static_cast<size_t>(t)] =
+            d_R_tile[q_base + static_cast<size_t>(u_loc) * static_cast<size_t>(nbf) + static_cast<size_t>(v)];
+    }
+}
+
 struct ChunkPairMeta {
     int i;
     int j;
@@ -713,13 +745,13 @@ __global__ void form_t_tt_init_e_kernel(
             const double t_rc = k_rc / denom;
             const double t_cr = k_cr / denom;
             const double tt_rc = 2.0 * t_rc - t_cr;
-            d_T_pao[m_off + t] = t_rc;
-            d_Tt_pao[m_off + t] = tt_rc;
+            if (d_T_pao != nullptr) d_T_pao[m_off + t] = t_rc;
+            if (d_Tt_pao != nullptr) d_Tt_pao[m_off + t] = tt_rc;
             local_e += k_rc * tt_rc;
             local_os += k_rc * t_rc;
         } else {
-            d_T_pao[m_off + t] = 0.0;
-            d_Tt_pao[m_off + t] = 0.0;
+            if (d_T_pao != nullptr) d_T_pao[m_off + t] = 0.0;
+            if (d_Tt_pao != nullptr) d_Tt_pao[m_off + t] = 0.0;
         }
     }
 
@@ -764,6 +796,119 @@ __global__ void count_pnos_kernel(
         }
     }
     d_n_pno[b] = kept;
+}
+
+// Count retained PNOs for CCSD prescreening (matching ccsd.cc:784-828):
+//   - Scales diagonal-pair (i == j) occupation numbers by 0.5
+//   - Applies OR'd (occ >= thresh || occ_pno/occ_total < t_cut_trace || |e_pno| < t_cut_energy*|e_init| || a < min_pno)
+//   - Preserves exact pre-push e_pno lag via O(a) parallel reduction per step
+//   - Enforces min_pnos_floor (1 for CCSD) when n_can > 0
+__global__ void count_pnos_ccsd_kernel(
+    int B,
+    int C,
+    int min_pno,
+    int min_pnos_floor,
+    double t_cut_trace,
+    double t_cut_energy,
+    const ChunkPairMeta* __restrict__ meta,
+    const int* __restrict__ d_n_can,
+    const double* __restrict__ d_W_D,
+    const double* __restrict__ d_e_init,
+    const double* __restrict__ d_K_pno_init,
+    const double* __restrict__ d_Tt_pno_init,
+    int* __restrict__ d_n_pno,
+    double* __restrict__ d_occ_last,
+    double* __restrict__ d_trace_out) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+
+    const int tid = threadIdx.x;
+    const ChunkPairMeta m = meta[b];
+    const int na = d_n_can[b];
+    const size_t c_off = static_cast<size_t>(b) * static_cast<size_t>(C);
+    const double diag_factor = (m.i == m.j) ? 0.5 : 1.0;
+
+    __shared__ double s_red[256];
+
+    double local_occ = 0.0;
+    for (int a = tid; a < na; a += blockDim.x) {
+        local_occ += diag_factor * d_W_D[c_off + (C - 1 - a)];
+    }
+    s_red[tid] = local_occ;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        __syncthreads();
+    }
+    const double occ_total = s_red[0];
+
+    const double thresh = m.pno_thresh;
+    const double e_target = t_cut_energy * fabs(d_e_init[b]);
+    const bool use_energy = (t_cut_energy > 0.0 && d_K_pno_init != nullptr && d_Tt_pno_init != nullptr);
+    const size_t cc_off = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(C);
+    const double* K_init = use_energy ? (d_K_pno_init + cc_off) : nullptr;
+    const double* Tt_init = use_energy ? (d_Tt_pno_init + cc_off) : nullptr;
+
+    double e_pno = 0.0;
+    double e_sub = 0.0;
+    double occ_pno = 0.0;
+    int cnt = 0;
+
+    for (int a = 0; a < na; ++a) {
+        const double occ_a = diag_factor * d_W_D[c_off + (C - 1 - a)];
+        const bool keep =
+            (fabs(occ_a) >= thresh) ||
+            (occ_total != 0.0 && (occ_pno / occ_total) < t_cut_trace) ||
+            (use_energy && fabs(e_pno) < e_target) ||
+            (a < min_pno);
+        if (!keep) break;
+
+        // Exact pre-push energy value (dot over previous a_curr before appending a).
+        e_pno = e_sub;
+        occ_pno += occ_a;
+
+        if (use_energy) {
+            const int ia = C - 1 - a;
+            double local_de = 0.0;
+            if (tid == 0) {
+                const size_t diag_idx = static_cast<size_t>(ia) * static_cast<size_t>(C) + ia;
+                local_de += K_init[diag_idx] * Tt_init[diag_idx];
+            }
+            for (int p = tid; p < cnt; p += blockDim.x) {
+                const int ip = C - 1 - p;
+                const size_t idx1 = static_cast<size_t>(ia) * static_cast<size_t>(C) + ip;
+                const size_t idx2 = static_cast<size_t>(ip) * static_cast<size_t>(C) + ia;
+                local_de += K_init[idx1] * Tt_init[idx1] + K_init[idx2] * Tt_init[idx2];
+            }
+            s_red[tid] = local_de;
+            __syncthreads();
+            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_red[tid] += s_red[tid + stride];
+                }
+                __syncthreads();
+            }
+            e_sub += s_red[0];
+        }
+        ++cnt;
+    }
+
+    int final_cnt = cnt;
+    if (na > 0 && final_cnt < min_pnos_floor) {
+        final_cnt = (min_pnos_floor < na) ? min_pnos_floor : na;
+    }
+
+    if (tid == 0) {
+        d_n_pno[b] = final_cnt;
+        if (d_occ_last != nullptr) {
+            d_occ_last[b] = (final_cnt > 0) ? (diag_factor * d_W_D[c_off + (C - final_cnt)]) : 0.0;
+        }
+        if (d_trace_out != nullptr) {
+            d_trace_out[b] = (occ_total != 0.0) ? (occ_pno / occ_total) : 0.0;
+        }
+    }
 }
 
 // Pack top n_pno[b] eigenvectors of D_ij ([C, C]) into compact X_pno_sub [Bs, C, Qs] (descending)
@@ -960,6 +1105,96 @@ void DlpnoGpuQia::scatter_tile_from_device(const double* d_R_tile, size_t i_star
     CHECK_CUDA(cudaGetLastError());
 }
 
+size_t DlpnoGpuQia::scatter_to_host_sparse(
+    const std::vector<int>& q_to_center,
+    const std::vector<std::vector<int>>& riatom_to_lmos_ext,
+    const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense,
+    const std::vector<std::vector<int>>& riatom_to_paos_ext,
+    std::vector<SharedMatrix>& qia_out) const {
+    if (!impl_ || !impl_->d_qia.get()) return 0;
+    const size_t naocc = impl_->naocc;
+    const size_t naux = impl_->naux;
+    const size_t nbf = impl_->nbf;
+
+    qia_out.clear();
+    qia_out.resize(naux);
+    size_t total_doubles = 0;
+
+#pragma omp parallel for schedule(static) reduction(+ : total_doubles)
+    for (size_t q = 0; q < naux; ++q) {
+        const int centerQ = q_to_center[q];
+        const size_t nlmo_q = riatom_to_lmos_ext[centerQ].size();
+        const size_t npao_q = riatom_to_paos_ext[centerQ].size();
+        qia_out[q] = std::make_shared<Matrix>("(iu|Q)", nlmo_q, npao_q);
+        total_doubles += nlmo_q * npao_q;
+    }
+
+    if (naocc == 0 || naux == 0 || nbf == 0) {
+        return total_doubles;
+    }
+
+    const size_t per_i_elems = naux * nbf;
+    const size_t per_i_bytes = per_i_elems * sizeof(double);
+    const size_t max_stage_bytes = 256ULL << 20;
+    const size_t chunk_i = std::max<size_t>(1, std::min(naocc, max_stage_bytes / std::max<size_t>(1, per_i_bytes)));
+
+    PnoPinnedBuf<double> h_stage;
+    h_stage.ensure(chunk_i * per_i_elems, "DLPNO GPU->host qia scatter staging");
+
+    for (size_t i_start = 0; i_start < naocc; i_start += chunk_i) {
+        const size_t n_i = std::min(chunk_i, naocc - i_start);
+        CHECK_CUDA(cudaMemcpyAsync(
+            h_stage.get(),
+            impl_->d_qia.get() + i_start * per_i_elems,
+            n_i * per_i_bytes,
+            cudaMemcpyDeviceToHost,
+            stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+        const double* h_ptr = h_stage.get();
+#pragma omp parallel for schedule(static)
+        for (size_t q = 0; q < naux; ++q) {
+            const int centerQ = q_to_center[q];
+            const auto& lmo_dense = riatom_to_lmos_ext_dense[centerQ];
+            const auto& pao_list = riatom_to_paos_ext[centerQ];
+            const size_t npao_q = pao_list.size();
+            if (npao_q == 0 || riatom_to_lmos_ext[centerQ].empty()) continue;
+
+            double** qia_q = qia_out[q]->pointer();
+            for (size_t ii = 0; ii < n_i; ++ii) {
+                const int i_local = lmo_dense[i_start + ii];
+                if (i_local == -1) continue;
+                double* dst = qia_q[i_local];
+                const double* src = h_ptr + (ii * naux + q) * nbf;
+                for (size_t u_local = 0; u_local < npao_q; ++u_local) {
+                    dst[u_local] = src[pao_list[u_local]];
+                }
+            }
+        }
+    }
+
+    return total_doubles;
+}
+
+void gather_qab_tile_from_device(
+    int naux,
+    int n_u,
+    int nbf,
+    const double* d_R_tile,
+    const int* d_q_to_center,
+    const int* d_center_pair_off,
+    const int* d_center_pair_cnt,
+    const int* d_pair_u_local,
+    const int* d_pair_v,
+    const size_t* d_q_out_off,
+    double* d_compact_out) {
+    if (naux <= 0 || n_u <= 0 || nbf <= 0) return;
+    gather_qab_tile_kernel<<<static_cast<unsigned int>(naux), 256, 0, stream_handle>>>(
+        naux, n_u, nbf, d_R_tile, d_q_to_center, d_center_pair_off, d_center_pair_cnt,
+        d_pair_u_local, d_pair_v, d_q_out_off, d_compact_out);
+    CHECK_CUDA(cudaGetLastError());
+}
+
 double* DlpnoGpuQia::data() const noexcept { return impl_ ? impl_->d_qia.get() : nullptr; }
 size_t DlpnoGpuQia::naocc() const noexcept { return impl_ ? impl_->naocc : 0; }
 size_t DlpnoGpuQia::naux() const noexcept { return impl_ ? impl_->naux : 0; }
@@ -998,7 +1233,8 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     std::vector<int>& n_pno,
     std::vector<double>& de_pno,
     std::vector<double>& de_pno_os,
-    std::vector<double>& de_pno_ss) {
+    std::vector<double>& de_pno_ss,
+    const DlpnoGpuPnoCriteria& criteria) {
     using clock = std::chrono::steady_clock;
     auto secs_since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
@@ -1011,19 +1247,32 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     const double s_cut = options.get_double("S_CUT");
     const bool has_gpu_qia = (gpu_qia != nullptr && gpu_qia->data() != nullptr);
 
-    outfile->Printf("\n  ==> Forming Pair Natural Orbitals (cuEST GPU) <==\n");
-
-    K_iajb.resize(n_lmo_pairs);
-    T_iajb.resize(n_lmo_pairs);
-    Tt_iajb.resize(n_lmo_pairs);
-    X_pno.resize(n_lmo_pairs);
-    e_pno.resize(n_lmo_pairs);
-    n_pno.resize(n_lmo_pairs, 0);
-    de_pno.resize(n_lmo_pairs, 0.0);
-    de_pno_os.resize(n_lmo_pairs, 0.0);
-    de_pno_ss.resize(n_lmo_pairs, 0.0);
+    if (criteria.sc_only) {
+        outfile->Printf("\n  ==> Semi-Canonical MP2 Pair Prescreening (cuEST GPU) <==\n\n");
+    } else if (criteria.ccsd_mode) {
+        outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LMP2, cuEST GPU) <==\n");
+    } else {
+        outfile->Printf("\n  ==> Forming Pair Natural Orbitals (cuEST GPU) <==\n");
+    }
 
     DlpnoGpuPnoOutput out{};
+    out.e_ijs_init.assign(n_lmo_pairs, 0.0);
+
+    if (!criteria.sc_only) {
+        K_iajb.resize(n_lmo_pairs);
+        T_iajb.resize(n_lmo_pairs);
+        Tt_iajb.resize(n_lmo_pairs);
+        X_pno.resize(n_lmo_pairs);
+        e_pno.resize(n_lmo_pairs);
+        n_pno.resize(n_lmo_pairs, 0);
+        de_pno.resize(n_lmo_pairs, 0.0);
+        de_pno_os.resize(n_lmo_pairs, 0.0);
+        de_pno_ss.resize(n_lmo_pairs, 0.0);
+        if (criteria.occ_pno_out) criteria.occ_pno_out->assign(n_lmo_pairs, 0.0);
+        if (criteria.trace_pno_out) criteria.trace_pno_out->assign(n_lmo_pairs, 0.0);
+        if (criteria.e_ratio_pno_out) criteria.e_ratio_pno_out->assign(n_lmo_pairs, 0.0);
+    }
+
     if (n_lmo_pairs == 0) {
         return out;
     }
@@ -1103,12 +1352,14 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     const double one = 1.0, zero = 0.0;
 
     // Helper: check if a chunk of size B with dims (A, P) fits within target_bytes (and rem_budget).
+    const size_t s2_cc_mats =
+        criteria.sc_only ? 6ULL : ((criteria.ccsd_mode && criteria.t_cut_energy > 0.0) ? 9ULL : 8ULL);
     auto chunk_fits = [&](int B, int A, int P, size_t target_bytes) -> bool {
         const size_t stage1_per_pair =
             (static_cast<size_t>(A) * A + 2ULL * static_cast<size_t>(A) * P + 3ULL * static_cast<size_t>(P) * P) *
             sizeof(double);
         const size_t stage2_per_pair =
-            (8ULL * static_cast<size_t>(P) * P + 8ULL * static_cast<size_t>(P)) * sizeof(double);
+            (s2_cc_mats * static_cast<size_t>(P) * P + 8ULL * static_cast<size_t>(P)) * sizeof(double);
         const size_t peak_s1 = static_cast<size_t>(B) * stage1_per_pair;
         if (peak_s1 + (8ULL << 20) > target_bytes) return false;
         const size_t peak_s2_base = static_cast<size_t>(B) * stage2_per_pair;
@@ -1189,7 +1440,8 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 const int ij = bucket_pairs[pos + b];
                 const int i = ij_to_i_j[ij].first;
                 const int j = ij_to_i_j[ij].second;
-                const double scale = (i < ncore || j < ncore) ? t_cut_pno_core_scale : 1.0;
+                double scale = (i < ncore || j < ncore) ? t_cut_pno_core_scale : 1.0;
+                if (i == j) scale *= criteria.t_cut_pno_diag_scale;
                 h_meta[b] = {
                     i,
                     j,
@@ -1269,26 +1521,28 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 d_L_full.reset();
                 t_orth_can_s += secs_since(t2a);
                 timer_off("cuEST PNO: PAO Orthocanonicalize");
-                for (int b = 0; b < B; ++b) {
-                    const int ij = bucket_pairs[pos + b];
-                    const int ji = ij_to_ji[ij];
-                    const int i = ij_to_i_j[ij].first;
-                    const int j = ij_to_i_j[ij].second;
-                    auto K_mat = std::make_shared<Matrix>("K_pno", 0, 0);
-                    auto T_mat = std::make_shared<Matrix>("T_pno", 0, 0);
-                    auto X_mat = std::make_shared<Matrix>("X_pno", h_meta[b].npao_u, 0);
-                    auto e_vec = std::make_shared<Vector>("e_pno", 0);
-                    K_iajb[ij] = K_mat;
-                    T_iajb[ij] = T_mat;
-                    X_pno[ij] = X_mat;
-                    e_pno[ij] = e_vec;
-                    n_pno[ij] = 0;
-                    if (i < j) {
-                        K_iajb[ji] = K_mat;
-                        T_iajb[ji] = T_mat;
-                        X_pno[ji] = X_mat;
-                        e_pno[ji] = e_vec;
-                        n_pno[ji] = 0;
+                if (!criteria.sc_only) {
+                    for (int b = 0; b < B; ++b) {
+                        const int ij = bucket_pairs[pos + b];
+                        const int ji = ij_to_ji[ij];
+                        const int i = ij_to_i_j[ij].first;
+                        const int j = ij_to_i_j[ij].second;
+                        auto K_mat = std::make_shared<Matrix>("K_pno", 0, 0);
+                        auto T_mat = std::make_shared<Matrix>("T_pno", 0, 0);
+                        auto X_mat = std::make_shared<Matrix>("X_pno", h_meta[b].npao_u, 0);
+                        auto e_vec = std::make_shared<Vector>("e_pno", 0);
+                        K_iajb[ij] = K_mat;
+                        T_iajb[ij] = T_mat;
+                        X_pno[ij] = X_mat;
+                        e_pno[ij] = e_vec;
+                        n_pno[ij] = 0;
+                        if (i < j) {
+                            K_iajb[ji] = K_mat;
+                            T_iajb[ji] = T_mat;
+                            X_pno[ji] = X_mat;
+                            e_pno[ji] = e_vec;
+                            n_pno[ji] = 0;
+                        }
                     }
                 }
                 pos = end_pos;
@@ -1512,8 +1766,8 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
             PnoGpuBuf<double> d_U_F(static_cast<size_t>(B) * cc_stride, "DLPNO PNO X_can");
             PnoGpuBuf<double> d_tmp1(static_cast<size_t>(B) * cc_stride, "DLPNO PNO tmp1");
-            PnoGpuBuf<double> d_T_pao(static_cast<size_t>(B) * cc_stride, "DLPNO PNO T_pao");
-            PnoGpuBuf<double> d_Tt_pao(static_cast<size_t>(B) * cc_stride, "DLPNO PNO Tt_pao");
+            PnoGpuBuf<double> d_T_pao(criteria.sc_only ? 0 : static_cast<size_t>(B) * cc_stride, "DLPNO PNO T_pao");
+            PnoGpuBuf<double> d_Tt_pao(criteria.sc_only ? 0 : static_cast<size_t>(B) * cc_stride, "DLPNO PNO Tt_pao");
             PnoGpuBuf<double> d_W(static_cast<size_t>(B) * C, "DLPNO PNO W");
             PnoGpuBuf<double> d_e_pao(static_cast<size_t>(B) * C, "DLPNO PNO e_pao");
             PnoGpuBuf<int> d_syev_info(B, "DLPNO PNO syev info");
@@ -1592,6 +1846,23 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 d_T_pao.get(), d_Tt_pao.get(), d_e_init.get(), d_e_os_init.get());
             CHECK_CUDA(cudaGetLastError());
 
+            if (criteria.sc_only) {
+                std::vector<double> h_e_init(B, 0.0);
+                CHECK_CUDA(cudaMemcpyAsync(h_e_init.data(), d_e_init.get(), B * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                for (int b = 0; b < B; ++b) {
+                    const int ij = bucket_pairs[pos + b];
+                    const int ji = ij_to_ji[ij];
+                    out.e_ijs_init[ij] = h_e_init[b];
+                    if (ji != ij) out.e_ijs_init[ji] = h_e_init[b];
+                }
+                t_pno_eig_s += secs_since(t3);
+                timer_off("cuEST PNO: PNO Eig + Canonicalize");
+                pos = end_pos;
+                continue;
+            }
+
             // D_ij = Tt_pao * T_pao^T + Tt_pao^T * T_pao (stored in d_work)
             CHECK_CUBLAS(cublasDgemmStridedBatched(
                 cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
@@ -1629,9 +1900,60 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 }
             }
 
-            count_pnos_kernel<<<static_cast<unsigned int>((B + 127) / 128), 128, 0, stream_handle>>>(
-                B, C, min_pno, d_meta.get(), d_n_can.get(), d_W.get(), d_n_pno.get());
-            CHECK_CUDA(cudaGetLastError());
+            std::vector<double> h_occ_last, h_trace;
+            if (criteria.ccsd_mode) {
+                PnoGpuBuf<double> d_occ_last(criteria.occ_pno_out ? B : 0, "DLPNO PNO occ_last");
+                PnoGpuBuf<double> d_trace_out(criteria.trace_pno_out ? B : 0, "DLPNO PNO trace_out");
+                PnoGpuBuf<double> d_K_pno_init;
+                if (criteria.t_cut_energy > 0.0) {
+                    d_K_pno_init = PnoGpuBuf<double>(static_cast<size_t>(B) * cc_stride, "DLPNO PNO K_pno_init");
+                    // K_pno_init = V_D^T * K_pao_can * V_D
+                    CHECK_CUBLAS(cublasDgemmStridedBatched(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        C, C, C, &one, d_K_sub.get(), C, static_cast<long long>(cc_stride),
+                        d_work.get(), C, static_cast<long long>(cc_stride),
+                        &zero, d_tmp1.get(), C, static_cast<long long>(cc_stride), B));
+                    CHECK_CUBLAS(cublasDgemmStridedBatched(
+                        cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                        C, C, C, &one, d_work.get(), C, static_cast<long long>(cc_stride),
+                        d_tmp1.get(), C, static_cast<long long>(cc_stride),
+                        &zero, d_K_pno_init.get(), C, static_cast<long long>(cc_stride), B));
+                    // Tt_pno_init = V_D^T * Tt_pao * V_D (overwrites d_Tt_pao, which is scratch after D_ij!)
+                    CHECK_CUBLAS(cublasDgemmStridedBatched(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        C, C, C, &one, d_Tt_pao.get(), C, static_cast<long long>(cc_stride),
+                        d_work.get(), C, static_cast<long long>(cc_stride),
+                        &zero, d_tmp1.get(), C, static_cast<long long>(cc_stride), B));
+                    CHECK_CUBLAS(cublasDgemmStridedBatched(
+                        cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                        C, C, C, &one, d_work.get(), C, static_cast<long long>(cc_stride),
+                        d_tmp1.get(), C, static_cast<long long>(cc_stride),
+                        &zero, d_Tt_pao.get(), C, static_cast<long long>(cc_stride), B));
+                }
+
+                count_pnos_ccsd_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                    B, C, min_pno, criteria.min_pnos_floor, criteria.t_cut_trace, criteria.t_cut_energy,
+                    d_meta.get(), d_n_can.get(), d_W.get(), d_e_init.get(),
+                    d_K_pno_init.get(), criteria.t_cut_energy > 0.0 ? d_Tt_pao.get() : nullptr,
+                    d_n_pno.get(), d_occ_last.get(), d_trace_out.get());
+                CHECK_CUDA(cudaGetLastError());
+
+                if (criteria.occ_pno_out) {
+                    h_occ_last.resize(B, 0.0);
+                    CHECK_CUDA(cudaMemcpyAsync(h_occ_last.data(), d_occ_last.get(), B * sizeof(double),
+                                               cudaMemcpyDeviceToHost, stream_handle));
+                }
+                if (criteria.trace_pno_out) {
+                    h_trace.resize(B, 0.0);
+                    CHECK_CUDA(cudaMemcpyAsync(h_trace.data(), d_trace_out.get(), B * sizeof(double),
+                                               cudaMemcpyDeviceToHost, stream_handle));
+                }
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            } else {
+                count_pnos_kernel<<<static_cast<unsigned int>((B + 127) / 128), 128, 0, stream_handle>>>(
+                    B, C, min_pno, d_meta.get(), d_n_can.get(), d_W.get(), d_n_pno.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
 
             std::vector<int> h_n_pno(B, 0);
             std::vector<double> h_e_init(B, 0.0), h_e_os_init(B, 0.0);
@@ -1642,6 +1964,13 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             CHECK_CUDA(cudaMemcpyAsync(h_e_os_init.data(), d_e_os_init.get(), B * sizeof(double),
                                        cudaMemcpyDeviceToHost, stream_handle));
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+            for (int b = 0; b < B; ++b) {
+                const int ij = bucket_pairs[pos + b];
+                const int ji = ij_to_ji[ij];
+                out.e_ijs_init[ij] = h_e_init[b];
+                if (ji != ij) out.e_ijs_init[ji] = h_e_init[b];
+            }
 
             // Partition active pairs into up to 3 Q-bands (<=32, 33..64, >64) so weak pairs with 10..30 PNOs
             // don't pay Q=112 eigensolve, GEMM, or D2H padding caused by a few strong pairs in the same chunk!
@@ -1935,6 +2264,11 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                     de_pno[ij] = de_ij;
                     de_pno_os[ij] = de_os_ij;
                     de_pno_ss[ij] = de_ss_ij;
+                    if (criteria.occ_pno_out) (*criteria.occ_pno_out)[ij] = h_occ_last[b];
+                    if (criteria.trace_pno_out) (*criteria.trace_pno_out)[ij] = h_trace[b];
+                    if (criteria.e_ratio_pno_out) {
+                        (*criteria.e_ratio_pno_out)[ij] = (h_e_init[b] != 0.0) ? (h_e_trunc[s] / h_e_init[b]) : 0.0;
+                    }
 
                     if (i < j) {
                         K_iajb[ji] = K_mat->transpose();
@@ -1946,6 +2280,9 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                         de_pno_os[ji] = de_os_ij;
                         // Match upstream dlpno.cc:1971 parity (de_pno_ss_[ji] = de_pno_ij_os).
                         de_pno_ss[ji] = de_os_ij;
+                        if (criteria.occ_pno_out) (*criteria.occ_pno_out)[ji] = (*criteria.occ_pno_out)[ij];
+                        if (criteria.trace_pno_out) (*criteria.trace_pno_out)[ji] = (*criteria.trace_pno_out)[ij];
+                        if (criteria.e_ratio_pno_out) (*criteria.e_ratio_pno_out)[ji] = (*criteria.e_ratio_pno_out)[ij];
                     }
                 }
                 t_d2h_scatter_s += secs_since(t4);
@@ -1956,23 +2293,28 @@ DlpnoGpuPnoOutput pno_transform_gpu(
         }
     }
 
-    int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        pno_count_total += n_pno[ij];
-        pno_count_min = std::min(pno_count_min, n_pno[ij]);
-        pno_count_max = std::max(pno_count_max, n_pno[ij]);
-        out.de_pno_total += de_pno[ij];
-        out.de_pno_total_os += de_pno_os[ij];
-        out.de_pno_total_ss += de_pno_ss[ij];
+    if (!criteria.sc_only) {
+        int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            pno_count_total += n_pno[ij];
+            pno_count_min = std::min(pno_count_min, n_pno[ij]);
+            pno_count_max = std::max(pno_count_max, n_pno[ij]);
+            out.de_pno_total += de_pno[ij];
+            out.de_pno_total_os += de_pno_os[ij];
+            out.de_pno_total_ss += de_pno_ss[ij];
+        }
+
+        if (!criteria.ccsd_mode) {
+            outfile->Printf("  \n");
+            outfile->Printf("    Natural Orbitals per Local MO pair:\n");
+            outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
+            outfile->Printf("      Min: %3d NOs \n", pno_count_min);
+            outfile->Printf("      Max: %3d NOs \n", pno_count_max);
+            outfile->Printf("  \n");
+            outfile->Printf("    PNO truncation energy = %.12f\n", out.de_pno_total);
+        }
     }
 
-    outfile->Printf("  \n");
-    outfile->Printf("    Natural Orbitals per Local MO pair:\n");
-    outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
-    outfile->Printf("      Min: %3d NOs \n", pno_count_min);
-    outfile->Printf("      Max: %3d NOs \n", pno_count_max);
-    outfile->Printf("  \n");
-    outfile->Printf("    PNO truncation energy = %.12f\n", out.de_pno_total);
     outfile->Printf(
         "\n    cuEST PNO Transform summary: gather=%.3fs, metric+K=%.3fs, orth+can=%.3fs, pno_eig=%.3fs, d2h+scatter=%.3fs\n"
         "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
@@ -1984,11 +2326,13 @@ DlpnoGpuPnoOutput pno_transform_gpu(
         (sum_npao_eff > 0.0) ? (sum_P_eff / sum_npao_eff) : 1.0,
         (sum_ncan_eff > 0.0) ? (sum_C_eff / sum_ncan_eff) : 1.0);
 
+    if (!criteria.sc_only) {
 #pragma omp parallel for schedule(static, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        Tt_iajb[ij] = T_iajb[ij]->clone();
-        Tt_iajb[ij]->scale(2.0);
-        Tt_iajb[ij]->subtract(T_iajb[ij]->transpose());
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            Tt_iajb[ij] = T_iajb[ij]->clone();
+            Tt_iajb[ij]->scale(2.0);
+            Tt_iajb[ij]->subtract(T_iajb[ij]->transpose());
+        }
     }
 
     return out;

@@ -49,6 +49,19 @@ struct DlpnoGpuPnoOutput {
     double de_pno_total = 0.0;
     double de_pno_total_os = 0.0;
     double de_pno_total_ss = 0.0;
+    std::vector<double> e_ijs_init;  // [n_lmo_pairs] SC-LMP2 pair energies before PNO truncation
+};
+
+struct DlpnoGpuPnoCriteria {
+    bool sc_only = false;              // Stop after SC-LMP2 pair energies (CCSD crude prescreening)
+    bool ccsd_mode = false;            // Scale D_ij by 0.5 for i == j and enforce CCSD truncation criteria
+    double t_cut_pno_diag_scale = 1.0; // Multiplier on t_cut_pno for diagonal pairs i == j
+    double t_cut_trace = 0.0;          // Trace recovery threshold (CCSD T_CUT_TRACE_MP2)
+    double t_cut_energy = 0.0;         // Energy recovery threshold (CCSD T_CUT_ENERGY_MP2)
+    int min_pnos_floor = 0;            // Minimum retained PNOs after truncation (1 for CCSD, 0 for MP2)
+    std::vector<double>* occ_pno_out = nullptr;
+    std::vector<double>* trace_pno_out = nullptr;
+    std::vector<double>* e_ratio_pno_out = nullptr;
 };
 
 /**
@@ -66,6 +79,15 @@ class DlpnoGpuQia {
 
     // Transpose-scatter a DFMO tile d_R[naux, n_i, nbf] -> d_qia[i_start..i_start+n_i-1, naux, nbf].
     void scatter_tile_from_device(const double* d_R_tile, size_t i_start, size_t n_i);
+
+    // Scatter GPU-resident dense [naocc, naux, nbf] into host sparse qia[q](i_local, u_local).
+    // Returns total sparse doubles populated.
+    size_t scatter_to_host_sparse(
+        const std::vector<int>& q_to_center,
+        const std::vector<std::vector<int>>& riatom_to_lmos_ext,
+        const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense,
+        const std::vector<std::vector<int>>& riatom_to_paos_ext,
+        std::vector<SharedMatrix>& qia_out) const;
 
     double* data() const noexcept;
     size_t naocc() const noexcept;
@@ -118,7 +140,23 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     std::vector<int>& n_pno,
     std::vector<double>& de_pno,
     std::vector<double>& de_pno_os,
-    std::vector<double>& de_pno_ss);
+    std::vector<double>& de_pno_ss,
+    const DlpnoGpuPnoCriteria& criteria = DlpnoGpuPnoCriteria{});
+
+// Gather DOI_uv-screened (u, v) pairs from dense DFMO tile d_R_tile[naux, n_u, nbf]
+// into compact per-q output d_compact_out on GPU (one block per auxiliary function q).
+void gather_qab_tile_from_device(
+    int naux,
+    int n_u,
+    int nbf,
+    const double* d_R_tile,
+    const int* d_q_to_center,
+    const int* d_center_pair_off,
+    const int* d_center_pair_cnt,
+    const int* d_pair_u_local,
+    const int* d_pair_v,
+    const size_t* d_q_out_off,
+    double* d_compact_out);
 
 }  // namespace dlpno
 }  // namespace psi

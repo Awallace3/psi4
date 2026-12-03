@@ -28,6 +28,10 @@
 
 #include "dlpno.h"
 #include "sparse.h"
+#ifdef USING_cuEST
+#include "dlpno_gpu_lmp2.h"
+#include "dlpno_gpu_pno.h"
+#endif
 
 #include "psi4/lib3index/3index.h"
 #include "psi4/libdiis/diismanager.h"
@@ -326,13 +330,142 @@ inline std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
 }
 
 void DLPNOCCSD::compute_pno_overlaps() {
-
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
-    
+
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_nn_.resize(n_lmo_pairs);
     if (!low_memory_overlap_) S_pno_ij_mn_.resize(n_lmo_pairs);
+
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+#ifdef USING_cuEST
+        std::vector<int> unique_pairs;
+        std::vector<int> pair_to_upair(n_lmo_pairs, -1);
+        unique_pairs.reserve(n_lmo_pairs);
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            if (ij_to_i_j_[ij].first <= ij_to_i_j_[ij].second) {
+                const int u = static_cast<int>(unique_pairs.size());
+                unique_pairs.push_back(ij);
+                pair_to_upair[ij] = u;
+                pair_to_upair[ij_to_ji_[ij]] = u;
+            }
+        }
+
+        std::unordered_map<uint64_t, size_t> edge_map;
+        std::vector<std::pair<int, int>> unique_u_edges;
+        std::vector<char> need_transpose;
+
+        auto register_edge = [&](int u1, int u2) -> size_t {
+            const int lo = (u1 <= u2) ? u1 : u2;
+            const int hi = (u1 <= u2) ? u2 : u1;
+            const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+            auto it = edge_map.find(key);
+            size_t eid;
+            if (it == edge_map.end()) {
+                eid = unique_u_edges.size();
+                edge_map.emplace(key, eid);
+                unique_u_edges.emplace_back(lo, hi);
+                need_transpose.push_back(0);
+            } else {
+                eid = it->second;
+            }
+            if (u1 > u2) need_transpose[eid] = 1;
+            return eid;
+        };
+
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            int i, j;
+            std::tie(i, j) = ij_to_i_j_[ij];
+            const int u_ij = pair_to_upair[ij];
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
+
+            S_pno_ij_kj_[ij].resize(naocc);
+            for (int k = 0; k < naocc; ++k) {
+                const int kj = i_j_to_ij_[k][j];
+                if (kj != -1) register_edge(u_ij, pair_to_upair[kj]);
+            }
+
+            if (i > j) continue;
+
+            S_pno_ij_nn_[ij].resize(naocc);
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                const int k = lmopair_to_lmos_[ij][k_ij];
+                const int kk = i_j_to_ij_[k][k];
+                register_edge(u_ij, pair_to_upair[kk]);
+            }
+
+            if (!low_memory_overlap_) {
+                S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
+                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                    const int mn = i_j_to_ij_[m][n];
+                    if (i == m || i == n || j == m || j == n || m == n) continue;
+                    if (mn == -1 || m_ij > n_ij) continue;
+                    register_edge(u_ij, pair_to_upair[mn]);
+                }
+            }
+        }
+
+        std::vector<SharedMatrix> unique_ovls;
+        compute_pno_overlaps_batch_gpu(
+            S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls);
+
+        const size_t n_uedges = unique_u_edges.size();
+        std::vector<SharedMatrix> unique_ovls_T(n_uedges);
+#pragma omp parallel for schedule(static)
+        for (size_t eid = 0; eid < n_uedges; ++eid) {
+            if (need_transpose[eid]) {
+                unique_ovls_T[eid] = unique_ovls[eid]->transpose();
+            }
+        }
+
+        auto fetch_ovl = [&](int u1, int u2) -> SharedMatrix {
+            const int lo = (u1 <= u2) ? u1 : u2;
+            const int hi = (u1 <= u2) ? u2 : u1;
+            const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+            const size_t eid = edge_map.at(key);
+            return (u1 <= u2) ? unique_ovls[eid] : unique_ovls_T[eid];
+        };
+
+#pragma omp parallel for schedule(static)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            int i, j;
+            std::tie(i, j) = ij_to_i_j_[ij];
+            const int u_ij = pair_to_upair[ij];
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
+
+            for (int k = 0; k < naocc; ++k) {
+                const int kj = i_j_to_ij_[k][j];
+                if (kj != -1) {
+                    S_pno_ij_kj_[ij][k] = fetch_ovl(u_ij, pair_to_upair[kj]);
+                }
+            }
+
+            if (i > j) continue;
+
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                const int k = lmopair_to_lmos_[ij][k_ij];
+                const int kk = i_j_to_ij_[k][k];
+                S_pno_ij_nn_[ij][k] = fetch_ovl(u_ij, pair_to_upair[kk]);
+            }
+
+            if (!low_memory_overlap_) {
+                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                    const int mn = i_j_to_ij_[m][n];
+                    if (i == m || i == n || j == m || j == n || m == n) continue;
+                    if (mn == -1 || m_ij > n_ij) continue;
+                    S_pno_ij_mn_[ij][mn_ij] = fetch_ovl(u_ij, pair_to_upair[mn]);
+                }
+            }
+        }
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_CCSD=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -675,6 +808,86 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
     const int MIN_PNOS = options_.get_int("MIN_PNOS");
 
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM")) {
+#ifdef USING_cuEST
+        DlpnoGpuPnoCriteria crit{};
+        if constexpr (crude) {
+            crit.sc_only = true;
+        } else {
+            crit.ccsd_mode = true;
+            crit.t_cut_pno_diag_scale = T_CUT_PNO_DIAG_SCALE_;
+            crit.t_cut_trace = T_CUT_TRACE_MP2_;
+            crit.t_cut_energy = T_CUT_ENERGY_MP2_;
+            crit.min_pnos_floor = 1;
+            crit.occ_pno_out = &occ_pno_;
+            crit.trace_pno_out = &trace_pno_;
+            crit.e_ratio_pno_out = &e_ratio_pno_;
+        }
+
+        auto gpu_out = pno_transform_gpu(
+            basisset_, ribasis_, full_metric_, S_pao_, F_pao_, F_lmo_, qia_, gpu_qia_.get(),
+            ij_to_i_j_, ij_to_ji_, lmopair_to_paos_, lmopair_to_ribfs_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_,
+            ncore_, T_CUT_PNO_MP2_, T_CUT_PNO_CORE_SCALE_, options_,
+            K_iajb_, T_iajb_, Tt_iajb_, X_pno_, e_pno_, n_pno_,
+            de_pno_, de_pno_os_, de_pno_ss_, crit);
+
+        if constexpr (!crude) {
+            // Materialize host sparse qia_ (needed by compute_pno_integrals & triples) and release VRAM before LMP2.
+            materialize_host_qia_from_gpu();
+
+            int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
+            double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
+            double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
+            double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
+            de_pno_total_ = 0.0;
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                pno_count_total += n_pno_[ij];
+                pno_count_min = std::min(pno_count_min, n_pno_[ij]);
+                pno_count_max = std::max(pno_count_max, n_pno_[ij]);
+
+                occ_number_total += occ_pno_[ij];
+                occ_number_min = std::min(occ_number_min, occ_pno_[ij]);
+                occ_number_max = std::max(occ_number_max, occ_pno_[ij]);
+
+                trace_total += trace_pno_[ij];
+                trace_min = std::min(trace_min, trace_pno_[ij]);
+                trace_max = std::max(trace_max, trace_pno_[ij]);
+
+                energy_total += e_ratio_pno_[ij];
+                energy_min = std::min(energy_min, e_ratio_pno_[ij]);
+                energy_max = std::max(energy_max, e_ratio_pno_[ij]);
+
+                de_pno_total_ += de_pno_[ij];
+            }
+
+            outfile->Printf("  \n");
+            outfile->Printf("    Natural Orbitals per Local MO pair:\n");
+            outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
+            outfile->Printf("      Min: %3d NOs \n", pno_count_min);
+            outfile->Printf("      Max: %3d NOs \n\n", pno_count_max);
+
+            outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
+            outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
+            outfile->Printf("      Max Occ Number Tol: %.3e \n\n", occ_number_max);
+
+            outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
+            outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
+            outfile->Printf("      Max Trace Sum: %.6f \n\n", trace_max);
+
+            outfile->Printf("      Avg Energy Ratio: %.6f \n", energy_total / n_lmo_pairs);
+            outfile->Printf("      Min Energy Ratio: %.6f \n", energy_min);
+            outfile->Printf("      Max Energy Ratio: %.6f \n\n", energy_max);
+
+            outfile->Printf("    PNO truncation energy = %.12f\n", de_pno_total_);
+        }
+
+        return gpu_out.e_ijs_init;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_PNO_TRANSFORM=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     std::vector<double> e_ijs(n_lmo_pairs);
 
     if constexpr (crude) {
@@ -990,6 +1203,29 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         throw PSIEXCEPTION("  Too little memory given for PNO-LMP2 Algorithm!");
     }
 
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_LMP2")) {
+#ifdef USING_cuEST
+        DlpnoGpuLmp2 gpu_lmp2;
+        gpu_lmp2.compute_pno_overlaps(
+            naocc, S_pao_, F_lmo_, ij_to_i_j_, i_j_to_ij_, ij_to_ji_, lmopair_to_paos_, X_pno_, n_pno_, options_);
+        gpu_lmp2.solve_lmp2(
+            F_lmo_, ij_to_i_j_, ij_to_ji_, K_iajb_, T_iajb_, Tt_iajb_, e_pno_, n_pno_, options_,
+            0.01 * options_.get_double("E_CONVERGENCE"), 0.01 * options_.get_double("R_CONVERGENCE"));
+
+        std::vector<double> e_ijs(n_lmo_pairs, 0.0);
+        double e_curr = 0.0;
+#pragma omp parallel for schedule(static) reduction(+ : e_curr)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            e_ijs[ij] = K_iajb_[ij]->vector_dot(Tt_iajb_[ij]);
+            e_curr += e_ijs[ij];
+        }
+        e_lmp2_ = e_curr;
+        return e_ijs;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_LMP2=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     // => Form PNO overlap integrals for preceeding DLPNO-MP2 iterations
 
     std::vector<std::vector<SharedMatrix>> S_pno_ij_ik(n_lmo_pairs);
@@ -1178,14 +1414,7 @@ void DLPNOCCSD::recompute_pnos() {
 
         if (i > j) continue;
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
         auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-
-        SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
-        SharedVector e_pao_ij;  // energies of the canonical PAOs
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
-
-        S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
         auto F_pno_ij_init = linalg::triplet(X_pno_[ij], F_pao_ij, X_pno_[ij], true, false, false);
 
         // Construct pair density from amplitudes
@@ -1218,13 +1447,18 @@ void DLPNOCCSD::recompute_pnos() {
         auto K_pno_init = linalg::triplet(X_pno_ij, K_iajb_[ij], X_pno_ij, true, false, false);
         auto Tt_pno_init = linalg::triplet(X_pno_ij, Tt_iajb_[ij], X_pno_ij, true, false, false);
 
+        double** K_pno_p = K_pno_init->pointer();
+        double** Tt_pno_p = Tt_pno_init->pointer();
         for (size_t a = 0; a < nvir_ij; ++a) {
             if (fabs(pno_occ.get(a)) >= t_cut_scale * T_CUT_PNO_ || occ_pno / occ_total < T_CUT_TRACE_ ||
                     std::fabs(e_pno) < T_CUT_ENERGY_ * std::fabs(e_ij_total) || a < MIN_PNOS) {
+                // Incremental O(a) energy update matching submatrix_rows_and_cols(K, a_curr, a_curr).dot(Tt)
+                double de = K_pno_p[a][a] * Tt_pno_p[a][a];
+                for (int p : a_curr) {
+                    de += K_pno_p[p][a] * Tt_pno_p[p][a] + K_pno_p[a][p] * Tt_pno_p[a][p];
+                }
+                e_pno += de;
                 a_curr.push_back(a);
-
-                // Energy criteria
-                e_pno = submatrix_rows_and_cols(*K_pno_init, a_curr, a_curr)->vector_dot(submatrix_rows_and_cols(*Tt_pno_init, a_curr, a_curr));
 
                 // Trace criteria
                 occ_pno += pno_occ.get(a);
@@ -3000,8 +3234,17 @@ double DLPNOCCSD::compute_energy() {
     recompute_pnos();
 
     timer_on("DF Ints");
-    compute_qij();
-    compute_qab();
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
+#ifdef USING_cuEST
+        compute_qij_qab_cuest();
+#else
+        throw PSIEXCEPTION(
+            "USE_CUEST=True with DLPNO_CUEST_DF_INTS=True was requested, but Psi4 was built without cuEST support.");
+#endif
+    } else {
+        compute_qij();
+        compute_qab();
+    }
     timer_off("DF Ints");
 
     timer_on("PNO Integrals");

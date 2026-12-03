@@ -266,6 +266,10 @@ class DLPNO : public Wavefunction {
 #ifdef USING_cuEST
     /// Compute three-index integrals in LMO/PAO basis using cuEST on GPU
     void compute_qia_cuest();
+    /// Scatter GPU-resident (Q|iu) into host sparse qia_ (using current refined domains) and release GPU buffer
+    void materialize_host_qia_from_gpu();
+    /// Compute three-index (Q|ij) and (Q|ab) integrals using one shared cuEST plan and J^{1/2} on GPU
+    void compute_qij_qab_cuest();
 #endif
     /// Compute three-index integrals in PAO/PAO basis with linear scaling
     void compute_qab();
