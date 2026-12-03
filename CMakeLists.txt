@@ -251,6 +251,25 @@ include(custom_static_library)
 # On W, var may come in in native, and w/cmake v4, the psi4-core cache protests, so normalize path
 file(TO_CMAKE_PATH "${CMAKE_PREFIX_PATH}" _cmake_CMAKE_PREFIX_PATH)
 
+set(_psi4_cuda_cache_args)
+if(ENABLE_cuEST)
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+        list(APPEND _psi4_cuda_cache_args "-DCMAKE_CUDA_ARCHITECTURES:STRING=${CMAKE_CUDA_ARCHITECTURES}")
+    endif()
+    if(DEFINED CMAKE_CUDA_COMPILER AND NOT "${CMAKE_CUDA_COMPILER}" STREQUAL "")
+        list(APPEND _psi4_cuda_cache_args "-DCMAKE_CUDA_COMPILER:FILEPATH=${CMAKE_CUDA_COMPILER}")
+    endif()
+    if(DEFINED CMAKE_CUDA_HOST_COMPILER AND NOT "${CMAKE_CUDA_HOST_COMPILER}" STREQUAL "")
+        list(APPEND _psi4_cuda_cache_args "-DCMAKE_CUDA_HOST_COMPILER:FILEPATH=${CMAKE_CUDA_HOST_COMPILER}")
+    endif()
+    if(DEFINED CMAKE_CUDA_FLAGS AND NOT "${CMAKE_CUDA_FLAGS}" STREQUAL "")
+        list(APPEND _psi4_cuda_cache_args "-DCMAKE_CUDA_FLAGS:STRING=${CMAKE_CUDA_FLAGS}")
+    endif()
+    if(DEFINED CUDAToolkit_ROOT AND NOT "${CUDAToolkit_ROOT}" STREQUAL "")
+        list(APPEND _psi4_cuda_cache_args "-DCUDAToolkit_ROOT:PATH=${CUDAToolkit_ROOT}")
+    endif()
+endif()
+
 include(ExternalProject)
 ExternalProject_Add(psi4-core
    DEPENDS lapack_external
@@ -388,6 +407,7 @@ ExternalProject_Add(psi4-core
                # CMAKE_<lang>_COMPILER_ARG1 vars pass args thru when CMAKE_<lang>_COMPILER set as "compiler --vital-args"
               -DOpenMP_C_LIB_NAMES:STRING=${OpenMP_C_LIB_NAMES}
               -DOpenMP_CXX_LIB_NAMES:STRING=${OpenMP_CXX_LIB_NAMES}
+              ${_psi4_cuda_cache_args}
    USES_TERMINAL_BUILD 1
    BUILD_ALWAYS 1)
 
