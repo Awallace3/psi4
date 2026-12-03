@@ -34,7 +34,12 @@
 
 #include "psi4/libqt/qt.h"
 #include "libciomr.h"
+#include <mutex>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef USING_cuEST
 #include <cublas_v2.h>
@@ -91,102 +96,124 @@ namespace {
 }  // namespace
 
 #ifdef USING_cuEST
+namespace {
+
+template <typename T>
+struct CudaBufGuard {
+    T* ptr = nullptr;
+    ~CudaBufGuard() {
+        if (ptr) cudaFree(ptr);
+    }
+    CudaBufGuard() = default;
+    CudaBufGuard(const CudaBufGuard&) = delete;
+    CudaBufGuard& operator=(const CudaBufGuard&) = delete;
+};
+
+std::mutex g_cusolver_dsyev_mutex;
+
+}  // namespace
+
 [[nodiscard]] int DSYEV_ascending(
     const int N,
     const double* const* const array,   // row-major 2D, CPU
     double* e_vals,                     // length N, CPU
     double* const* const e_vecs         // row-major 2D, CPU (optional)
 ) {
+    // Calling the single process-global cusolver_handle concurrently from an OpenMP
+    // parallel region (e.g. DLPNO per-pair PAO/PNO diagonalizations) is not thread-safe,
+    // and for small matrices (N < 512) per-call cudaMalloc/cudaMemcpy/cudaFree is far
+    // slower than CPU LAPACK. Fall back to LAPACK in both cases.
+    constexpr int kCusolverMinDim = 512;
+#ifdef _OPENMP
+    const bool in_parallel = (omp_in_parallel() != 0);
+#else
+    const bool in_parallel = false;
+#endif
+    if (cusolver_handle == nullptr || N < kCusolverMinDim || in_parallel) {
+        return DSYEV_ascending_lapack(N, array, e_vals, e_vecs);
+    }
+
+    std::lock_guard<std::mutex> lock(g_cusolver_dsyev_mutex);
     if (cusolver_handle == nullptr) {
         return DSYEV_ascending_lapack(N, array, e_vals, e_vecs);
     }
 
+    cudaStream_t s = nullptr;
+    CHECK_CUSOLVER(cusolverDnGetStream(cusolver_handle, &s));
+
     // 1. Flatten input matrix from row-major array[i][j] to column-major tmp_A(j,i)
-    std::vector<double> h_A(N * N);
+    const size_t n2 = static_cast<size_t>(N) * static_cast<size_t>(N);
+    std::vector<double> h_A(n2);
     for (int i = 0, ij = 0; i < N; ++i) {
         for (int j = 0; j < N; ++j, ++ij) {
             h_A[ij] = array[j][i];  // column-major: A(j,i)
         }
     }
 
-    // 3. Allocate device memory
-    double* d_A = nullptr;  // N x N, column-major
-    double* d_W = nullptr;  // eigenvalues
-    int*    d_info = nullptr;
+    // 2. Allocate device memory with RAII cleanup on all exit paths.
+    CudaBufGuard<double> d_A;
+    CudaBufGuard<double> d_W;
+    CudaBufGuard<int> d_info;
 
-    CHECK_CUDA(cudaMalloc((void**)&d_A, sizeof(double) * N * N));
-    CHECK_CUDA(cudaMalloc((void**)&d_W, sizeof(double) * N));
-    CHECK_CUDA(cudaMalloc((void**)&d_info, sizeof(int)));
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_A.ptr), sizeof(double) * n2));
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_W.ptr), sizeof(double) * N));
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_info.ptr), sizeof(int)));
 
-    // 4. Copy matrix to device
-    CHECK_CUDA(cudaMemcpy(d_A, h_A.data(),
-                          sizeof(double) * N * N,
-                          cudaMemcpyHostToDevice));
+    // 3. Copy matrix to device on the cuSOLVER handle's stream.
+    CHECK_CUDA(cudaMemcpyAsync(d_A.ptr, h_A.data(), sizeof(double) * n2, cudaMemcpyHostToDevice, s));
 
-    // 5. Query workspace size for Dsyevd
+    // 4. Query workspace size for Dsyevd
     int lwork = 0;
+    const cusolverEigMode_t jobz = e_vecs ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
     CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
         cusolver_handle,
-        CUSOLVER_EIG_MODE_VECTOR,      // we want eigenvectors always; we can discard later
+        jobz,
         CUBLAS_FILL_MODE_UPPER,
         N,
-        d_A,
+        d_A.ptr,
         N,
-        d_W,
+        d_W.ptr,
         &lwork));
 
-    double* d_work = nullptr;
-    CHECK_CUDA(cudaMalloc((void**)&d_work, sizeof(double) * lwork));
+    CudaBufGuard<double> d_work;
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_work.ptr), sizeof(double) * lwork));
 
-    // 6. Compute eigen-decomposition on device
+    // 5. Compute eigen-decomposition on device
     CHECK_CUSOLVER(cusolverDnDsyevd(
         cusolver_handle,
-        (e_vecs ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR),
+        jobz,
         CUBLAS_FILL_MODE_UPPER,
         N,
-        d_A,
+        d_A.ptr,
         N,
-        d_W,
-        d_work,
+        d_W.ptr,
+        d_work.ptr,
         lwork,
-        d_info));
+        d_info.ptr));
 
-    // 7. Copy info and eigenvalues back
+    // 6. Copy info and eigenvalues back
     int info = 0;
-    CHECK_CUDA(cudaMemcpy(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpyAsync(&info, d_info.ptr, sizeof(int), cudaMemcpyDeviceToHost, s));
+    CHECK_CUDA(cudaStreamSynchronize(s));
     if (info != 0) {
-        // Clean up and return LAPACK-style error code
-        cudaFree(d_A);
-        cudaFree(d_W);
-        cudaFree(d_work);
-        cudaFree(d_info);
         return info;
     }
 
-    CHECK_CUDA(cudaMemcpy(e_vals, d_W,
-                          sizeof(double) * N,
-                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpyAsync(e_vals, d_W.ptr, sizeof(double) * N, cudaMemcpyDeviceToHost, s));
 
-    // 8. If eigenvectors requested, copy them back and reorder to row-major
+    // 7. If eigenvectors requested, copy them back and reorder to row-major
     if (e_vecs) {
-        std::vector<double> h_V(N * N);
-        CHECK_CUDA(cudaMemcpy(h_V.data(), d_A,
-                              sizeof(double) * N * N,
-                              cudaMemcpyDeviceToHost));
-        // h_V is column-major: columns = eigenvectors
-        // Copy to row-major e_vecs[i][j]
+        std::vector<double> h_V(n2);
+        CHECK_CUDA(cudaMemcpyAsync(h_V.data(), d_A.ptr, sizeof(double) * n2, cudaMemcpyDeviceToHost, s));
+        CHECK_CUDA(cudaStreamSynchronize(s));
         for (int j = 0, ij = 0; j < N; ++j) {
             for (int i = 0; i < N; ++i, ++ij) {
                 e_vecs[i][j] = h_V[ij];
             }
         }
+    } else {
+        CHECK_CUDA(cudaStreamSynchronize(s));
     }
-
-    // 9. Clean up
-    cudaFree(d_A);
-    cudaFree(d_W);
-    cudaFree(d_work);
-    cudaFree(d_info);
 
     return info;
 }
