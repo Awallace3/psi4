@@ -48,6 +48,7 @@ namespace psi {
 namespace dlpno {
 
 #ifdef USING_cuEST
+class DlpnoGpuCcsdState;
 class DlpnoGpuLmp2;
 class DlpnoGpuQia;
 #endif
@@ -387,6 +388,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<SharedMatrix> i_Qa_ij_;   // (Q_{ij} | a_{ij} i)
     std::vector<SharedMatrix> i_Qk_t1_;   // (Q_{ij} | k_{ij} i) [T1-dressed] (Jiang Eq. 91)
     std::vector<SharedMatrix> i_Qa_t1_;   // (Q_{ij} | a_{ij} i) [T1-dressed] (Jiang Eq. 92)
+#ifdef USING_cuEST
+    /// GPU-resident strong-pair CCSD Q-tensors and reusable LCCSD solver workspace
+    std::unique_ptr<DlpnoGpuCcsdState> gpu_ccsd_state_;
+#endif
 
     // Dressed Fock matrices (used in DLPNO-T1-CCSD)
     SharedMatrix Fkj_; // Jiang Eq. 94

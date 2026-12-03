@@ -1751,20 +1751,21 @@ void DLPNOCCSD::compute_pno_integrals() {
     std::vector<int> ij_sorted_by_cost;
     if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
 #ifdef USING_cuEST
+        gpu_ccsd_state_.reset();
         DlpnoGpuCcsdIntArgs gpu_args{
             basisset_, ribasis_, molecule_->natom(), static_cast<int>(i_j_to_ij_.size()),
             full_metric_, qij_, qia_, qab_,
             riatom_to_lmos_ext_, riatom_to_paos_ext_,
             riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_, riatom_to_pao_pairs_dense_,
             ij_to_i_j_, i_j_to_ij_, ij_to_ji_, i_j_to_ij_strong_,
-            lmo_to_paos_, lmopair_to_lmos_, lmopair_to_paos_, lmopair_to_ribfs_,
-            X_pno_, n_pno_, K_iajb_,
+            lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
+            X_pno_, e_pno_, n_pno_, K_iajb_,
             options_, write_qia_pno_, write_qab_pno_, psio_,
             K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
             J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
             Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_
         };
-        ij_sorted_by_cost = compute_pno_integrals_gpu(gpu_args);
+        ij_sorted_by_cost = compute_pno_integrals_gpu(gpu_args, gpu_ccsd_state_);
         if (ij_sorted_by_cost.empty()) {
             std::time_t time_stop = std::time(nullptr);
             int time_elapsed = (int)time_stop - (int)time_start;
@@ -2166,6 +2167,16 @@ void DLPNOCCSD::t1_ints() {
 
     timer_on("DLPNO-CCSD: T1 Ints");
 
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        gpu_ccsd_state_->t1_ints_gpu(
+            T_n_ij_, Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_,
+            write_qia_pno_, write_qab_pno_, psio_, i_Qk_t1_, i_Qa_t1_);
+        timer_off("DLPNO-CCSD: T1 Ints");
+        return;
+    }
+#endif
+
     int naocc = nalpha_ - nfrzc();
     int n_lmo_pairs = ij_to_i_j_.size();
 
@@ -2228,43 +2239,59 @@ void DLPNOCCSD::t1_fock() {
     std::vector<SharedMatrix> Fai_bar(naocc); // (a_{ii})
     std::vector<SharedMatrix> Fab_bar(n_lmo_pairs); // (a_{ij}, b_{ij})
 
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+#pragma omp parallel for schedule(static)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
+            int ji = ij_to_ji_[ij];
+            (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
+            (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
+        }
+        gpu_ccsd_state_->t1_fock_q_terms_gpu(
+            T_n_ij_, Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_,
+            write_qia_pno_, write_qab_pno_, psio_, Fkc_bar, Fab_bar, Fai_bar);
+    } else
+#endif
+    {
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij];
-        int pair_idx = (i > j) ? ji : ij;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
+            int ji = ij_to_ji_[ij];
+            int pair_idx = (i > j) ? ji : ij;
 
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int npno_ij = n_pno_[ij];
+            int naux_ij = lmopair_to_ribfs_[ij].size();
+            int nlmo_ij = lmopair_to_lmos_[ij].size();
+            int npno_ij = n_pno_[ij];
 
-        // Partially dress Fij (Jiang Eq. 98)
-        // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
-        // \overline{F}_{ij} = f_{ij} + [2J_{ij}^{kc} - K_{ji}^{kc})] T_{k}^{c}
-        (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
-        (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
+            // Partially dress Fij (Jiang Eq. 98)
+            // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
+            // \overline{F}_{ij} = f_{ij} + [2J_{ij}^{kc} - K_{ji}^{kc})] T_{k}^{c}
+            (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
+            (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
 
-        if (i > j || i_j_to_ij_strong_[i][j] == -1) continue;
+            if (i > j || i_j_to_ij_strong_[i][j] == -1) continue;
 
-        // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
-        // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
-        // In closed-shell RHF reference, f_{kc} is zero
-        Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
+            // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
+            // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
+            // In closed-shell RHF reference, f_{kc} is zero
+            Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
 
-        // \overline{F}_{ab} = f_{ab} + [2(ab|me) - (ae|mb)] T_{m}^{e}
-        // In canonical PNO representation, f_{ab} is diagonal
-        Fab_bar[ij] = std::make_shared<Matrix>(npno_ij, npno_ij);
-        Fab_bar[ij]->set_diagonal(e_pno_[ij]);
+            // \overline{F}_{ab} = f_{ab} + [2(ab|me) - (ae|mb)] T_{m}^{e}
+            // In canonical PNO representation, f_{ab} is diagonal
+            Fab_bar[ij] = std::make_shared<Matrix>(npno_ij, npno_ij);
+            Fab_bar[ij]->set_diagonal(e_pno_[ij]);
 
-        // Partially dress Fai (Jiang Eq. 100), for diagonal pairs only
-        // \overline{F}_{ai} = f_{ai} + [2(ai|me) - (ae|mi)] T_{m}^{e}
-        // In closed-shell RHF reference, f_{ai} is zero
-        if (i == j) Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
+            // Partially dress Fai (Jiang Eq. 100), for diagonal pairs only
+            // \overline{F}_{ai} = f_{ai} + [2(ai|me) - (ae|mi)] T_{m}^{e}
+            // In closed-shell RHF reference, f_{ai} is zero
+            if (i == j) Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
 
-        accumulate_t1_fock_terms(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *Fkc_bar[ij], *Fab_bar[ij], i_Qa_ij_[ij],
-                                 i_Qk_ij_[ij], (i == j) ? Fai_bar[i] : nullptr, AUX_CHUNK_DOUBLES);
+            accumulate_t1_fock_terms(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *Fkc_bar[ij], *Fab_bar[ij], i_Qa_ij_[ij],
+                                     i_Qk_ij_[ij], (i == j) ? Fai_bar[i] : nullptr, AUX_CHUNK_DOUBLES);
 
-    } // end ij
+        } // end ij
+    }
 
     // => Step 2: Dressing over the free/non-contracted indices <= //
 
@@ -2354,6 +2381,14 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_beta() {
     // Jiang Eq. 82
     // \beta_{ij}^{kl} = \widetilde{B}^{Q}_{ki} \widetilde{B}^{Q}_{lj} + t_{ij}^{cd} B^{Q}_{kc} B^{Q}_{ld}
     std::vector<SharedMatrix> beta(n_lmo_pairs); // Stored as n_lmo_pairs * (nlmo_ij, nlmo_ij)
+
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        gpu_ccsd_state_->compute_beta_gpu(T_iajb_, Qma_ij_, write_qia_pno_, psio_, i_Qk_t1_, beta);
+        timer_off("DLPNO-CCSD: beta");
+        return beta;
+    }
+#endif
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -2702,6 +2737,16 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
     auto delta = compute_delta(); // n_lmo_pairs * (nlmo_ij, npno_ij)
     auto Fkj_double_tilde = compute_Fkj_double_tilde(); // (nlmo, nlmo)
 
+    std::vector<SharedMatrix> KA_terms;
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        KA_terms.resize(n_lmo_pairs);
+        gpu_ccsd_state_->compute_K_and_A_terms_gpu(
+            T_n_ij_, T_iajb_, Qma_ij_, Qab_ij_,
+            write_qia_pno_, write_qab_pno_, psio_, i_Qa_t1_, KA_terms);
+    }
+#endif
+
     // Zero out residuals
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -2792,18 +2837,23 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         std::vector<double> work;
 
         if (i <= j) {
-            // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
-            auto K_ij = linalg::doublet(i_Qa_t1_[ij], i_Qa_t1_[ji], true, false); // (Q, a) (Q, b) -> (a, b)
-            R_iajb[ij]->add(K_ij);
-            if (i != j) R_iajb[ji]->add(K_ij->transpose());
+            if (!KA_terms.empty()) {
+                R_iajb[ij]->add(KA_terms[ij]);
+                if (i != j) R_iajb[ji]->add(KA_terms[ij]->transpose());
+            } else {
+                // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
+                auto K_ij = linalg::doublet(i_Qa_t1_[ij], i_Qa_t1_[ji], true, false); // (Q, a) (Q, b) -> (a, b)
+                R_iajb[ij]->add(K_ij);
+                if (i != j) R_iajb[ji]->add(K_ij->transpose());
 
-            // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
-            // The T1-dressing of Qab is done on the fly, as this intermediate is only used once (Jiang Eq. 93)
-            auto A_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
-            A_ij->zero();
-            accumulate_dressed_A_term(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *T_iajb_[ij], *A_ij, AUX_CHUNK_DOUBLES);
-            R_iajb[ij]->add(A_ij);
-            if (i != j) R_iajb[ji]->add(A_ij->transpose());
+                // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
+                // The T1-dressing of Qab is done on the fly, as this intermediate is only used once (Jiang Eq. 93)
+                auto A_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
+                A_ij->zero();
+                accumulate_dressed_A_term(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *T_iajb_[ij], *A_ij, AUX_CHUNK_DOUBLES);
+                R_iajb[ij]->add(A_ij);
+                if (i != j) R_iajb[ji]->add(A_ij->transpose());
+            }
 
             // This intermediate is computed if the "semi-direct" algorithm is used for the PNO overlap matrices
             // The rows of this intermediate contains an extended PAO domain of ij, while the columns are transformed
@@ -3018,10 +3068,12 @@ void DLPNOCCSD::lccsd_iterations() {
 
         // Step 1: Create T_n intermediate (Jiang Eq. 70)
         // T_{n_{ij}}^{a_{ij}} = S(a_{ij}, a_{nn}) T_{n}^{a_{nn}}
-        // n_{ij} is all n such that in and jn form valid pairs
+        // n_{ij} is all n such that in and jn form valid pairs.
+        // Pair domains and PNO overlaps are symmetric in (i, j), so T_n_ij_[ji] == T_n_ij_[ij].
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             auto &[i, j] = ij_to_i_j_[ij];
+            if (i > j) continue;
 
             int nlmo_ij = lmopair_to_lmos_[ij].size();
             int npno_ij = n_pno_[ij];
@@ -3039,6 +3091,9 @@ void DLPNOCCSD::lccsd_iterations() {
                     (*T_n_ij_[ij])(n_ij, a_ij) = (*T_n_temp)(a_ij, 0);
                 } // end a_ij
             } // end n_ij
+            if (i != j) {
+                T_n_ij_[ij_to_ji_[ij]] = T_n_ij_[ij];
+            }
         } // end ij
 
         // Step 2: T1-dress integrals and Fock matrices
@@ -3169,6 +3224,12 @@ void DLPNOCCSD::lccsd_iterations() {
 
     e_lccsd_ = e_curr - e_weak;
     de_weak_ = e_weak;
+
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        gpu_ccsd_state_->print_summary();
+    }
+#endif
 }
 
 double DLPNOCCSD::compute_energy() {
@@ -3288,6 +3349,10 @@ double DLPNOCCSD::compute_energy() {
     timer_on("LCCSD");
     lccsd_iterations();
     timer_off("LCCSD");
+
+#ifdef USING_cuEST
+    gpu_ccsd_state_.reset();
+#endif
 
     // Bye bye (Q_ij | m_ij a_ij) integrals. You won't be missed
     psio_->close(PSIF_DLPNO_QIA_PNO, 0);

@@ -68,9 +68,11 @@ struct DlpnoGpuCcsdIntArgs {
     const std::vector<std::vector<int>>& i_j_to_ij_strong;
     const std::vector<std::vector<int>>& lmo_to_paos;
     const std::vector<std::vector<int>>& lmopair_to_lmos;
+    const std::vector<std::vector<int>>& lmopair_to_lmos_dense;
     const std::vector<std::vector<int>>& lmopair_to_paos;
     const std::vector<std::vector<int>>& lmopair_to_ribfs;
     const std::vector<SharedMatrix>& X_pno;
+    const std::vector<SharedVector>& e_pno;
     const std::vector<int>& n_pno;
     const std::vector<SharedMatrix>& K_iajb;
 
@@ -95,6 +97,76 @@ struct DlpnoGpuCcsdIntArgs {
 };
 
 /**
+ * Persistent GPU state for DLPNO-CCSD LCCSD iterations.
+ *
+ * When strong-pair 3-index tensors (Qma, Qab, i_Qk, i_Qa) fit inside the GPU memory budget
+ * and disk IO is not requested, compute_pno_integrals_gpu() populates them directly via D2D
+ * copy (skipping host Qma_ij_/Qab_ij_ SharedMatrix allocations and D2H transfers).
+ * Otherwise, every LCCSD Q-tensor contraction streams per strong pair through reusable GPU
+ * buffers under DLPNO_GPU_MEMORY_MB.
+ */
+class DlpnoGpuCcsdState {
+   public:
+    DlpnoGpuCcsdState();
+    ~DlpnoGpuCcsdState() noexcept;
+
+    DlpnoGpuCcsdState(const DlpnoGpuCcsdState&) = delete;
+    DlpnoGpuCcsdState& operator=(const DlpnoGpuCcsdState&) = delete;
+
+    bool q_resident() const noexcept;
+    void release() noexcept;
+
+    void t1_ints_gpu(
+        const std::vector<SharedMatrix>& T_n_ij,
+        const std::vector<std::vector<SharedMatrix>>& Qma_ij,
+        const std::vector<std::vector<SharedMatrix>>& Qab_ij,
+        const std::vector<SharedMatrix>& i_Qk_ij,
+        const std::vector<SharedMatrix>& i_Qa_ij,
+        bool write_qia_pno,
+        bool write_qab_pno,
+        const std::shared_ptr<PSIO>& psio,
+        std::vector<SharedMatrix>& i_Qk_t1,
+        std::vector<SharedMatrix>& i_Qa_t1);
+
+    void t1_fock_q_terms_gpu(
+        const std::vector<SharedMatrix>& T_n_ij,
+        const std::vector<std::vector<SharedMatrix>>& Qma_ij,
+        const std::vector<std::vector<SharedMatrix>>& Qab_ij,
+        const std::vector<SharedMatrix>& i_Qk_ij,
+        const std::vector<SharedMatrix>& i_Qa_ij,
+        bool write_qia_pno,
+        bool write_qab_pno,
+        const std::shared_ptr<PSIO>& psio,
+        std::vector<SharedMatrix>& Fkc_bar,
+        std::vector<SharedMatrix>& Fab_bar,
+        std::vector<SharedMatrix>& Fai_bar);
+
+    void compute_beta_gpu(
+        const std::vector<SharedMatrix>& T_iajb,
+        const std::vector<std::vector<SharedMatrix>>& Qma_ij,
+        bool write_qia_pno,
+        const std::shared_ptr<PSIO>& psio,
+        const std::vector<SharedMatrix>& i_Qk_t1,
+        std::vector<SharedMatrix>& beta_out);
+
+    void compute_K_and_A_terms_gpu(
+        const std::vector<SharedMatrix>& T_n_ij,
+        const std::vector<SharedMatrix>& T_iajb,
+        const std::vector<std::vector<SharedMatrix>>& Qma_ij,
+        const std::vector<std::vector<SharedMatrix>>& Qab_ij,
+        bool write_qia_pno,
+        bool write_qab_pno,
+        const std::shared_ptr<PSIO>& psio,
+        const std::vector<SharedMatrix>& i_Qa_t1,
+        std::vector<SharedMatrix>& KA_out);
+
+    void print_summary() const;
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/**
  * GPU-accelerated implementation of DLPNOCCSD::compute_pno_integrals().
  *
  * Replaces per-pair 11x LU + 1x DSYEV metric solves with chunk-batched Cholesky
@@ -104,10 +176,16 @@ struct DlpnoGpuCcsdIntArgs {
  * q_ov_ext for both K_iakc and q_ov), and executes all gathers, transforms, and
  * contractions on GPU under DLPNO_GPU_MEMORY_MB (with automatic host-streaming
  * fallback for sparse DF inputs when memory is tight).
+ *
+ * Populates out_state with GPU-resident strong-pair Q-tensors (when within budget) or
+ * host-streaming metadata for Phase 3 LCCSD iterations.
+ *
+ * Returns list of unique pair indices where batched Cholesky was non-SPD (empty in normal runs)
+ * so the caller can evaluate only those pairs via host eigensolve/LU fallback.
  */
-// Returns list of unique pair indices where batched Cholesky was non-SPD (empty in normal runs)
-// so the caller can evaluate only those pairs via host eigensolve/LU fallback.
-std::vector<int> compute_pno_integrals_gpu(DlpnoGpuCcsdIntArgs& args);
+std::vector<int> compute_pno_integrals_gpu(
+    DlpnoGpuCcsdIntArgs& args,
+    std::unique_ptr<DlpnoGpuCcsdState>& out_state);
 
 }  // namespace dlpno
 }  // namespace psi

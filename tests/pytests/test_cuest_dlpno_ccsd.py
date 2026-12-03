@@ -167,6 +167,17 @@ def test_cuest_dlpno_ccsd_stage_toggles():
 
 
 @uusing("cuest")
+def test_cuest_dlpno_ccsd_pentane_disk_q_streaming():
+    _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False)
+    disk_gpu = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"write_qia_pno": True, "write_qab_pno": True},
+    )
+    compare_values(ref["ccsd"], disk_gpu["ccsd"], 7, "pentane disk Q-streaming CCSD total")
+
+
+@uusing("cuest")
 def test_cuest_dlpno_ccsd_cartesian_aux_rejected():
     _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
     with pytest.raises(RuntimeError, match="Cartesian"):
