@@ -9,6 +9,7 @@ list(APPEND sources
 if(TARGET cuEST::cuEST)
     list(APPEND sources
         dlpno_gpu_lmp2.cu
+        dlpno_gpu_pno.cu
         )
 endif()
 psi4_add_module(bin dlpno sources)

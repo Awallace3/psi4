@@ -63,6 +63,7 @@
 #include <cusolverDn.h>
 #include <cuest.h>
 
+#include "dlpno_gpu_pno.h"
 #include "psi4/lib3index/cuESTMOInts.h"
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libfock/cuESTMemory.h"
@@ -1801,6 +1802,25 @@ void DLPNO::compute_metric() {
 }
 
 void DLPNO::pno_transform() {
+    if (algorithm_ == DLPNOMethod::MP2 && options_.get_bool("USE_CUEST") &&
+        options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM")) {
+#ifdef USING_cuEST
+        auto gpu_out = pno_transform_gpu(
+            basisset_, ribasis_, full_metric_, S_pao_, F_pao_, F_lmo_, qia_,
+            ij_to_i_j_, ij_to_ji_, lmopair_to_paos_, lmopair_to_ribfs_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_,
+            ncore_, T_CUT_PNO_, T_CUT_PNO_CORE_SCALE_, options_,
+            K_iajb_, T_iajb_, Tt_iajb_, X_pno_, e_pno_, n_pno_,
+            de_pno_, de_pno_os_, de_pno_ss_);
+        de_pno_total_ = gpu_out.de_pno_total;
+        de_pno_total_os_ = gpu_out.de_pno_total_os;
+        de_pno_total_ss_ = gpu_out.de_pno_total_ss;
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_PNO_TRANSFORM=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     int nbf = basisset_->nbf();
     int n_lmo_pairs = ij_to_i_j_.size();
 

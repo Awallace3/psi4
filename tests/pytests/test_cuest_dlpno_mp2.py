@@ -114,8 +114,8 @@ def _run_scf(geom, basis, use_cuest, freeze_core=True, extra_opts=None):
     return e_scf, scf_wfn
 
 
-def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=False, ints_direct=False, gpu_mem_mb=0,
-                      freeze_core=True, extra_opts=None):
+def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, pno_gpu=False, lmp2_gpu=False,
+                      ints_direct=False, gpu_mem_mb=0, freeze_core=True, extra_opts=None):
     psi4.core.clean_options()
     psi4.core.clean_variables()
     psi4.core.set_num_threads(4)
@@ -134,6 +134,7 @@ def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=Fals
         "cuest_mixed_precision": False,
         "cuest_ints_direct": ints_direct,
         "dlpno_cuest_df_ints": df_ints_gpu,
+        "dlpno_cuest_pno_transform": pno_gpu,
         "dlpno_cuest_lmp2": lmp2_gpu,
         "dlpno_gpu_memory_mb": gpu_mem_mb,
     }
@@ -144,7 +145,7 @@ def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=Fals
     return _extract_mp2_vars(total)
 
 
-def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=False, ints_direct=False,
+def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, pno_gpu=False, lmp2_gpu=False, ints_direct=False,
                     freeze_core=True, extra_opts=None):
     _reset()
     mol = psi4.geometry(geom)
@@ -164,6 +165,7 @@ def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=False, in
         "cuest_mixed_precision": False,
         "cuest_ints_direct": ints_direct,
         "dlpno_cuest_df_ints": df_ints_gpu,
+        "dlpno_cuest_pno_transform": pno_gpu,
         "dlpno_cuest_lmp2": lmp2_gpu,
     }
     if extra_opts:
@@ -335,3 +337,36 @@ def test_cuest_dlpno_mp2_gpu_lmp2_decane_resident_and_streamed():
         assert compare_values(cpu[key], lmp2_only[key], 1e-9, f"decane gpu-lmp2-only {key}")
         assert compare_values(cpu[key], combined[key], 1e-9, f"decane gpu-df+lmp2 {key}")
         assert compare_values(lmp2_only[key], streamed[key], 1e-11, f"decane resident vs 32MiB streamed {key}")
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.quick
+@pytest.mark.parametrize("basis", ["cc-pvdz", "aug-cc-pvdz"], ids=["cc-pvdz", "aug-cc-pvdz"])
+def test_cuest_dlpno_mp2_gpu_pno_transform_water_parity(basis):
+    _, scf_wfn = _run_scf(_WATER, basis, use_cuest=False, freeze_core=True)
+    cpu = _run_dlpno_on_ref(scf_wfn, basis, use_cuest=False, freeze_core=True)
+    pno_only = _run_dlpno_on_ref(scf_wfn, basis, use_cuest=True, df_ints_gpu=False, pno_gpu=True,
+                                 lmp2_gpu=False, freeze_core=True)
+    full_gpu = _run_dlpno_on_ref(scf_wfn, basis, use_cuest=True, df_ints_gpu=True, pno_gpu=True,
+                                 lmp2_gpu=True, freeze_core=True)
+
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(cpu[key], pno_only[key], 1e-9, f"water {basis} gpu-pno-only {key}")
+        assert compare_values(cpu[key], full_gpu[key], 1e-9, f"water {basis} full-gpu {key}")
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_dlpno_mp2_full_gpu_pipeline_decane_and_chunking():
+    # Full Phase 1 + 2A + 2B pipeline on sparse decane, plus chunked GPU cap invariance.
+    _, scf_wfn = _run_scf(_DECANE, "def2-svp", use_cuest=False, freeze_core=True)
+    cpu = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=False, freeze_core=True)
+    full_gpu = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=True,
+                                 pno_gpu=True, lmp2_gpu=True, freeze_core=True)
+    chunked_pno = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=False,
+                                    pno_gpu=True, lmp2_gpu=True, gpu_mem_mb=128, freeze_core=True)
+
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(cpu[key], full_gpu[key], 1e-9, f"decane full-gpu {key}")
+        assert compare_values(full_gpu[key], chunked_pno[key], 1e-11, f"decane full-gpu vs 128MiB chunked {key}")

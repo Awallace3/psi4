@@ -356,6 +356,7 @@ void DLPNOMP2::print_header() {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         const bool df_ints_gpu = options_.get_bool("DLPNO_CUEST_DF_INTS");
+        const bool pno_gpu = options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM");
         const bool lmp2_gpu = options_.get_bool("DLPNO_CUEST_LMP2");
         const char* math_mode = options_.get_bool("CUEST_MIXED_PRECISION") ? "mixed (default)" : "native FP64";
         const char* ints_mode = options_.get_bool("CUEST_INTS_DIRECT") ? "direct" : "stored";
@@ -364,6 +365,7 @@ void DLPNOMP2::print_header() {
         outfile->Printf("    GPU-Accelerated DLPNO-MP2 (NVIDIA cuEST)\n");
         outfile->Printf("  --------------------------------------------\n");
         outfile->Printf("    DF Ints on GPU:        %s\n", df_ints_gpu ? "enabled" : "disabled (CPU)");
+        outfile->Printf("    PNO Transform on GPU:  %s\n", pno_gpu ? "enabled" : "disabled (CPU)");
         outfile->Printf("    Overlaps+LMP2 on GPU:  %s\n", lmp2_gpu ? "enabled" : "disabled (CPU)");
         outfile->Printf("    cuEST math mode:       %s\n", math_mode);
         outfile->Printf("    3-index integral mode: %s\n", ints_mode);
