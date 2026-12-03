@@ -225,25 +225,37 @@ After merging `origin/saptdft_cuest` (`2cd959b9ae`) into `saptdft_cuest_disp0` (
 - `protein83` full F-SAPT0 H200 instrumented breakdown (`352.26 s` traced): `scf_dimer` `9.72 s`, `scf_A` `6.02 s`, `scf_B` `6.16 s`, `canonical_ind` `5.50 s`, `fragment_localization` `2.64 s`, `fragment_elst` `33.40 s`, `fragment_exch` `0.425 s`, `fragment_ind` `274.89 s`, `fragment_disp` `5.52 s` (`2.56 s` blocked, `0.353 s` 1-call DFMO).
 - `stage6` `protein157` (`1,786` AO `jun-cc-pVDZ`) unbounded physical VRAM probe: allocated `88.54 GiB` persistent `RIFIT` DF plan directly on H200 and raised clean `MemoryError` (`cudaErrorMemoryAllocation`) only when cuEST `RIFIT` plan creation requested `137.45 GiB` creation-temp with `50.22 GiB` physically free (`226 GiB > 140 GiB` physical H200 VRAM), confirming zero artificial software blocking.
 
-### C3. Unified `CPU16` vs. RTX 6000 (`16098082`) & H200 (`16112597`, NVMe `xfs`) `F-SAPT(HF/PBE0)-D4(I)/cc-pVDZ`
+### C3. Unified `CPU16` vs. RTX 6000 (`16098082`) & H200 (`16112597` / `16534870`, NVMe `xfs`) `F-SAPT(HF/PBE0)-D4(I)/cc-pVDZ`
 
-*Consistent `CPU16` baseline: `water`, `peptide`, `protein83` HF from `16112589` (NVMe `xfs`); `protein83` PBE0 from `15801202`; `cdk2_c2` HF from `15801531`; `cdk2_c2` PBE0 from `15826017`.*
+*Consistent `CPU16` (`Intel Xeon Gold 6226`, node-local NVMe `xfs`, Build B `16096766` `a6ce45a6bc`): `water`, `peptide`, `protein83` HF from `16112589`; `protein83` PBE0 from `15801202`; `cdk2_c2` HF from `15801531`; `cdk2_c2` PBE0 from `15826017`; `protein157` HF from `16490803` (`cpu-medium`); `protein157` PBE0 from `16534871` (`cpu-large / inferno`); `cdk2_s2275_0010` HF from `16506705` (`cpu-medium`); `cdk2_s2275_0010` PBE0 from `16534872` (`cpu-large / inferno`). Large CDK2 H200 runs (`1,735` & `2,044` AOs) from `16534870` (`gpu-h200 / inferno`, `atl1-1-03-020-11-0`, `ECC=0`, `COMPLETED 0:0` in `18:03`, `4/4 CLOSURE_OK`, `reused_scalar_plan=True`, `0` fragment DF plans).*
 
-| System (`nbf`) | Method | CPU16 (s) | RTX 6000 `16098082` (s) | RTX 6000 vs CPU16 | **H200 `16112597` (s)** | **H200 vs CPU16** |
-|---|---|---:|---:|---:|---:|---:|
-| `water` (`48`, embedded) | HF F-SAPT | `3.85` | `3.56` | `1.08×` | **`3.66`** | **`1.05×`** |
-| `water` (`48`, embedded) | PBE0 F-SAPT | `7.78` | `6.73` | `1.16×` | **`5.87`** | **`1.33×`** |
-| `peptide` (`210`) | HF F-SAPT | `10.59` | `5.42` | `1.95×` | **`4.86`** | **`2.18×`** |
-| `peptide` (`210`) | PBE0 F-SAPT | `50.73` | `21.01` | `2.41×` | **`11.90`** | **`4.26×`** |
-| `protein83` (`766`) | HF F-SAPT | `196.38` | `36.62` | `5.36×` | **`16.02`** | **`12.26×`** |
-| `protein83` (`766`) | PBE0 F-SAPT | `602.99` | `119.24` | `5.06×` | **`44.99`** | **`13.40×`** |
-| `cdk2_c2` (`995`, +8,977 MM) | HF F-SAPT | `677.47` | `74.48` | `9.10×` | **`28.27`** | **`23.96×`** |
-| `cdk2_c2` (`995`, +8,977 MM) | PBE0 F-SAPT | `1,638.12` | `217.83` | `7.52×` | **`72.55`** | **`22.58×`** |
-
-**GPU-only `protein157` (`1,478` AO, `cc-pVDZ`, `F-SAPT-D4(I)`):**
-- HF F-SAPT: RTX 6000 `16098082` `374.64 s`\* vs. **H200 `16112597` `63.42 s`** (`5.91×` faster than RTX 6000).
-- PBE0 F-SAPT: RTX 6000 `16098082` `627.52 s` vs. **H200 `16112597` `184.77 s`** (`3.40×` faster than RTX 6000).
+| System (`nbf`, MM sites) | Method | CPU16 (s) | RTX 6000 `16098082` (s) | RTX 6000 vs CPU16 | **H200 (s)** | **H200 vs CPU16** | H200 Peak VRAM (GiB) | CPU16 vs H200 `\|ΔE\|` (`Eh`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `water` (`48`, embedded) | HF F-SAPT | `3.85` | `3.56` | `1.08×` | **`3.66`** (`16112597`) | **`1.05×`** | — | — |
+| `water` (`48`, embedded) | PBE0 F-SAPT | `7.78` | `6.73` | `1.16×` | **`5.87`** (`16112597`) | **`1.33×`** | — | — |
+| `peptide` (`210`) | HF F-SAPT | `10.59` | `5.42` | `1.95×` | **`4.86`** (`16112597`) | **`2.18×`** | — | — |
+| `peptide` (`210`) | PBE0 F-SAPT | `50.73` | `21.01` | `2.41×` | **`11.90`** (`16112597`) | **`4.26×`** | — | — |
+| `protein83` (`766`) | HF F-SAPT | `196.38` | `36.62` | `5.36×` | **`16.02`** (`16112597`) | **`12.26×`** | — | — |
+| `protein83` (`766`) | PBE0 F-SAPT | `602.99` | `119.24` | `5.06×` | **`44.99`** (`16112597`) | **`13.40×`** | — | — |
+| `cdk2_c2` (`995`, +8,977 MM) | HF F-SAPT | `677.47` | `74.48` | `9.10×` | **`28.27`** (`16112597`) | **`23.96×`** | `16.78` | `1.67e-5 kcal/mol` *(res)* |
+| `cdk2_c2` (`995`, +8,977 MM) | PBE0 F-SAPT | `1,638.12` | `217.83` | `7.52×` | **`72.55`** (`16112597`) | **`22.58×`** | `22.20` | `2.89e-3 kcal/mol` *(res)* |
+| **`protein157` (`1,478`)** | **HF F-SAPT** | **`1,708.10`** (`16490803`) | `374.64`\* | `4.56×`\* | **`63.42`** (`16112597`) | **`26.93×`** | **`41.29`** | **`1.01e-8`** (`6.3e-6 kcal/mol`) |
+| **`protein157` (`1,478`)** | **PBE0 F-SAPT** | **`4,673.47`** (`16534871`) | `627.52` | `7.45×` | **`184.77`** (`16112597`) | **`25.29×`** | **`42.23`** | **`1.78e-6`** (`1.1e-3 kcal/mol`) |
+| **`cdk2_s2275_0010` (`1,735`, +8,923 MM)** | **HF F-SAPT** | **`3,308.96`** (`16506705`) | — | — | **`108.13`** (`16534870`) | **`30.60×`** | **`59.20`** | **`9.59e-10`** (`6.0e-7 kcal/mol`) |
+| **`cdk2_s2275_0010` (`1,735`, +8,923 MM)** | **PBE0 F-SAPT** | **`8,327.79`** (`16534872`) | — | — | **`299.38`** (`16534870`) | **`27.82×`** | **`60.75`** | **`1.03e-6`** (`6.4e-4 kcal/mol`) |
+| **`cdk2_s23_0000` (`2,044`, +8,884 MM)** | **HF F-SAPT** | *(H200 only)* | — | — | **`162.25`** (`16534870`) | — | **`82.67`** | *(closure `1.08e-9 Eh`)* |
+| **`cdk2_s23_0000` (`2,044`, +8,884 MM)** | **PBE0 F-SAPT** | *(H200 only)* | — | — | **`493.07`** (`16534870`) | — | **`84.51`** | *(closure `1.18e-9 Eh`)* |
 
 **`cdk2_c2` (`995` AO + `8,977` MM) per-term H200 (`16112597`, NVMe) vs. `CPU16`:**
 - **HF (`27.94 s` vs `676.97 s`, `24.23×`):** Dimer SCF `5.91 s` (`29.85×`), MonA/B SCF `3.71/3.54 s` (`13.96×`/`25.51×`), Build JK `0.72 s` (`71.52×`), `exch` `0.35 s` (`28.85×`), `ind` `5.82 s` (`33.30×`), F-SAPT Elst/Exch/Ind `1.29/0.14/2.96 s` (`39.24×`/`56.31×`/`13.19×`), D4 `2.12 s` (`1.37×`).
 - **PBE0 (`72.23 s` vs `1,637.62 s`, `22.67×`):** GRAC MonA `8.60 s` (`9.36×`, down from `45.20 s` on Lustre `15825734`), GRAC MonB `11.01 s` (`11.75×`), Dimer SCF `5.57 s` (`32.10×`), MonA/B SCF `3.61/4.29 s` (`15.04×`/`21.42×`), SAPT(HF):`exch`/`ind` `0.35/5.76 s` (`28.90×`/`34.33×`), MonA/B DFT `6.70/6.12 s` (`21.40×`/`23.92×`), Build JK `1.56 s` (`33.60×`), `exch`/`ind` `0.35/9.79 s` (`29.82×`/`39.42×`), F-SAPT Elst/Exch/Ind `1.28/0.14/2.95 s` (`40.11×`/`55.49×`/`13.48×`), D4 `1.95 s` (`1.24×`).
+
+**`protein157` (`1,478` AO) per-term H200 (`16112597`) vs. `CPU16` (`16490803` / `16534871`):**
+- **HF (`63.42 s` vs `1,708.10 s`, `26.93×`, closures `<= 4.39e-10 Eh`):** Dimer SCF `13.08 s` (`31.50×`), MonA/B SCF `8.45/5.90 s` (`27.95×`/`14.45×`), Build JK `2.00 s` (`23.22×`), `exch` `1.24 s` (`33.95×`), `ind` `15.72 s` (`37.92×`), F-SAPT Elst/Exch/Ind `2.39/0.96/8.80 s` (`55.07×`/`17.23×`/`15.29×`), D4 `2.17 s` (`1.43×`).
+- **PBE0 (`184.77 s` vs `4,673.47 s`, `25.29×`, closures `<= 4.79e-10 Eh`):** GRAC MonA/B `61.61/5.32 s` (`18.82×`/`8.71×`), Dimer SCF `11.36 s` (`36.36×`), MonA/B SCF `8.36/6.21 s` (`28.14×`/`13.35×`), SAPT(HF):`ind` `15.70 s` (`38.66×`), MonA/B DFT `16.56/9.95 s` (`31.25×`/`18.86×`), Build JK `4.25 s` (`11.00×`), `exch`/`ind` `1.25/23.98 s` (`34.61×`/`38.95×`), F-SAPT Elst/Exch/Ind `2.40/0.96/8.85 s` (`56.11×`/`18.39×`/`16.21×`), D4 `1.97 s` (`1.16×`).
+
+**`cdk2_s2275_0010` (`1,735` AO + `8,923` MM) per-term H200 (`16534870`) vs. `CPU16` (`16506705` / `16534872`):**
+- **HF (`108.13 s` vs `3,308.96 s`, `30.60×`, `|ΔE| = 9.59e-10 Eh`, closures `<= 7.95e-10 Eh`):** Dimer SCF `21.91 s` (`37.15×`), MonA/B SCF `9.59/15.02 s` (`20.17×`/`30.93×`), Build JK `3.06 s` (`57.88×`), `exch` `1.79 s` (`32.27×`), `ind` `28.05 s` (`38.96×`), F-SAPT Elst/Exch/Ind `4.64/2.41/14.78 s` (`44.33×`/`13.45×`/`17.71×`), D4 `2.43 s` (`1.17×`).
+- **PBE0 (`299.38 s` vs `8,327.79 s`, `27.82×`, `|ΔE| = 1.03e-6 Eh`, closures `<= 8.78e-10 Eh`):** GRAC MonA/B `11.15/90.25 s` (`10.20×`/`19.17×`), Dimer SCF `20.19 s` (`41.89×`), MonA/B SCF `11.49/13.18 s` (`17.54×`/`36.40×`), SAPT(HF):`ind` `28.07 s` (`39.40×`), MonA/B DFT `19.13/23.00 s` (`27.63×`/`33.34×`), Build JK `7.18 s` (`24.99×`), `exch`/`ind` `1.78/38.72 s` (`33.56×`/`40.56×`), F-SAPT Elst/Exch/Ind `4.69/2.58/15.27 s` (`45.29×`/`13.32×`/`16.17×`), D4 `2.23 s` (`1.06×`).
+
+*Note on CPU `DFHelper` `STORE` discovery (`c8456cb62d`, isolated in `Awallace3/psi4#76`): During the `cdk2_s2275_0010` CPU16 runs above, `FISAPT::felst()`'s hardcoded `DFHelper("DIRECT_iaQ")` required a dense `192.1 GiB` AO buffer (`320–340 GiB` peak RSS) and aborted inside `180 GB` budgets (`16490805`). Benchmarking `DIRECT_iaQ` vs. Schwarz-screened sparse `STORE` across 8 real dimers (`250–1,735` AOs, Phoenix `16510313`, 16 threads) showed `STORE` wins **16/16** workloads in both wall time (`1.04×–1.29×` on 6-tensor `scf_fsapt`, `1.09×–1.98×` on 10-tensor `ri_fdisp`) and memory (`up to 2.91×` smaller AO buffer, `up to 1.90×` lower peak RSS; `cdk2_s2275_0010` `scf_fsapt`: `288.22 → 223.35 s` and `234.5 → 124.7 GiB` RSS, completing in `223.47 s` even under a `150 GB` cap) with FP64 contraction-order parity (`<= 1.6e-12 Eh` on `alkane6/cc-pVDZ`). Both `FISAPT` (`fisapt.cc`) and Einsums F-SAPT (`sapt_jk_terms_ein.py`) now default to sparse `STORE` with explicit `"pqQ"` ordering (`c8456cb62d`), preserving `DIRECT_iaQ` only under explicit `SCF_SUBTYPE=OUT_OF_CORE`.*
