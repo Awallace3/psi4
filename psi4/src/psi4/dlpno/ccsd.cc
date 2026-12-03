@@ -412,6 +412,10 @@ void DLPNOCCSD::compute_pno_overlaps() {
         compute_pno_overlaps_batch_gpu(
             S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls);
 
+        if (gpu_ccsd_state_) {
+            gpu_ccsd_state_->attach_pno_overlaps(unique_u_edges, unique_ovls, pair_to_upair);
+        }
+
         const size_t n_uedges = unique_u_edges.size();
         std::vector<SharedMatrix> unique_ovls_T(n_uedges);
 #pragma omp parallel for schedule(static)
@@ -2997,6 +3001,41 @@ void DLPNOCCSD::lccsd_iterations() {
 
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
+
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        DlpnoGpuLccsdArgs gpu_lccsd_args{
+            naocc,
+            low_memory_overlap_,
+            options_,
+            *gpu_ccsd_state_,
+            F_lmo_,
+            ij_to_i_j_,
+            i_j_to_ij_,
+            ij_to_ji_,
+            i_j_to_ij_strong_,
+            lmopair_to_lmos_,
+            lmopair_to_lmos_dense_,
+            n_pno_,
+            e_pno_,
+            K_iajb_,
+            L_iajb_,
+            K_mibj_,
+            J_ijmb_,
+            K_ivvv_,
+            J_ikac_non_proj_,
+            K_iakc_non_proj_,
+            T_ia_,
+            T_iajb_,
+            Tt_iajb_,
+            e_lccsd_,
+            de_weak_,
+        };
+        if (solve_lccsd_gpu(gpu_lccsd_args)) {
+            return;
+        }
+    }
+#endif
 
     // Thread and OMP Parallel info
     int nthreads = 1;

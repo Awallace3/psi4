@@ -178,6 +178,21 @@ def test_cuest_dlpno_ccsd_pentane_disk_q_streaming():
 
 
 @uusing("cuest")
+def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl():
+    _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
+    ref_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=False)
+    gpu_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0)
+    compare_values(ref_t["ccsd"], gpu_t["ccsd"], 7, "pentane (T) gpu CCSD total")
+    compare_values(ref_t["total"], gpu_t["total"], 7, "pentane (T) gpu CCSD(T) total")
+
+    low_ovl = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"low_memory_overlap": True},
+    )
+    compare_values(ref_t["ccsd"], low_ovl["ccsd"], 7, "pentane low_memory_overlap CCSD total")
+
+
+@uusing("cuest")
 def test_cuest_dlpno_ccsd_cartesian_aux_rejected():
     _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
     with pytest.raises(RuntimeError, match="Cartesian"):

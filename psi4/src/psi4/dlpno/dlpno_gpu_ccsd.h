@@ -96,6 +96,21 @@ struct DlpnoGpuCcsdIntArgs {
     std::vector<SharedMatrix>& i_Qa_ij;
 };
 
+struct DlpnoGpuStrongPairRef {
+    int ij;
+    int ji;
+    int i;
+    int j;
+    int nlmo;
+    int npno;
+    bool off_diag;
+    size_t fkc_off;
+    size_t fab_off;
+    size_t fai_off;
+    size_t beta_off;
+    size_t ka_off;
+};
+
 /**
  * Persistent GPU state for DLPNO-CCSD LCCSD iterations.
  *
@@ -114,7 +129,52 @@ class DlpnoGpuCcsdState {
     DlpnoGpuCcsdState& operator=(const DlpnoGpuCcsdState&) = delete;
 
     bool q_resident() const noexcept;
+    size_t q_resident_bytes() const noexcept;
     void release() noexcept;
+
+    // Attach unique PNO overlap blocks computed by compute_pno_overlaps() for full GPU LCCSD.
+    void attach_pno_overlaps(
+        const std::vector<std::pair<int, int>>& unique_u_edges,
+        const std::vector<SharedMatrix>& unique_ovls,
+        const std::vector<int>& pair_to_upair);
+    bool has_attached_overlaps() const noexcept;
+    void get_attached_overlaps(
+        const std::vector<std::pair<int, int>>*& edges_out,
+        const std::vector<SharedMatrix>*& ovls_out,
+        const std::vector<int>*& pair_to_upair_out) const;
+    void clear_attached_overlaps() noexcept;
+
+    // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver (requires q_resident()).
+    void ensure_device_outputs(
+        double*& out_d_Fkc_all,
+        double*& out_d_Fab_all,
+        double*& out_d_Fai_all,
+        double*& out_d_beta_all,
+        double*& out_d_KA_all);
+    void get_strong_pair_layout(
+        std::vector<DlpnoGpuStrongPairRef>& out_refs,
+        size_t& tot_fkc,
+        size_t& tot_fab,
+        size_t& tot_fai,
+        size_t& tot_beta,
+        size_t& tot_ka) const;
+    void t1_ints_device(const double* d_T_n_all, const std::vector<size_t>& pair_tn_off);
+    void t1_fock_q_terms_device(
+        const double* d_T_n_all,
+        const std::vector<size_t>& pair_tn_off,
+        double*& out_d_Fkc_all,
+        double*& out_d_Fab_all,
+        double*& out_d_Fai_all);
+    void compute_beta_device(
+        const double* d_T2_all,
+        const std::vector<size_t>& pair_t2_off,
+        double*& out_d_beta_all);
+    void compute_K_and_A_device(
+        const double* d_T_n_all,
+        const std::vector<size_t>& pair_tn_off,
+        const double* d_T2_all,
+        const std::vector<size_t>& pair_t2_off,
+        double*& out_d_KA_all);
 
     void t1_ints_gpu(
         const std::vector<SharedMatrix>& T_n_ij,
@@ -186,6 +246,51 @@ class DlpnoGpuCcsdState {
 std::vector<int> compute_pno_integrals_gpu(
     DlpnoGpuCcsdIntArgs& args,
     std::unique_ptr<DlpnoGpuCcsdState>& out_state);
+
+struct DlpnoGpuLccsdArgs {
+    int naocc;
+    bool low_memory_overlap;
+    Options& options;
+    DlpnoGpuCcsdState& state;
+
+    const SharedMatrix& F_lmo;
+    const std::vector<std::pair<int, int>>& ij_to_i_j;
+    const std::vector<std::vector<int>>& i_j_to_ij;
+    const std::vector<int>& ij_to_ji;
+    const std::vector<std::vector<int>>& i_j_to_ij_strong;
+    const std::vector<std::vector<int>>& lmopair_to_lmos;
+    const std::vector<std::vector<int>>& lmopair_to_lmos_dense;
+    const std::vector<int>& n_pno;
+    const std::vector<SharedVector>& e_pno;
+
+    const std::vector<SharedMatrix>& K_iajb;
+    const std::vector<SharedMatrix>& L_iajb;
+    const std::vector<SharedMatrix>& K_mibj;
+    const std::vector<SharedMatrix>& J_ijmb;
+    const std::vector<SharedMatrix>& K_ivvv;
+    const std::vector<std::vector<SharedMatrix>>& J_ikac_non_proj;
+    const std::vector<std::vector<SharedMatrix>>& K_iakc_non_proj;
+
+    // Input/Output amplitudes and final energies
+    std::vector<SharedMatrix>& T_ia;
+    std::vector<SharedMatrix>& T_iajb;
+    std::vector<SharedMatrix>& Tt_iajb;
+    double& e_lccsd;
+    double& de_weak;
+};
+
+/**
+ * Full GPU-resident DLPNO-LCCSD iterative solver (Phase 3B).
+ *
+ * Keeps all LCCSD integrals, PNO overlaps, amplitudes, intermediates, and Pulay DIIS
+ * vectors on GPU across iterations, executing all small-PNO contractions with the
+ * custom {16, 24, 32} register-tiled GEMM/Accum engine and Q-tensor contractions via
+ * zero-D2H device calls on DlpnoGpuCcsdState.
+ *
+ * Returns true if solved on GPU; returns false cleanly if memory budget, disk-streaming,
+ * or low_memory_overlap requires falling back to the Phase 3A hybrid solver.
+ */
+bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args);
 
 }  // namespace dlpno
 }  // namespace psi
