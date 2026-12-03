@@ -1,0 +1,176 @@
+"""Correctness, tiling, and stage-isolation tests for cuEST-accelerated DLPNO-CCSD / CCSD(T)."""
+
+import psi4
+import pytest
+
+from addons import uusing
+from utils import compare_values
+
+pytestmark = [pytest.mark.psi, pytest.mark.api]
+
+_WATER = """
+0 1
+O  0.000000  0.000000  0.000000
+H  0.000000 -0.757000  0.587000
+H  0.000000  0.757000  0.587000
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+
+# Extended all-trans n-pentane (C5H12): triggers strong/weak/eliminated pairs,
+# unequal PNO ranks, and strict local subdomains while keeping pytest runtime fast.
+_PENTANE = """
+0 1
+C  -2.549   0.379   0.000
+C  -1.275  -0.462   0.000
+C   0.000   0.379   0.000
+C   1.275  -0.462   0.000
+C   2.549   0.379   0.000
+H  -3.438  -0.259   0.000
+H  -2.599   1.026   0.883
+H  -2.599   1.026  -0.883
+H  -1.275  -1.124   0.876
+H  -1.275  -1.124  -0.876
+H   0.000   1.042   0.876
+H   0.000   1.042  -0.876
+H   1.275  -1.124   0.876
+H   1.275  -1.124  -0.876
+H   3.438  -0.259   0.000
+H   2.599   1.026   0.883
+H   2.599   1.026  -0.883
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+
+
+def _reset():
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.core.clean_variables()
+    psi4.core.set_num_threads(4)
+
+
+def _run_scf(geom, basis, use_cuest=False, freeze_core=True, extra_opts=None):
+    _reset()
+    mol = psi4.geometry(geom)
+    opts = {
+        "basis": basis,
+        "reference": "rhf",
+        "scf_type": "df",
+        "freeze_core": freeze_core,
+        "e_convergence": 1e-10,
+        "d_convergence": 1e-10,
+        "ints_tolerance": 1e-12,
+        "save_jk": False,
+        "use_cuest": use_cuest,
+        "cuest_mixed_precision": False,
+    }
+    if extra_opts:
+        opts.update(extra_opts)
+    psi4.set_options(opts)
+    e_scf, scf_wfn = psi4.energy("scf", molecule=mol, return_wfn=True)
+    return e_scf, scf_wfn
+
+
+def _run_dlpno_cc(scf_wfn, method, basis, use_cuest,
+                  df_ints=True, pno=True, lmp2=True, ccsd=True,
+                  gpu_mem_mb=0, freeze_core=True, extra_opts=None):
+    psi4.core.clean_options()
+    psi4.core.clean_variables()
+    opts = {
+        "basis": basis,
+        "scf_type": "df",
+        "freeze_core": freeze_core,
+        "use_cuest": use_cuest,
+        "cuest_mixed_precision": False,
+        "dlpno_cuest_df_ints": df_ints,
+        "dlpno_cuest_pno_transform": pno,
+        "dlpno_cuest_lmp2": lmp2,
+        "dlpno_cuest_ccsd": ccsd,
+        "dlpno_gpu_memory_mb": gpu_mem_mb,
+    }
+    if extra_opts:
+        opts.update(extra_opts)
+    psi4.set_options(opts)
+    e_tot = psi4.energy(method, ref_wfn=scf_wfn)
+    return {
+        "total": e_tot,
+        "mp2": psi4.variable("MP2 TOTAL ENERGY"),
+        "ccsd": psi4.variable("CCSD TOTAL ENERGY"),
+        "weak": psi4.variable("DLPNO LMP2 WEAK PAIR ENERGY"),
+        "sc": psi4.variable("DLPNO SC-LMP2 PAIR ENERGY"),
+        "pno": psi4.variable("DLPNO PNO TRUNCATION ERROR"),
+    }
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsd_water_parity():
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=False)
+    gpu = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, gpu_mem_mb=0)
+    cap = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, gpu_mem_mb=64)
+
+    for label, res in [("gpu", gpu), ("cap64", cap)]:
+        compare_values(ref["mp2"], res["mp2"], 8, f"water {label} MP2 total")
+        compare_values(ref["ccsd"], res["ccsd"], 8, f"water {label} CCSD total")
+        compare_values(ref["pno"], res["pno"], 8, f"water {label} PNO trunc")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsdt_water_parity():
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=False)
+    gpu = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, gpu_mem_mb=0)
+    cap = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, gpu_mem_mb=64)
+
+    for label, res in [("gpu", gpu), ("cap64", cap)]:
+        compare_values(ref["ccsd"], res["ccsd"], 8, f"water (T) {label} CCSD total")
+        compare_values(ref["total"], res["total"], 8, f"water (T) {label} CCSD(T) total")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsd_pentane_sparse_and_tiling():
+    _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False)
+    gpu = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0)
+    cap = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=96)
+
+    for label, res in [("gpu", gpu), ("cap96", cap)]:
+        compare_values(ref["mp2"], res["mp2"], 7, f"pentane {label} MP2 total")
+        compare_values(ref["ccsd"], res["ccsd"], 7, f"pentane {label} CCSD total")
+        compare_values(ref["weak"], res["weak"], 7, f"pentane {label} weak pair")
+        compare_values(ref["sc"], res["sc"], 8, f"pentane {label} SC pair")
+        compare_values(ref["pno"], res["pno"], 7, f"pentane {label} PNO trunc")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsd_stage_toggles():
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=False)
+
+    combos = [
+        ("df_only", True, False, False, False),
+        ("pno_only", False, True, False, False),
+        ("df_pno_no_lmp2", True, True, False, False),
+        ("ccsd_only", False, False, False, True),
+    ]
+    for label, df_ints, pno, lmp2, ccsd in combos:
+        res = _run_dlpno_cc(
+            scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True,
+            df_ints=df_ints, pno=pno, lmp2=lmp2, ccsd=ccsd,
+        )
+        compare_values(ref["ccsd"], res["ccsd"], 8, f"water toggle {label} CCSD total")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsd_cartesian_aux_rejected():
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    with pytest.raises(psi4.PsiException, match="Cartesian"):
+        _run_dlpno_cc(
+            scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True,
+            extra_opts={"df_basis_mp2": "6-31+g*", "puream": False},
+        )
