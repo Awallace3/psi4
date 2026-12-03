@@ -892,10 +892,15 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         // which basis functions (on which atoms) contribute to each local MO?
         lmo_to_bfs_.resize(naocc);
         lmo_to_atoms_.resize(naocc);
+        const double t_cut_clmo = options_.get_double("T_CUT_CLMO");
+        const double t_cut_cpao = options_.get_double("T_CUT_CPAO");
+        double** C_lmo_p = C_lmo_->pointer();
+        double** C_pao_p = C_pao_->pointer();
 
+#pragma omp parallel for schedule(static)
         for (int i = 0; i < naocc; ++i) {
             for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-                if (fabs(C_lmo_->get(bf_ind, i)) > options_.get_double("T_CUT_CLMO")) {
+                if (fabs(C_lmo_p[bf_ind][i]) > t_cut_clmo) {
                     lmo_to_bfs_[i].push_back(bf_ind);
                 }
             }
@@ -906,9 +911,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         pao_to_bfs_.resize(nbf);
         pao_to_atoms_.resize(nbf);
 
+#pragma omp parallel for schedule(static)
         for (int u = 0; u < nbf; ++u) {
             for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-                if (fabs(C_pao_->get(bf_ind, u)) > options_.get_double("T_CUT_CPAO")) {
+                if (fabs(C_pao_p[bf_ind][u]) > t_cut_cpao) {
                     pao_to_bfs_[u].push_back(bf_ind);
                 }
             }

@@ -48,11 +48,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <numeric>
 #include <sstream>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
 extern cublasHandle_t cublas_handle;
@@ -155,12 +153,18 @@ struct ScatterPairDesc {
     int col_off;
 };
 
-struct GatherEdgeDesc {
+struct GatherColEdgeDesc {
     int pao_off_u;
     int npao_u;
     int col_off_v;
-    int n_v;
-    size_t w_out_off;
+    int n_s;
+    size_t w_col_dst_off;
+};
+
+struct ScaleEdgeDesc {
+    size_t m_off;
+    int n_elems;
+    double weight;
 };
 
 struct UniquePairDeviceDesc {
@@ -169,15 +173,16 @@ struct UniquePairDeviceDesc {
     size_t all_ji_off;
     int e_off;
     int np;
+    int is_diag;         // 1 for i == j, 0 for i < j
     double f_ii_jj;
     double weight;       // 1.0 for i == j, 2.0 for i < j
     double sqrt_weight;  // 1.0 for i == j, sqrt(2.0) for i < j
 };
 
-// Scatter compact X_pno[v] (row-major [npao, np]) into zeroed d_X_chunk (row-major [nbf, chunk_cols]).
-__global__ void scatter_pno_to_full_kernel(
+// Scatter compact X_pno[v] (row-major [npao, np]) into zeroed col-major d_X_chunk ([nbf, chunk_cols], ld=nbf).
+__global__ void scatter_pno_to_full_colmajor_kernel(
     int n_pairs,
-    int chunk_cols,
+    int nbf,
     const ScatterPairDesc* __restrict__ descs,
     const int* __restrict__ pao_idx,
     const double* __restrict__ d_X_pno,
@@ -191,34 +196,55 @@ __global__ void scatter_pno_to_full_kernel(
         const int p = t / d.np;
         const int b = t - p * d.np;
         const int global_pao = pao_idx[d.pao_off + p];
-        d_X_chunk[static_cast<size_t>(global_pao) * chunk_cols + (d.col_off + b)] = d_X_pno[d.x_off + t];
+        d_X_chunk[static_cast<size_t>(d.col_off + b) * static_cast<size_t>(nbf) + global_pao] =
+            d_X_pno[d.x_off + t];
     }
 }
 
-// Gather W_chunk[pao_idx_u[p], col_off_v + b] -> W_gathered[w_out_off + p * n_v + b].
-__global__ void gather_w_for_edges_kernel(
+// Coalesced gather of col-major W_chunk[nbf, chunk_cols] -> col-major W_gathered[npao_u, n_s] per edge,
+// packed contiguously across each dst_u's edges to form [npao_u, K_sub] for fused dst_u GEMMs.
+__global__ void gather_w_colmajor_for_edges_kernel(
     int n_edges,
-    int chunk_cols,
-    const GatherEdgeDesc* __restrict__ descs,
+    int nbf,
+    const GatherColEdgeDesc* __restrict__ descs,
     const int* __restrict__ pao_idx,
     const double* __restrict__ d_W_chunk,
     double* __restrict__ d_W_gathered) {
     const int e = blockIdx.x;
     if (e >= n_edges) return;
 
-    const GatherEdgeDesc d = descs[e];
-    const int total = d.npao_u * d.n_v;
+    const GatherColEdgeDesc d = descs[e];
+    const int total = d.npao_u * d.n_s;
     for (int t = threadIdx.x; t < total; t += blockDim.x) {
-        const int p = t / d.n_v;
-        const int b = t - p * d.n_v;
+        const int p = t % d.npao_u;
+        const int b = t / d.npao_u;
         const int global_pao = pao_idx[d.pao_off_u + p];
-        d_W_gathered[d.w_out_off + t] =
-            d_W_chunk[static_cast<size_t>(global_pao) * chunk_cols + (d.col_off_v + b)];
+        d_W_gathered[d.w_col_dst_off + t] =
+            d_W_chunk[static_cast<size_t>(d.col_off_v + b) * static_cast<size_t>(nbf) + global_pao];
     }
 }
 
-// Initialize R_u[a, b] = K_u[a, b] + (e_u[a] + e_u[b] - f_ii_jj) * T_u[a, b].
-__global__ void init_residual_diag_kernel(
+// Scale each edge's M_e block in d_M_scratch by its Fock coupling weight (-F_lmo) before fused Step-2 GEMM.
+__global__ void scale_m_edges_kernel(
+    int n_edges,
+    const ScaleEdgeDesc* __restrict__ descs,
+    double* __restrict__ d_M_scratch) {
+    const int e = blockIdx.x;
+    if (e >= n_edges) return;
+
+    const ScaleEdgeDesc d = descs[e];
+    double* ptr = d_M_scratch + d.m_off;
+    const double w = d.weight;
+    for (int t = threadIdx.x; t < d.n_elems; t += blockDim.x) {
+        ptr[t] *= w;
+    }
+}
+
+// Finalize R_u after fused Step-2 off-diagonal accumulation:
+//   i < j:  R_u[a,b] += K_u[a,b] + (e_u[a] + e_u[b] - f_ii_jj) * T_u[a,b]
+//   i == j: R_u[a,b]  = K_u[a,b] + (e_u[a] + e_u[b] - f_ii_jj) * T_u[a,b] + R_off[a,b] + R_off[b,a]
+//           (upper-triangle thread ownership avoids any read/write race on (a,b)/(b,a)).
+__global__ void finalize_residual_kernel(
     int n_upairs,
     const UniquePairDeviceDesc* __restrict__ pairs,
     const double* __restrict__ d_K_u,
@@ -231,40 +257,29 @@ __global__ void init_residual_diag_kernel(
     const UniquePairDeviceDesc p = pairs[u];
     const int np = p.np;
     const int n2 = np * np;
-    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
-        const int a = t / np;
-        const int b = t - a * np;
-        const double diag = d_e_u[p.e_off + a] + d_e_u[p.e_off + b] - p.f_ii_jj;
-        d_R_u[p.u_mat_off + t] = d_K_u[p.u_mat_off + t] + diag * d_T_u[p.u_mat_off + t];
-    }
-}
+    const size_t base = p.u_mat_off;
 
-// Deterministic per-pair reduction: R_u += sum_{k} weight[k] * P_batch[p_off[k]].
-__global__ void accum_edge_products_kernel(
-    int n_active_dst,
-    const int* __restrict__ dst_u_list,
-    const int* __restrict__ dst_csr_start,
-    const int* __restrict__ dst_csr_end,
-    const size_t* __restrict__ csr_p_off,
-    const double* __restrict__ csr_weight,
-    const UniquePairDeviceDesc* __restrict__ pairs,
-    const double* __restrict__ d_P_batch,
-    double* __restrict__ d_R_u) {
-    const int slot = blockIdx.x;
-    if (slot >= n_active_dst) return;
-
-    const int u = dst_u_list[slot];
-    const UniquePairDeviceDesc p = pairs[u];
-    const int n2 = p.np * p.np;
-    const int k_start = dst_csr_start[slot];
-    const int k_end = dst_csr_end[slot];
-
-    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
-        double acc = d_R_u[p.u_mat_off + t];
-        for (int k = k_start; k < k_end; ++k) {
-            acc += csr_weight[k] * d_P_batch[csr_p_off[k] + t];
+    if (!p.is_diag) {
+        for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+            const int a = t / np;
+            const int b = t - a * np;
+            const double diag = d_e_u[p.e_off + a] + d_e_u[p.e_off + b] - p.f_ii_jj;
+            d_R_u[base + t] += d_K_u[base + t] + diag * d_T_u[base + t];
         }
-        d_R_u[p.u_mat_off + t] = acc;
+    } else {
+        for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+            const int a = t / np;
+            const int b = t - a * np;
+            if (a > b) continue;
+            const size_t off_ab = base + static_cast<size_t>(a) * np + b;
+            const size_t off_ba = base + static_cast<size_t>(b) * np + a;
+            const double diag = d_e_u[p.e_off + a] + d_e_u[p.e_off + b] - p.f_ii_jj;
+            const double r_sym = d_R_u[off_ab] + d_R_u[off_ba];
+            d_R_u[off_ab] = d_K_u[off_ab] + diag * d_T_u[off_ab] + r_sym;
+            if (a < b) {
+                d_R_u[off_ba] = d_K_u[off_ba] + diag * d_T_u[off_ba] + r_sym;
+            }
+        }
     }
 }
 
@@ -450,7 +465,6 @@ bool solve_pulay_diis(const std::vector<std::vector<double>>& B, int n_vecs, int
         return false;
     }
 
-    // Active indices: if ill-conditioned, iteratively drop the largest-error non-newest vector.
     std::vector<int> active(n_vecs);
     std::iota(active.begin(), active.end(), 0);
 
@@ -483,7 +497,6 @@ bool solve_pulay_diis(const std::vector<std::vector<double>>& B, int n_vecs, int
             return true;
         }
 
-        // Drop largest-error vector other than newest_slot and retry.
         int drop_pos = -1;
         double worst = -1.0;
         for (int a = 0; a < m; ++a) {
@@ -518,21 +531,18 @@ size_t compute_gpu_budget(Options& options, size_t* free_out = nullptr) {
 }  // namespace
 
 struct DlpnoGpuLmp2::Impl {
-    struct OverlapSpec {
-        int dst_u;
-        int src_u;
-        int n_d;
-        int n_s;
-        size_t s_off;
-    };
-
+    // Every edge in dst_u-contiguous layout corresponds to one unique (dst_u, src_u) overlap block
+    // (diagonal pairs i==j emit only ik and symmetrize R_off + R_off^T in finalize_residual_kernel).
+    // Within each dst_u, edges are sorted by src_u ascending so S_u is stored as a single contiguous
+    // col-major [n_d, K_u] matrix in d_S_pno (or h_S_pno).
     struct EdgeSpec {
         int dst_u;
         int src_ij;
         int src_u;
-        int ovl_id;
         int n_d;
         int n_s;
+        int u_col_off;  // column offset inside S_u [n_d, K_u]
+        size_t s_off;   // element offset in d_S_pno / h_S_pno
         double weight;
     };
 
@@ -541,13 +551,16 @@ struct DlpnoGpuLmp2::Impl {
     std::vector<int> unique_pairs;    // u -> ij (i <= j, n_pno > 0)
     std::vector<int> pair_to_upair;   // ij -> u (or -1)
 
-    std::vector<OverlapSpec> overlaps;
-    std::vector<EdgeSpec> edges;
+    std::vector<int> u_edge_start;    // [n_upairs]
+    std::vector<int> u_edge_end;      // [n_upairs]
+    std::vector<int> u_K;             // [n_upairs] total cols in S_u
+    std::vector<size_t> u_s_off;      // [n_upairs] element offset of S_u in d_S_pno / h_S_pno
+    std::vector<EdgeSpec> edges;      // grouped by dst_u, sorted by src_u within each dst_u
     size_t total_ovl_elems = 0;
 
     bool overlaps_resident = false;
-    GpuBuf<double> d_S_pno;           // used when overlaps_resident == true
-    std::vector<double> h_S_pno;      // used when overlaps_resident == false
+    GpuBuf<double> d_S_pno;           // col-major [n_d, K_u] per u when overlaps_resident == true
+    std::vector<double> h_S_pno;      // col-major [n_d, K_u] per u when overlaps_resident == false
 
     size_t budget_at_ovl = 0;
     bool initialized = false;
@@ -558,7 +571,10 @@ struct DlpnoGpuLmp2::Impl {
         h_S_pno.shrink_to_fit();
         unique_pairs.clear();
         pair_to_upair.clear();
-        overlaps.clear();
+        u_edge_start.clear();
+        u_edge_end.clear();
+        u_K.clear();
+        u_s_off.clear();
         edges.clear();
         total_ovl_elems = 0;
         overlaps_resident = false;
@@ -603,8 +619,8 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
     // 1. Enumerate unique active pairs u = (i <= j) with n_pno > 0.
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         if (n_pno[ij] <= 0) continue;
-        int i = ij_to_i_j[ij].first;
-        int j = ij_to_i_j[ij].second;
+        const int i = ij_to_i_j[ij].first;
+        const int j = ij_to_i_j[ij].second;
         if (i <= j) {
             const int u = static_cast<int>(impl_->unique_pairs.size());
             impl_->unique_pairs.push_back(ij);
@@ -620,44 +636,67 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
         return;
     }
 
-    // 2. Enumerate coupling edges for unique pairs u (i <= j) and deduplicate unique (dst_u, src_u) overlaps.
-    std::unordered_map<uint64_t, int> uv_to_ovl;
-    uv_to_ovl.reserve(static_cast<size_t>(n_upairs) * 32);
+    // 2. Enumerate unique coupling edges grouped by dst_u, sorted by src_u ascending within each dst_u.
+    impl_->u_edge_start.assign(n_upairs, 0);
+    impl_->u_edge_end.assign(n_upairs, 0);
+    impl_->u_K.assign(n_upairs, 0);
+    impl_->u_s_off.assign(n_upairs, 0);
+    std::vector<int> src_has_edges(n_upairs, 0);
 
-    auto get_or_add_ovl = [&](int dst_u, int src_u, int n_d, int n_s) -> int {
-        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dst_u)) << 32) |
-                             static_cast<uint64_t>(static_cast<uint32_t>(src_u));
-        auto it = uv_to_ovl.find(key);
-        if (it != uv_to_ovl.end()) return it->second;
-        const int id = static_cast<int>(impl_->overlaps.size());
-        impl_->overlaps.push_back({dst_u, src_u, n_d, n_s, impl_->total_ovl_elems});
-        impl_->total_ovl_elems += static_cast<size_t>(n_d) * static_cast<size_t>(n_s);
-        uv_to_ovl.emplace(key, id);
-        return id;
-    };
-
+    impl_->edges.reserve(static_cast<size_t>(n_upairs) * 32);
     for (int u = 0; u < n_upairs; ++u) {
         const int ij = impl_->unique_pairs[u];
         const int i = ij_to_i_j[ij].first;
         const int j = ij_to_i_j[ij].second;
         const int n_d = n_pno[ij];
 
-        for (int k = 0; k < naocc; ++k) {
-            const int kj = i_j_to_ij[k][j];
-            if (kj != -1 && i != k && std::fabs(F_lmo->get(i, k)) > f_cut && n_pno[kj] > 0) {
-                const int src_u = impl_->pair_to_upair[kj];
-                const int n_s = n_pno[kj];
-                const int ovl_id = get_or_add_ovl(u, src_u, n_d, n_s);
-                impl_->edges.push_back({u, kj, src_u, ovl_id, n_d, n_s, -F_lmo->get(i, k)});
+        impl_->u_edge_start[u] = static_cast<int>(impl_->edges.size());
+        impl_->u_s_off[u] = impl_->total_ovl_elems;
+
+        if (i < j) {
+            for (int k = 0; k < naocc; ++k) {
+                const int kj = i_j_to_ij[k][j];
+                if (kj != -1 && i != k && std::fabs(F_lmo->get(i, k)) > f_cut && n_pno[kj] > 0) {
+                    const int src_u = impl_->pair_to_upair[kj];
+                    impl_->edges.push_back({u, kj, src_u, n_d, n_pno[kj], 0, 0, -F_lmo->get(i, k)});
+                    src_has_edges[src_u] = 1;
+                }
+                const int ik = i_j_to_ij[i][k];
+                if (ik != -1 && j != k && std::fabs(F_lmo->get(k, j)) > f_cut && n_pno[ik] > 0) {
+                    const int src_u = impl_->pair_to_upair[ik];
+                    impl_->edges.push_back({u, ik, src_u, n_d, n_pno[ik], 0, 0, -F_lmo->get(k, j)});
+                    src_has_edges[src_u] = 1;
+                }
             }
-            const int ik = i_j_to_ij[i][k];
-            if (ik != -1 && j != k && std::fabs(F_lmo->get(k, j)) > f_cut && n_pno[ik] > 0) {
-                const int src_u = impl_->pair_to_upair[ik];
-                const int n_s = n_pno[ik];
-                const int ovl_id = get_or_add_ovl(u, src_u, n_d, n_s);
-                impl_->edges.push_back({u, ik, src_u, ovl_id, n_d, n_s, -F_lmo->get(k, j)});
+        } else {
+            // Diagonal pair (i == j): emit only ik (kj = ji(ik) has identical S and transposed T -> symmetrized in LMP2).
+            for (int k = 0; k < naocc; ++k) {
+                const int ik = i_j_to_ij[i][k];
+                if (ik != -1 && i != k && std::fabs(F_lmo->get(k, i)) > f_cut && n_pno[ik] > 0) {
+                    const int src_u = impl_->pair_to_upair[ik];
+                    impl_->edges.push_back({u, ik, src_u, n_d, n_pno[ik], 0, 0, -F_lmo->get(k, i)});
+                    src_has_edges[src_u] = 1;
+                }
             }
         }
+
+        const int eb = impl_->u_edge_start[u];
+        const int ee = static_cast<int>(impl_->edges.size());
+        impl_->u_edge_end[u] = ee;
+
+        std::sort(impl_->edges.begin() + eb, impl_->edges.begin() + ee,
+                  [](const Impl::EdgeSpec& a, const Impl::EdgeSpec& b) {
+                      return std::make_pair(a.src_u, a.src_ij) < std::make_pair(b.src_u, b.src_ij);
+                  });
+
+        int col_cur = 0;
+        for (int e = eb; e < ee; ++e) {
+            impl_->edges[e].u_col_off = col_cur;
+            impl_->edges[e].s_off = impl_->u_s_off[u] + static_cast<size_t>(col_cur) * static_cast<size_t>(n_d);
+            col_cur += impl_->edges[e].n_s;
+        }
+        impl_->u_K[u] = col_cur;
+        impl_->total_ovl_elems += static_cast<size_t>(n_d) * static_cast<size_t>(col_cur);
     }
 
     // 3. Determine GPU memory budget and whether d_S_pno stays resident on GPU or streams from host.
@@ -665,7 +704,7 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
     const size_t budget = compute_gpu_budget(options, &free_bytes);
     impl_->budget_at_ovl = budget;
 
-    if (impl_->overlaps.empty()) {
+    if (impl_->edges.empty()) {
         impl_->initialized = true;
         return;
     }
@@ -758,12 +797,6 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
     CHECK_CUDA(cudaMemcpyAsync(d_pao_idx.get(), h_pao_idx.data(), total_pao_idx * sizeof(int),
                                cudaMemcpyHostToDevice, stream_handle));
 
-    // Group overlaps by src_u for chunked W_v = S_pao * X_v evaluation.
-    std::vector<std::vector<int>> src_to_ovls(n_upairs);
-    for (int id = 0; id < static_cast<int>(impl_->overlaps.size()); ++id) {
-        src_to_ovls[impl_->overlaps[id].src_u].push_back(id);
-    }
-
     const size_t used_now = s_pao_bytes + x_compact_bytes + (impl_->overlaps_resident ? s_pno_bytes : 0);
     const size_t rem_ovl = (budget > used_now) ? (budget - used_now) : 0;
     const size_t w_chunk_budget = std::min<size_t>(512ULL << 20, rem_ovl / 2);
@@ -773,24 +806,27 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
     const size_t edge_scratch_budget =
         std::max<size_t>(static_cast<size_t>(max_npao) * static_cast<size_t>(max_np) * sizeof(double) +
                              static_cast<size_t>(max_np) * static_cast<size_t>(max_np) * sizeof(double),
-                         std::min<size_t>(256ULL << 20, (rem_ovl > w_chunk_budget ? (rem_ovl - w_chunk_budget) : 0) * 3 / 4));
+                         std::min<size_t>(384ULL << 20, (rem_ovl > w_chunk_budget ? (rem_ovl - w_chunk_budget) : 0) * 3 / 4));
 
     const double t_upload_s = secs_since(t_upload0);
     double t_sx_s = 0.0;
     double t_xt_w_s = 0.0;
     size_t n_src_chunks = 0;
+    size_t n_fused_gemms = 0;
 
-    // 5. Chunk over source pairs v: scatter X_v -> W = S_pao * X -> gather W[D_u] -> X_u^T * W_gathered.
+    // Persistent per-dst_u edge cursor advancing across sorted src_u chunks.
+    std::vector<int> u_edge_cursor = impl_->u_edge_start;
+
+    // 5. Chunk over source pairs v: col-major W = S_pao * X -> dst_u-fused big GEMMs X_u^T * W_u.
     int v_start = 0;
     while (v_start < n_upairs) {
         int v_end = v_start;
         size_t chunk_cols = 0;
         std::vector<ScatterPairDesc> scatter_descs;
         std::vector<int> v_col_off(n_upairs, -1);
-        std::vector<int> chunk_ovls;
 
         while (v_end < n_upairs) {
-            if (src_to_ovls[v_end].empty()) {
+            if (!src_has_edges[v_end]) {
                 ++v_end;
                 continue;
             }
@@ -802,7 +838,6 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
             scatter_descs.push_back({u_x_off[v_end], u_pao_off[v_end], u_npao[v_end], u_np[v_end],
                                      static_cast<int>(chunk_cols)});
             chunk_cols += np_v;
-            chunk_ovls.insert(chunk_ovls.end(), src_to_ovls[v_end].begin(), src_to_ovls[v_end].end());
             ++v_end;
         }
         if (scatter_descs.empty()) {
@@ -823,67 +858,111 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
                                    scatter_descs.size() * sizeof(ScatterPairDesc),
                                    cudaMemcpyHostToDevice, stream_handle));
 
-        scatter_pno_to_full_kernel<<<static_cast<unsigned int>(scatter_descs.size()), 256, 0, stream_handle>>>(
-            static_cast<int>(scatter_descs.size()), static_cast<int>(chunk_cols),
+        scatter_pno_to_full_colmajor_kernel<<<static_cast<unsigned int>(scatter_descs.size()), 256, 0, stream_handle>>>(
+            static_cast<int>(scatter_descs.size()), nbf,
             d_scatter_descs.get(), d_pao_idx.get(), d_X_pno.get(), d_X_chunk.get());
         CHECK_CUDA(cudaGetLastError());
 
-        // Row-major W[nbf, chunk_cols] = S_pao[nbf, nbf] * X_chunk[nbf, chunk_cols]
-        // <=> Col-major W_col[chunk_cols, nbf] = X_col[chunk_cols, nbf] * S_pao[nbf, nbf].
+        // Col-major W[nbf, chunk_cols] = S_pao[nbf, nbf] * X_chunk[nbf, chunk_cols] (S_pao symmetric).
         const double one = 1.0, zero = 0.0;
         CHECK_CUBLAS(cublasDgemm(
             cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-            static_cast<int>(chunk_cols), nbf, nbf,
-            &one, d_X_chunk.get(), static_cast<int>(chunk_cols),
-            d_S_pao.get(), nbf,
-            &zero, d_W_chunk.get(), static_cast<int>(chunk_cols)));
+            nbf, static_cast<int>(chunk_cols), nbf,
+            &one, d_S_pao.get(), nbf,
+            d_X_chunk.get(), nbf,
+            &zero, d_W_chunk.get(), nbf));
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         d_X_chunk.reset();
         t_sx_s += secs_since(t0);
         timer_off("cuEST PNO Overlaps: S*X GEMM");
 
-        // Sub-batch overlaps in this source chunk under edge_scratch_budget.
+        // Build dst_u-grouped slices covering edges whose src_u lies in [v_start, v_end).
         timer_on("cuEST PNO Overlaps: Gather + X^T*W");
         auto t1 = clock::now();
-        size_t o_pos = 0;
-        while (o_pos < chunk_ovls.size()) {
-            std::vector<int> batch_ovl_ids;
+
+        struct OvlDstSlice {
+            int u;
+            int e_beg;
+            int e_end;
+            int k_sub;
+            int col_begin;
+            int npao_u;
+            int n_d;
+        };
+
+        std::vector<OvlDstSlice> slices;
+        slices.reserve(n_upairs);
+        for (int u = 0; u < n_upairs; ++u) {
+            int eb = u_edge_cursor[u];
+            int ee = eb;
+            while (ee < impl_->u_edge_end[u] && impl_->edges[ee].src_u < v_end) {
+                ++ee;
+            }
+            u_edge_cursor[u] = ee;
+            if (eb == ee) continue;
+
+            // Split u's range only if a single dst_u alone exceeds edge_scratch_budget (tight cap case).
+            int cur = eb;
+            while (cur < ee) {
+                int sub_end = cur;
+                int k_sub = 0;
+                while (sub_end < ee) {
+                    const int next_k = k_sub + impl_->edges[sub_end].n_s;
+                    const size_t next_bytes =
+                        (static_cast<size_t>(u_npao[u]) * next_k +
+                         (impl_->overlaps_resident ? 0 : static_cast<size_t>(u_np[u]) * next_k)) *
+                        sizeof(double);
+                    if (sub_end > cur && next_bytes > edge_scratch_budget) break;
+                    k_sub = next_k;
+                    ++sub_end;
+                }
+                slices.push_back({u, cur, sub_end, k_sub, impl_->edges[cur].u_col_off, u_npao[u], u_np[u]});
+                cur = sub_end;
+            }
+        }
+
+        // Pack dst_u slices into sub-batches under edge_scratch_budget and execute 1 big GEMM per slice.
+        size_t s_pos = 0;
+        while (s_pos < slices.size()) {
+            std::vector<OvlDstSlice> batch_slices;
             size_t batch_w_elems = 0;
             size_t batch_s_elems = 0;
-            while (o_pos < chunk_ovls.size()) {
-                const int id = chunk_ovls[o_pos];
-                const auto& ov = impl_->overlaps[id];
-                const size_t w_el = static_cast<size_t>(u_npao[ov.dst_u]) * static_cast<size_t>(ov.n_s);
-                const size_t s_el = static_cast<size_t>(ov.n_d) * static_cast<size_t>(ov.n_s);
+            size_t batch_edges = 0;
+            while (s_pos < slices.size()) {
+                const auto& sl = slices[s_pos];
+                const size_t w_el = static_cast<size_t>(sl.npao_u) * static_cast<size_t>(sl.k_sub);
+                const size_t s_el = static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
                 const size_t next_bytes =
                     (batch_w_elems + w_el) * sizeof(double) +
                     (impl_->overlaps_resident ? 0 : (batch_s_elems + s_el) * sizeof(double));
-                if (!batch_ovl_ids.empty() && next_bytes > edge_scratch_budget) {
+                if (!batch_slices.empty() && next_bytes > edge_scratch_budget) {
                     break;
                 }
-                batch_ovl_ids.push_back(id);
+                batch_slices.push_back(sl);
                 batch_w_elems += w_el;
                 batch_s_elems += s_el;
-                ++o_pos;
+                batch_edges += static_cast<size_t>(sl.e_end - sl.e_beg);
+                ++s_pos;
             }
 
-            // Sort batch overlaps by (n_s, n_d, npao_u) to maximize cublasDgemmGroupedBatched group size.
-            std::sort(batch_ovl_ids.begin(), batch_ovl_ids.end(), [&](int a, int b) {
-                const auto& oa = impl_->overlaps[a];
-                const auto& ob = impl_->overlaps[b];
-                return std::make_tuple(oa.n_s, oa.n_d, u_npao[oa.dst_u]) <
-                       std::make_tuple(ob.n_s, ob.n_d, u_npao[ob.dst_u]);
-            });
+            // Sort slices by (n_d, k_sub, npao_u) to coalesce identical shapes in cublasDgemmGroupedBatched.
+            std::sort(batch_slices.begin(), batch_slices.end(),
+                      [](const OvlDstSlice& a, const OvlDstSlice& b) {
+                          return std::make_tuple(a.n_d, a.k_sub, a.npao_u) <
+                                 std::make_tuple(b.n_d, b.k_sub, b.npao_u);
+                      });
 
-            const int bcount = static_cast<int>(batch_ovl_ids.size());
+            const int scount = static_cast<int>(batch_slices.size());
+            n_fused_gemms += static_cast<size_t>(scount);
+
             GpuBuf<double> d_W_gathered(batch_w_elems, "DLPNO overlap W_gathered");
             GpuBuf<double> d_S_batch(impl_->overlaps_resident ? 0 : batch_s_elems, "DLPNO overlap S_batch");
 
-            std::vector<GatherEdgeDesc> gdescs(bcount);
-            std::vector<const double*> h_A(bcount);
-            std::vector<const double*> h_B(bcount);
-            std::vector<double*> h_C(bcount);
-            std::vector<size_t> batch_s_local_off(bcount, 0);
+            std::vector<GatherColEdgeDesc> gdescs;
+            gdescs.reserve(batch_edges);
+            std::vector<const double*> h_A(scount), h_B(scount);
+            std::vector<double*> h_C(scount);
+            std::vector<size_t> batch_s_local_off(scount, 0);
 
             std::vector<cublasOperation_t> transa_arr, transb_arr;
             std::vector<int> m_arr, n_arr, k_arr, lda_arr, ldb_arr, ldc_arr, gsize_arr;
@@ -891,55 +970,69 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
 
             size_t w_cursor = 0;
             size_t s_cursor = 0;
-            for (int bi = 0; bi < bcount; ++bi) {
-                const auto& ov = impl_->overlaps[batch_ovl_ids[bi]];
-                const int npao_u = u_npao[ov.dst_u];
-                gdescs[bi] = {u_pao_off[ov.dst_u], npao_u, v_col_off[ov.src_u], ov.n_s, w_cursor};
-                h_A[bi] = d_W_gathered.get() + w_cursor;
-                h_B[bi] = d_X_pno.get() + u_x_off[ov.dst_u];
-                if (impl_->overlaps_resident) {
-                    h_C[bi] = impl_->d_S_pno.get() + ov.s_off;
-                } else {
-                    batch_s_local_off[bi] = s_cursor;
-                    h_C[bi] = d_S_batch.get() + s_cursor;
-                    s_cursor += static_cast<size_t>(ov.n_d) * static_cast<size_t>(ov.n_s);
+            for (int si = 0; si < scount; ++si) {
+                const auto& sl = batch_slices[si];
+                const size_t sl_w_off = w_cursor;
+                size_t local_col = 0;
+                for (int e = sl.e_beg; e < sl.e_end; ++e) {
+                    const auto& ed = impl_->edges[e];
+                    gdescs.push_back({
+                        u_pao_off[sl.u],
+                        sl.npao_u,
+                        v_col_off[ed.src_u],
+                        ed.n_s,
+                        sl_w_off + local_col * static_cast<size_t>(sl.npao_u),
+                    });
+                    local_col += static_cast<size_t>(ed.n_s);
                 }
-                w_cursor += static_cast<size_t>(npao_u) * static_cast<size_t>(ov.n_s);
 
-                if (!m_arr.empty() && m_arr.back() == ov.n_s && n_arr.back() == ov.n_d &&
-                    k_arr.back() == npao_u) {
+                // Col-major S_u[n_d, k_sub] = X_u_col[n_d, npao_u] * W_gathered_col[npao_u, k_sub].
+                h_A[si] = d_X_pno.get() + u_x_off[sl.u];
+                h_B[si] = d_W_gathered.get() + sl_w_off;
+                if (impl_->overlaps_resident) {
+                    h_C[si] = impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
+                              static_cast<size_t>(sl.col_begin) * static_cast<size_t>(sl.n_d);
+                } else {
+                    batch_s_local_off[si] = s_cursor;
+                    h_C[si] = d_S_batch.get() + s_cursor;
+                    s_cursor += static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
+                }
+                w_cursor += static_cast<size_t>(sl.npao_u) * static_cast<size_t>(sl.k_sub);
+
+                if (!m_arr.empty() && m_arr.back() == sl.n_d && n_arr.back() == sl.k_sub &&
+                    k_arr.back() == sl.npao_u) {
                     gsize_arr.back() += 1;
                 } else {
                     transa_arr.push_back(CUBLAS_OP_N);
-                    transb_arr.push_back(CUBLAS_OP_T);
-                    m_arr.push_back(ov.n_s);
-                    n_arr.push_back(ov.n_d);
-                    k_arr.push_back(npao_u);
+                    transb_arr.push_back(CUBLAS_OP_N);
+                    m_arr.push_back(sl.n_d);
+                    n_arr.push_back(sl.k_sub);
+                    k_arr.push_back(sl.npao_u);
                     alpha_arr.push_back(1.0);
                     beta_arr.push_back(0.0);
-                    lda_arr.push_back(ov.n_s);
-                    ldb_arr.push_back(ov.n_d);
-                    ldc_arr.push_back(ov.n_s);
+                    lda_arr.push_back(sl.n_d);
+                    ldb_arr.push_back(sl.npao_u);
+                    ldc_arr.push_back(sl.n_d);
                     gsize_arr.push_back(1);
                 }
             }
 
-            GpuBuf<GatherEdgeDesc> d_gdescs(bcount, "DLPNO gather descs");
-            GpuBuf<const double*> d_A(bcount, "DLPNO ovl ptr A");
-            GpuBuf<const double*> d_B(bcount, "DLPNO ovl ptr B");
-            GpuBuf<double*> d_C(bcount, "DLPNO ovl ptr C");
+            GpuBuf<GatherColEdgeDesc> d_gdescs(gdescs.size(), "DLPNO gather col descs");
+            GpuBuf<const double*> d_A(scount, "DLPNO ovl ptr A");
+            GpuBuf<const double*> d_B(scount, "DLPNO ovl ptr B");
+            GpuBuf<double*> d_C(scount, "DLPNO ovl ptr C");
 
-            CHECK_CUDA(cudaMemcpyAsync(d_gdescs.get(), gdescs.data(), bcount * sizeof(GatherEdgeDesc),
+            CHECK_CUDA(cudaMemcpyAsync(d_gdescs.get(), gdescs.data(), gdescs.size() * sizeof(GatherColEdgeDesc),
                                        cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_A.get(), h_A.data(), bcount * sizeof(const double*),
+            CHECK_CUDA(cudaMemcpyAsync(d_A.get(), h_A.data(), scount * sizeof(const double*),
                                        cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_B.get(), h_B.data(), bcount * sizeof(const double*),
+            CHECK_CUDA(cudaMemcpyAsync(d_B.get(), h_B.data(), scount * sizeof(const double*),
                                        cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_C.get(), h_C.data(), bcount * sizeof(double*),
+            CHECK_CUDA(cudaMemcpyAsync(d_C.get(), h_C.data(), scount * sizeof(double*),
                                        cudaMemcpyHostToDevice, stream_handle));
 
-            gather_w_for_edges_kernel<<<static_cast<unsigned int>(bcount), 256, 0, stream_handle>>>(
-                bcount, static_cast<int>(chunk_cols),
+            gather_w_colmajor_for_edges_kernel<<<static_cast<unsigned int>(gdescs.size()), 256, 0, stream_handle>>>(
+                static_cast<int>(gdescs.size()), nbf,
                 d_gdescs.get(), d_pao_idx.get(), d_W_chunk.get(), d_W_gathered.get());
             CHECK_CUDA(cudaGetLastError());
 
@@ -961,11 +1054,13 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
                                            batch_s_elems * sizeof(double),
                                            cudaMemcpyDeviceToHost, stream_handle));
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                for (int bi = 0; bi < bcount; ++bi) {
-                    const auto& ov = impl_->overlaps[batch_ovl_ids[bi]];
-                    const size_t el = static_cast<size_t>(ov.n_d) * static_cast<size_t>(ov.n_s);
-                    std::memcpy(impl_->h_S_pno.data() + ov.s_off,
-                                h_S_batch.data() + batch_s_local_off[bi],
+                for (int si = 0; si < scount; ++si) {
+                    const auto& sl = batch_slices[si];
+                    const size_t el = static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
+                    const size_t dst_off = impl_->u_s_off[sl.u] +
+                                           static_cast<size_t>(sl.col_begin) * static_cast<size_t>(sl.n_d);
+                    std::memcpy(impl_->h_S_pno.data() + dst_off,
+                                h_S_batch.data() + batch_s_local_off[si],
                                 el * sizeof(double));
                 }
             } else {
@@ -981,9 +1076,9 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
     impl_->initialized = true;
     outfile->Printf(
         "\n    cuEST PNO Overlaps summary: upload=%.3fs, S*X=%.3fs, gather+X^T*W=%.3fs\n"
-        "      unique_pairs=%d, unique_overlaps=%zu, edges=%zu, S_pno=%.3f GiB (%s), src_chunks=%zu\n\n",
+        "      unique_pairs=%d, unique_overlaps=%zu, fused_gemms=%zu, S_pno=%.3f GiB (%s), src_chunks=%zu\n\n",
         t_upload_s, t_sx_s, t_xt_w_s,
-        n_upairs, impl_->overlaps.size(), impl_->edges.size(),
+        n_upairs, impl_->edges.size(), n_fused_gemms,
         static_cast<double>(s_pno_bytes) / (1024.0 * 1024.0 * 1024.0),
         impl_->overlaps_resident ? "GPU-resident" : "host-streamed",
         n_src_chunks);
@@ -1047,7 +1142,8 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         const int i = ij_to_i_j[ij].first;
         const int j = ij_to_i_j[ij].second;
         const int np = n_pno[ij];
-        const double w = (i == j) ? 1.0 : 2.0;
+        const bool is_diag = (i == j);
+        const double w = is_diag ? 1.0 : 2.0;
 
         h_pairs[u] = {
             total_u_elems,
@@ -1055,6 +1151,7 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
             all_pair_off[ji],
             total_e_elems,
             np,
+            is_diag ? 1 : 0,
             F_lmo->get(i, i) + F_lmo->get(j, j),
             w,
             std::sqrt(w),
@@ -1063,11 +1160,10 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         total_e_elems += np;
     }
 
-    // 2. Check GPU memory budget for state + DIIS + residual GEMM batches.
+    // 2. Check GPU memory budget for state + DIIS + fused residual GEMM batches (zero d_P_scratch!).
     size_t free_bytes = 0;
     const size_t current_free_budget = compute_gpu_budget(options, &free_bytes);
     const size_t s_res_bytes = impl_->overlaps_resident ? impl_->d_S_pno.bytes() : 0;
-    // Budget was originally computed before allocating d_S_pno; cap remaining against both cap and free.
     const size_t rem_cap = (impl_->budget_at_ovl > s_res_bytes) ? (impl_->budget_at_ovl - s_res_bytes) : 0;
     const size_t budget = std::min(rem_cap, current_free_budget);
 
@@ -1086,14 +1182,13 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
 
     size_t rem_after_state = budget - state_bytes;
 
-    // Decide GPU vs host DIIS history based on remaining budget (leave >= half for GEMM batches).
     const size_t gpu_diis_bytes = 2ULL * static_cast<size_t>(diis_max_vecs) * total_u_elems * sizeof(double);
     const bool use_gpu_diis = (gpu_diis_bytes <= rem_after_state / 2);
     if (use_gpu_diis) {
         rem_after_state -= gpu_diis_bytes;
     }
 
-    // Pack and upload initial K_u, T_u, Tt_u, T_all, e_u.
+    // Pack and upload initial K_u, T_u, e_u.
     std::vector<double> h_K_u(total_u_elems);
     std::vector<double> h_T_u(total_u_elems);
     std::vector<double> h_e_u(total_e_elems);
@@ -1126,40 +1221,52 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
     CHECK_CUDA(cudaMemcpyAsync(d_e_u.get(), h_e_u.data(), total_e_elems * sizeof(double),
                                cudaMemcpyHostToDevice, stream_handle));
 
-    // Initialize d_Tt_u and d_T_all (both ij and ji) from initial d_T_u.
     form_tt_and_mirror_t_all_kernel<<<static_cast<unsigned int>(n_upairs), 256, 0, stream_handle>>>(
         n_upairs, d_pairs.get(), d_T_u.get(), d_Tt_u.get(), d_T_all.get());
     CHECK_CUDA(cudaGetLastError());
 
-    // 3. Pre-plan residual GEMM batches so every iteration launches with zero host pointer rebuilds.
+    // 3. Pre-plan fused residual batches:
+    //    Step 1:   M_e = S_e * T_src^T  (grouped batched by (n_d, n_s), written into dst_u-contiguous d_M_scratch)
+    //    Step 1.5: M_e *= w_e           (scale_m_edges_kernel)
+    //    Step 2:   R_u += M_slice * S_slice^T (ONE tall-K GEMM per dst_u slice, beta=1.0, ZERO d_P_scratch!)
+    struct DstSlice {
+        int u;
+        int n_d;
+        int k_sub;
+        int u_col_begin;
+        int e_beg;
+        int e_end;
+        size_t m_slice_off;
+        size_t s_stream_slice_off;
+    };
+
     struct ResidualBatch {
-        std::vector<int> edge_ids;  // sorted by (n_d, n_s) for cublasDgemmGroupedBatched
+        std::vector<DstSlice> slices;  // at most 1 slice per dst_u in a batch -> race-free beta=1.0!
         size_t m_elems = 0;
-        size_t p_elems = 0;
         size_t s_stream_elems = 0;
-        std::vector<size_t> s_stream_off;  // local offset in d_S_batch (streaming mode only)
+        int n_edges = 0;
 
-        // cuBLAS grouped-batched host metadata for Step 1 (M = S * T_src) & Step 2 (P = M * S^T)
-        std::vector<cublasOperation_t> opN, opT;
-        std::vector<int> m1, n1, k1, lda1, ldb1, ldc1, gsize;
-        std::vector<int> m2, n2, k2, lda2, ldb2, ldc2;
+        // Step 1 cuBLAS grouped-batched metadata (edges sorted by (n_d, n_s))
+        std::vector<cublasOperation_t> opN1;
+        std::vector<int> m1, n1, k1, lda1, ldb1, ldc1, gsize1;
         std::vector<double> alpha1, beta0;
+        GpuBuf<const double*> d_A1, d_B1;
+        GpuBuf<double*> d_C1;
 
-        // Device pointer arrays (Step 1 & Step 2)
-        GpuBuf<const double*> d_A1, d_B1, d_A2, d_B2;
-        GpuBuf<double*> d_C1, d_C2;
+        // Step 1.5 edge weight scaling descriptors
+        GpuBuf<ScaleEdgeDesc> d_scale_descs;
 
-        // Deterministic per-dst_u reduction CSR
-        int n_active_dst = 0;
-        GpuBuf<int> d_dst_u_list;
-        GpuBuf<int> d_dst_csr_start;
-        GpuBuf<int> d_dst_csr_end;
-        GpuBuf<size_t> d_csr_p_off;
-        GpuBuf<double> d_csr_weight;
+        // Step 2 fused cuBLAS grouped-batched metadata (dst_u slices sorted by (n_d, k_sub))
+        std::vector<cublasOperation_t> opN2, opT2;
+        std::vector<int> m2, n2, k2, lda2, ldb2, ldc2, gsize2;
+        std::vector<double> alpha2, beta1;
+        GpuBuf<const double*> d_A2, d_B2;
+        GpuBuf<double*> d_C2;
     };
 
     const size_t total_edges = impl_->edges.size();
-    const size_t ptr_reserve = total_edges * (6 * sizeof(void*) + sizeof(size_t) + sizeof(double) + 16);
+    const size_t ptr_reserve = total_edges * (3 * sizeof(void*) + sizeof(ScaleEdgeDesc) + 8) +
+                               static_cast<size_t>(n_upairs) * 4 * sizeof(void*);
     const size_t scratch_cap =
         (rem_after_state > ptr_reserve)
             ? std::min<size_t>(512ULL << 20, (rem_after_state - ptr_reserve) * 3 / 4)
@@ -1167,165 +1274,210 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
 
     std::vector<ResidualBatch> batches;
     size_t max_m_elems = 0;
-    size_t max_p_elems = 0;
     size_t max_s_stream_elems = 0;
 
     if (total_edges > 0) {
-        // Reserve reusable shared M, P (and optional streaming S) buffers across batches.
-        size_t e_pos = 0;
-        while (e_pos < total_edges) {
-            ResidualBatch b;
-            while (e_pos < total_edges) {
-                const auto& e = impl_->edges[e_pos];
-                const size_t m_el = static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_s);
-                const size_t p_el = static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_d);
-                const size_t s_el = impl_->overlaps_resident ? 0 : m_el;
-                const size_t next_bytes =
-                    (b.m_elems + m_el + b.p_elems + p_el + b.s_stream_elems + s_el) * sizeof(double);
-                if (!b.edge_ids.empty() && next_bytes > scratch_cap) {
-                    break;
+        // Pack edges monotonically in (u, edge_idx) order so each dst_u appears at most once per batch.
+        ResidualBatch cur_b;
+        auto flush_batch = [&]() {
+            if (cur_b.slices.empty()) return;
+            max_m_elems = std::max(max_m_elems, cur_b.m_elems);
+            max_s_stream_elems = std::max(max_s_stream_elems, cur_b.s_stream_elems);
+            batches.push_back(std::move(cur_b));
+            cur_b = ResidualBatch{};
+        };
+
+        for (int u = 0; u < n_upairs; ++u) {
+            const int eb = impl_->u_edge_start[u];
+            const int ee = impl_->u_edge_end[u];
+            if (eb == ee) continue;
+            const int n_d = h_pairs[u].np;
+
+            int e_pos = eb;
+            while (e_pos < ee) {
+                int sub_end = e_pos;
+                int k_sub = 0;
+                while (sub_end < ee) {
+                    const int next_k = k_sub + impl_->edges[sub_end].n_s;
+                    const size_t add_m = static_cast<size_t>(n_d) * static_cast<size_t>(next_k);
+                    const size_t add_s = impl_->overlaps_resident ? 0 : add_m;
+                    const size_t next_bytes =
+                        (cur_b.m_elems + add_m + cur_b.s_stream_elems + add_s) * sizeof(double);
+                    if (next_bytes > scratch_cap) {
+                        if (!cur_b.slices.empty() || sub_end > e_pos) {
+                            break;
+                        }
+                        if (next_bytes > rem_after_state) {
+                            std::ostringstream msg;
+                            msg << "DLPNO cuEST LMP2: single coupling edge scratch (" << next_bytes
+                                << " B) exceeds remaining GPU budget " << rem_after_state << " B.";
+                            throw PSIEXCEPTION(msg.str());
+                        }
+                    }
+                    k_sub = next_k;
+                    ++sub_end;
                 }
-                if (b.edge_ids.empty() && next_bytes > rem_after_state) {
-                    std::ostringstream msg;
-                    msg << "DLPNO cuEST LMP2: single coupling edge scratch (" << next_bytes
-                        << " B) exceeds remaining GPU budget " << rem_after_state << " B.";
-                    throw PSIEXCEPTION(msg.str());
+
+                if (sub_end == e_pos) {
+                    // Current batch had earlier dst_u slices; flush and start fresh for this dst_u.
+                    flush_batch();
+                    continue;
                 }
-                b.edge_ids.push_back(static_cast<int>(e_pos));
-                b.m_elems += m_el;
-                b.p_elems += p_el;
-                b.s_stream_elems += s_el;
-                ++e_pos;
+
+                const size_t sl_elems = static_cast<size_t>(n_d) * static_cast<size_t>(k_sub);
+                cur_b.slices.push_back({
+                    u,
+                    n_d,
+                    k_sub,
+                    impl_->edges[e_pos].u_col_off,
+                    e_pos,
+                    sub_end,
+                    cur_b.m_elems,
+                    impl_->overlaps_resident ? 0 : cur_b.s_stream_elems,
+                });
+                cur_b.m_elems += sl_elems;
+                if (!impl_->overlaps_resident) cur_b.s_stream_elems += sl_elems;
+                cur_b.n_edges += (sub_end - e_pos);
+                e_pos = sub_end;
+
+                // If u was split (more edges left for same u), flush batch now so u never appears twice in one batch.
+                if (e_pos < ee) {
+                    flush_batch();
+                }
             }
-            max_m_elems = std::max(max_m_elems, b.m_elems);
-            max_p_elems = std::max(max_p_elems, b.p_elems);
-            max_s_stream_elems = std::max(max_s_stream_elems, b.s_stream_elems);
-            batches.push_back(std::move(b));
         }
+        flush_batch();
     }
 
     GpuBuf<double> d_M_scratch(max_m_elems, "DLPNO LMP2 M scratch");
-    GpuBuf<double> d_P_scratch(max_p_elems, "DLPNO LMP2 P scratch");
     GpuBuf<double> d_S_stream(impl_->overlaps_resident ? 0 : max_s_stream_elems, "DLPNO LMP2 S stream");
 
     for (auto& b : batches) {
-        std::sort(b.edge_ids.begin(), b.edge_ids.end(), [&](int a, int c) {
-            const auto& ea = impl_->edges[a];
-            const auto& ec = impl_->edges[c];
-            return std::make_tuple(ea.n_d, ea.n_s, ea.dst_u) <
-                   std::make_tuple(ec.n_d, ec.n_s, ec.dst_u);
+        // Build Step-1 edge list with exact dst_u-contiguous M and S offsets.
+        struct Step1Edge {
+            int n_d;
+            int n_s;
+            const double* s_ptr;
+            const double* t_ptr;
+            double* m_ptr;
+            size_t m_off;
+            double weight;
+        };
+        std::vector<Step1Edge> s1_edges;
+        s1_edges.reserve(b.n_edges);
+        for (const auto& sl : b.slices) {
+            const double* s_base =
+                impl_->overlaps_resident
+                    ? (impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
+                       static_cast<size_t>(sl.u_col_begin) * static_cast<size_t>(sl.n_d))
+                    : (d_S_stream.get() + sl.s_stream_slice_off);
+            for (int e_idx = sl.e_beg; e_idx < sl.e_end; ++e_idx) {
+                const auto& ed = impl_->edges[e_idx];
+                const size_t local_off =
+                    static_cast<size_t>(ed.u_col_off - sl.u_col_begin) * static_cast<size_t>(sl.n_d);
+                s1_edges.push_back({
+                    ed.n_d,
+                    ed.n_s,
+                    s_base + local_off,
+                    d_T_all.get() + all_pair_off[ed.src_ij],
+                    d_M_scratch.get() + sl.m_slice_off + local_off,
+                    sl.m_slice_off + local_off,
+                    ed.weight,
+                });
+            }
+        }
+
+        std::sort(s1_edges.begin(), s1_edges.end(), [](const Step1Edge& a, const Step1Edge& c) {
+            return std::make_pair(a.n_d, a.n_s) < std::make_pair(c.n_d, c.n_s);
         });
 
-        const int bc = static_cast<int>(b.edge_ids.size());
-        std::vector<const double*> h_A1(bc), h_B1(bc), h_A2(bc), h_B2(bc);
-        std::vector<double*> h_C1(bc), h_C2(bc);
-        if (!impl_->overlaps_resident) b.s_stream_off.resize(bc, 0);
+        const int bc = static_cast<int>(s1_edges.size());
+        std::vector<const double*> h_A1(bc), h_B1(bc);
+        std::vector<double*> h_C1(bc);
+        std::vector<ScaleEdgeDesc> h_scale(bc);
 
-        // Map dst_u -> list of (p_off, weight) in deterministic edge_id order.
-        std::map<int, std::vector<std::pair<size_t, double>>> dst_map;
-
-        size_t m_cur = 0;
-        size_t p_cur = 0;
-        size_t s_cur = 0;
         for (int bi = 0; bi < bc; ++bi) {
-            const auto& e = impl_->edges[b.edge_ids[bi]];
-            const double* s_ptr = nullptr;
-            if (impl_->overlaps_resident) {
-                s_ptr = impl_->d_S_pno.get() + impl_->overlaps[e.ovl_id].s_off;
+            const auto& e = s1_edges[bi];
+            // Col-major M_e[n_d, n_s] = S_e[n_d, n_s] * T_src^T[n_s, n_s].
+            h_A1[bi] = e.s_ptr;
+            h_B1[bi] = e.t_ptr;
+            h_C1[bi] = e.m_ptr;
+            h_scale[bi] = {e.m_off, e.n_d * e.n_s, e.weight};
+
+            if (!b.gsize1.empty() && b.m1.back() == e.n_d && b.n1.back() == e.n_s) {
+                b.gsize1.back() += 1;
             } else {
-                b.s_stream_off[bi] = s_cur;
-                s_ptr = d_S_stream.get() + s_cur;
-                s_cur += static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_s);
-            }
-            const double* t_ptr = d_T_all.get() + all_pair_off[e.src_ij];
-            double* m_ptr = d_M_scratch.get() + m_cur;
-            double* p_ptr = d_P_scratch.get() + p_cur;
-
-            // Step 1: M_col[n_s, n_d] = T_col[n_s, n_s] * S_col[n_s, n_d]
-            h_A1[bi] = t_ptr;
-            h_B1[bi] = s_ptr;
-            h_C1[bi] = m_ptr;
-            // Step 2: P_col[n_d, n_d] = S_col^T[n_d, n_s] * M_col[n_s, n_d]
-            h_A2[bi] = s_ptr;
-            h_B2[bi] = m_ptr;
-            h_C2[bi] = p_ptr;
-
-            dst_map[e.dst_u].emplace_back(p_cur, e.weight);
-
-            m_cur += static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_s);
-            p_cur += static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_d);
-
-            if (!b.gsize.empty() && b.m1.back() == e.n_s && b.n1.back() == e.n_d) {
-                b.gsize.back() += 1;
-            } else {
-                b.opN.push_back(CUBLAS_OP_N);
-                b.opT.push_back(CUBLAS_OP_T);
+                b.opN1.push_back(CUBLAS_OP_N);
                 b.alpha1.push_back(1.0);
                 b.beta0.push_back(0.0);
-
-                b.m1.push_back(e.n_s);
-                b.n1.push_back(e.n_d);
+                b.m1.push_back(e.n_d);
+                b.n1.push_back(e.n_s);
                 b.k1.push_back(e.n_s);
-                b.lda1.push_back(e.n_s);
+                b.lda1.push_back(e.n_d);
                 b.ldb1.push_back(e.n_s);
-                b.ldc1.push_back(e.n_s);
-
-                b.m2.push_back(e.n_d);
-                b.n2.push_back(e.n_d);
-                b.k2.push_back(e.n_s);
-                b.lda2.push_back(e.n_s);
-                b.ldb2.push_back(e.n_s);
-                b.ldc2.push_back(e.n_d);
-
-                b.gsize.push_back(1);
+                b.ldc1.push_back(e.n_d);
+                b.gsize1.push_back(1);
             }
         }
 
         b.d_A1 = GpuBuf<const double*>(bc, "DLPNO LMP2 A1");
         b.d_B1 = GpuBuf<const double*>(bc, "DLPNO LMP2 B1");
         b.d_C1 = GpuBuf<double*>(bc, "DLPNO LMP2 C1");
-        b.d_A2 = GpuBuf<const double*>(bc, "DLPNO LMP2 A2");
-        b.d_B2 = GpuBuf<const double*>(bc, "DLPNO LMP2 B2");
-        b.d_C2 = GpuBuf<double*>(bc, "DLPNO LMP2 C2");
+        b.d_scale_descs = GpuBuf<ScaleEdgeDesc>(bc, "DLPNO LMP2 scale descs");
 
         CHECK_CUDA(cudaMemcpyAsync(b.d_A1.get(), h_A1.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(b.d_B1.get(), h_B1.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(b.d_C1.get(), h_C1.data(), bc * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_A2.get(), h_A2.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_B2.get(), h_B2.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_C2.get(), h_C2.data(), bc * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(b.d_scale_descs.get(), h_scale.data(), bc * sizeof(ScaleEdgeDesc), cudaMemcpyHostToDevice, stream_handle));
 
-        std::vector<int> h_dst_u, h_csr_start, h_csr_end;
-        std::vector<size_t> h_csr_p_off;
-        std::vector<double> h_csr_weight;
-        h_dst_u.reserve(dst_map.size());
-        h_csr_start.reserve(dst_map.size());
-        h_csr_end.reserve(dst_map.size());
-        h_csr_p_off.reserve(bc);
-        h_csr_weight.reserve(bc);
+        // Build Step-2 fused GEMMs over dst_u slices (sorted by (n_d, k_sub)).
+        std::vector<int> sl_order(b.slices.size());
+        std::iota(sl_order.begin(), sl_order.end(), 0);
+        std::sort(sl_order.begin(), sl_order.end(), [&](int a, int c) {
+            return std::make_pair(b.slices[a].n_d, b.slices[a].k_sub) <
+                   std::make_pair(b.slices[c].n_d, b.slices[c].k_sub);
+        });
 
-        for (const auto& kv : dst_map) {
-            h_dst_u.push_back(kv.first);
-            h_csr_start.push_back(static_cast<int>(h_csr_p_off.size()));
-            for (const auto& pw : kv.second) {
-                h_csr_p_off.push_back(pw.first);
-                h_csr_weight.push_back(pw.second);
+        const int sc = static_cast<int>(sl_order.size());
+        std::vector<const double*> h_A2(sc), h_B2(sc);
+        std::vector<double*> h_C2(sc);
+        for (int si = 0; si < sc; ++si) {
+            const auto& sl = b.slices[sl_order[si]];
+            const double* s_base =
+                impl_->overlaps_resident
+                    ? (impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
+                       static_cast<size_t>(sl.u_col_begin) * static_cast<size_t>(sl.n_d))
+                    : (d_S_stream.get() + sl.s_stream_slice_off);
+            // Col-major R_u[n_d, n_d] += M_slice[n_d, k_sub] * S_slice^T[k_sub, n_d] (beta = 1.0).
+            h_A2[si] = d_M_scratch.get() + sl.m_slice_off;
+            h_B2[si] = s_base;
+            h_C2[si] = d_R_u.get() + h_pairs[sl.u].u_mat_off;
+
+            if (!b.gsize2.empty() && b.m2.back() == sl.n_d && b.k2.back() == sl.k_sub) {
+                b.gsize2.back() += 1;
+            } else {
+                b.opN2.push_back(CUBLAS_OP_N);
+                b.opT2.push_back(CUBLAS_OP_T);
+                b.alpha2.push_back(1.0);
+                b.beta1.push_back(1.0);
+                b.m2.push_back(sl.n_d);
+                b.n2.push_back(sl.n_d);
+                b.k2.push_back(sl.k_sub);
+                b.lda2.push_back(sl.n_d);
+                b.ldb2.push_back(sl.n_d);
+                b.ldc2.push_back(sl.n_d);
+                b.gsize2.push_back(1);
             }
-            h_csr_end.push_back(static_cast<int>(h_csr_p_off.size()));
         }
-        b.n_active_dst = static_cast<int>(h_dst_u.size());
-        b.d_dst_u_list = GpuBuf<int>(b.n_active_dst, "DLPNO LMP2 dst_u");
-        b.d_dst_csr_start = GpuBuf<int>(b.n_active_dst, "DLPNO LMP2 csr_start");
-        b.d_dst_csr_end = GpuBuf<int>(b.n_active_dst, "DLPNO LMP2 csr_end");
-        b.d_csr_p_off = GpuBuf<size_t>(h_csr_p_off.size(), "DLPNO LMP2 csr_p_off");
-        b.d_csr_weight = GpuBuf<double>(h_csr_weight.size(), "DLPNO LMP2 csr_weight");
 
-        CHECK_CUDA(cudaMemcpyAsync(b.d_dst_u_list.get(), h_dst_u.data(), b.n_active_dst * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_dst_csr_start.get(), h_csr_start.data(), b.n_active_dst * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_dst_csr_end.get(), h_csr_end.data(), b.n_active_dst * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_csr_p_off.get(), h_csr_p_off.data(), h_csr_p_off.size() * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_csr_weight.get(), h_csr_weight.data(), h_csr_weight.size() * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-        // Ensure all pageable host staging buffers complete DMA before leaving loop scope.
+        b.d_A2 = GpuBuf<const double*>(sc, "DLPNO LMP2 A2");
+        b.d_B2 = GpuBuf<const double*>(sc, "DLPNO LMP2 B2");
+        b.d_C2 = GpuBuf<double*>(sc, "DLPNO LMP2 C2");
+        CHECK_CUDA(cudaMemcpyAsync(b.d_A2.get(), h_A2.data(), sc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(b.d_B2.get(), h_B2.data(), sc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(b.d_C2.get(), h_C2.data(), sc * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+
+        // Ensure all pageable host staging vectors finish DMA before leaving loop scope.
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
 
@@ -1361,58 +1513,63 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         timer_on("cuEST LMP2: Residual GEMMs");
         auto t0 = clock::now();
 
-        init_residual_diag_kernel<<<static_cast<unsigned int>(n_upairs), 256, 0, stream_handle>>>(
-            n_upairs, d_pairs.get(), d_K_u.get(), d_T_u.get(), d_e_u.get(), d_R_u.get());
-        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaMemsetAsync(d_R_u.get(), 0, total_u_elems * sizeof(double), stream_handle));
 
         for (const auto& b : batches) {
             if (!impl_->overlaps_resident) {
-                for (size_t bi = 0; bi < b.edge_ids.size(); ++bi) {
-                    const auto& e = impl_->edges[b.edge_ids[bi]];
-                    const auto& ov = impl_->overlaps[e.ovl_id];
-                    const size_t el = static_cast<size_t>(e.n_d) * static_cast<size_t>(e.n_s);
-                    std::memcpy(h_S_stream_stage.data() + b.s_stream_off[bi],
-                                impl_->h_S_pno.data() + ov.s_off, el * sizeof(double));
+                for (const auto& sl : b.slices) {
+                    const size_t el = static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
+                    const size_t src_off = impl_->u_s_off[sl.u] +
+                                           static_cast<size_t>(sl.u_col_begin) * static_cast<size_t>(sl.n_d);
+                    std::memcpy(h_S_stream_stage.data() + sl.s_stream_slice_off,
+                                impl_->h_S_pno.data() + src_off, el * sizeof(double));
                 }
                 CHECK_CUDA(cudaMemcpyAsync(d_S_stream.get(), h_S_stream_stage.data(),
                                            b.s_stream_elems * sizeof(double),
                                            cudaMemcpyHostToDevice, stream_handle));
             }
 
-            // Step 1: M = S * T_src
+            // Step 1: M_e = S_e * T_src^T (col-major [n_d, n_s])
             CHECK_CUBLAS(cublasDgemmGroupedBatched(
                 cublas_handle,
-                b.opN.data(), b.opN.data(),
+                b.opN1.data(), b.opN1.data(),
                 b.m1.data(), b.n1.data(), b.k1.data(),
                 b.alpha1.data(),
                 b.d_A1.get(), b.lda1.data(),
                 b.d_B1.get(), b.ldb1.data(),
                 b.beta0.data(),
                 b.d_C1.get(), b.ldc1.data(),
-                static_cast<int>(b.gsize.size()),
-                b.gsize.data()));
+                static_cast<int>(b.gsize1.size()),
+                b.gsize1.data()));
 
-            // Step 2: P = M * S^T
+            // Step 1.5: M_e *= weight_e
+            scale_m_edges_kernel<<<static_cast<unsigned int>(b.n_edges), 128, 0, stream_handle>>>(
+                b.n_edges, b.d_scale_descs.get(), d_M_scratch.get());
+            CHECK_CUDA(cudaGetLastError());
+
+            // Step 2 + Reduction FUSED: R_u += M_slice * S_slice^T (tall-K GEMM per dst_u slice, zero d_P_scratch!)
             CHECK_CUBLAS(cublasDgemmGroupedBatched(
                 cublas_handle,
-                b.opT.data(), b.opN.data(),
+                b.opN2.data(), b.opT2.data(),
                 b.m2.data(), b.n2.data(), b.k2.data(),
-                b.alpha1.data(),
+                b.alpha2.data(),
                 b.d_A2.get(), b.lda2.data(),
                 b.d_B2.get(), b.ldb2.data(),
-                b.beta0.data(),
+                b.beta1.data(),
                 b.d_C2.get(), b.ldc2.data(),
-                static_cast<int>(b.gsize.size()),
-                b.gsize.data()));
+                static_cast<int>(b.gsize2.size()),
+                b.gsize2.data()));
 
-            // Step 3: Deterministic per-dst_u weighted reduction into d_R_u
-            accum_edge_products_kernel<<<static_cast<unsigned int>(b.n_active_dst), 256, 0, stream_handle>>>(
-                b.n_active_dst,
-                b.d_dst_u_list.get(), b.d_dst_csr_start.get(), b.d_dst_csr_end.get(),
-                b.d_csr_p_off.get(), b.d_csr_weight.get(),
-                d_pairs.get(), d_P_scratch.get(), d_R_u.get());
-            CHECK_CUDA(cudaGetLastError());
+            if (!impl_->overlaps_resident && batches.size() > 1) {
+                // Ensure H2D from reusable h_S_stream_stage completes before next batch overwrites it.
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            }
         }
+
+        finalize_residual_kernel<<<static_cast<unsigned int>(n_upairs), 256, 0, stream_handle>>>(
+            n_upairs, d_pairs.get(), d_K_u.get(), d_T_u.get(), d_e_u.get(), d_R_u.get());
+        CHECK_CUDA(cudaGetLastError());
+
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         t_res_gemm_s += secs_since(t0);
         timer_off("cuEST LMP2: Residual GEMMs");
@@ -1468,7 +1625,6 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
                                        cudaMemcpyDeviceToDevice, stream_handle));
             for (int k = 0; k < diis_nvecs; ++k) {
                 double dot = 0.0;
-                // Chunk if total_u_elems > INT_MAX (safe for any problem size).
                 size_t pos = 0;
                 while (pos < total_u_elems) {
                     const int n_chunk = static_cast<int>(
