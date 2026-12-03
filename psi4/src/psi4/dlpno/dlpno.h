@@ -42,6 +42,7 @@
 #include <tuple>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace psi {
 namespace dlpno {
@@ -52,6 +53,11 @@ class DlpnoGpuQia;
 #endif
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
+
+/// out += alpha * op(A) op(B) op(C), without allocating psi4 Matrix temporaries. The intermediate goes to work,
+/// and the two products are associated as linalg::triplet associates them ((AB)C unless A(BC) is cheaper).
+void accumulate_triplet(double alpha, const Matrix& A, bool transA, const Matrix& B, bool transB, const Matrix& C,
+                        bool transC, Matrix& out, std::vector<double>& work);
 
 // Equations refer to Pinski et al. (JCP 143, 034108, 2015; DOI: 10.1063/1.4926879)
 
