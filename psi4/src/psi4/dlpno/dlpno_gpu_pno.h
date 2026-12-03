@@ -33,6 +33,8 @@
 
 #include "psi4/libmints/typedefs.h"
 
+#include <cstddef>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -50,16 +52,44 @@ struct DlpnoGpuPnoOutput {
 };
 
 /**
+ * RAII device-resident unfitted (Q | i u) tensor stored as row-major [naocc, naux, nbf].
+ * Populated directly on GPU by compute_qia_cuest() when GPU-to-GPU handoff fits within the
+ * memory budget, avoiding host qia_ allocation, D2H scatter, host gather, and H2D re-upload.
+ */
+class DlpnoGpuQia {
+   public:
+    DlpnoGpuQia(size_t naocc, size_t naux, size_t nbf);
+    ~DlpnoGpuQia() noexcept;
+
+    DlpnoGpuQia(const DlpnoGpuQia&) = delete;
+    DlpnoGpuQia& operator=(const DlpnoGpuQia&) = delete;
+
+    // Transpose-scatter a DFMO tile d_R[naux, n_i, nbf] -> d_qia[i_start..i_start+n_i-1, naux, nbf].
+    void scatter_tile_from_device(const double* d_R_tile, size_t i_start, size_t n_i);
+
+    double* data() const noexcept;
+    size_t naocc() const noexcept;
+    size_t naux() const noexcept;
+    size_t nbf() const noexcept;
+    size_t bytes() const noexcept;
+    void release() noexcept;
+
+   private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/**
  * Size-bucketed batched GPU implementation of DLPNO::pno_transform() for standalone DLPNO-MP2.
  *
- * For each unique pair (i <= j) in a size bucket (N_aux_b, N_pao_b):
- *   1. Solves J_ij * Y = i_qa via cusolverDnDpotrfBatched + 2x cublasDtrsmBatched
- *      (with per-pair host LU fallback if any metric block is non-SPD) and forms K_pao = Y^T * j_qa.
- *   2. Canonicalizes PAOs via normalized S_pao eigensolve + F_orth eigensolve (cusolverDnXsyevBatched).
- *   3. Forms semi-canonical T_pao, Tt_pao, initial pair energies, and D_ij = Tt*T^T + Tt^T*T.
- *   4. Diagonalizes D_ij (cusolverDnXsyevBatched), truncates PNOs at T_CUT_PNO, canonicalizes
- *      the retained PNOs (cusolverDnXsyevBatched on compact Q x Q blocks), and transforms
- *      K_pno, T_pno, Tt_pno, and X_pno.
+ * Uses P-primary buckets (sorted by naux_u) for high SM occupancy:
+ *   1. Gathers i_qa, j_qa (from GPU-resident DlpnoGpuQia when available, else unit-stride pinned host gather),
+ *      solves J_ij * Y = i_qa via cusolverDnDpotrfBatched + 2x right-side cublasDtrsmBatched, forms K_pao.
+ *   2. Performs GPU batched pivoted Cholesky PAO orthogonalization (matching Psi4 PartialCholesky)
+ *      to eliminate S_pao eigensolve and shrink subsequent stages to compact C x C (max_n_can <= P).
+ *   3. Canonicalizes F_orth via TRSM + cusolverDnXsyevBatched, forms T_pao/Tt_pao/D_ij, diagonalizes D_ij,
+ *      truncates at T_CUT_PNO, canonicalizes Q x Q PNOs (using diagonal F_pao_can = diag(e_pao)), and transforms
+ *      K_pno, T_pno, and X_pno (computing Tt_pno energy directly without redundant GEMMs).
  */
 DlpnoGpuPnoOutput pno_transform_gpu(
     const std::shared_ptr<BasisSet>& basisset,
@@ -69,6 +99,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     const SharedMatrix& F_pao,
     const SharedMatrix& F_lmo,
     const std::vector<SharedMatrix>& qia,
+    const DlpnoGpuQia* gpu_qia,
     const std::vector<std::pair<int, int>>& ij_to_i_j,
     const std::vector<int>& ij_to_ji,
     const std::vector<std::vector<int>>& lmopair_to_paos,

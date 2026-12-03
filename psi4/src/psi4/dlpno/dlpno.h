@@ -48,6 +48,7 @@ namespace dlpno {
 
 #ifdef USING_cuEST
 class DlpnoGpuLmp2;
+class DlpnoGpuQia;
 #endif
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
@@ -126,6 +127,10 @@ class DLPNO : public Wavefunction {
     std::vector<SharedMatrix> qij_;
     /// LMO/PAO three-index integrals
     std::vector<SharedMatrix> qia_;
+#ifdef USING_cuEST
+    /// Optional device-resident dense (Q|iu) handoff for GPU DF Ints -> GPU PNO Transform
+    std::unique_ptr<DlpnoGpuQia> gpu_qia_;
+#endif
     /// PAO/PAO three-index integrals
     std::vector<SharedMatrix> qab_;
 
