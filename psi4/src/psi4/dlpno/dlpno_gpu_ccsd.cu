@@ -489,6 +489,159 @@ __global__ void ccsd_pack_q_outer_to_row_outer_kernel(
     }
 }
 
+struct CcsdPackTask {
+    const double* src;
+    double* dst;
+    int nq;
+    int R;
+    int C;
+};
+
+// Batched repack: for each task t, transforms row-major [nq, R, C] -> row-major [R, nq, C].
+// Grid: dim3(n_tasks, max_R, (max_nq + 31) / 32), Block: 128.
+__global__ void ccsd_pack_q_outer_to_row_outer_batch_kernel(
+    int n_tasks,
+    const CcsdPackTask* __restrict__ tasks) {
+    const int ti = blockIdx.x;
+    const int r = blockIdx.y;
+    const int q0 = blockIdx.z * 32;
+    if (ti >= n_tasks) return;
+
+    const CcsdPackTask t = tasks[ti];
+    if (r >= t.R || q0 >= t.nq) return;
+
+    const int q_end = (q0 + 32 < t.nq) ? (q0 + 32) : t.nq;
+    for (int q = q0; q < q_end; ++q) {
+        const double* srow = t.src + (static_cast<size_t>(q) * t.R + r) * static_cast<size_t>(t.C);
+        double* drow = t.dst + (static_cast<size_t>(r) * t.nq + q) * static_cast<size_t>(t.C);
+        for (int c = threadIdx.x; c < t.C; c += blockDim.x) {
+            drow[c] = srow[c];
+        }
+    }
+}
+
+struct CcsdGemmTask {
+    cublasOperation_t opA;
+    cublasOperation_t opB;
+    int m;
+    int n;
+    int k;
+    double alpha;
+    double beta;
+    const double* A;
+    int lda;
+    const double* B;
+    int ldb;
+    double* C;
+    int ldc;
+};
+
+struct CcsdGroupedPtrHost {
+    std::vector<const double*> A;
+    std::vector<const double*> B;
+    std::vector<double*> C;
+};
+
+void ccsd_run_grouped_gemm(
+    std::vector<CcsdGemmTask>& tasks,
+    CcsdGpuBuf<const double*>& d_A,
+    CcsdGpuBuf<const double*>& d_B,
+    CcsdGpuBuf<double*>& d_C,
+    std::deque<CcsdGroupedPtrHost>& keep_alive) {
+    const int nt = static_cast<int>(tasks.size());
+    if (nt == 0) return;
+
+    std::sort(tasks.begin(), tasks.end(), [](const CcsdGemmTask& a, const CcsdGemmTask& b) {
+        if (a.opA != b.opA) return a.opA < b.opA;
+        if (a.opB != b.opB) return a.opB < b.opB;
+        if (a.m != b.m) return a.m < b.m;
+        if (a.n != b.n) return a.n < b.n;
+        if (a.k != b.k) return a.k < b.k;
+        if (a.lda != b.lda) return a.lda < b.lda;
+        if (a.ldb != b.ldb) return a.ldb < b.ldb;
+        if (a.ldc != b.ldc) return a.ldc < b.ldc;
+        if (a.alpha != b.alpha) return a.alpha < b.alpha;
+        return a.beta < b.beta;
+    });
+
+    auto& hp = keep_alive.emplace_back();
+    hp.A.resize(nt);
+    hp.B.resize(nt);
+    hp.C.resize(nt);
+
+    std::vector<cublasOperation_t> opA_a, opB_a;
+    std::vector<int> m_a, n_a, k_a, lda_a, ldb_a, ldc_a, gs_a;
+    std::vector<double> al_a, be_a;
+
+    for (int i = 0; i < nt; ++i) {
+        const auto& t = tasks[i];
+        hp.A[i] = t.A;
+        hp.B[i] = t.B;
+        hp.C[i] = t.C;
+        if (!gs_a.empty() && opA_a.back() == t.opA && opB_a.back() == t.opB &&
+            m_a.back() == t.m && n_a.back() == t.n && k_a.back() == t.k &&
+            lda_a.back() == t.lda && ldb_a.back() == t.ldb && ldc_a.back() == t.ldc &&
+            al_a.back() == t.alpha && be_a.back() == t.beta) {
+            gs_a.back() += 1;
+        } else {
+            opA_a.push_back(t.opA);
+            opB_a.push_back(t.opB);
+            m_a.push_back(t.m);
+            n_a.push_back(t.n);
+            k_a.push_back(t.k);
+            lda_a.push_back(t.lda);
+            ldb_a.push_back(t.ldb);
+            ldc_a.push_back(t.ldc);
+            al_a.push_back(t.alpha);
+            be_a.push_back(t.beta);
+            gs_a.push_back(1);
+        }
+    }
+
+    d_A.ensure(nt, "CCSD grp A");
+    d_B.ensure(nt, "CCSD grp B");
+    d_C.ensure(nt, "CCSD grp C");
+    CHECK_CUDA(cudaMemcpyAsync(d_A.get(), hp.A.data(), static_cast<size_t>(nt) * sizeof(const double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_B.get(), hp.B.data(), static_cast<size_t>(nt) * sizeof(const double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_C.get(), hp.C.data(), static_cast<size_t>(nt) * sizeof(double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+
+    CHECK_CUBLAS(cublasDgemmGroupedBatched(
+        cublas_handle, opA_a.data(), opB_a.data(),
+        m_a.data(), n_a.data(), k_a.data(),
+        al_a.data(),
+        d_A.get(), lda_a.data(),
+        d_B.get(), ldb_a.data(),
+        be_a.data(),
+        d_C.get(), ldc_a.data(),
+        static_cast<int>(gs_a.size()), gs_a.data()));
+}
+
+void ccsd_run_batched_pack(
+    std::vector<CcsdPackTask>& tasks,
+    CcsdGpuBuf<CcsdPackTask>& d_tasks,
+    std::deque<std::vector<CcsdPackTask>>& keep_alive) {
+    if (tasks.empty()) return;
+    int max_R = 0, max_nq = 0;
+    for (const auto& t : tasks) {
+        if (t.R > max_R) max_R = t.R;
+        if (t.nq > max_nq) max_nq = t.nq;
+    }
+    if (max_R == 0 || max_nq == 0) return;
+
+    auto& ht = keep_alive.emplace_back(std::move(tasks));
+    const int nt = static_cast<int>(ht.size());
+    d_tasks.ensure(nt, "CCSD pack tasks");
+    CHECK_CUDA(cudaMemcpyAsync(d_tasks.get(), ht.data(), static_cast<size_t>(nt) * sizeof(CcsdPackTask),
+                               cudaMemcpyHostToDevice, stream_handle));
+    dim3 grid(static_cast<unsigned int>(nt), static_cast<unsigned int>(max_R),
+              static_cast<unsigned int>((max_nq + 31) / 32));
+    ccsd_pack_q_outer_to_row_outer_batch_kernel<<<grid, 128, 0, stream_handle>>>(nt, d_tasks.get());
+    CHECK_CUDA(cudaGetLastError());
+}
+
 struct CcsdFabInitSpan {
     int npno;
     size_t fab_off;
@@ -610,6 +763,9 @@ struct DlpnoGpuCcsdState::Impl {
     // Reusable LCCSD scratch GPU buffers (tiled under lccsd_scratch_budget)
     CcsdGpuBuf<double> d_Z, d_Zp, d_W, d_Wp, d_Gamma;
     CcsdGpuBuf<double> d_X, d_Y, d_M;
+    CcsdGpuBuf<const double*> d_grp_A, d_grp_B;
+    CcsdGpuBuf<double*> d_grp_C;
+    CcsdGpuBuf<CcsdPackTask> d_pack_tasks;
 
     // Reusable streaming buffers for q_resident == false
     CcsdGpuBuf<double> d_qma_s, d_qab_s, d_qk_s, d_qk_ji_s, d_qa_s, d_qa_ji_s;
@@ -642,6 +798,11 @@ struct DlpnoGpuCcsdState::Impl {
         if (q_resident) {
             if (tot_qk > 0) d_i_Qk_t1.ensure(tot_qk, "CCSD state i_Qk_t1");
             if (tot_qa > 0) d_i_Qa_t1.ensure(tot_qa, "CCSD state i_Qa_t1");
+            const size_t max_grp = std::max<size_t>(1, 3 * strong_pairs.size());
+            d_grp_A.ensure(max_grp, "CCSD state d_grp_A");
+            d_grp_B.ensure(max_grp, "CCSD state d_grp_B");
+            d_grp_C.ensure(max_grp, "CCSD state d_grp_C");
+            d_pack_tasks.ensure(std::max<size_t>(1, 2 * strong_pairs.size()), "CCSD state d_pack_tasks");
         }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         lccsd_static_uploaded = true;
@@ -711,6 +872,7 @@ struct DlpnoGpuCcsdState::Impl {
             std::memcpy(hp, qia_disk->pointer()[q0], tot_el * sizeof(double));
         } else {
             const auto& vec = Qma_ij[ij];
+#pragma omp parallel for schedule(static) if (nq >= 32)
             for (int ql = 0; ql < nq; ++ql) {
                 std::memcpy(hp + static_cast<size_t>(ql) * row_el, vec[q0 + ql]->pointer()[0], row_el * sizeof(double));
             }
@@ -730,6 +892,7 @@ struct DlpnoGpuCcsdState::Impl {
             std::memcpy(hp, qab_disk->pointer()[q0], tot_el * sizeof(double));
         } else {
             const auto& vec = Qab_ij[ij];
+#pragma omp parallel for schedule(static) if (nq >= 32)
             for (int ql = 0; ql < nq; ++ql) {
                 std::memcpy(hp + static_cast<size_t>(ql) * row_el, vec[q0 + ql]->pointer()[0], row_el * sizeof(double));
             }
@@ -768,6 +931,10 @@ struct DlpnoGpuCcsdState::Impl {
         d_X.reset();
         d_Y.reset();
         d_M.reset();
+        d_grp_A.reset();
+        d_grp_B.reset();
+        d_grp_C.reset();
+        d_pack_tasks.reset();
         d_qma_s.reset();
         d_qab_s.reset();
         d_qk_s.reset();
@@ -823,7 +990,7 @@ void DlpnoGpuCcsdState::t1_ints_gpu(
     const double one = 1.0, minus_one = -1.0;
 
     if (impl_->q_resident) {
-        // Pure GPU-resident path: zero host allocations, zero D2H!
+        // Pure GPU-resident batched path: zero host allocations, zero D2H, 3 grouped-batched GEMM calls!
         if (impl_->tot_qk > 0) {
             CHECK_CUDA(cudaMemcpyAsync(impl_->d_i_Qk_t1.get(), impl_->d_i_Qk.get(),
                                        impl_->tot_qk * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
@@ -832,6 +999,12 @@ void DlpnoGpuCcsdState::t1_ints_gpu(
             CHECK_CUDA(cudaMemcpyAsync(impl_->d_i_Qa_t1.get(), impl_->d_i_Qa.get(),
                                        impl_->tot_qa * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
         }
+
+        std::deque<CcsdGroupedPtrHost> keep_alive;
+        std::vector<CcsdGemmTask> tasks1, tasks2, tasks3;
+        tasks1.reserve(2 * impl_->strong_pairs.size());
+        tasks2.reserve(2 * impl_->strong_pairs.size());
+        tasks3.reserve(2 * impl_->strong_pairs.size());
 
         for (const auto& sp : impl_->strong_pairs) {
             if (sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
@@ -842,36 +1015,32 @@ void DlpnoGpuCcsdState::t1_ints_gpu(
             double* d_qk_ij = impl_->d_i_Qk_t1.get() + sp.qk_ij_off;
             double* d_qa_ij = impl_->d_i_Qa_t1.get() + sp.qa_ij_off;
 
-            // Eq. 91: i_Qk_t1[ij](q, k) += sum_a Qma(q, k, a) * T_n(i_ij, a)
-            CHECK_CUBLAS(cublasDgemv(
-                cublas_handle, CUBLAS_OP_T, sp.npno, sp.naux * sp.nlmo,
-                &one, d_qma, sp.npno, d_ti, 1, &one, d_qk_ij, 1));
-            // Eq. 92: i_Qa_t1[ij] -= i_Qk_t1[ij] * T_n + Qab * T_n(i_ij, :)
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                sp.npno, sp.naux, sp.nlmo,
-                &minus_one, d_tn, sp.npno, d_qk_ij, sp.nlmo, &one, d_qa_ij, sp.npno));
-            CHECK_CUBLAS(cublasDgemv(
-                cublas_handle, CUBLAS_OP_T, sp.npno, sp.naux * sp.npno,
-                &one, d_qab, sp.npno, d_ti, 1, &one, d_qa_ij, 1));
+            // Eq. 91: i_Qk_t1[ij] += Qma * t_i
+            tasks1.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.naux * sp.nlmo, 1, sp.npno,
+                              1.0, 1.0, d_qma, sp.npno, d_ti, sp.npno, d_qk_ij, sp.naux * sp.nlmo});
+            // Eq. 92a: i_Qa_t1[ij] -= i_Qk_t1[ij] * T_n
+            tasks2.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.naux, sp.nlmo,
+                              -1.0, 1.0, d_tn, sp.npno, d_qk_ij, sp.nlmo, d_qa_ij, sp.npno});
+            // Eq. 92b: i_Qa_t1[ij] += Qab * t_i
+            tasks3.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.naux * sp.npno, 1, sp.npno,
+                              1.0, 1.0, d_qab, sp.npno, d_ti, sp.npno, d_qa_ij, sp.naux * sp.npno});
 
             if (sp.off_diag) {
                 const double* d_tj = d_tn + static_cast<size_t>(sp.j_ij) * sp.npno;
                 double* d_qk_ji = impl_->d_i_Qk_t1.get() + sp.qk_ji_off;
                 double* d_qa_ji = impl_->d_i_Qa_t1.get() + sp.qa_ji_off;
 
-                CHECK_CUBLAS(cublasDgemv(
-                    cublas_handle, CUBLAS_OP_T, sp.npno, sp.naux * sp.nlmo,
-                    &one, d_qma, sp.npno, d_tj, 1, &one, d_qk_ji, 1));
-                CHECK_CUBLAS(cublasDgemm(
-                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                    sp.npno, sp.naux, sp.nlmo,
-                    &minus_one, d_tn, sp.npno, d_qk_ji, sp.nlmo, &one, d_qa_ji, sp.npno));
-                CHECK_CUBLAS(cublasDgemv(
-                    cublas_handle, CUBLAS_OP_T, sp.npno, sp.naux * sp.npno,
-                    &one, d_qab, sp.npno, d_tj, 1, &one, d_qa_ji, 1));
+                tasks1.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.naux * sp.nlmo, 1, sp.npno,
+                                  1.0, 1.0, d_qma, sp.npno, d_tj, sp.npno, d_qk_ji, sp.naux * sp.nlmo});
+                tasks2.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.naux, sp.nlmo,
+                                  -1.0, 1.0, d_tn, sp.npno, d_qk_ji, sp.nlmo, d_qa_ji, sp.npno});
+                tasks3.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.naux * sp.npno, 1, sp.npno,
+                                  1.0, 1.0, d_qab, sp.npno, d_tj, sp.npno, d_qa_ji, sp.naux * sp.npno});
             }
         }
+        ccsd_run_grouped_gemm(tasks1, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive);
+        ccsd_run_grouped_gemm(tasks2, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive);
+        ccsd_run_grouped_gemm(tasks3, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive);
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     } else {
         // Streaming path under tight DLPNO_GPU_MEMORY_MB or disk IO (write_qia_pno / write_qab_pno).
@@ -1016,48 +1185,197 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_gpu(
 
     const double one = 1.0, two = 2.0, zero = 0.0, minus_one = -1.0;
     const size_t scratch_doubles = std::max<size_t>(1ULL << 20, impl_->lccsd_scratch_budget / sizeof(double));
+    const int ns = static_cast<int>(impl_->strong_pairs.size());
 
-    for (const auto& sp : impl_->strong_pairs) {
-        if (sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
+    std::deque<CcsdGroupedPtrHost> keep_alive_gemm;
+    std::deque<std::vector<CcsdPackTask>> keep_alive_pack;
 
-        const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
-        const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
-        const size_t oo_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.nlmo);
-        size_t per_q = 2 * oo_row + 2 * ov_row + 1;
-        if (!impl_->q_resident) {
-            per_q += ov_row + vv_row + (!sp.off_diag ? (static_cast<size_t>(sp.nlmo) + sp.npno) : 0);
+    if (impl_->q_resident) {
+        // Group strong pairs into scratch-bounded batches (4 grouped-batched GEMMs + 1 pack kernel per batch!).
+        struct FockBatch {
+            std::vector<int> idx;
+            std::vector<size_t> gam_off, z_off, w_off;
+            size_t tot_gam = 0, tot_z = 0, tot_w = 0;
+        };
+        std::vector<FockBatch> batches;
+        std::vector<int> oversized_pairs;
+        size_t max_gam = 0, max_z = 0, max_w = 0;
+
+        FockBatch cur;
+        size_t cur_scratch = 0;
+        for (int s = 0; s < ns; ++s) {
+            const auto& sp = impl_->strong_pairs[s];
+            if (sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
+            const size_t z_el = static_cast<size_t>(sp.naux) * sp.nlmo * sp.nlmo;
+            const size_t w_el = static_cast<size_t>(sp.naux) * sp.npno * sp.nlmo;
+            const size_t g_el = static_cast<size_t>(sp.naux);
+            const size_t need = 2 * z_el + 2 * w_el + g_el;
+            if (need > scratch_doubles) {
+                oversized_pairs.push_back(s);
+                continue;
+            }
+            if (!cur.idx.empty() && cur_scratch + need > scratch_doubles) {
+                max_gam = std::max(max_gam, cur.tot_gam);
+                max_z = std::max(max_z, cur.tot_z);
+                max_w = std::max(max_w, cur.tot_w);
+                batches.push_back(std::move(cur));
+                cur = FockBatch{};
+                cur_scratch = 0;
+            }
+            cur.idx.push_back(s);
+            cur.gam_off.push_back(cur.tot_gam);
+            cur.z_off.push_back(cur.tot_z);
+            cur.w_off.push_back(cur.tot_w);
+            cur.tot_gam += g_el;
+            cur.tot_z += z_el;
+            cur.tot_w += w_el;
+            cur_scratch += need;
         }
-        const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, per_q))));
+        if (!cur.idx.empty()) {
+            max_gam = std::max(max_gam, cur.tot_gam);
+            max_z = std::max(max_z, cur.tot_z);
+            max_w = std::max(max_w, cur.tot_w);
+            batches.push_back(std::move(cur));
+        }
 
-        SharedMatrix qia_disk = (!impl_->q_resident && write_qia_pno) ? Impl::load_qia_disk(sp.ij, sp.naux, sp.nlmo, sp.npno, psio) : nullptr;
-        SharedMatrix qab_disk = (!impl_->q_resident && write_qab_pno) ? Impl::load_qab_disk(sp.ij, sp.naux, sp.npno, psio) : nullptr;
+        if (max_gam > 0) impl_->d_Gamma.ensure(max_gam, "CCSD d_Gamma");
+        if (max_z > 0) {
+            impl_->d_Z.ensure(max_z, "CCSD d_Z");
+            impl_->d_Zp.ensure(max_z, "CCSD d_Zp");
+        }
+        if (max_w > 0) {
+            impl_->d_W.ensure(max_w, "CCSD d_W");
+            impl_->d_Wp.ensure(max_w, "CCSD d_Wp");
+        }
 
-        const double* d_t = impl_->d_T_n_all.get() + sp.tn_off;
-        double* d_fkc = impl_->d_Fkc_all.get() + sp.fkc_off;
-        double* d_fab = impl_->d_Fab_all.get() + sp.fab_off;
-        double* d_fai = (!sp.off_diag) ? (impl_->d_Fai_all.get() + sp.fai_off) : nullptr;
+        for (const auto& bt : batches) {
+            const int nb = static_cast<int>(bt.idx.size());
+            std::vector<CcsdGemmTask> t_gam, t_j, t_zw, t_k;
+            std::vector<CcsdPackTask> t_pack;
+            t_gam.reserve(nb);
+            t_j.reserve(3 * nb);
+            t_zw.reserve(2 * nb);
+            t_k.reserve(3 * nb);
+            t_pack.reserve(2 * nb);
 
-        for (int q0 = 0; q0 < sp.naux; q0 += nq_max) {
-            const int nq = std::min(nq_max, sp.naux - q0);
-            const int ldp = nq * sp.nlmo;
+            for (int bi = 0; bi < nb; ++bi) {
+                const auto& sp = impl_->strong_pairs[bt.idx[bi]];
+                const int ov_row = sp.nlmo * sp.npno;
+                const int vv_row = sp.npno * sp.npno;
+                const int ldp = sp.naux * sp.nlmo;
+                const double* d_Ms = impl_->d_Qma.get() + sp.qma_off;
+                const double* d_Bs = impl_->d_Qab.get() + sp.qab_off;
+                const double* d_t = impl_->d_T_n_all.get() + sp.tn_off;
+                double* d_fkc = impl_->d_Fkc_all.get() + sp.fkc_off;
+                double* d_fab = impl_->d_Fab_all.get() + sp.fab_off;
+                double* d_gam = impl_->d_Gamma.get() + bt.gam_off[bi];
+                double* d_Z_s = impl_->d_Z.get() + bt.z_off[bi];
+                double* d_Zp_s = impl_->d_Zp.get() + bt.z_off[bi];
+                double* d_W_s = impl_->d_W.get() + bt.w_off[bi];
+                double* d_Wp_s = impl_->d_Wp.get() + bt.w_off[bi];
 
-            const double* d_Ms = nullptr;
-            const double* d_Bs = nullptr;
-            const double* d_Qia = nullptr;
-            const double* d_Qik = nullptr;
-
-            if (impl_->q_resident) {
-                d_Ms = impl_->d_Qma.get() + sp.qma_off + static_cast<size_t>(q0) * ov_row;
-                d_Bs = impl_->d_Qab.get() + sp.qab_off + static_cast<size_t>(q0) * vv_row;
+                t_gam.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.naux, 1, ov_row,
+                                 1.0, 0.0, d_Ms, ov_row, d_t, ov_row, d_gam, sp.naux});
+                t_j.push_back({CUBLAS_OP_N, CUBLAS_OP_N, ov_row, 1, sp.naux,
+                               2.0, 1.0, d_Ms, ov_row, d_gam, sp.naux, d_fkc, ov_row});
+                t_j.push_back({CUBLAS_OP_N, CUBLAS_OP_N, vv_row, 1, sp.naux,
+                               2.0, 1.0, d_Bs, vv_row, d_gam, sp.naux, d_fab, vv_row});
+                t_zw.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, sp.naux * sp.nlmo, sp.npno,
+                                1.0, 0.0, d_t, sp.npno, d_Ms, sp.npno, d_Z_s, sp.nlmo});
+                t_zw.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, sp.naux * sp.npno, sp.npno,
+                                1.0, 0.0, d_t, sp.npno, d_Bs, sp.npno, d_W_s, sp.nlmo});
+                t_pack.push_back({d_Z_s, d_Zp_s, sp.naux, sp.nlmo, sp.nlmo});
+                t_pack.push_back({d_W_s, d_Wp_s, sp.naux, sp.npno, sp.nlmo});
+                t_k.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.nlmo, ldp,
+                               -1.0, 1.0, d_Ms, sp.npno, d_Zp_s, ldp, d_fkc, sp.npno});
+                t_k.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.npno, ldp,
+                               -1.0, 1.0, d_Ms, sp.npno, d_Wp_s, ldp, d_fab, sp.npno});
                 if (!sp.off_diag) {
-                    d_Qia = impl_->d_i_Qa.get() + sp.qa_ij_off + static_cast<size_t>(q0) * sp.npno;
-                    d_Qik = impl_->d_i_Qk.get() + sp.qk_ij_off + static_cast<size_t>(q0) * sp.nlmo;
+                    const double* d_Qia = impl_->d_i_Qa.get() + sp.qa_ij_off;
+                    const double* d_Qik = impl_->d_i_Qk.get() + sp.qk_ij_off;
+                    double* d_fai = impl_->d_Fai_all.get() + sp.fai_off;
+                    t_j.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, 1, sp.naux,
+                                   2.0, 1.0, d_Qia, sp.npno, d_gam, sp.naux, d_fai, sp.npno});
+                    t_k.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.npno, 1, ldp,
+                                   -1.0, 1.0, d_Wp_s, ldp, d_Qik, ldp, d_fai, sp.npno});
                 }
-            } else {
+            }
+
+            ccsd_run_grouped_gemm(t_gam, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_grouped_gemm(t_j, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_grouped_gemm(t_zw, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_batched_pack(t_pack, impl_->d_pack_tasks, keep_alive_pack);
+            ccsd_run_grouped_gemm(t_k, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+        }
+
+        // Single-pair q0-tiled fallback if any single huge pair exceeded scratch_doubles.
+        for (int s : oversized_pairs) {
+            const auto& sp = impl_->strong_pairs[s];
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
+            const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
+            const size_t oo_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.nlmo);
+            const size_t per_q = 2 * oo_row + 2 * ov_row + 1;
+            const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, per_q))));
+            const double* d_t = impl_->d_T_n_all.get() + sp.tn_off;
+            double* d_fkc = impl_->d_Fkc_all.get() + sp.fkc_off;
+            double* d_fab = impl_->d_Fab_all.get() + sp.fab_off;
+            double* d_fai = (!sp.off_diag) ? (impl_->d_Fai_all.get() + sp.fai_off) : nullptr;
+            for (int q0 = 0; q0 < sp.naux; q0 += nq_max) {
+                const int nq = std::min(nq_max, sp.naux - q0);
+                const int ldp = nq * sp.nlmo;
+                const double* d_Ms = impl_->d_Qma.get() + sp.qma_off + static_cast<size_t>(q0) * ov_row;
+                const double* d_Bs = impl_->d_Qab.get() + sp.qab_off + static_cast<size_t>(q0) * vv_row;
+                impl_->d_Gamma.ensure(nq, "CCSD d_Gamma");
+                impl_->d_Z.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Z");
+                impl_->d_Zp.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Zp");
+                impl_->d_W.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_W");
+                impl_->d_Wp.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_Wp");
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_T, static_cast<int>(ov_row), nq, &one, d_Ms, static_cast<int>(ov_row), d_t, 1, &zero, impl_->d_Gamma.get(), 1));
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, static_cast<int>(ov_row), nq, &two, d_Ms, static_cast<int>(ov_row), impl_->d_Gamma.get(), 1, &one, d_fkc, 1));
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, static_cast<int>(vv_row), nq, &two, d_Bs, static_cast<int>(vv_row), impl_->d_Gamma.get(), 1, &one, d_fab, 1));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, nq * sp.nlmo, sp.npno, &one, d_t, sp.npno, d_Ms, sp.npno, &zero, impl_->d_Z.get(), sp.nlmo));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, nq * sp.npno, sp.npno, &one, d_t, sp.npno, d_Bs, sp.npno, &zero, impl_->d_W.get(), sp.nlmo));
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1), 128, 0, stream_handle>>>(nq, sp.nlmo, sp.nlmo, impl_->d_Z.get(), impl_->d_Zp.get());
+                CHECK_CUDA(cudaGetLastError());
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.npno), 1), 128, 0, stream_handle>>>(nq, sp.npno, sp.nlmo, impl_->d_W.get(), impl_->d_Wp.get());
+                CHECK_CUDA(cudaGetLastError());
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.nlmo, ldp, &minus_one, d_Ms, sp.npno, impl_->d_Zp.get(), ldp, &one, d_fkc, sp.npno));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.npno, ldp, &minus_one, d_Ms, sp.npno, impl_->d_Wp.get(), ldp, &one, d_fab, sp.npno));
+                if (!sp.off_diag) {
+                    const double* d_Qia = impl_->d_i_Qa.get() + sp.qa_ij_off + static_cast<size_t>(q0) * sp.npno;
+                    const double* d_Qik = impl_->d_i_Qk.get() + sp.qk_ij_off + static_cast<size_t>(q0) * sp.nlmo;
+                    CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, sp.npno, nq, &two, d_Qia, sp.npno, impl_->d_Gamma.get(), 1, &one, d_fai, 1));
+                    CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_T, ldp, sp.npno, &minus_one, impl_->d_Wp.get(), ldp, d_Qik, 1, &one, d_fai, 1));
+                }
+            }
+        }
+    } else {
+        for (const auto& sp : impl_->strong_pairs) {
+            if (sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
+
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
+            const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
+            const size_t oo_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.nlmo);
+            const size_t per_q = 2 * oo_row + 3 * ov_row + vv_row + 1 + (!sp.off_diag ? (static_cast<size_t>(sp.nlmo) + sp.npno) : 0);
+            const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, per_q))));
+
+            SharedMatrix qia_disk = write_qia_pno ? Impl::load_qia_disk(sp.ij, sp.naux, sp.nlmo, sp.npno, psio) : nullptr;
+            SharedMatrix qab_disk = write_qab_pno ? Impl::load_qab_disk(sp.ij, sp.naux, sp.npno, psio) : nullptr;
+
+            const double* d_t = impl_->d_T_n_all.get() + sp.tn_off;
+            double* d_fkc = impl_->d_Fkc_all.get() + sp.fkc_off;
+            double* d_fab = impl_->d_Fab_all.get() + sp.fab_off;
+            double* d_fai = (!sp.off_diag) ? (impl_->d_Fai_all.get() + sp.fai_off) : nullptr;
+
+            for (int q0 = 0; q0 < sp.naux; q0 += nq_max) {
+                const int nq = std::min(nq_max, sp.naux - q0);
+                const int ldp = nq * sp.nlmo;
                 impl_->stage_qma_tile(sp.ij, q0, nq, sp.nlmo, sp.npno, Qma_ij, qia_disk);
                 impl_->stage_qab_tile(sp.ij, q0, nq, sp.npno, Qab_ij, qab_disk);
-                d_Ms = impl_->d_qma_s.get();
-                d_Bs = impl_->d_qab_s.get();
+                const double* d_Ms = impl_->d_qma_s.get();
+                const double* d_Bs = impl_->d_qab_s.get();
+                const double* d_Qia = nullptr;
+                const double* d_Qik = nullptr;
                 if (!sp.off_diag) {
                     const size_t io_el = static_cast<size_t>(nq) * sp.nlmo;
                     const size_t iv_el = static_cast<size_t>(nq) * sp.npno;
@@ -1074,64 +1392,28 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_gpu(
                     d_Qik = impl_->d_qk_s.get();
                     d_Qia = impl_->d_qa_s.get();
                 }
-            }
 
-            impl_->d_Gamma.ensure(nq, "CCSD d_Gamma");
-            impl_->d_Z.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Z");
-            impl_->d_Zp.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Zp");
-            impl_->d_W.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_W");
-            impl_->d_Wp.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_Wp");
+                impl_->d_Gamma.ensure(nq, "CCSD d_Gamma");
+                impl_->d_Z.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Z");
+                impl_->d_Zp.ensure(static_cast<size_t>(nq) * oo_row, "CCSD d_Zp");
+                impl_->d_W.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_W");
+                impl_->d_Wp.ensure(static_cast<size_t>(nq) * ov_row, "CCSD d_Wp");
 
-            // J-like terms: Gamma[q] = Ms[q, (m,e)] * t[(m,e)]
-            CHECK_CUBLAS(cublasDgemv(
-                cublas_handle, CUBLAS_OP_T, static_cast<int>(ov_row), nq,
-                &one, d_Ms, static_cast<int>(ov_row), d_t, 1, &zero, impl_->d_Gamma.get(), 1));
-            CHECK_CUBLAS(cublasDgemv(
-                cublas_handle, CUBLAS_OP_N, static_cast<int>(ov_row), nq,
-                &two, d_Ms, static_cast<int>(ov_row), impl_->d_Gamma.get(), 1, &one, d_fkc, 1));
-            CHECK_CUBLAS(cublasDgemv(
-                cublas_handle, CUBLAS_OP_N, static_cast<int>(vv_row), nq,
-                &two, d_Bs, static_cast<int>(vv_row), impl_->d_Gamma.get(), 1, &one, d_fab, 1));
-
-            // K-like terms: Z[(q,k), m] = Ms[(q,k), e] * t[m, e]; W[(q,a), m] = Bs[(q,a), e] * t[m, e]
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                sp.nlmo, nq * sp.nlmo, sp.npno,
-                &one, d_t, sp.npno, d_Ms, sp.npno, &zero, impl_->d_Z.get(), sp.nlmo));
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                sp.nlmo, nq * sp.npno, sp.npno,
-                &one, d_t, sp.npno, d_Bs, sp.npno, &zero, impl_->d_W.get(), sp.nlmo));
-
-            ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1),
-                                                    128, 0, stream_handle>>>(
-                nq, sp.nlmo, sp.nlmo, impl_->d_Z.get(), impl_->d_Zp.get());
-            CHECK_CUDA(cudaGetLastError());
-            ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.npno), 1),
-                                                    128, 0, stream_handle>>>(
-                nq, sp.npno, sp.nlmo, impl_->d_W.get(), impl_->d_Wp.get());
-            CHECK_CUDA(cudaGetLastError());
-
-            // Fkc -= Zp[k, (q,m)] * Ms[(q,m), c]; Fab -= Wp[a, (q,m)] * Ms[(q,m), b]
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                sp.npno, sp.nlmo, ldp,
-                &minus_one, d_Ms, sp.npno, impl_->d_Zp.get(), ldp, &one, d_fkc, sp.npno));
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                sp.npno, sp.npno, ldp,
-                &minus_one, d_Ms, sp.npno, impl_->d_Wp.get(), ldp, &one, d_fab, sp.npno));
-
-            if (!sp.off_diag) {
-                CHECK_CUBLAS(cublasDgemv(
-                    cublas_handle, CUBLAS_OP_N, sp.npno, nq,
-                    &two, d_Qia, sp.npno, impl_->d_Gamma.get(), 1, &one, d_fai, 1));
-                CHECK_CUBLAS(cublasDgemv(
-                    cublas_handle, CUBLAS_OP_T, ldp, sp.npno,
-                    &minus_one, impl_->d_Wp.get(), ldp, d_Qik, 1, &one, d_fai, 1));
-            }
-
-            if (!impl_->q_resident) {
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_T, static_cast<int>(ov_row), nq, &one, d_Ms, static_cast<int>(ov_row), d_t, 1, &zero, impl_->d_Gamma.get(), 1));
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, static_cast<int>(ov_row), nq, &two, d_Ms, static_cast<int>(ov_row), impl_->d_Gamma.get(), 1, &one, d_fkc, 1));
+                CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, static_cast<int>(vv_row), nq, &two, d_Bs, static_cast<int>(vv_row), impl_->d_Gamma.get(), 1, &one, d_fab, 1));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, nq * sp.nlmo, sp.npno, &one, d_t, sp.npno, d_Ms, sp.npno, &zero, impl_->d_Z.get(), sp.nlmo));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, nq * sp.npno, sp.npno, &one, d_t, sp.npno, d_Bs, sp.npno, &zero, impl_->d_W.get(), sp.nlmo));
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1), 128, 0, stream_handle>>>(nq, sp.nlmo, sp.nlmo, impl_->d_Z.get(), impl_->d_Zp.get());
+                CHECK_CUDA(cudaGetLastError());
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.npno), 1), 128, 0, stream_handle>>>(nq, sp.npno, sp.nlmo, impl_->d_W.get(), impl_->d_Wp.get());
+                CHECK_CUDA(cudaGetLastError());
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.nlmo, ldp, &minus_one, d_Ms, sp.npno, impl_->d_Zp.get(), ldp, &one, d_fkc, sp.npno));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.npno, ldp, &minus_one, d_Ms, sp.npno, impl_->d_Wp.get(), ldp, &one, d_fab, sp.npno));
+                if (!sp.off_diag) {
+                    CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_N, sp.npno, nq, &two, d_Qia, sp.npno, impl_->d_Gamma.get(), 1, &one, d_fai, 1));
+                    CHECK_CUBLAS(cublasDgemv(cublas_handle, CUBLAS_OP_T, ldp, sp.npno, &minus_one, impl_->d_Wp.get(), ldp, d_Qik, 1, &one, d_fai, 1));
+                }
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
             }
         }
@@ -1154,7 +1436,6 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_gpu(
     }
     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
-    const int ns = static_cast<int>(impl_->strong_pairs.size());
 #pragma omp parallel for schedule(static)
     for (int s = 0; s < ns; ++s) {
         const auto& sp = impl_->strong_pairs[s];
@@ -1204,52 +1485,111 @@ void DlpnoGpuCcsdState::compute_beta_gpu(
 
     const double one = 1.0, zero = 0.0;
     const size_t scratch_doubles = std::max<size_t>(1ULL << 20, impl_->lccsd_scratch_budget / sizeof(double));
+    const int ns = static_cast<int>(impl_->strong_pairs.size());
 
-    for (const auto& sp : impl_->strong_pairs) {
-        if (sp.naux == 0 || sp.nlmo == 0) continue;
+    std::deque<CcsdGroupedPtrHost> keep_alive_gemm;
+    std::deque<std::vector<CcsdPackTask>> keep_alive_pack;
 
-        double* d_beta = impl_->d_beta_all.get() + sp.beta_off;
+    if (impl_->q_resident) {
+        // Jiang Eq. 82a: ALL strong pairs in ONE grouped-batched GEMM!
+        std::vector<CcsdGemmTask> t_82a;
+        t_82a.reserve(ns);
+        for (int s = 0; s < ns; ++s) {
+            const auto& sp = impl_->strong_pairs[s];
+            if (sp.naux == 0 || sp.nlmo == 0) continue;
+            t_82a.push_back({CUBLAS_OP_N, CUBLAS_OP_T, sp.nlmo, sp.nlmo, sp.naux,
+                             1.0, 0.0, impl_->d_i_Qk_t1.get() + sp.qk_ji_off, sp.nlmo,
+                             impl_->d_i_Qk_t1.get() + sp.qk_ij_off, sp.nlmo,
+                             impl_->d_beta_all.get() + sp.beta_off, sp.nlmo});
+        }
+        ccsd_run_grouped_gemm(t_82a, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
 
-        if (impl_->q_resident) {
-            // Jiang Eq. 82a: beta[ij] = i_Qk_t1[ij]^T * i_Qk_t1[ji]
-            const double* d_qk_ij = impl_->d_i_Qk_t1.get() + sp.qk_ij_off;
-            const double* d_qk_ji = impl_->d_i_Qk_t1.get() + sp.qk_ji_off;
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                sp.nlmo, sp.nlmo, sp.naux,
-                &one, d_qk_ji, sp.nlmo, d_qk_ij, sp.nlmo, &zero, d_beta, sp.nlmo));
+        // Jiang Eq. 82b: batch strong pairs fitting X + Y inside scratch_doubles!
+        struct BetaBatch {
+            std::vector<int> idx;
+            std::vector<size_t> xy_off;
+            size_t tot_xy = 0;
+        };
+        std::vector<BetaBatch> batches;
+        std::vector<int> oversized;
+        size_t max_xy = 0;
+        BetaBatch cur;
+        for (int s = 0; s < ns; ++s) {
+            const auto& sp = impl_->strong_pairs[s];
+            if (sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
+            const size_t xy_el = static_cast<size_t>(sp.naux) * sp.nlmo * sp.npno;
+            if (2 * xy_el > scratch_doubles) {
+                oversized.push_back(s);
+                continue;
+            }
+            if (!cur.idx.empty() && 2 * (cur.tot_xy + xy_el) > scratch_doubles) {
+                max_xy = std::max(max_xy, cur.tot_xy);
+                batches.push_back(std::move(cur));
+                cur = BetaBatch{};
+            }
+            cur.idx.push_back(s);
+            cur.xy_off.push_back(cur.tot_xy);
+            cur.tot_xy += xy_el;
+        }
+        if (!cur.idx.empty()) {
+            max_xy = std::max(max_xy, cur.tot_xy);
+            batches.push_back(std::move(cur));
+        }
 
-            if (sp.npno == 0) continue;
+        if (max_xy > 0) {
+            impl_->d_X.ensure(max_xy, "CCSD beta d_X");
+            impl_->d_Y.ensure(max_xy, "CCSD beta d_Y");
+        }
 
-            // Jiang Eq. 82b: beta[ij] += sum_q Qma[q] * T_ij * Qma[q]^T
+        for (const auto& bt : batches) {
+            const int nb = static_cast<int>(bt.idx.size());
+            std::vector<CcsdPackTask> t_pack;
+            std::vector<CcsdGemmTask> t_y, t_b;
+            t_pack.reserve(nb);
+            t_y.reserve(nb);
+            t_b.reserve(nb);
+            for (int bi = 0; bi < nb; ++bi) {
+                const auto& sp = impl_->strong_pairs[bt.idx[bi]];
+                const int ld = sp.naux * sp.npno;
+                double* d_X_s = impl_->d_X.get() + bt.xy_off[bi];
+                double* d_Y_s = impl_->d_Y.get() + bt.xy_off[bi];
+                const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
+                double* d_beta = impl_->d_beta_all.get() + sp.beta_off;
+
+                t_pack.push_back({impl_->d_Qma.get() + sp.qma_off, d_X_s, sp.naux, sp.nlmo, sp.npno});
+                t_y.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.nlmo * sp.naux, sp.npno,
+                               1.0, 0.0, d_tij, sp.npno, d_X_s, sp.npno, d_Y_s, sp.npno});
+                t_b.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, sp.nlmo, ld,
+                               1.0, 1.0, d_X_s, ld, d_Y_s, ld, d_beta, sp.nlmo});
+            }
+            ccsd_run_batched_pack(t_pack, impl_->d_pack_tasks, keep_alive_pack);
+            ccsd_run_grouped_gemm(t_y, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_grouped_gemm(t_b, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+        }
+
+        for (int s : oversized) {
+            const auto& sp = impl_->strong_pairs[s];
             const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
+            double* d_beta = impl_->d_beta_all.get() + sp.beta_off;
             const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
-            const size_t per_q = 2 * ov_row;
-            const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, per_q))));
-
+            const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, 2 * ov_row))));
             for (int q0 = 0; q0 < sp.naux; q0 += nq_max) {
                 const int nq = std::min(nq_max, sp.naux - q0);
                 const int ld = nq * sp.npno;
                 const size_t xy_el = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(ld);
                 impl_->d_X.ensure(xy_el, "CCSD beta d_X");
                 impl_->d_Y.ensure(xy_el, "CCSD beta d_Y");
-
                 const double* d_qma = impl_->d_Qma.get() + sp.qma_off + static_cast<size_t>(q0) * ov_row;
-                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1),
-                                                        128, 0, stream_handle>>>(
-                    nq, sp.nlmo, sp.npno, d_qma, impl_->d_X.get());
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1), 128, 0, stream_handle>>>(nq, sp.nlmo, sp.npno, d_qma, impl_->d_X.get());
                 CHECK_CUDA(cudaGetLastError());
-
-                CHECK_CUBLAS(cublasDgemm(
-                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                    sp.npno, sp.nlmo * nq, sp.npno,
-                    &one, d_tij, sp.npno, impl_->d_X.get(), sp.npno, &zero, impl_->d_Y.get(), sp.npno));
-                CHECK_CUBLAS(cublasDgemm(
-                    cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    sp.nlmo, sp.nlmo, ld,
-                    &one, impl_->d_X.get(), ld, impl_->d_Y.get(), ld, &one, d_beta, sp.nlmo));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.nlmo * nq, sp.npno, &one, d_tij, sp.npno, impl_->d_X.get(), sp.npno, &zero, impl_->d_Y.get(), sp.npno));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.nlmo, sp.nlmo, ld, &one, impl_->d_X.get(), ld, impl_->d_Y.get(), ld, &one, d_beta, sp.nlmo));
             }
-        } else {
+        }
+    } else {
+        for (const auto& sp : impl_->strong_pairs) {
+            if (sp.naux == 0 || sp.nlmo == 0) continue;
+            double* d_beta = impl_->d_beta_all.get() + sp.beta_off;
             SharedMatrix qia_disk = (sp.npno > 0 && write_qia_pno)
                                         ? Impl::load_qia_disk(sp.ij, sp.naux, sp.nlmo, sp.npno, psio)
                                         : nullptr;
@@ -1314,7 +1654,6 @@ void DlpnoGpuCcsdState::compute_beta_gpu(
     }
     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
-    const int ns = static_cast<int>(impl_->strong_pairs.size());
 #pragma omp parallel for schedule(static)
     for (int s = 0; s < ns; ++s) {
         const auto& sp = impl_->strong_pairs[s];
@@ -1356,71 +1695,146 @@ void DlpnoGpuCcsdState::compute_K_and_A_terms_gpu(
 
     const double one = 1.0, zero = 0.0, minus_one = -1.0;
     const size_t scratch_doubles = std::max<size_t>(1ULL << 20, impl_->lccsd_scratch_budget / sizeof(double));
+    const int ns = static_cast<int>(impl_->strong_pairs.size());
 
-    for (const auto& sp : impl_->strong_pairs) {
-        if (sp.naux == 0 || sp.npno == 0) continue;
+    std::deque<CcsdGroupedPtrHost> keep_alive_gemm;
+    std::deque<std::vector<CcsdPackTask>> keep_alive_pack;
 
-        double* d_ka = impl_->d_KA_all.get() + sp.ka_off;
-        const double* d_tn = impl_->d_T_n_all.get() + sp.tn_off;
-        const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
-        const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
-        const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
+    if (impl_->q_resident) {
+        // Jiang Eq. 75: K_ij = i_Qa_t1[ij]^T * i_Qa_t1[ji] for ALL strong pairs in ONE grouped-batched GEMM!
+        std::vector<CcsdGemmTask> t_kij;
+        t_kij.reserve(ns);
+        for (int s = 0; s < ns; ++s) {
+            const auto& sp = impl_->strong_pairs[s];
+            if (sp.naux == 0 || sp.npno == 0) continue;
+            t_kij.push_back({CUBLAS_OP_N, CUBLAS_OP_T, sp.npno, sp.npno, sp.naux,
+                             1.0, 0.0, impl_->d_i_Qa_t1.get() + sp.qa_ji_off, sp.npno,
+                             impl_->d_i_Qa_t1.get() + sp.qa_ij_off, sp.npno,
+                             impl_->d_KA_all.get() + sp.ka_off, sp.npno});
+        }
+        ccsd_run_grouped_gemm(t_kij, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
 
-        if (impl_->q_resident) {
-            // Jiang Eq. 75: K_ij = i_Qa_t1[ij]^T * i_Qa_t1[ji]
-            const double* d_qa_ij = impl_->d_i_Qa_t1.get() + sp.qa_ij_off;
-            const double* d_qa_ji = impl_->d_i_Qa_t1.get() + sp.qa_ji_off;
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                sp.npno, sp.npno, sp.naux,
-                &one, d_qa_ji, sp.npno, d_qa_ij, sp.npno, &zero, d_ka, sp.npno));
+        // Jiang Eq. 76 + 93: batch strong pairs fitting X + Y + M inside scratch_doubles!
+        struct KABatch {
+            std::vector<int> idx;
+            std::vector<size_t> xy_off, m_off;
+            size_t tot_xy = 0, tot_m = 0;
+        };
+        std::vector<KABatch> batches;
+        std::vector<int> oversized;
+        size_t max_xy = 0, max_m = 0;
+        KABatch cur;
+        for (int s = 0; s < ns; ++s) {
+            const auto& sp = impl_->strong_pairs[s];
+            if (sp.naux == 0 || sp.npno == 0) continue;
+            const size_t xy_el = static_cast<size_t>(sp.naux) * sp.npno * sp.npno;
+            const size_t m_el = static_cast<size_t>(sp.naux) * sp.nlmo * sp.npno;
+            const size_t need = 2 * xy_el + m_el;
+            if (need > scratch_doubles) {
+                oversized.push_back(s);
+                continue;
+            }
+            if (!cur.idx.empty() && 2 * (cur.tot_xy + xy_el) + (cur.tot_m + m_el) > scratch_doubles) {
+                max_xy = std::max(max_xy, cur.tot_xy);
+                max_m = std::max(max_m, cur.tot_m);
+                batches.push_back(std::move(cur));
+                cur = KABatch{};
+            }
+            cur.idx.push_back(s);
+            cur.xy_off.push_back(cur.tot_xy);
+            cur.m_off.push_back(cur.tot_m);
+            cur.tot_xy += xy_el;
+            cur.tot_m += m_el;
+        }
+        if (!cur.idx.empty()) {
+            max_xy = std::max(max_xy, cur.tot_xy);
+            max_m = std::max(max_m, cur.tot_m);
+            batches.push_back(std::move(cur));
+        }
 
-            // Jiang Eq. 76 + 93: A_ij += sum_q B_tilde[q] * T_ij * B_tilde[q]^T
+        if (max_xy > 0) {
+            impl_->d_X.ensure(max_xy, "CCSD KA d_X");
+            impl_->d_Y.ensure(max_xy, "CCSD KA d_Y");
+        }
+        if (max_m > 0) {
+            impl_->d_M.ensure(max_m, "CCSD KA d_M");
+        }
+
+        for (const auto& bt : batches) {
+            const int nb = static_cast<int>(bt.idx.size());
+            std::vector<CcsdPackTask> t_pack;
+            std::vector<CcsdGemmTask> t_dress, t_y, t_a;
+            t_pack.reserve(2 * nb);
+            t_dress.reserve(nb);
+            t_y.reserve(nb);
+            t_a.reserve(nb);
+
+            for (int bi = 0; bi < nb; ++bi) {
+                const auto& sp = impl_->strong_pairs[bt.idx[bi]];
+                const int ld = sp.naux * sp.npno;
+                double* d_X_s = impl_->d_X.get() + bt.xy_off[bi];
+                double* d_Y_s = impl_->d_Y.get() + bt.xy_off[bi];
+                double* d_M_s = impl_->d_M.get() + bt.m_off[bi];
+                const double* d_tn = impl_->d_T_n_all.get() + sp.tn_off;
+                const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
+                double* d_ka = impl_->d_KA_all.get() + sp.ka_off;
+
+                t_pack.push_back({impl_->d_Qab.get() + sp.qab_off, d_X_s, sp.naux, sp.npno, sp.npno});
+                if (sp.nlmo > 0) {
+                    t_pack.push_back({impl_->d_Qma.get() + sp.qma_off, d_M_s, sp.naux, sp.nlmo, sp.npno});
+                    t_dress.push_back({CUBLAS_OP_N, CUBLAS_OP_T, ld, sp.npno, sp.nlmo,
+                                       -1.0, 1.0, d_M_s, ld, d_tn, sp.npno, d_X_s, ld});
+                }
+                t_y.push_back({CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.npno * sp.naux, sp.npno,
+                               1.0, 0.0, d_tij, sp.npno, d_X_s, sp.npno, d_Y_s, sp.npno});
+                t_a.push_back({CUBLAS_OP_T, CUBLAS_OP_N, sp.npno, sp.npno, ld,
+                               1.0, 1.0, d_X_s, ld, d_Y_s, ld, d_ka, sp.npno});
+            }
+            ccsd_run_batched_pack(t_pack, impl_->d_pack_tasks, keep_alive_pack);
+            ccsd_run_grouped_gemm(t_dress, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_grouped_gemm(t_y, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+            ccsd_run_grouped_gemm(t_a, impl_->d_grp_A, impl_->d_grp_B, impl_->d_grp_C, keep_alive_gemm);
+        }
+
+        for (int s : oversized) {
+            const auto& sp = impl_->strong_pairs[s];
+            double* d_ka = impl_->d_KA_all.get() + sp.ka_off;
+            const double* d_tn = impl_->d_T_n_all.get() + sp.tn_off;
+            const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
+            const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
             const size_t per_q = 2 * vv_row + ov_row;
             const int nq_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(sp.naux, scratch_doubles / std::max<size_t>(1, per_q))));
-
             for (int q0 = 0; q0 < sp.naux; q0 += nq_max) {
                 const int nq = std::min(nq_max, sp.naux - q0);
                 const int ld = nq * sp.npno;
                 const size_t xy_el = static_cast<size_t>(sp.npno) * static_cast<size_t>(ld);
                 const size_t m_el = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(ld);
-
                 impl_->d_X.ensure(xy_el, "CCSD KA d_X");
                 impl_->d_Y.ensure(xy_el, "CCSD KA d_Y");
-
                 const double* d_qab = impl_->d_Qab.get() + sp.qab_off + static_cast<size_t>(q0) * vv_row;
-                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.npno), 1),
-                                                        128, 0, stream_handle>>>(
-                    nq, sp.npno, sp.npno, d_qab, impl_->d_X.get());
+                ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.npno), 1), 128, 0, stream_handle>>>(nq, sp.npno, sp.npno, d_qab, impl_->d_X.get());
                 CHECK_CUDA(cudaGetLastError());
-
                 if (sp.nlmo > 0) {
                     impl_->d_M.ensure(m_el, "CCSD KA d_M");
                     const double* d_qma = impl_->d_Qma.get() + sp.qma_off + static_cast<size_t>(q0) * ov_row;
-                    ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1),
-                                                            128, 0, stream_handle>>>(
-                        nq, sp.nlmo, sp.npno, d_qma, impl_->d_M.get());
+                    ccsd_pack_q_outer_to_row_outer_kernel<<<dim3(static_cast<unsigned int>(nq), static_cast<unsigned int>(sp.nlmo), 1), 128, 0, stream_handle>>>(nq, sp.nlmo, sp.npno, d_qma, impl_->d_M.get());
                     CHECK_CUDA(cudaGetLastError());
-
-                    // X[npno, ld] -= T_n[nlmo, npno]^T * M[nlmo, ld]
-                    CHECK_CUBLAS(cublasDgemm(
-                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                        ld, sp.npno, sp.nlmo,
-                        &minus_one, impl_->d_M.get(), ld, d_tn, sp.npno, &one, impl_->d_X.get(), ld));
+                    CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ld, sp.npno, sp.nlmo, &minus_one, impl_->d_M.get(), ld, d_tn, sp.npno, &one, impl_->d_X.get(), ld));
                 }
-
-                // Y[(npno, nq), npno] = X[(npno, nq), npno] * T_ij[npno, npno]
-                CHECK_CUBLAS(cublasDgemm(
-                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                    sp.npno, sp.npno * nq, sp.npno,
-                    &one, d_tij, sp.npno, impl_->d_X.get(), sp.npno, &zero, impl_->d_Y.get(), sp.npno));
-                // KA[npno, npno] += Y[npno, ld] * X[npno, ld]^T
-                CHECK_CUBLAS(cublasDgemm(
-                    cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    sp.npno, sp.npno, ld,
-                    &one, impl_->d_X.get(), ld, impl_->d_Y.get(), ld, &one, d_ka, sp.npno));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, sp.npno, sp.npno * nq, sp.npno, &one, d_tij, sp.npno, impl_->d_X.get(), sp.npno, &zero, impl_->d_Y.get(), sp.npno));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, sp.npno, sp.npno, ld, &one, impl_->d_X.get(), ld, impl_->d_Y.get(), ld, &one, d_ka, sp.npno));
             }
-        } else {
+        }
+    } else {
+        for (const auto& sp : impl_->strong_pairs) {
+            if (sp.naux == 0 || sp.npno == 0) continue;
+
+            double* d_ka = impl_->d_KA_all.get() + sp.ka_off;
+            const double* d_tn = impl_->d_T_n_all.get() + sp.tn_off;
+            const double* d_tij = impl_->d_T_ij_all.get() + sp.t2_off;
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
+            const size_t vv_row = static_cast<size_t>(sp.npno) * static_cast<size_t>(sp.npno);
             SharedMatrix qia_disk = (sp.nlmo > 0 && write_qia_pno)
                                         ? Impl::load_qia_disk(sp.ij, sp.naux, sp.nlmo, sp.npno, psio)
                                         : nullptr;
@@ -1499,7 +1913,6 @@ void DlpnoGpuCcsdState::compute_K_and_A_terms_gpu(
     }
     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
-    const int ns = static_cast<int>(impl_->strong_pairs.size());
 #pragma omp parallel for schedule(static)
     for (int s = 0; s < ns; ++s) {
         const auto& sp = impl_->strong_pairs[s];
@@ -1721,7 +2134,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         (budget > (q_resident ? q_lccsd_total_bytes : 0) + small_state_bytes)
             ? (budget - (q_resident ? q_lccsd_total_bytes : 0) - small_state_bytes)
             : (16ULL << 20);
-    st.lccsd_scratch_budget = std::max<size_t>(8ULL << 20, std::min<size_t>(256ULL << 20, lccsd_avail / 2));
+    st.lccsd_scratch_budget = std::max<size_t>(8ULL << 20, std::min<size_t>(512ULL << 20, lccsd_avail / 2));
 
     size_t qij_elems = 0, qia_elems = 0, qab_elems = 0, uv_map_elems = 0;
     std::vector<size_t> h_qij_off(naux, 0), h_qia_off(naux, 0), h_qab_off(naux, 0);
@@ -1830,7 +2243,32 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         return args.lmopair_to_ribfs[a].size() < args.lmopair_to_ribfs[b].size();
     });
 
-    // Reusable per-pair GPU & pinned host buffers (zero per-pair cudaMalloc/cudaFree!).
+    // Pre-compute extended PAO domains and ij_in_ext in parallel for all strong unique pairs.
+    std::vector<std::vector<int>> u_ext_paos(n_upairs);
+    std::vector<std::vector<int>> u_ij_in_ext(n_upairs);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int u = 0; u < n_upairs; ++u) {
+        const int ij = unique_pairs[u];
+        const int i = args.ij_to_i_j[ij].first;
+        const int j = args.ij_to_i_j[ij].second;
+        if (args.i_j_to_ij_strong[i][j] == -1) continue;
+        const auto& pair_paos = args.lmopair_to_paos[ij];
+        const auto& pair_lmos = args.lmopair_to_lmos[ij];
+        std::vector<int> ext = pair_paos;
+        for (int k : pair_lmos) {
+            ext = merge_lists(ext, args.lmo_to_paos[k]);
+        }
+        u_ij_in_ext[u] = index_list(ext, pair_paos);
+        u_ext_paos[u] = std::move(ext);
+    }
+
+    // Reusable chunk & per-pair GPU & pinned host buffers (pre-sized once -> zero mid-loop cudaFree stalls!).
+    CcsdGpuBuf<CcsdMetricPairSpan> d_spans;
+    CcsdGpuBuf<int> d_chunk_ribfs;
+    CcsdGpuBuf<double> d_L_chunk;
+    CcsdGpuBuf<double*> d_L_ptrs;
+    CcsdGpuBuf<int> d_potrf_info;
+
     CcsdGpuBuf<int> d_pair_ribfs, d_pair_lmos, d_pair_paos, d_ext_paos, d_ij_in_ext, d_nonproj_idx;
     CcsdGpuBuf<double> d_B_pair, d_B_io, d_B_jo, d_B_iv, d_B_jv;
     CcsdGpuBuf<double> d_C_io, d_C_jo, d_C_iv, d_C_jv;
@@ -1844,6 +2282,175 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     CcsdGpuBuf<const double*> d_np_A, d_np_B;
     CcsdGpuBuf<double*> d_np_C;
     CcsdGpuBuf<double> d_K_mibj_ij, d_K_mibj_ji, d_J_ijmb, d_K_ivvv_ij, d_K_ivvv_ji;
+
+    // Pre-size reusable GPU buffers to global maxima across pairs when within work_budget.
+    {
+        size_t max_naux = 0, max_nlmo = 0, max_npao = 0, max_npao_ext = 0;
+        size_t max_n_io = 0, max_n_iv_pao = 0, max_n_iv = 0, max_ov_q = 0, max_vv_q = 0;
+        size_t max_k_ov = 0, max_k_io = 0, max_ov_el = 0, max_vvv_el = 0;
+        size_t max_np_in = 0, max_np_out = 0, max_np_tasks = 0, max_np_idx = 0;
+        size_t max_ov_t1 = 0, max_ov_t2 = 0, max_vv_t1 = 0, max_vv_t2 = 0, max_vv_t3 = 0;
+        bool any_off_diag = false;
+
+        for (int u = 0; u < n_upairs; ++u) {
+            const int ij = unique_pairs[u];
+            const int i = args.ij_to_i_j[ij].first;
+            const int j = args.ij_to_i_j[ij].second;
+            const bool od = (i != j);
+            if (od) any_off_diag = true;
+            const bool is_s = (args.i_j_to_ij_strong[i][j] != -1);
+            const size_t na = args.lmopair_to_ribfs[ij].size();
+            const size_t nl = args.lmopair_to_lmos[ij].size();
+            const size_t npa = args.lmopair_to_paos[ij].size();
+            const size_t npn = static_cast<size_t>(args.n_pno[ij]);
+            if (na == 0 || nl == 0 || npa == 0 || npn == 0) continue;
+
+            max_naux = std::max(max_naux, na);
+            max_nlmo = std::max(max_nlmo, nl);
+            max_npao = std::max(max_npao, npa);
+            max_n_io = std::max(max_n_io, na * nl);
+            max_n_iv_pao = std::max(max_n_iv_pao, na * npa);
+            max_n_iv = std::max(max_n_iv, na * npn);
+            max_ov_el = std::max(max_ov_el, nl * npn);
+            max_vvv_el = std::max(max_vvv_el, npn * npn * npn);
+            max_ov_q = std::max(max_ov_q, na * nl * npn);
+            max_vv_q = std::max(max_vv_q, na * npn * npn);
+
+            if (!is_s) {
+                const size_t qb_ov = std::max<size_t>(1, std::min<size_t>(na, tile_scratch_budget / std::max<size_t>(1, nl * npa * sizeof(double))));
+                max_ov_t1 = std::max(max_ov_t1, qb_ov * nl * npa);
+                const size_t qb_vv = std::max<size_t>(1, std::min<size_t>(na, tile_scratch_budget / std::max<size_t>(1, (npa * npa + npa * npn) * sizeof(double))));
+                max_vv_t1 = std::max(max_vv_t1, qb_vv * npa * npa);
+                max_vv_t2 = std::max(max_vv_t2, qb_vv * npa * npn);
+            } else {
+                const size_t npe = u_ext_paos[u].size();
+                max_npao_ext = std::max(max_npao_ext, npe);
+                max_k_ov = std::max(max_k_ov, nl * npe * npn);
+                max_k_io = std::max(max_k_io, nl * npn * npe);
+                const size_t qb_ov = std::max<size_t>(1, std::min<size_t>(na, tile_scratch_budget / std::max<size_t>(1, nl * (npe + npa) * sizeof(double))));
+                max_ov_t1 = std::max(max_ov_t1, qb_ov * nl * npe);
+                max_ov_t2 = std::max(max_ov_t2, qb_ov * nl * npa);
+                const size_t qb_vv = std::max<size_t>(1, std::min<size_t>(na, tile_scratch_budget / std::max<size_t>(1, (npa * npe + npn * npe + npn * npa) * sizeof(double))));
+                max_vv_t1 = std::max(max_vv_t1, qb_vv * npa * npe);
+                max_vv_t2 = std::max(max_vv_t2, qb_vv * npn * npe);
+                max_vv_t3 = std::max(max_vv_t3, qb_vv * npn * npa);
+
+                size_t np_in = 0, np_out = 0, np_idx = 0;
+                for (int k : args.lmopair_to_lmos[ij]) {
+                    const int kj = args.i_j_to_ij[k][j];
+                    const size_t npa_k = args.lmopair_to_paos[kj].size();
+                    const size_t npn_k = static_cast<size_t>(args.n_pno[kj]);
+                    np_in += 2 * npn * npa_k;
+                    np_out += 2 * npn * npn_k;
+                    np_idx += npa_k;
+                    if (od) {
+                        const int ik = args.i_j_to_ij[i][k];
+                        const size_t npa_ik = args.lmopair_to_paos[ik].size();
+                        const size_t npn_ik = static_cast<size_t>(args.n_pno[ik]);
+                        np_in += 2 * npn * npa_ik;
+                        np_out += 2 * npn * npn_ik;
+                        np_idx += npa_ik;
+                    }
+                }
+                max_np_in = std::max(max_np_in, np_in);
+                max_np_out = std::max(max_np_out, np_out);
+                max_np_idx = std::max(max_np_idx, np_idx);
+                max_np_tasks = std::max(max_np_tasks, (od ? 4 : 2) * nl);
+            }
+        }
+
+        // Dry-run chunk loop to pre-size d_L_chunk once.
+        size_t max_L_el = 0, max_chunk_ribfs = 0;
+        int dpos = 0;
+        while (dpos < n_upairs) {
+            const int nf = static_cast<int>(args.lmopair_to_ribfs[sorted_upairs[dpos]].size());
+            const int Af = ccsd_quantize_dim(std::max(1, nf));
+            int ep = dpos + 1;
+            int Ac = Af;
+            while (ep < n_upairs) {
+                const int Bt = ep - dpos + 1;
+                const int At = ccsd_quantize_dim(std::max(1, static_cast<int>(args.lmopair_to_ribfs[sorted_upairs[ep]].size())));
+                if (Bt > 64) break;
+                if (Bt > 8 && At > (Af * 9) / 8) break;
+                if (static_cast<size_t>(Bt) * At * At * sizeof(double) > max_L_chunk_bytes) break;
+                Ac = At;
+                ++ep;
+            }
+            const size_t Bc = static_cast<size_t>(ep - dpos);
+            max_L_el = std::max(max_L_el, Bc * static_cast<size_t>(Ac) * static_cast<size_t>(Ac));
+            size_t cr = 0;
+            for (int p = dpos; p < ep; ++p) cr += args.lmopair_to_ribfs[sorted_upairs[p]].size();
+            max_chunk_ribfs = std::max(max_chunk_ribfs, cr);
+            dpos = ep;
+        }
+
+        const size_t mul_od = any_off_diag ? 2 : 1;
+        const size_t est_prealloc_bytes =
+            (max_L_el + max_naux + mul_od * (2 * max_n_io + max_n_iv_pao + 2 * max_n_iv) +
+             max_ov_q + max_vv_q + max_ov_t1 + max_ov_t2 + max_vv_t1 + max_vv_t2 + max_vv_t3 +
+             mul_od * (max_k_ov + max_k_io) + max_np_in + max_np_out + (mul_od + 1) * max_ov_el + mul_od * max_vvv_el) *
+            sizeof(double);
+
+        d_spans.ensure(64, "CCSD metric spans");
+        d_L_ptrs.ensure(64, "CCSD L_ptrs");
+        d_potrf_info.ensure(64, "CCSD potrf_info");
+        if (max_chunk_ribfs > 0) d_chunk_ribfs.ensure(max_chunk_ribfs, "CCSD chunk ribfs");
+        if (max_L_el > 0) d_L_chunk.ensure(max_L_el, "CCSD L_chunk");
+
+        if (est_prealloc_bytes <= (work_budget * 3) / 4) {
+            if (df_on_gpu) {
+                d_pair_ribfs.ensure(max_naux, "CCSD pair_ribfs");
+                d_pair_lmos.ensure(max_nlmo, "CCSD pair_lmos");
+                d_pair_paos.ensure(max_npao, "CCSD pair_paos");
+                if (max_npao_ext > 0) d_ext_paos.ensure(max_npao_ext, "CCSD ext_paos");
+            }
+            if (max_npao > 0) d_ij_in_ext.ensure(max_npao, "CCSD ij_in_ext");
+            d_B_pair.ensure(max_naux, "CCSD B_pair");
+            d_B_io.ensure(max_n_io, "CCSD B_io");
+            d_q_iv_pao.ensure(max_n_iv_pao, "CCSD q_iv_pao");
+            d_B_iv.ensure(max_n_iv, "CCSD B_iv");
+            d_C_io.ensure(max_n_io, "CCSD C_io");
+            d_C_iv.ensure(max_n_iv, "CCSD C_iv");
+            if (any_off_diag) {
+                d_B_jo.ensure(max_n_io, "CCSD B_jo");
+                d_q_jv_pao.ensure(max_n_iv_pao, "CCSD q_jv_pao");
+                d_B_jv.ensure(max_n_iv, "CCSD B_jv");
+                d_C_jo.ensure(max_n_io, "CCSD C_jo");
+                d_C_jv.ensure(max_n_iv, "CCSD C_jv");
+            }
+            d_B_ov.ensure(max_ov_q, "CCSD B_ov");
+            d_B_vv.ensure(max_vv_q, "CCSD B_vv");
+            d_ov_tile1.ensure(max_ov_t1, "CCSD ov_tile1");
+            d_ov_tile2.ensure(max_ov_t2, "CCSD ov_tile2");
+            d_vv_tile1.ensure(max_vv_t1, "CCSD vv_tile1");
+            d_vv_tile2.ensure(max_vv_t2, "CCSD vv_tile2");
+            d_vv_tile3.ensure(max_vv_t3, "CCSD vv_tile3");
+            if (max_k_ov > 0) {
+                d_K_oviv.ensure(max_k_ov, "CCSD K_oviv");
+                d_K_iovv.ensure(max_k_io, "CCSD K_iovv");
+                if (any_off_diag) {
+                    d_K_ovjv.ensure(max_k_ov, "CCSD K_ovjv");
+                    d_K_jovv.ensure(max_k_io, "CCSD K_jovv");
+                }
+            }
+            if (max_np_in > 0) d_nonproj_in.ensure(max_np_in, "CCSD nonproj_in");
+            if (max_np_out > 0) d_nonproj_out.ensure(max_np_out, "CCSD nonproj_out");
+            if (max_np_idx > 0) d_nonproj_idx.ensure(max_np_idx, "CCSD nonproj_idx");
+            if (max_np_tasks > 0) {
+                d_np_descs.ensure(max_np_tasks, "CCSD nonproj_descs");
+                d_np_A.ensure(max_np_tasks, "CCSD np A ptrs");
+                d_np_B.ensure(max_np_tasks, "CCSD np B ptrs");
+                d_np_C.ensure(max_np_tasks, "CCSD np C ptrs");
+            }
+            d_K_mibj_ij.ensure(max_ov_el, "CCSD K_mibj_ij");
+            d_J_ijmb.ensure(max_ov_el, "CCSD J_ijmb");
+            d_K_ivvv_ij.ensure(max_vvv_el, "CCSD K_ivvv_ij");
+            if (any_off_diag) {
+                d_K_mibj_ji.ensure(max_ov_el, "CCSD K_mibj_ji");
+                d_K_ivvv_ji.ensure(max_vvv_el, "CCSD K_ivvv_ji");
+            }
+        }
+    }
 
     CcsdPinnedBuf<double> h_stage_in1, h_stage_in2;
     CcsdPinnedBuf<double> h_B_ov_out, h_B_vv_out, h_nonproj_out;
@@ -1988,11 +2595,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
 
         const size_t aa_stride = static_cast<size_t>(A) * static_cast<size_t>(A);
-        CcsdGpuBuf<CcsdMetricPairSpan> d_spans(B, "CCSD metric spans");
-        CcsdGpuBuf<int> d_chunk_ribfs(std::max<size_t>(1, h_chunk_ribfs.size()), "CCSD chunk ribfs");
-        CcsdGpuBuf<double> d_L_chunk(static_cast<size_t>(B) * aa_stride, "CCSD L_chunk");
-        CcsdGpuBuf<double*> d_L_ptrs(B, "CCSD L_ptrs");
-        CcsdGpuBuf<int> d_potrf_info(B, "CCSD potrf_info");
+        d_spans.ensure(B, "CCSD metric spans");
+        d_chunk_ribfs.ensure(std::max<size_t>(1, h_chunk_ribfs.size()), "CCSD chunk ribfs");
+        d_L_chunk.ensure(static_cast<size_t>(B) * aa_stride, "CCSD L_chunk");
+        d_L_ptrs.ensure(B, "CCSD L_ptrs");
+        d_potrf_info.ensure(B, "CCSD potrf_info");
 
         CHECK_CUDA(cudaMemcpyAsync(d_spans.get(), h_spans.data(), B * sizeof(CcsdMetricPairSpan),
                                    cudaMemcpyHostToDevice, stream_handle));
@@ -2063,29 +2670,20 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 continue;
             }
 
+            const int upair_idx = pair_to_upair[ij];
             const double* d_L_ij = d_L_chunk.get() + static_cast<size_t>(b) * aa_stride;
-            const double* d_X_ij = d_X_pno.get() + u_x_off[pair_to_upair[ij]];
+            const double* d_X_ij = d_X_pno.get() + u_x_off[upair_idx];
 
             PendingPairH2D& h2d = batch_chunk_d2h ? pending_h2d.emplace_back() : single_h2d;
-            auto& ext_paos = h2d.ext_paos;
-            auto& ij_in_ext = h2d.ij_in_ext;
             auto& h_np_idx = h2d.np_idx;
             auto& h_np_descs = h2d.np_descs;
             auto& h_np_A = h2d.np_A;
             auto& h_np_B = h2d.np_B;
             auto& h_np_C = h2d.np_C;
-            ext_paos.clear();
-            ij_in_ext.clear();
 
-            int npao_ext = npao_u;
-            if (is_strong) {
-                ext_paos = pair_paos;
-                for (int k_ij = 0; k_ij < nlmo_u; ++k_ij) {
-                    ext_paos = merge_lists(ext_paos, args.lmo_to_paos[pair_lmos[k_ij]]);
-                }
-                npao_ext = static_cast<int>(ext_paos.size());
-                ij_in_ext = index_list(ext_paos, pair_paos);
-            }
+            const auto& ext_paos = u_ext_paos[upair_idx];
+            const auto& ij_in_ext = u_ij_in_ext[upair_idx];
+            const int npao_ext = is_strong ? static_cast<int>(ext_paos.size()) : npao_u;
 
             // Upload pair index arrays needed by GPU kernels.
             if (df_on_gpu) {
