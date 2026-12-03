@@ -212,13 +212,8 @@ void cuESTJK::preiterations()
         &dfk_moduli_,
         sizeof(uint64_t)));
 
-    // Set global math mode, if CUEST_NATIVE_FP64_MATH_MODE, all forms of mixed precision emulation will be turned off
-    if (!options_.get_bool("CUEST_MIXED_PRECISION")) {
-        CHECK_CUEST(cuestSetMathMode(
-            cuest_handle,
-            CUEST_NATIVE_FP64_MATH_MODE
-        ));
-    }
+    // Always set both directions so toggling CUEST_MIXED_PRECISION across calls works.
+    cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
 
     initialized_ = true;
 }
@@ -269,6 +264,7 @@ void cuESTJK::print_header() const {
 }
 
 void cuESTJK::compute_JK() {
+    cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  
@@ -291,7 +287,11 @@ void cuESTJK::compute_JK() {
 
     cuestWorkspaceDescriptor_t* variableBufferSize = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
     variableBufferSize->hostBufferSizeInBytes = 0;
-    variableBufferSize->deviceBufferSizeInBytes = 8000000000;
+    size_t free_bytes = 0, total_bytes = 0;
+    variableBufferSize->deviceBufferSizeInBytes =
+        cuest_common::device_memory(&free_bytes, &total_bytes)
+            ? std::min<size_t>(8000000000ULL, free_bytes / 2)
+            : 8000000000ULL;
     
     size_t max_host = 0, max_device = 0;
  

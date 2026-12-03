@@ -37,6 +37,7 @@
 #include <cuest.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cusolverDn.h>
 
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/molecule.h"
@@ -78,9 +79,96 @@ inline void check_cuest(cuestStatus_t status, const char* func) {
     }
 }
 
+inline void check_cusolver(cusolverStatus_t status, const char* func) {
+    if (status != CUSOLVER_STATUS_SUCCESS) {
+        std::ostringstream msg;
+        msg << "cuSOLVER error in " << func << " (status code " << static_cast<int>(status) << ")";
+        throw PsiException(msg.str(), __FILE__, __LINE__);
+    }
+}
+
 #define CHECK_CUDA(call) ::psi::cuest_common::check_cuda((call), #call)
 #define CHECK_CUBLAS(call) ::psi::cuest_common::check_cublas((call), #call)
 #define CHECK_CUEST(call) ::psi::cuest_common::check_cuest((call), #call)
+#define CHECK_CUSOLVER(call) ::psi::cuest_common::check_cusolver((call), #call)
+
+inline bool device_memory(size_t* free_bytes, size_t* total_bytes) {
+    return cudaMemGetInfo(free_bytes, total_bytes) == cudaSuccess;
+}
+
+inline void configure_math_mode(bool mixed_precision) {
+    ensure_cuest_initialized();
+    CHECK_CUEST(cuestSetMathMode(
+        cuest_handle,
+        mixed_precision ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
+}
+
+inline bool releaseWorkspaceNoexcept(cuestWorkspace_t* workspace) noexcept {
+    if (!workspace) return true;
+    bool ok = true;
+    if (workspace->deviceBuffer) {
+        ok = (cudaFree(reinterpret_cast<void*>(workspace->deviceBuffer)) == cudaSuccess);
+    }
+    if (workspace->hostBuffer) {
+        std::free(reinterpret_cast<void*>(workspace->hostBuffer));
+    }
+    std::free(workspace);
+    return ok;
+}
+
+struct WorkspaceDeleter {
+    void operator()(cuestWorkspace_t* workspace) const noexcept {
+        releaseWorkspaceNoexcept(workspace);
+    }
+};
+
+using WorkspacePtr = std::unique_ptr<cuestWorkspace_t, WorkspaceDeleter>;
+
+inline WorkspacePtr allocateWorkspaceSafe(const cuestWorkspaceDescriptor_t& desc,
+                                          size_t max_device_bytes = 0,
+                                          const char* label = "cuEST workspace") {
+    if (max_device_bytes > 0 && desc.deviceBufferSizeInBytes > max_device_bytes) {
+        std::ostringstream msg;
+        msg << label << " requires " << desc.deviceBufferSizeInBytes
+            << " device bytes, exceeding configured cap of " << max_device_bytes << " bytes.";
+        throw PsiException(msg.str(), __FILE__, __LINE__);
+    }
+
+    WorkspacePtr workspace(static_cast<cuestWorkspace_t*>(std::calloc(1, sizeof(cuestWorkspace_t))));
+    if (!workspace) {
+        throw PsiException(std::string(label) + ": failed to allocate cuestWorkspace_t struct.", __FILE__, __LINE__);
+    }
+    workspace->hostBufferSizeInBytes = desc.hostBufferSizeInBytes;
+    workspace->deviceBufferSizeInBytes = desc.deviceBufferSizeInBytes;
+
+    if (desc.hostBufferSizeInBytes > 0) {
+        void* hostPtr = std::malloc(desc.hostBufferSizeInBytes);
+        if (!hostPtr) {
+            std::ostringstream msg;
+            msg << label << ": failed to allocate " << desc.hostBufferSizeInBytes << " host bytes.";
+            throw PsiException(msg.str(), __FILE__, __LINE__);
+        }
+        workspace->hostBuffer = reinterpret_cast<uintptr_t>(hostPtr);
+    }
+
+    if (desc.deviceBufferSizeInBytes > 0) {
+        void* devicePtr = nullptr;
+        cudaError_t err = cudaMalloc(&devicePtr, desc.deviceBufferSizeInBytes);
+        if (err != cudaSuccess) {
+            size_t free_bytes = 0, total_bytes = 0;
+            std::ostringstream msg;
+            msg << label << ": failed to allocate " << desc.deviceBufferSizeInBytes
+                << " device bytes: " << cudaGetErrorString(err);
+            if (device_memory(&free_bytes, &total_bytes)) {
+                msg << " (free=" << free_bytes << " B, total=" << total_bytes << " B)";
+            }
+            throw PsiException(msg.str(), __FILE__, __LINE__);
+        }
+        workspace->deviceBuffer = reinterpret_cast<uintptr_t>(devicePtr);
+    }
+
+    return workspace;
+}
 
 inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* workspaceDescriptor)
 {

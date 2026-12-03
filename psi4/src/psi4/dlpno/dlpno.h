@@ -248,6 +248,10 @@ class DLPNO : public Wavefunction {
     void compute_qij();
     /// Compute three-index integrals in LMO/PAO basis with linear scaling (EQ 11)
     void compute_qia();
+#ifdef USING_cuEST
+    /// Compute three-index integrals in LMO/PAO basis using cuEST on GPU
+    void compute_qia_cuest();
+#endif
     /// Compute three-index integrals in PAO/PAO basis with linear scaling
     void compute_qab();
 

@@ -2801,6 +2801,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("WRITE_TRIPLES_INTERMEDIATES", false);
         /*- Write triples amplitudes to disk? !expert -*/
         options.add_bool("WRITE_TRIPLES_AMPLITUDES", false);
+        /*- Use cuEST GPU acceleration for DLPNO 3-index DF integrals when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_DF_INTS", true);
+        /*- Optional GPU device memory cap in MiB for DLPNO cuEST stages (0 = auto from cudaMemGetInfo) -*/
+        options.add_int("DLPNO_GPU_MEMORY_MB", 0);
 
         /*- SUBSECTION DOI Grid Options -*/
 

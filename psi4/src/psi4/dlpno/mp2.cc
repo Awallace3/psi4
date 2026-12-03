@@ -321,6 +321,26 @@ void DLPNOMP2::print_header() {
     outfile->Printf("    S_CUT        = %6.3e \n", options_.get_double("S_CUT"));
     outfile->Printf("    F_CUT        = %6.3e \n", options_.get_double("F_CUT"));
     outfile->Printf("\n");
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST")) {
+        const bool df_ints_gpu = options_.get_bool("DLPNO_CUEST_DF_INTS");
+        const char* math_mode = options_.get_bool("CUEST_MIXED_PRECISION") ? "mixed (default)" : "native FP64";
+        const char* ints_mode = options_.get_bool("CUEST_INTS_DIRECT") ? "direct" : "stored";
+        const int gpu_mem_mb = options_.get_int("DLPNO_GPU_MEMORY_MB");
+        outfile->Printf("  --------------------------------------------\n");
+        outfile->Printf("    GPU-Accelerated DLPNO-MP2 (NVIDIA cuEST)\n");
+        outfile->Printf("  --------------------------------------------\n");
+        outfile->Printf("    DF Ints on GPU:        %s\n", df_ints_gpu ? "enabled" : "disabled (CPU)");
+        outfile->Printf("    cuEST math mode:       %s\n", math_mode);
+        outfile->Printf("    3-index integral mode: %s\n", ints_mode);
+        if (gpu_mem_mb > 0) {
+            outfile->Printf("    GPU memory cap:        %d MiB\n", gpu_mem_mb);
+        } else {
+            outfile->Printf("    GPU memory cap:        auto\n");
+        }
+        outfile->Printf("  --------------------------------------------\n\n");
+    }
+#endif
 }
 
 void DLPNOMP2::print_results() {
