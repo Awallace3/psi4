@@ -252,17 +252,21 @@ struct ChunkPairMeta {
     double pno_thresh;  // pno_scale * T_CUT_PNO
 };
 
-// Gather i_qa, j_qa directly on GPU from device-resident d_qia[naocc, naux, nbf]
-// into row-major [A, P] (= col-major [P, A], zero-padded).
-__global__ void gather_qia_from_gpu_kernel(
+// Gather normalized, kept-PAO i_qa and j_qa directly on GPU from device-resident d_qia[naocc, naux, nbf]
+// into compact row-major [A, C] (= col-major [C, A], zero-padded) so Metric TRSM + K_sub run at width C <= P!
+__global__ void gather_qia_kept_from_gpu_kernel(
     int B,
     int A,
     int P,
+    int C,
     size_t naux_global,
     size_t nbf_global,
     const ChunkPairMeta* __restrict__ meta,
     const int* __restrict__ ribf_idx,
     const int* __restrict__ pao_idx,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_kept_pao,
+    const double* __restrict__ d_inv_sqrt,
     const double* __restrict__ d_qia,
     double* __restrict__ d_i_qa,
     double* __restrict__ d_j_qa) {
@@ -270,22 +274,28 @@ __global__ void gather_qia_from_gpu_kernel(
     if (b >= B) return;
 
     const ChunkPairMeta m = meta[b];
-    const size_t base = static_cast<size_t>(b) * static_cast<size_t>(A) * static_cast<size_t>(P);
+    const int rank = d_n_can[b];
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const size_t base = static_cast<size_t>(b) * static_cast<size_t>(A) * static_cast<size_t>(C);
     const size_t i_slice = static_cast<size_t>(m.i) * naux_global * nbf_global;
     const size_t j_slice = static_cast<size_t>(m.j) * naux_global * nbf_global;
-    const int total = A * P;
+    const int* kept = d_kept_pao + p_off;
+    const double* inv_sqrt = d_inv_sqrt + p_off;
+    const int total = A * C;
 
     for (int t = threadIdx.x; t < total; t += blockDim.x) {
-        const int a_ij = t % P;
-        const int q_ij = t / P;
+        const int c_ij = t % C;
+        const int q_ij = t / C;
         double vi = 0.0;
         double vj = 0.0;
-        if (q_ij < m.naux_u && a_ij < m.npao_u) {
+        if (q_ij < m.naux_u && c_ij < rank) {
+            const int pr = kept[c_ij];
+            const double scale = inv_sqrt[pr];
             const size_t q = static_cast<size_t>(ribf_idx[m.ribf_off + q_ij]);
-            const size_t a = static_cast<size_t>(pao_idx[m.pao_off + a_ij]);
+            const size_t a = static_cast<size_t>(pao_idx[m.pao_off + pr]);
             const size_t qa_off = q * nbf_global + a;
-            vi = d_qia[i_slice + qa_off];
-            vj = d_qia[j_slice + qa_off];
+            vi = scale * d_qia[i_slice + qa_off];
+            vj = scale * d_qia[j_slice + qa_off];
         }
         d_i_qa[base + t] = vi;
         d_j_qa[base + t] = vj;
@@ -378,6 +388,9 @@ __global__ void pivoted_cholesky_pao_kernel(
 
     if (n <= 0) {
         if (tid == 0) d_n_can[b] = 0;
+        for (int m_i = tid; m_i < P; m_i += blockDim.x) {
+            kept_pao[m_i] = 0;
+        }
         return;
     }
 
@@ -521,13 +534,13 @@ __global__ void pivoted_cholesky_pao_kernel(
 
     const int rank = s_rank;
     if (tid == 0) d_n_can[b] = rank;
-    for (int m_i = tid; m_i < rank; m_i += blockDim.x) {
-        kept_pao[m_i] = piv[m_i];
+    for (int m_i = tid; m_i < P; m_i += blockDim.x) {
+        kept_pao[m_i] = (m_i < rank) ? piv[m_i] : 0;
     }
 }
 
-// Pack compact [C, C] Cholesky factor L_sub (unit padded diag), normalized permuted F_sub, and K_sub.
-__global__ void pack_cholesky_sub_kernel(
+// Pack compact [C, C] Cholesky factor L_sub (unit padded diag) and normalized permuted F_sub.
+__global__ void pack_cholesky_lf_kernel(
     int B,
     int P,
     int C,
@@ -539,10 +552,8 @@ __global__ void pack_cholesky_sub_kernel(
     const double* __restrict__ d_inv_sqrt,
     const double* __restrict__ d_L_full,
     const double* __restrict__ d_F_pao,
-    const double* __restrict__ d_K_pao,
     double* __restrict__ d_L_sub,
-    double* __restrict__ d_F_sub,
-    double* __restrict__ d_K_sub) {
+    double* __restrict__ d_F_sub) {
     const int b = blockIdx.x;
     if (b >= B) return;
 
@@ -555,7 +566,6 @@ __global__ void pack_cholesky_sub_kernel(
     const int* kept = d_kept_pao + p_off;
     const double* inv_sqrt = d_inv_sqrt + p_off;
     const double* L_full = d_L_full + pp_off;
-    const double* K_pao = d_K_pao + pp_off;
 
     const int n2 = C * C;
     for (int t = threadIdx.x; t < n2; t += blockDim.x) {
@@ -563,7 +573,6 @@ __global__ void pack_cholesky_sub_kernel(
         const int c = t / C;
         double l_val = 0.0;
         double f_val = 0.0;
-        double k_val = 0.0;
         if (r < rank && c < rank) {
             l_val = (r >= c) ? L_full[r + static_cast<size_t>(c) * P] : 0.0;
             const int pr = kept[r];
@@ -572,13 +581,11 @@ __global__ void pack_cholesky_sub_kernel(
             const int gr = pao_idx[m.pao_off + pr];
             const int gc = pao_idx[m.pao_off + pc];
             f_val = d_F_pao[static_cast<size_t>(gr) * static_cast<size_t>(nbf) + gc] * scale;
-            k_val = K_pao[pr + static_cast<size_t>(pc) * P] * scale;
         } else if (r == c) {
             l_val = 1.0;
         }
         d_L_sub[cc_off + t] = l_val;
         d_F_sub[cc_off + t] = f_val;
-        d_K_sub[cc_off + t] = k_val;
     }
 }
 
@@ -1085,7 +1092,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     // Helper: check if a chunk of size B with dims (A, P) fits within target_bytes (and rem_budget).
     auto chunk_fits = [&](int B, int A, int P, size_t target_bytes) -> bool {
         const size_t stage1_per_pair =
-            (static_cast<size_t>(A) * A + 2ULL * static_cast<size_t>(A) * P + static_cast<size_t>(P) * P) *
+            (static_cast<size_t>(A) * A + 2ULL * static_cast<size_t>(A) * P + 3ULL * static_cast<size_t>(P) * P) *
             sizeof(double);
         const size_t stage2_per_pair =
             (8ULL * static_cast<size_t>(P) * P + 8ULL * static_cast<size_t>(P)) * sizeof(double);
@@ -1152,11 +1159,10 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             A = quantize_dim(static_cast<int>(lmopair_to_ribfs[bucket_pairs[end_pos - 1]].size()));
             ++n_chunks_total;
 
-            const size_t ap_stride = static_cast<size_t>(A) * static_cast<size_t>(P);
             const size_t aa_stride = static_cast<size_t>(A) * static_cast<size_t>(A);
             const size_t pp_stride = static_cast<size_t>(P) * static_cast<size_t>(P);
 
-            // ---- Stage 0: Metadata + Index Tables (+ host gather only when gpu_qia is absent) ----
+            // ---- Stage 0a: Metadata + Index Tables ----
             timer_on("cuEST PNO: Gather (Q|ia)");
             auto t0 = clock::now();
 
@@ -1185,46 +1191,6 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 h_pao_idx.insert(h_pao_idx.end(), lmopair_to_paos[ij].begin(), lmopair_to_paos[ij].end());
             }
 
-            if (!has_gpu_qia) {
-                const size_t total_ap = static_cast<size_t>(B) * ap_stride;
-                h_i_qa_pin.ensure(total_ap, "DLPNO PNO pinned i_qa");
-                h_j_qa_pin.ensure(total_ap, "DLPNO PNO pinned j_qa");
-                double* h_i_ptr = h_i_qa_pin.get();
-                double* h_j_ptr = h_j_qa_pin.get();
-
-#pragma omp parallel for schedule(static)
-                for (int b = 0; b < B; ++b) {
-                    const int ij = bucket_pairs[pos + b];
-                    const int i = ij_to_i_j[ij].first;
-                    const int j = ij_to_i_j[ij].second;
-                    const auto& ribfs = lmopair_to_ribfs[ij];
-                    const auto& paos = lmopair_to_paos[ij];
-                    const int naux_u = static_cast<int>(ribfs.size());
-                    const int npao_u = static_cast<int>(paos.size());
-                    double* dst_i = h_i_ptr + static_cast<size_t>(b) * ap_stride;
-                    double* dst_j = h_j_ptr + static_cast<size_t>(b) * ap_stride;
-                    std::memset(dst_i, 0, ap_stride * sizeof(double));
-                    std::memset(dst_j, 0, ap_stride * sizeof(double));
-
-                    for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
-                        const int q = ribfs[q_ij];
-                        const int centerq = q_to_center[q];
-                        const int i_loc = riatom_to_lmos_ext_dense[centerq][i];
-                        const int j_loc = riatom_to_lmos_ext_dense[centerq][j];
-                        const double* row_i = qia[q]->pointer()[i_loc];
-                        const double* row_j = qia[q]->pointer()[j_loc];
-                        const auto& pao_dense = riatom_to_paos_ext_dense[centerq];
-                        double* out_i = dst_i + static_cast<size_t>(q_ij) * P;
-                        double* out_j = dst_j + static_cast<size_t>(q_ij) * P;
-                        for (int a_ij = 0; a_ij < npao_u; ++a_ij) {
-                            const int p_loc = pao_dense[paos[a_ij]];
-                            out_i[a_ij] = row_i[p_loc];
-                            out_j[a_ij] = row_j[p_loc];
-                        }
-                    }
-                }
-            }
-
             PnoGpuBuf<ChunkPairMeta> d_meta(B, "DLPNO PNO chunk meta");
             PnoGpuBuf<int> d_ribf_idx(h_ribf_idx.size(), "DLPNO PNO ribf idx");
             PnoGpuBuf<int> d_pao_idx(h_pao_idx.size(), "DLPNO PNO pao idx");
@@ -1234,123 +1200,12 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                                        cudaMemcpyHostToDevice, stream_handle));
             CHECK_CUDA(cudaMemcpyAsync(d_pao_idx.get(), h_pao_idx.data(), h_pao_idx.size() * sizeof(int),
                                        cudaMemcpyHostToDevice, stream_handle));
-
             t_gather_s += secs_since(t0);
             timer_off("cuEST PNO: Gather (Q|ia)");
 
-            // ---- Stage 1: Batched Cholesky J_ij \ i_qa + K_pao = Y^T * j_qa ----
-            timer_on("cuEST PNO: Metric Solve + K_pao");
-            auto t1 = clock::now();
-
-            PnoGpuBuf<double> d_K_pao(static_cast<size_t>(B) * pp_stride, "DLPNO PNO K_pao");
-            {
-                PnoGpuBuf<double> d_A_metric(static_cast<size_t>(B) * aa_stride, "DLPNO PNO A_metric");
-                PnoGpuBuf<double> d_i_qa(static_cast<size_t>(B) * ap_stride, "DLPNO PNO i_qa");
-                PnoGpuBuf<double> d_j_qa(static_cast<size_t>(B) * ap_stride, "DLPNO PNO j_qa");
-
-                if (has_gpu_qia) {
-                    gather_qia_from_gpu_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                        B, A, P, static_cast<size_t>(naux), static_cast<size_t>(nbf),
-                        d_meta.get(), d_ribf_idx.get(), d_pao_idx.get(),
-                        gpu_qia->data(), d_i_qa.get(), d_j_qa.get());
-                    CHECK_CUDA(cudaGetLastError());
-                } else {
-                    const size_t ap_bytes = static_cast<size_t>(B) * ap_stride * sizeof(double);
-                    CHECK_CUDA(cudaMemcpyAsync(d_i_qa.get(), h_i_qa_pin.get(), ap_bytes,
-                                               cudaMemcpyHostToDevice, stream_handle));
-                    CHECK_CUDA(cudaMemcpyAsync(d_j_qa.get(), h_j_qa_pin.get(), ap_bytes,
-                                               cudaMemcpyHostToDevice, stream_handle));
-                }
-
-                gather_metric_padded_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                    B, A, naux, d_meta.get(), d_ribf_idx.get(), d_full_metric.get(), d_A_metric.get());
-                CHECK_CUDA(cudaGetLastError());
-
-                std::vector<double*> h_A_ptrs(B), h_Y_ptrs(B);
-                for (int b = 0; b < B; ++b) {
-                    h_A_ptrs[b] = d_A_metric.get() + static_cast<size_t>(b) * aa_stride;
-                    h_Y_ptrs[b] = d_i_qa.get() + static_cast<size_t>(b) * ap_stride;
-                }
-                PnoGpuBuf<double*> d_A_ptrs(B, "DLPNO potrf A_ptrs");
-                PnoGpuBuf<double*> d_Y_ptrs(B, "DLPNO trsm Y_ptrs");
-                PnoGpuBuf<int> d_potrf_info(B, "DLPNO potrf info");
-
-                CHECK_CUDA(cudaMemcpyAsync(d_A_ptrs.get(), h_A_ptrs.data(), B * sizeof(double*),
-                                           cudaMemcpyHostToDevice, stream_handle));
-                CHECK_CUDA(cudaMemcpyAsync(d_Y_ptrs.get(), h_Y_ptrs.data(), B * sizeof(double*),
-                                           cudaMemcpyHostToDevice, stream_handle));
-
-                CHECK_CUSOLVER(cusolverDnDpotrfBatched(
-                    cusolver_handle, CUBLAS_FILL_MODE_LOWER, A, d_A_ptrs.get(), A, d_potrf_info.get(), B));
-
-                std::vector<int> h_potrf_info(B, 0);
-                CHECK_CUDA(cudaMemcpyAsync(h_potrf_info.data(), d_potrf_info.get(), B * sizeof(int),
-                                           cudaMemcpyDeviceToHost, stream_handle));
-                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-
-                bool any_bad_potrf = false;
-                for (int b = 0; b < B; ++b) {
-                    if (h_potrf_info[b] != 0) {
-                        any_bad_potrf = true;
-                        break;
-                    }
-                }
-
-                // If any non-SPD metric block occurred while gpu_qia is active, snapshot its original i_qa before TRSM.
-                std::map<int, std::vector<double>> saved_bad_i_qa;
-                if (any_bad_potrf && has_gpu_qia) {
-                    for (int b = 0; b < B; ++b) {
-                        if (h_potrf_info[b] == 0) continue;
-                        auto& buf = saved_bad_i_qa[b];
-                        buf.resize(ap_stride);
-                        CHECK_CUDA(cudaMemcpyAsync(buf.data(), d_i_qa.get() + static_cast<size_t>(b) * ap_stride,
-                                                   ap_stride * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
-                    }
-                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                }
-
-                // d_i_qa is col-major [P, A] (= I^T). Solve Z^T * L^T = I^T, then Y^T * L = Z^T.
-                CHECK_CUBLAS(cublasDtrsmBatched(
-                    cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                    P, A, &one, d_A_ptrs.get(), A, d_Y_ptrs.get(), P, B));
-                CHECK_CUBLAS(cublasDtrsmBatched(
-                    cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
-                    P, A, &one, d_A_ptrs.get(), A, d_Y_ptrs.get(), P, B));
-
-                if (any_bad_potrf) {
-                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                    for (int b = 0; b < B; ++b) {
-                        if (h_potrf_info[b] == 0) continue;
-                        ++potrf_fallbacks;
-                        const int ij = bucket_pairs[pos + b];
-                        double* row_i = has_gpu_qia ? saved_bad_i_qa[b].data()
-                                                    : (h_i_qa_pin.get() + static_cast<size_t>(b) * ap_stride);
-                        host_lu_solve_fallback_row_major(full_metric, lmopair_to_ribfs[ij], A, P, h_meta[b].npao_u,
-                                                         row_i);
-                        CHECK_CUDA(cudaMemcpyAsync(d_i_qa.get() + static_cast<size_t>(b) * ap_stride,
-                                                   row_i, ap_stride * sizeof(double),
-                                                   cudaMemcpyHostToDevice, stream_handle));
-                    }
-                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                }
-
-                // K_pao (col-major [P, P]) = Y^T [P, A] * (j_qa^T)^T [A, P].
-                CHECK_CUBLAS(cublasDgemmStridedBatched(
-                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                    P, P, A,
-                    &one, d_i_qa.get(), P, static_cast<long long>(ap_stride),
-                    d_j_qa.get(), P, static_cast<long long>(ap_stride),
-                    &zero, d_K_pao.get(), P, static_cast<long long>(pp_stride),
-                    B));
-                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-            }
-            // d_A_metric, d_i_qa, d_j_qa are now freed before Stage 2!
-            t_metric_k_s += secs_since(t1);
-            timer_off("cuEST PNO: Metric Solve + K_pao");
-
-            // ---- Stage 2: GPU Batched Partial Cholesky PAO Orthogonalization + C x C Canonical Fock ----
+            // ---- Stage 1a: Pre-Metric GPU Batched Partial Cholesky -> shrink PAO width P -> C! ----
             timer_on("cuEST PNO: PAO Orthocanonicalize");
-            auto t2 = clock::now();
+            auto t2a = clock::now();
 
             PnoGpuBuf<double> d_inv_sqrt(static_cast<size_t>(B) * P, "DLPNO PNO inv_sqrt");
             PnoGpuBuf<int> d_kept_pao(static_cast<size_t>(B) * P, "DLPNO PNO kept_pao");
@@ -1373,6 +1228,16 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             std::vector<int> h_n_can(B, 0);
             CHECK_CUDA(cudaMemcpyAsync(h_n_can.data(), d_n_can.get(), B * sizeof(int),
                                        cudaMemcpyDeviceToHost, stream_handle));
+            std::vector<int> h_kept_pao;
+            std::vector<double> h_inv_sqrt;
+            if (!has_gpu_qia) {
+                h_kept_pao.resize(static_cast<size_t>(B) * P, 0);
+                h_inv_sqrt.resize(static_cast<size_t>(B) * P, 0.0);
+                CHECK_CUDA(cudaMemcpyAsync(h_kept_pao.data(), d_kept_pao.get(),
+                                           h_kept_pao.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(h_inv_sqrt.data(), d_inv_sqrt.get(),
+                                           h_inv_sqrt.size() * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+            }
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
             int max_n_can = 0;
@@ -1381,8 +1246,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
             if (C == 0) {
                 d_L_full.reset();
-                d_K_pao.reset();
-                t_orth_can_s += secs_since(t2);
+                t_orth_can_s += secs_since(t2a);
                 timer_off("cuEST PNO: PAO Orthocanonicalize");
                 for (int b = 0; b < B; ++b) {
                     const int ij = bucket_pairs[pos + b];
@@ -1411,20 +1275,188 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             }
 
             const size_t cc_stride = static_cast<size_t>(C) * static_cast<size_t>(C);
+            const size_t ac_stride = static_cast<size_t>(A) * static_cast<size_t>(C);
+
             PnoGpuBuf<double> d_L_sub(static_cast<size_t>(B) * cc_stride, "DLPNO PNO L_sub");
             PnoGpuBuf<double> d_work(static_cast<size_t>(B) * cc_stride, "DLPNO PNO F_orth/D work");
-            PnoGpuBuf<double> d_K_sub(static_cast<size_t>(B) * cc_stride, "DLPNO PNO K_sub");
 
-            pack_cholesky_sub_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            pack_cholesky_lf_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
                 B, P, C, nbf, d_meta.get(), d_pao_idx.get(), d_n_can.get(), d_kept_pao.get(),
-                d_inv_sqrt.get(), d_L_full.get(), d_F_pao.get(), d_K_pao.get(),
-                d_L_sub.get(), d_work.get(), d_K_sub.get());
+                d_inv_sqrt.get(), d_L_full.get(), d_F_pao.get(), d_L_sub.get(), d_work.get());
             CHECK_CUDA(cudaGetLastError());
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-
-            // Free P x P buffers before allocating C x C canonicalization + syev workspace.
             d_L_full.reset();
-            d_K_pao.reset();
+            t_orth_can_s += secs_since(t2a);
+            timer_off("cuEST PNO: PAO Orthocanonicalize");
+
+            // ---- Stage 0b: Host-pinned kept-PAO gather (only when gpu_qia is absent) ----
+            if (!has_gpu_qia) {
+                timer_on("cuEST PNO: Gather (Q|ia)");
+                auto t0b = clock::now();
+                const size_t total_ac = static_cast<size_t>(B) * ac_stride;
+                h_i_qa_pin.ensure(total_ac, "DLPNO PNO pinned i_qa");
+                h_j_qa_pin.ensure(total_ac, "DLPNO PNO pinned j_qa");
+                double* h_i_ptr = h_i_qa_pin.get();
+                double* h_j_ptr = h_j_qa_pin.get();
+
+#pragma omp parallel for schedule(static)
+                for (int b = 0; b < B; ++b) {
+                    const int ij = bucket_pairs[pos + b];
+                    const int i = ij_to_i_j[ij].first;
+                    const int j = ij_to_i_j[ij].second;
+                    const auto& ribfs = lmopair_to_ribfs[ij];
+                    const auto& paos = lmopair_to_paos[ij];
+                    const int naux_u = static_cast<int>(ribfs.size());
+                    const int rank = h_n_can[b];
+                    const int* kept = h_kept_pao.data() + static_cast<size_t>(b) * P;
+                    const double* inv_s = h_inv_sqrt.data() + static_cast<size_t>(b) * P;
+                    double* dst_i = h_i_ptr + static_cast<size_t>(b) * ac_stride;
+                    double* dst_j = h_j_ptr + static_cast<size_t>(b) * ac_stride;
+                    std::memset(dst_i, 0, ac_stride * sizeof(double));
+                    std::memset(dst_j, 0, ac_stride * sizeof(double));
+
+                    std::vector<int> kept_global(rank);
+                    std::vector<double> kept_scale(rank);
+                    for (int c_ij = 0; c_ij < rank; ++c_ij) {
+                        const int pr = kept[c_ij];
+                        kept_global[c_ij] = paos[pr];
+                        kept_scale[c_ij] = inv_s[pr];
+                    }
+
+                    for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                        const int q = ribfs[q_ij];
+                        const int centerq = q_to_center[q];
+                        const int i_loc = riatom_to_lmos_ext_dense[centerq][i];
+                        const int j_loc = riatom_to_lmos_ext_dense[centerq][j];
+                        const double* row_i = qia[q]->pointer()[i_loc];
+                        const double* row_j = qia[q]->pointer()[j_loc];
+                        const auto& pao_dense = riatom_to_paos_ext_dense[centerq];
+                        double* out_i = dst_i + static_cast<size_t>(q_ij) * C;
+                        double* out_j = dst_j + static_cast<size_t>(q_ij) * C;
+                        for (int c_ij = 0; c_ij < rank; ++c_ij) {
+                            const int p_loc = pao_dense[kept_global[c_ij]];
+                            const double sc = kept_scale[c_ij];
+                            out_i[c_ij] = sc * row_i[p_loc];
+                            out_j[c_ij] = sc * row_j[p_loc];
+                        }
+                    }
+                }
+                t_gather_s += secs_since(t0b);
+                timer_off("cuEST PNO: Gather (Q|ia)");
+            }
+
+            // ---- Stage 1b: Compact [A, C] Metric Solve + K_sub = Y^T * j_qa (direct into [C, C]!) ----
+            timer_on("cuEST PNO: Metric Solve + K_pao");
+            auto t1 = clock::now();
+
+            PnoGpuBuf<double> d_K_sub(static_cast<size_t>(B) * cc_stride, "DLPNO PNO K_sub");
+            {
+                PnoGpuBuf<double> d_A_metric(static_cast<size_t>(B) * aa_stride, "DLPNO PNO A_metric");
+                PnoGpuBuf<double> d_i_qa(static_cast<size_t>(B) * ac_stride, "DLPNO PNO i_qa");
+                PnoGpuBuf<double> d_j_qa(static_cast<size_t>(B) * ac_stride, "DLPNO PNO j_qa");
+
+                if (has_gpu_qia) {
+                    gather_qia_kept_from_gpu_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                        B, A, P, C, static_cast<size_t>(naux), static_cast<size_t>(nbf),
+                        d_meta.get(), d_ribf_idx.get(), d_pao_idx.get(),
+                        d_n_can.get(), d_kept_pao.get(), d_inv_sqrt.get(),
+                        gpu_qia->data(), d_i_qa.get(), d_j_qa.get());
+                    CHECK_CUDA(cudaGetLastError());
+                } else {
+                    const size_t ac_bytes = static_cast<size_t>(B) * ac_stride * sizeof(double);
+                    CHECK_CUDA(cudaMemcpyAsync(d_i_qa.get(), h_i_qa_pin.get(), ac_bytes,
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_j_qa.get(), h_j_qa_pin.get(), ac_bytes,
+                                               cudaMemcpyHostToDevice, stream_handle));
+                }
+
+                gather_metric_padded_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                    B, A, naux, d_meta.get(), d_ribf_idx.get(), d_full_metric.get(), d_A_metric.get());
+                CHECK_CUDA(cudaGetLastError());
+
+                std::vector<double*> h_A_ptrs(B), h_Y_ptrs(B);
+                for (int b = 0; b < B; ++b) {
+                    h_A_ptrs[b] = d_A_metric.get() + static_cast<size_t>(b) * aa_stride;
+                    h_Y_ptrs[b] = d_i_qa.get() + static_cast<size_t>(b) * ac_stride;
+                }
+                PnoGpuBuf<double*> d_A_ptrs(B, "DLPNO potrf A_ptrs");
+                PnoGpuBuf<double*> d_Y_ptrs(B, "DLPNO trsm Y_ptrs");
+                PnoGpuBuf<int> d_potrf_info(B, "DLPNO potrf info");
+
+                CHECK_CUDA(cudaMemcpyAsync(d_A_ptrs.get(), h_A_ptrs.data(), B * sizeof(double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_Y_ptrs.get(), h_Y_ptrs.data(), B * sizeof(double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+
+                CHECK_CUSOLVER(cusolverDnDpotrfBatched(
+                    cusolver_handle, CUBLAS_FILL_MODE_LOWER, A, d_A_ptrs.get(), A, d_potrf_info.get(), B));
+
+                std::vector<int> h_potrf_info(B, 0);
+                CHECK_CUDA(cudaMemcpyAsync(h_potrf_info.data(), d_potrf_info.get(), B * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                bool any_bad_potrf = false;
+                for (int b = 0; b < B; ++b) {
+                    if (h_potrf_info[b] != 0) {
+                        any_bad_potrf = true;
+                        break;
+                    }
+                }
+
+                std::map<int, std::vector<double>> saved_bad_i_qa;
+                if (any_bad_potrf && has_gpu_qia) {
+                    for (int b = 0; b < B; ++b) {
+                        if (h_potrf_info[b] == 0) continue;
+                        auto& buf = saved_bad_i_qa[b];
+                        buf.resize(ac_stride);
+                        CHECK_CUDA(cudaMemcpyAsync(buf.data(), d_i_qa.get() + static_cast<size_t>(b) * ac_stride,
+                                                   ac_stride * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                    }
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                }
+
+                // d_i_qa is col-major [C, A] (= I_kept^T). Solve Z^T * L^T = I_kept^T, then Y^T * L = Z^T.
+                CHECK_CUBLAS(cublasDtrsmBatched(
+                    cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                    C, A, &one, d_A_ptrs.get(), A, d_Y_ptrs.get(), C, B));
+                CHECK_CUBLAS(cublasDtrsmBatched(
+                    cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                    C, A, &one, d_A_ptrs.get(), A, d_Y_ptrs.get(), C, B));
+
+                if (any_bad_potrf) {
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    for (int b = 0; b < B; ++b) {
+                        if (h_potrf_info[b] == 0) continue;
+                        ++potrf_fallbacks;
+                        const int ij = bucket_pairs[pos + b];
+                        double* row_i = has_gpu_qia ? saved_bad_i_qa[b].data()
+                                                    : (h_i_qa_pin.get() + static_cast<size_t>(b) * ac_stride);
+                        host_lu_solve_fallback_row_major(full_metric, lmopair_to_ribfs[ij], A, C, h_n_can[b], row_i);
+                        CHECK_CUDA(cudaMemcpyAsync(d_i_qa.get() + static_cast<size_t>(b) * ac_stride,
+                                                   row_i, ac_stride * sizeof(double),
+                                                   cudaMemcpyHostToDevice, stream_handle));
+                    }
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                }
+
+                // K_sub (col-major [C, C]) = Y^T [C, A] * (j_qa_kept^T)^T [A, C].
+                CHECK_CUBLAS(cublasDgemmStridedBatched(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                    C, C, A,
+                    &one, d_i_qa.get(), C, static_cast<long long>(ac_stride),
+                    d_j_qa.get(), C, static_cast<long long>(ac_stride),
+                    &zero, d_K_sub.get(), C, static_cast<long long>(cc_stride),
+                    B));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            }
+            // d_A_metric, d_i_qa, d_j_qa are now freed before Stage 2!
+            t_metric_k_s += secs_since(t1);
+            timer_off("cuEST PNO: Metric Solve + K_pao");
+
+            // ---- Stage 2: C x C Orthogonalization TRSM + Canonical Fock ----
+            timer_on("cuEST PNO: PAO Orthocanonicalize");
+            auto t2 = clock::now();
 
             // Form F_orth = L_sub^{-1} F_sub L_sub^{-T} and K_orth = L_sub^{-1} K_sub L_sub^{-T} via batched TRSM.
             std::vector<double*> h_L_ptrs(B), h_F_ptrs(B), h_K_ptrs(B);

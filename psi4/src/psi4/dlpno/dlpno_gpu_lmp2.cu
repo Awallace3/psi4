@@ -167,6 +167,38 @@ struct ScaleEdgeDesc {
     double weight;
 };
 
+struct TileWorkItem {
+    int item_idx;
+    uint16_t tm;  // m0 = tm * 16
+    uint16_t tn;  // n0 = tn * 16
+};
+
+struct OvlSliceMeta {
+    const double* X;  // col-major [n_d, npao_u], ld = n_d
+    const double* W;  // col-major [npao_u, k_sub], ld = npao_u
+    double* S;        // col-major [n_d, k_sub], ld = n_d
+    int n_d;
+    int k_sub;
+    int npao_u;
+};
+
+struct Step1EdgeMeta {
+    const double* S;  // col-major [n_d, n_s], ld = n_d
+    const double* T;  // row-major [n_s, n_s] (= col-major T^T, ld = n_s)
+    double* M;        // col-major [n_d, n_s], ld = n_d
+    int n_d;
+    int n_s;
+    double weight;
+};
+
+struct Step2SliceMeta {
+    const double* M;  // col-major [n_d, k_sub], ld = n_d
+    const double* S;  // col-major [n_d, k_sub], ld = n_d
+    double* R;        // col-major [n_d, n_d], ld = n_d
+    int n_d;
+    int k_sub;
+};
+
 struct UniquePairDeviceDesc {
     size_t u_mat_off;
     size_t all_ij_off;
@@ -238,6 +270,251 @@ __global__ void scale_m_edges_kernel(
     for (int t = threadIdx.x; t < d.n_elems; t += blockDim.x) {
         ptr[t] *= w;
     }
+}
+
+// Small-tile (16x16, 64 threads = 8x8 with 2x2 reg tile, BK=16) Overlap GEMM:
+//   S[n_d, k_sub] = X[n_d, npao_u] * W[npao_u, k_sub] (all col-major).
+// Eliminates cuBLAS 64x64 tile waste when n_d <= 48 (avg n_pno = 18..37).
+__global__ void ovl_small_16x16_kernel(
+    int n_tiles,
+    const OvlSliceMeta* __restrict__ metas,
+    const TileWorkItem* __restrict__ tiles) {
+    const int bid = blockIdx.x;
+    if (bid >= n_tiles) return;
+
+    const TileWorkItem tw = tiles[bid];
+    const OvlSliceMeta d = metas[tw.item_idx];
+    const int m0 = static_cast<int>(tw.tm) * 16;
+    const int n0 = static_cast<int>(tw.tn) * 16;
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 7;
+    const int ty = tid >> 3;
+
+    __shared__ double sA[16][17];
+    __shared__ double sB[16][17];
+
+    double acc00 = 0.0, acc10 = 0.0, acc01 = 0.0, acc11 = 0.0;
+    const int M = d.n_d;
+    const int N = d.k_sub;
+    const int K = d.npao_u;
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = tid + p * 64;
+            const int ii = idx & 15;
+            const int kk = idx >> 4;
+            const int gr = m0 + ii;
+            const int gk = k0 + kk;
+            sA[kk][ii] = (gr < M && gk < K) ? d.X[gr + static_cast<size_t>(gk) * M] : 0.0;
+
+            const int tk = idx & 15;
+            const int tj = idx >> 4;
+            const int gc = n0 + tj;
+            const int gk_b = k0 + tk;
+            sB[tk][tj] = (gc < N && gk_b < K) ? d.W[gk_b + static_cast<size_t>(gc) * K] : 0.0;
+        }
+        __syncthreads();
+
+        if (k0 + 16 <= K) {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        } else {
+            const int klim = K - k0;
+            for (int kk = 0; kk < klim; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = m0 + tx;
+    const int r1 = r0 + 8;
+    const int c0 = n0 + ty;
+    const int c1 = c0 + 8;
+    if (r0 < M && c0 < N) d.S[r0 + static_cast<size_t>(c0) * M] = acc00;
+    if (r1 < M && c0 < N) d.S[r1 + static_cast<size_t>(c0) * M] = acc10;
+    if (r0 < M && c1 < N) d.S[r0 + static_cast<size_t>(c1) * M] = acc01;
+    if (r1 < M && c1 < N) d.S[r1 + static_cast<size_t>(c1) * M] = acc11;
+}
+
+// Small-tile (16x16, 64 threads = 8x8 with 2x2 reg tile, BK=16) fused LMP2 Step 1 + Step 1.5:
+//   M_e[n_d, n_s] = weight_e * S_e[n_d, n_s] * T_src^T[n_s, n_s] (S, M col-major; T row-major).
+// Eliminates cuBLAS 64x64 tile waste AND fuses weight scaling with zero extra HBM pass!
+__global__ void lmp2_step1_small_16x16_kernel(
+    int n_tiles,
+    const Step1EdgeMeta* __restrict__ metas,
+    const TileWorkItem* __restrict__ tiles) {
+    const int bid = blockIdx.x;
+    if (bid >= n_tiles) return;
+
+    const TileWorkItem tw = tiles[bid];
+    const Step1EdgeMeta d = metas[tw.item_idx];
+    const int m0 = static_cast<int>(tw.tm) * 16;
+    const int n0 = static_cast<int>(tw.tn) * 16;
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 7;
+    const int ty = tid >> 3;
+
+    __shared__ double sA[16][17];
+    __shared__ double sB[16][17];
+
+    double acc00 = 0.0, acc10 = 0.0, acc01 = 0.0, acc11 = 0.0;
+    const int M = d.n_d;
+    const int N = d.n_s;
+
+    for (int k0 = 0; k0 < N; k0 += 16) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = tid + p * 64;
+            const int ii = idx & 15;
+            const int kk = idx >> 4;
+            const int gr = m0 + ii;
+            const int gk = k0 + kk;
+            sA[kk][ii] = (gr < M && gk < N) ? d.S[gr + static_cast<size_t>(gk) * M] : 0.0;
+
+            // T is row-major [N, N], so T^T(gk_b, gc) = T[gc * N + gk_b] -> coalesced in tk!
+            const int tk = idx & 15;
+            const int tj = idx >> 4;
+            const int gc = n0 + tj;
+            const int gk_b = k0 + tk;
+            sB[tk][tj] = (gc < N && gk_b < N) ? d.T[static_cast<size_t>(gc) * N + gk_b] : 0.0;
+        }
+        __syncthreads();
+
+        if (k0 + 16 <= N) {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        } else {
+            const int klim = N - k0;
+            for (int kk = 0; kk < klim; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        }
+        __syncthreads();
+    }
+
+    const double w = d.weight;
+    const int r0 = m0 + tx;
+    const int r1 = r0 + 8;
+    const int c0 = n0 + ty;
+    const int c1 = c0 + 8;
+    if (r0 < M && c0 < N) d.M[r0 + static_cast<size_t>(c0) * M] = w * acc00;
+    if (r1 < M && c0 < N) d.M[r1 + static_cast<size_t>(c0) * M] = w * acc10;
+    if (r0 < M && c1 < N) d.M[r0 + static_cast<size_t>(c1) * M] = w * acc01;
+    if (r1 < M && c1 < N) d.M[r1 + static_cast<size_t>(c1) * M] = w * acc11;
+}
+
+// Small-tile (16x16, 64 threads = 8x8 with 2x2 reg tile, BK=16) fused LMP2 Step 2 + Reduction:
+//   R_u[n_d, n_d] += M_slice[n_d, k_sub] * S_slice^T[k_sub, n_d] (all col-major, beta = 1.0).
+// Eliminates cuBLAS 64x64 tile waste when n_d <= 48 while streaming tall K (k_sub ~ 1500..4200) in registers!
+__global__ void lmp2_step2_small_16x16_kernel(
+    int n_tiles,
+    const Step2SliceMeta* __restrict__ metas,
+    const TileWorkItem* __restrict__ tiles) {
+    const int bid = blockIdx.x;
+    if (bid >= n_tiles) return;
+
+    const TileWorkItem tw = tiles[bid];
+    const Step2SliceMeta d = metas[tw.item_idx];
+    const int m0 = static_cast<int>(tw.tm) * 16;
+    const int n0 = static_cast<int>(tw.tn) * 16;
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 7;
+    const int ty = tid >> 3;
+
+    __shared__ double sA[16][17];
+    __shared__ double sB[16][17];
+
+    double acc00 = 0.0, acc10 = 0.0, acc01 = 0.0, acc11 = 0.0;
+    const int M = d.n_d;
+    const int K = d.k_sub;
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = tid + p * 64;
+            const int ii = idx & 15;
+            const int kk = idx >> 4;
+            const int gk = k0 + kk;
+            const int gr = m0 + ii;
+            const int gc = n0 + ii;
+            sA[kk][ii] = (gr < M && gk < K) ? d.M[gr + static_cast<size_t>(gk) * M] : 0.0;
+            sB[kk][ii] = (gc < M && gk < K) ? d.S[gc + static_cast<size_t>(gk) * M] : 0.0;
+        }
+        __syncthreads();
+
+        if (k0 + 16 <= K) {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        } else {
+            const int klim = K - k0;
+            for (int kk = 0; kk < klim; ++kk) {
+                const double a0 = sA[kk][tx];
+                const double a1 = sA[kk][tx + 8];
+                const double b0 = sB[kk][ty];
+                const double b1 = sB[kk][ty + 8];
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = m0 + tx;
+    const int r1 = r0 + 8;
+    const int c0 = n0 + ty;
+    const int c1 = c0 + 8;
+    if (r0 < M && c0 < M) d.R[r0 + static_cast<size_t>(c0) * M] += acc00;
+    if (r1 < M && c0 < M) d.R[r1 + static_cast<size_t>(c0) * M] += acc10;
+    if (r0 < M && c1 < M) d.R[r0 + static_cast<size_t>(c1) * M] += acc01;
+    if (r1 < M && c1 < M) d.R[r1 + static_cast<size_t>(c1) * M] += acc11;
 }
 
 // Finalize R_u after fused Step-2 off-diagonal accumulation:
@@ -960,10 +1237,13 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
 
             std::vector<GatherColEdgeDesc> gdescs;
             gdescs.reserve(batch_edges);
-            std::vector<const double*> h_A(scount), h_B(scount);
-            std::vector<double*> h_C(scount);
             std::vector<size_t> batch_s_local_off(scount, 0);
 
+            // Dispatch n_d <= 48 to small-tile 16x16 kernel; n_d > 48 to cublasDgemmGroupedBatched.
+            std::vector<OvlSliceMeta> h_small_metas;
+            std::vector<TileWorkItem> h_small_tiles;
+            std::vector<const double*> h_A_lg, h_B_lg;
+            std::vector<double*> h_C_lg;
             std::vector<cublasOperation_t> transa_arr, transb_arr;
             std::vector<int> m_arr, n_arr, k_arr, lda_arr, ldb_arr, ldc_arr, gsize_arr;
             std::vector<double> alpha_arr, beta_arr;
@@ -986,67 +1266,96 @@ void DlpnoGpuLmp2::compute_pno_overlaps(
                     local_col += static_cast<size_t>(ed.n_s);
                 }
 
-                // Col-major S_u[n_d, k_sub] = X_u_col[n_d, npao_u] * W_gathered_col[npao_u, k_sub].
-                h_A[si] = d_X_pno.get() + u_x_off[sl.u];
-                h_B[si] = d_W_gathered.get() + sl_w_off;
+                const double* a_ptr = d_X_pno.get() + u_x_off[sl.u];
+                const double* b_ptr = d_W_gathered.get() + sl_w_off;
+                double* c_ptr = nullptr;
                 if (impl_->overlaps_resident) {
-                    h_C[si] = impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
-                              static_cast<size_t>(sl.col_begin) * static_cast<size_t>(sl.n_d);
+                    c_ptr = impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
+                            static_cast<size_t>(sl.col_begin) * static_cast<size_t>(sl.n_d);
                 } else {
                     batch_s_local_off[si] = s_cursor;
-                    h_C[si] = d_S_batch.get() + s_cursor;
+                    c_ptr = d_S_batch.get() + s_cursor;
                     s_cursor += static_cast<size_t>(sl.n_d) * static_cast<size_t>(sl.k_sub);
                 }
                 w_cursor += static_cast<size_t>(sl.npao_u) * static_cast<size_t>(sl.k_sub);
 
-                if (!m_arr.empty() && m_arr.back() == sl.n_d && n_arr.back() == sl.k_sub &&
-                    k_arr.back() == sl.npao_u) {
-                    gsize_arr.back() += 1;
+                if (sl.n_d <= 48) {
+                    const int meta_id = static_cast<int>(h_small_metas.size());
+                    h_small_metas.push_back({a_ptr, b_ptr, c_ptr, sl.n_d, sl.k_sub, sl.npao_u});
+                    const int ntm = (sl.n_d + 15) / 16;
+                    const int ntn = (sl.k_sub + 15) / 16;
+                    for (int tn = 0; tn < ntn; ++tn) {
+                        for (int tm = 0; tm < ntm; ++tm) {
+                            h_small_tiles.push_back({meta_id, static_cast<uint16_t>(tm), static_cast<uint16_t>(tn)});
+                        }
+                    }
                 } else {
-                    transa_arr.push_back(CUBLAS_OP_N);
-                    transb_arr.push_back(CUBLAS_OP_N);
-                    m_arr.push_back(sl.n_d);
-                    n_arr.push_back(sl.k_sub);
-                    k_arr.push_back(sl.npao_u);
-                    alpha_arr.push_back(1.0);
-                    beta_arr.push_back(0.0);
-                    lda_arr.push_back(sl.n_d);
-                    ldb_arr.push_back(sl.npao_u);
-                    ldc_arr.push_back(sl.n_d);
-                    gsize_arr.push_back(1);
+                    h_A_lg.push_back(a_ptr);
+                    h_B_lg.push_back(b_ptr);
+                    h_C_lg.push_back(c_ptr);
+                    if (!m_arr.empty() && m_arr.back() == sl.n_d && n_arr.back() == sl.k_sub &&
+                        k_arr.back() == sl.npao_u) {
+                        gsize_arr.back() += 1;
+                    } else {
+                        transa_arr.push_back(CUBLAS_OP_N);
+                        transb_arr.push_back(CUBLAS_OP_N);
+                        m_arr.push_back(sl.n_d);
+                        n_arr.push_back(sl.k_sub);
+                        k_arr.push_back(sl.npao_u);
+                        alpha_arr.push_back(1.0);
+                        beta_arr.push_back(0.0);
+                        lda_arr.push_back(sl.n_d);
+                        ldb_arr.push_back(sl.npao_u);
+                        ldc_arr.push_back(sl.n_d);
+                        gsize_arr.push_back(1);
+                    }
                 }
             }
 
             GpuBuf<GatherColEdgeDesc> d_gdescs(gdescs.size(), "DLPNO gather col descs");
-            GpuBuf<const double*> d_A(scount, "DLPNO ovl ptr A");
-            GpuBuf<const double*> d_B(scount, "DLPNO ovl ptr B");
-            GpuBuf<double*> d_C(scount, "DLPNO ovl ptr C");
-
             CHECK_CUDA(cudaMemcpyAsync(d_gdescs.get(), gdescs.data(), gdescs.size() * sizeof(GatherColEdgeDesc),
                                        cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_A.get(), h_A.data(), scount * sizeof(const double*),
-                                       cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_B.get(), h_B.data(), scount * sizeof(const double*),
-                                       cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_C.get(), h_C.data(), scount * sizeof(double*),
-                                       cudaMemcpyHostToDevice, stream_handle));
-
             gather_w_colmajor_for_edges_kernel<<<static_cast<unsigned int>(gdescs.size()), 256, 0, stream_handle>>>(
                 static_cast<int>(gdescs.size()), nbf,
                 d_gdescs.get(), d_pao_idx.get(), d_W_chunk.get(), d_W_gathered.get());
             CHECK_CUDA(cudaGetLastError());
 
-            CHECK_CUBLAS(cublasDgemmGroupedBatched(
-                cublas_handle,
-                transa_arr.data(), transb_arr.data(),
-                m_arr.data(), n_arr.data(), k_arr.data(),
-                alpha_arr.data(),
-                d_A.get(), lda_arr.data(),
-                d_B.get(), ldb_arr.data(),
-                beta_arr.data(),
-                d_C.get(), ldc_arr.data(),
-                static_cast<int>(gsize_arr.size()),
-                gsize_arr.data()));
+            GpuBuf<OvlSliceMeta> d_small_metas(h_small_metas.size(), "DLPNO ovl small metas");
+            GpuBuf<TileWorkItem> d_small_tiles(h_small_tiles.size(), "DLPNO ovl small tiles");
+            if (!h_small_tiles.empty()) {
+                CHECK_CUDA(cudaMemcpyAsync(d_small_metas.get(), h_small_metas.data(),
+                                           h_small_metas.size() * sizeof(OvlSliceMeta),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_small_tiles.get(), h_small_tiles.data(),
+                                           h_small_tiles.size() * sizeof(TileWorkItem),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                ovl_small_16x16_kernel<<<static_cast<unsigned int>(h_small_tiles.size()), 64, 0, stream_handle>>>(
+                    static_cast<int>(h_small_tiles.size()), d_small_metas.get(), d_small_tiles.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
+
+            GpuBuf<const double*> d_A_lg(h_A_lg.size(), "DLPNO ovl ptr A");
+            GpuBuf<const double*> d_B_lg(h_B_lg.size(), "DLPNO ovl ptr B");
+            GpuBuf<double*> d_C_lg(h_C_lg.size(), "DLPNO ovl ptr C");
+            if (!h_A_lg.empty()) {
+                CHECK_CUDA(cudaMemcpyAsync(d_A_lg.get(), h_A_lg.data(), h_A_lg.size() * sizeof(const double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_B_lg.get(), h_B_lg.data(), h_B_lg.size() * sizeof(const double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_C_lg.get(), h_C_lg.data(), h_C_lg.size() * sizeof(double*),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUBLAS(cublasDgemmGroupedBatched(
+                    cublas_handle,
+                    transa_arr.data(), transb_arr.data(),
+                    m_arr.data(), n_arr.data(), k_arr.data(),
+                    alpha_arr.data(),
+                    d_A_lg.get(), lda_arr.data(),
+                    d_B_lg.get(), ldb_arr.data(),
+                    beta_arr.data(),
+                    d_C_lg.get(), ldc_arr.data(),
+                    static_cast<int>(gsize_arr.size()),
+                    gsize_arr.data()));
+            }
 
             if (!impl_->overlaps_resident) {
                 std::vector<double> h_S_batch(batch_s_elems);
@@ -1246,17 +1555,26 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         size_t s_stream_elems = 0;
         int n_edges = 0;
 
-        // Step 1 cuBLAS grouped-batched metadata (edges sorted by (n_d, n_s))
+        // Step 1 small-tile (<= 48) fused M_e = w_e * S_e * T_src^T
+        int n_s1_small_tiles = 0;
+        GpuBuf<Step1EdgeMeta> d_s1_small_metas;
+        GpuBuf<TileWorkItem> d_s1_small_tiles;
+
+        // Step 1 large (> 48) cuBLAS grouped-batched + weight scaling
+        int n_s1_large = 0;
         std::vector<cublasOperation_t> opN1;
         std::vector<int> m1, n1, k1, lda1, ldb1, ldc1, gsize1;
         std::vector<double> alpha1, beta0;
         GpuBuf<const double*> d_A1, d_B1;
         GpuBuf<double*> d_C1;
-
-        // Step 1.5 edge weight scaling descriptors
         GpuBuf<ScaleEdgeDesc> d_scale_descs;
 
-        // Step 2 fused cuBLAS grouped-batched metadata (dst_u slices sorted by (n_d, k_sub))
+        // Step 2 small-tile (n_d <= 48) fused R_u += M_slice * S_slice^T
+        int n_s2_small_tiles = 0;
+        GpuBuf<Step2SliceMeta> d_s2_small_metas;
+        GpuBuf<TileWorkItem> d_s2_small_tiles;
+
+        // Step 2 large (n_d > 48) cuBLAS grouped-batched
         std::vector<cublasOperation_t> opN2, opT2;
         std::vector<int> m2, n2, k2, lda2, ldb2, ldc2, gsize2;
         std::vector<double> alpha2, beta1;
@@ -1265,8 +1583,8 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
     };
 
     const size_t total_edges = impl_->edges.size();
-    const size_t ptr_reserve = total_edges * (3 * sizeof(void*) + sizeof(ScaleEdgeDesc) + 8) +
-                               static_cast<size_t>(n_upairs) * 4 * sizeof(void*);
+    const size_t ptr_reserve = total_edges * (sizeof(Step1EdgeMeta) + 9 * sizeof(TileWorkItem) + 16) +
+                               static_cast<size_t>(n_upairs) * (sizeof(Step2SliceMeta) + 9 * sizeof(TileWorkItem) + 32);
     const size_t scratch_cap =
         (rem_after_state > ptr_reserve)
             ? std::min<size_t>(512ULL << 20, (rem_after_state - ptr_reserve) * 3 / 4)
@@ -1391,46 +1709,75 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
             return std::make_pair(a.n_d, a.n_s) < std::make_pair(c.n_d, c.n_s);
         });
 
-        const int bc = static_cast<int>(s1_edges.size());
-        std::vector<const double*> h_A1(bc), h_B1(bc);
-        std::vector<double*> h_C1(bc);
-        std::vector<ScaleEdgeDesc> h_scale(bc);
+        // Split Step 1: n_d <= 48 && n_s <= 48 -> fused small-tile 16x16 kernel; > 48 -> cuBLAS + scale.
+        std::vector<Step1EdgeMeta> h_s1_small_metas;
+        std::vector<TileWorkItem> h_s1_small_tiles;
+        std::vector<const double*> h_A1, h_B1;
+        std::vector<double*> h_C1;
+        std::vector<ScaleEdgeDesc> h_scale;
 
-        for (int bi = 0; bi < bc; ++bi) {
-            const auto& e = s1_edges[bi];
-            // Col-major M_e[n_d, n_s] = S_e[n_d, n_s] * T_src^T[n_s, n_s].
-            h_A1[bi] = e.s_ptr;
-            h_B1[bi] = e.t_ptr;
-            h_C1[bi] = e.m_ptr;
-            h_scale[bi] = {e.m_off, e.n_d * e.n_s, e.weight};
-
-            if (!b.gsize1.empty() && b.m1.back() == e.n_d && b.n1.back() == e.n_s) {
-                b.gsize1.back() += 1;
+        for (const auto& e : s1_edges) {
+            if (e.n_d <= 48 && e.n_s <= 48) {
+                const int mid = static_cast<int>(h_s1_small_metas.size());
+                h_s1_small_metas.push_back({e.s_ptr, e.t_ptr, e.m_ptr, e.n_d, e.n_s, e.weight});
+                const int ntm = (e.n_d + 15) / 16;
+                const int ntn = (e.n_s + 15) / 16;
+                for (int tn = 0; tn < ntn; ++tn) {
+                    for (int tm = 0; tm < ntm; ++tm) {
+                        h_s1_small_tiles.push_back({mid, static_cast<uint16_t>(tm), static_cast<uint16_t>(tn)});
+                    }
+                }
             } else {
-                b.opN1.push_back(CUBLAS_OP_N);
-                b.alpha1.push_back(1.0);
-                b.beta0.push_back(0.0);
-                b.m1.push_back(e.n_d);
-                b.n1.push_back(e.n_s);
-                b.k1.push_back(e.n_s);
-                b.lda1.push_back(e.n_d);
-                b.ldb1.push_back(e.n_s);
-                b.ldc1.push_back(e.n_d);
-                b.gsize1.push_back(1);
+                h_A1.push_back(e.s_ptr);
+                h_B1.push_back(e.t_ptr);
+                h_C1.push_back(e.m_ptr);
+                h_scale.push_back({e.m_off, e.n_d * e.n_s, e.weight});
+                if (!b.gsize1.empty() && b.m1.back() == e.n_d && b.n1.back() == e.n_s) {
+                    b.gsize1.back() += 1;
+                } else {
+                    b.opN1.push_back(CUBLAS_OP_N);
+                    b.alpha1.push_back(1.0);
+                    b.beta0.push_back(0.0);
+                    b.m1.push_back(e.n_d);
+                    b.n1.push_back(e.n_s);
+                    b.k1.push_back(e.n_s);
+                    b.lda1.push_back(e.n_d);
+                    b.ldb1.push_back(e.n_s);
+                    b.ldc1.push_back(e.n_d);
+                    b.gsize1.push_back(1);
+                }
             }
         }
 
-        b.d_A1 = GpuBuf<const double*>(bc, "DLPNO LMP2 A1");
-        b.d_B1 = GpuBuf<const double*>(bc, "DLPNO LMP2 B1");
-        b.d_C1 = GpuBuf<double*>(bc, "DLPNO LMP2 C1");
-        b.d_scale_descs = GpuBuf<ScaleEdgeDesc>(bc, "DLPNO LMP2 scale descs");
+        b.n_s1_small_tiles = static_cast<int>(h_s1_small_tiles.size());
+        if (b.n_s1_small_tiles > 0) {
+            b.d_s1_small_metas = GpuBuf<Step1EdgeMeta>(h_s1_small_metas.size(), "DLPNO LMP2 s1 small metas");
+            b.d_s1_small_tiles = GpuBuf<TileWorkItem>(h_s1_small_tiles.size(), "DLPNO LMP2 s1 small tiles");
+            CHECK_CUDA(cudaMemcpyAsync(b.d_s1_small_metas.get(), h_s1_small_metas.data(),
+                                       h_s1_small_metas.size() * sizeof(Step1EdgeMeta),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_s1_small_tiles.get(), h_s1_small_tiles.data(),
+                                       h_s1_small_tiles.size() * sizeof(TileWorkItem),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
 
-        CHECK_CUDA(cudaMemcpyAsync(b.d_A1.get(), h_A1.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_B1.get(), h_B1.data(), bc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_C1.get(), h_C1.data(), bc * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_scale_descs.get(), h_scale.data(), bc * sizeof(ScaleEdgeDesc), cudaMemcpyHostToDevice, stream_handle));
+        b.n_s1_large = static_cast<int>(h_A1.size());
+        if (b.n_s1_large > 0) {
+            b.d_A1 = GpuBuf<const double*>(b.n_s1_large, "DLPNO LMP2 A1");
+            b.d_B1 = GpuBuf<const double*>(b.n_s1_large, "DLPNO LMP2 B1");
+            b.d_C1 = GpuBuf<double*>(b.n_s1_large, "DLPNO LMP2 C1");
+            b.d_scale_descs = GpuBuf<ScaleEdgeDesc>(b.n_s1_large, "DLPNO LMP2 scale descs");
+            CHECK_CUDA(cudaMemcpyAsync(b.d_A1.get(), h_A1.data(), b.n_s1_large * sizeof(const double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_B1.get(), h_B1.data(), b.n_s1_large * sizeof(const double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_C1.get(), h_C1.data(), b.n_s1_large * sizeof(double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_scale_descs.get(), h_scale.data(), b.n_s1_large * sizeof(ScaleEdgeDesc),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
 
-        // Build Step-2 fused GEMMs over dst_u slices (sorted by (n_d, k_sub)).
+        // Split Step 2: n_d <= 48 -> small-tile 16x16 kernel; n_d > 48 -> cuBLAS grouped-batched.
         std::vector<int> sl_order(b.slices.size());
         std::iota(sl_order.begin(), sl_order.end(), 0);
         std::sort(sl_order.begin(), sl_order.end(), [&](int a, int c) {
@@ -1438,44 +1785,75 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
                    std::make_pair(b.slices[c].n_d, b.slices[c].k_sub);
         });
 
-        const int sc = static_cast<int>(sl_order.size());
-        std::vector<const double*> h_A2(sc), h_B2(sc);
-        std::vector<double*> h_C2(sc);
-        for (int si = 0; si < sc; ++si) {
-            const auto& sl = b.slices[sl_order[si]];
+        std::vector<Step2SliceMeta> h_s2_small_metas;
+        std::vector<TileWorkItem> h_s2_small_tiles;
+        std::vector<const double*> h_A2, h_B2;
+        std::vector<double*> h_C2;
+        for (int idx_o : sl_order) {
+            const auto& sl = b.slices[idx_o];
             const double* s_base =
                 impl_->overlaps_resident
                     ? (impl_->d_S_pno.get() + impl_->u_s_off[sl.u] +
                        static_cast<size_t>(sl.u_col_begin) * static_cast<size_t>(sl.n_d))
                     : (d_S_stream.get() + sl.s_stream_slice_off);
-            // Col-major R_u[n_d, n_d] += M_slice[n_d, k_sub] * S_slice^T[k_sub, n_d] (beta = 1.0).
-            h_A2[si] = d_M_scratch.get() + sl.m_slice_off;
-            h_B2[si] = s_base;
-            h_C2[si] = d_R_u.get() + h_pairs[sl.u].u_mat_off;
+            const double* m_base = d_M_scratch.get() + sl.m_slice_off;
+            double* r_base = d_R_u.get() + h_pairs[sl.u].u_mat_off;
 
-            if (!b.gsize2.empty() && b.m2.back() == sl.n_d && b.k2.back() == sl.k_sub) {
-                b.gsize2.back() += 1;
+            if (sl.n_d <= 48) {
+                const int mid = static_cast<int>(h_s2_small_metas.size());
+                h_s2_small_metas.push_back({m_base, s_base, r_base, sl.n_d, sl.k_sub});
+                const int ntm = (sl.n_d + 15) / 16;
+                for (int tn = 0; tn < ntm; ++tn) {
+                    for (int tm = 0; tm < ntm; ++tm) {
+                        h_s2_small_tiles.push_back({mid, static_cast<uint16_t>(tm), static_cast<uint16_t>(tn)});
+                    }
+                }
             } else {
-                b.opN2.push_back(CUBLAS_OP_N);
-                b.opT2.push_back(CUBLAS_OP_T);
-                b.alpha2.push_back(1.0);
-                b.beta1.push_back(1.0);
-                b.m2.push_back(sl.n_d);
-                b.n2.push_back(sl.n_d);
-                b.k2.push_back(sl.k_sub);
-                b.lda2.push_back(sl.n_d);
-                b.ldb2.push_back(sl.n_d);
-                b.ldc2.push_back(sl.n_d);
-                b.gsize2.push_back(1);
+                h_A2.push_back(m_base);
+                h_B2.push_back(s_base);
+                h_C2.push_back(r_base);
+                if (!b.gsize2.empty() && b.m2.back() == sl.n_d && b.k2.back() == sl.k_sub) {
+                    b.gsize2.back() += 1;
+                } else {
+                    b.opN2.push_back(CUBLAS_OP_N);
+                    b.opT2.push_back(CUBLAS_OP_T);
+                    b.alpha2.push_back(1.0);
+                    b.beta1.push_back(1.0);
+                    b.m2.push_back(sl.n_d);
+                    b.n2.push_back(sl.n_d);
+                    b.k2.push_back(sl.k_sub);
+                    b.lda2.push_back(sl.n_d);
+                    b.ldb2.push_back(sl.n_d);
+                    b.ldc2.push_back(sl.n_d);
+                    b.gsize2.push_back(1);
+                }
             }
         }
 
-        b.d_A2 = GpuBuf<const double*>(sc, "DLPNO LMP2 A2");
-        b.d_B2 = GpuBuf<const double*>(sc, "DLPNO LMP2 B2");
-        b.d_C2 = GpuBuf<double*>(sc, "DLPNO LMP2 C2");
-        CHECK_CUDA(cudaMemcpyAsync(b.d_A2.get(), h_A2.data(), sc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_B2.get(), h_B2.data(), sc * sizeof(const double*), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(b.d_C2.get(), h_C2.data(), sc * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+        b.n_s2_small_tiles = static_cast<int>(h_s2_small_tiles.size());
+        if (b.n_s2_small_tiles > 0) {
+            b.d_s2_small_metas = GpuBuf<Step2SliceMeta>(h_s2_small_metas.size(), "DLPNO LMP2 s2 small metas");
+            b.d_s2_small_tiles = GpuBuf<TileWorkItem>(h_s2_small_tiles.size(), "DLPNO LMP2 s2 small tiles");
+            CHECK_CUDA(cudaMemcpyAsync(b.d_s2_small_metas.get(), h_s2_small_metas.data(),
+                                       h_s2_small_metas.size() * sizeof(Step2SliceMeta),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_s2_small_tiles.get(), h_s2_small_tiles.data(),
+                                       h_s2_small_tiles.size() * sizeof(TileWorkItem),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
+
+        if (!h_A2.empty()) {
+            const int sc_lg = static_cast<int>(h_A2.size());
+            b.d_A2 = GpuBuf<const double*>(sc_lg, "DLPNO LMP2 A2");
+            b.d_B2 = GpuBuf<const double*>(sc_lg, "DLPNO LMP2 B2");
+            b.d_C2 = GpuBuf<double*>(sc_lg, "DLPNO LMP2 C2");
+            CHECK_CUDA(cudaMemcpyAsync(b.d_A2.get(), h_A2.data(), sc_lg * sizeof(const double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_B2.get(), h_B2.data(), sc_lg * sizeof(const double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(b.d_C2.get(), h_C2.data(), sc_lg * sizeof(double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
 
         // Ensure all pageable host staging vectors finish DMA before leaving loop scope.
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
@@ -1529,36 +1907,48 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
                                            cudaMemcpyHostToDevice, stream_handle));
             }
 
-            // Step 1: M_e = S_e * T_src^T (col-major [n_d, n_s])
-            CHECK_CUBLAS(cublasDgemmGroupedBatched(
-                cublas_handle,
-                b.opN1.data(), b.opN1.data(),
-                b.m1.data(), b.n1.data(), b.k1.data(),
-                b.alpha1.data(),
-                b.d_A1.get(), b.lda1.data(),
-                b.d_B1.get(), b.ldb1.data(),
-                b.beta0.data(),
-                b.d_C1.get(), b.ldc1.data(),
-                static_cast<int>(b.gsize1.size()),
-                b.gsize1.data()));
+            // Step 1 + 1.5 (small <= 48 fused kernel; large > 48 cuBLAS + scale)
+            if (b.n_s1_small_tiles > 0) {
+                lmp2_step1_small_16x16_kernel<<<static_cast<unsigned int>(b.n_s1_small_tiles), 64, 0, stream_handle>>>(
+                    b.n_s1_small_tiles, b.d_s1_small_metas.get(), b.d_s1_small_tiles.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
+            if (b.n_s1_large > 0) {
+                CHECK_CUBLAS(cublasDgemmGroupedBatched(
+                    cublas_handle,
+                    b.opN1.data(), b.opN1.data(),
+                    b.m1.data(), b.n1.data(), b.k1.data(),
+                    b.alpha1.data(),
+                    b.d_A1.get(), b.lda1.data(),
+                    b.d_B1.get(), b.ldb1.data(),
+                    b.beta0.data(),
+                    b.d_C1.get(), b.ldc1.data(),
+                    static_cast<int>(b.gsize1.size()),
+                    b.gsize1.data()));
+                scale_m_edges_kernel<<<static_cast<unsigned int>(b.n_s1_large), 128, 0, stream_handle>>>(
+                    b.n_s1_large, b.d_scale_descs.get(), d_M_scratch.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
 
-            // Step 1.5: M_e *= weight_e
-            scale_m_edges_kernel<<<static_cast<unsigned int>(b.n_edges), 128, 0, stream_handle>>>(
-                b.n_edges, b.d_scale_descs.get(), d_M_scratch.get());
-            CHECK_CUDA(cudaGetLastError());
-
-            // Step 2 + Reduction FUSED: R_u += M_slice * S_slice^T (tall-K GEMM per dst_u slice, zero d_P_scratch!)
-            CHECK_CUBLAS(cublasDgemmGroupedBatched(
-                cublas_handle,
-                b.opN2.data(), b.opT2.data(),
-                b.m2.data(), b.n2.data(), b.k2.data(),
-                b.alpha2.data(),
-                b.d_A2.get(), b.lda2.data(),
-                b.d_B2.get(), b.ldb2.data(),
-                b.beta1.data(),
-                b.d_C2.get(), b.ldc2.data(),
-                static_cast<int>(b.gsize2.size()),
-                b.gsize2.data()));
+            // Step 2 + Reduction FUSED (small n_d <= 48 custom 16x16 kernel; large n_d > 48 cuBLAS grouped-batched)
+            if (b.n_s2_small_tiles > 0) {
+                lmp2_step2_small_16x16_kernel<<<static_cast<unsigned int>(b.n_s2_small_tiles), 64, 0, stream_handle>>>(
+                    b.n_s2_small_tiles, b.d_s2_small_metas.get(), b.d_s2_small_tiles.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
+            if (!b.gsize2.empty()) {
+                CHECK_CUBLAS(cublasDgemmGroupedBatched(
+                    cublas_handle,
+                    b.opN2.data(), b.opT2.data(),
+                    b.m2.data(), b.n2.data(), b.k2.data(),
+                    b.alpha2.data(),
+                    b.d_A2.get(), b.lda2.data(),
+                    b.d_B2.get(), b.ldb2.data(),
+                    b.beta1.data(),
+                    b.d_C2.get(), b.ldc2.data(),
+                    static_cast<int>(b.gsize2.size()),
+                    b.gsize2.data()));
+            }
 
             if (!impl_->overlaps_resident && batches.size() > 1) {
                 // Ensure H2D from reusable h_S_stream_stage completes before next batch overwrites it.
