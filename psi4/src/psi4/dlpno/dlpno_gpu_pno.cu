@@ -324,11 +324,14 @@ __global__ void build_x_orth_kernel(
     }
 }
 
-// Pad diagonal [n_active .. N-1] of symmetric matrix block with sentinel value (zero elsewhere outside active).
+// Pad diagonal [n_active .. N-1] of symmetric block with sign * (||M_active||_F + offset)
+// so padded eigenvalues are strictly separated from all physical eigenvalues (by ||M||_2 <= ||M||_F)
+// without inflating the matrix norm and losing FP64 precision inside cusolverDnXsyevBatched.
 __global__ void pad_sym_diag_kernel(
     int B,
     int N,
-    double sentinel,
+    double sign_dir,
+    double base_offset,
     const int* __restrict__ d_n_active,
     double* __restrict__ d_mat) {
     const int b = blockIdx.x;
@@ -337,6 +340,27 @@ __global__ void pad_sym_diag_kernel(
     const int na = d_n_active[b];
     const size_t m_off = static_cast<size_t>(b) * static_cast<size_t>(N) * static_cast<size_t>(N);
     const int n2 = N * N;
+
+    double local_sq = 0.0;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % N;
+        const int c = t / N;
+        if (r < na && c < na) {
+            const double v = d_mat[m_off + t];
+            local_sq += v * v;
+        }
+    }
+    __shared__ double s_sq[256];
+    s_sq[threadIdx.x] = local_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_sq[threadIdx.x] += s_sq[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const double sentinel = sign_dir * (sqrt(s_sq[0]) + base_offset);
+
     for (int t = threadIdx.x; t < n2; t += blockDim.x) {
         const int r = t % N;
         const int c = t / N;
@@ -1003,7 +1027,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 &zero, d_S_work.get(), P, static_cast<long long>(pp_stride), B));
 
             pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, P, 1.0e30, d_n_can.get(), d_S_work.get());
+                B, P, 1.0, 10.0, d_n_can.get(), d_S_work.get());
             CHECK_CUDA(cudaGetLastError());
 
             CHECK_CUSOLVER(cusolverDnXsyevBatched(
@@ -1093,9 +1117,9 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 d_T_pao.get(), P, static_cast<long long>(pp_stride),
                 &one, d_S_work.get(), P, static_cast<long long>(pp_stride), B));
 
-            // Pad inactive diagonal with -1e30 so physical eigenvalues sit at top [P-n_can .. P-1].
+            // Pad inactive diagonal with -(||D||_F + 1) so physical eigenvalues sit at top [P-n_can .. P-1].
             pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, P, -1.0e30, d_n_can.get(), d_S_work.get());
+                B, P, -1.0, 1.0, d_n_can.get(), d_S_work.get());
             CHECK_CUDA(cudaGetLastError());
 
             CHECK_CUSOLVER(cusolverDnXsyevBatched(
@@ -1169,7 +1193,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                     &zero, d_F_pno.get(), Q, static_cast<long long>(qq_stride), B));
 
                 pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                    B, Q, 1.0e30, d_n_pno.get(), d_F_pno.get());
+                    B, Q, 1.0, 10.0, d_n_pno.get(), d_F_pno.get());
                 CHECK_CUDA(cudaGetLastError());
 
                 size_t q_d_bytes = 0, q_h_bytes = 0;
