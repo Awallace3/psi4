@@ -4173,6 +4173,8 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
             std::vector<std::shared_ptr<SphericalGrid>> spheres;
             spherical_grids_[A] = spheres;
 
+            std::vector<MassPoint> atom_pts;
+            atom_pts.reserve(static_cast<size_t>(opt.nradpts) * static_cast<size_t>(opt.nangpts));
             for (int i = 0; i < opt.nradpts; i++) {
                 int numAngPts = 0;
                 if (opt.prunetype == "REGION") {
@@ -4206,25 +4208,23 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
 
                 // RMP: And this stuff! This whole thing is completely and utterly FUBAR.
                 spherical_grids_[A].push_back(SphericalGrid::build("Unknown", numAngPts, anggrid));
-                MassPoint mp_batch[64];
-                double w_batch[64];
-                for (int j0 = 0; j0 < numAngPts; j0 += 64) {
-                    const int nb = (numAngPts - j0 < 64) ? (numAngPts - j0) : 64;
-                    for (int k = 0; k < nb; ++k) {
-                        const int j = j0 + k;
-                        MassPoint mp = {r[i] * anggrid[j].x, r[i] * anggrid[j].y, r[i] * anggrid[j].z,
-                                        wr[i] * anggrid[j].w};
-                        mp_batch[k] = std_orientation.MoveIntoPosition(mp, A);
-                    }
-                    nuc.computeNuclearWeightsBatch(mp_batch, nb, A, stratmannCutoff, w_batch);
-                    for (int k = 0; k < nb; ++k) {
-                        mp_batch[k].w *= w_batch[k];
-                        if (std::abs(mp_batch[k].w) > weightcut) {
-                            atomic_grids_[A].push_back(mp_batch[k]);
-                        }
-                        assert(!std::isnan(mp_batch[k].w));
-                    }
+                for (int j = 0; j < numAngPts; ++j) {
+                    MassPoint mp = {r[i] * anggrid[j].x, r[i] * anggrid[j].y, r[i] * anggrid[j].z,
+                                    wr[i] * anggrid[j].w};
+                    atom_pts.push_back(std_orientation.MoveIntoPosition(mp, A));
                 }
+            }
+
+            const int total_pts = static_cast<int>(atom_pts.size());
+            std::vector<double> atom_w(total_pts);
+            nuc.computeNuclearWeightsBatch(atom_pts.data(), total_pts, A, stratmannCutoff, atom_w.data());
+            atomic_grids_[A].reserve(total_pts);
+            for (int k = 0; k < total_pts; ++k) {
+                atom_pts[k].w *= atom_w[k];
+                if (std::abs(atom_pts[k].w) > weightcut) {
+                    atomic_grids_[A].push_back(atom_pts[k]);
+                }
+                assert(!std::isnan(atom_pts[k].w));
             }
         } else {
             assert(opt.namedGrid == 0 || opt.namedGrid == 1);
@@ -4237,21 +4237,19 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
             const MassPoint *sg =
                 (opt.namedGrid == 0) ? StandardGridMgr::GetSG0grid(Z) : StandardGridMgr::GetSG1grid(Z);
 
-            MassPoint mp_batch[64];
-            double w_batch[64];
-            for (int i0 = 0; i0 < npts; i0 += 64) {
-                const int nb = (npts - i0 < 64) ? (npts - i0) : 64;
-                for (int k = 0; k < nb; ++k) {
-                    mp_batch[k] = std_orientation.MoveIntoPosition(sg[i0 + k], A);
+            std::vector<MassPoint> atom_pts(npts);
+            for (int k = 0; k < npts; ++k) {
+                atom_pts[k] = std_orientation.MoveIntoPosition(sg[k], A);
+            }
+            std::vector<double> atom_w(npts);
+            nuc.computeNuclearWeightsBatch(atom_pts.data(), npts, A, stratmannCutoff, atom_w.data());
+            atomic_grids_[A].reserve(npts);
+            for (int k = 0; k < npts; ++k) {
+                atom_pts[k].w *= atom_w[k];
+                if (std::abs(atom_pts[k].w) > weightcut) {
+                    atomic_grids_[A].push_back(atom_pts[k]);
                 }
-                nuc.computeNuclearWeightsBatch(mp_batch, nb, A, stratmannCutoff, w_batch);
-                for (int k = 0; k < nb; ++k) {
-                    mp_batch[k].w *= w_batch[k];
-                    if (std::abs(mp_batch[k].w) > weightcut) {
-                        atomic_grids_[A].push_back(mp_batch[k]);
-                    }
-                    assert(!std::isnan(mp_batch[k].w));
-                }
+                assert(!std::isnan(atom_pts[k].w));
             }
         }
     }
