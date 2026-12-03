@@ -50,6 +50,7 @@
 #include <chrono>
 #include <cmath>
 #include <climits>
+#include <limits>
 #include <sstream>
 
 #ifdef _OPENMP
@@ -1450,34 +1451,54 @@ void DLPNO::compute_qia_cuest() {
     const size_t max_tile_by_dev = rem_budget / per_lmo_dev_bytes;
     const size_t init_tile = std::min({naocc, max_tile_by_host, max_tile_by_int, max_tile_by_dev});
 
-    const std::vector<size_t> var_candidates = {
+    std::vector<size_t> var_candidates;
+    const size_t raw_candidates[] = {
+        std::min<size_t>(2000000000ULL, rem_budget / 2),
         std::min<size_t>(2000000000ULL, rem_budget / 3),
         256ULL << 20,
         64ULL << 20,
         16ULL << 20,
-        0ULL,
+        4ULL << 20,
+        1ULL << 20,
     };
+    for (size_t v : raw_candidates) {
+        if (v > 0 && v <= rem_budget &&
+            std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
+            var_candidates.push_back(v);
+        }
+    }
+    if (var_candidates.empty() && rem_budget > 0) {
+        var_candidates.push_back(rem_budget);
+    }
 
     size_t tile_lmo = 0;
     size_t chosen_var_bytes = 0;
     size_t queried_temp_bytes = 0;
+    size_t min_queried_temp = std::numeric_limits<size_t>::max();
 
     for (size_t var_try : var_candidates) {
         size_t candidate = init_tile;
         while (candidate >= 1) {
             const size_t tile_dev_bytes = candidate * per_lmo_dev_bytes;
             if (tile_dev_bytes <= rem_budget) {
-                auto desc = mo_ints.query_3c_ints_workspace({candidate}, {nbf}, var_try);
+                cuestWorkspaceDescriptor_t desc{};
+                bool ok = mo_ints.try_query_3c_ints_workspace({candidate}, {nbf}, var_try, &desc);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
-                if (naocc % candidate != 0) {
-                    auto last_desc = mo_ints.query_3c_ints_workspace({naocc % candidate}, {nbf}, var_try);
-                    req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
+                if (ok && naocc % candidate != 0) {
+                    cuestWorkspaceDescriptor_t last_desc{};
+                    ok = mo_ints.try_query_3c_ints_workspace({naocc % candidate}, {nbf}, var_try, &last_desc);
+                    if (ok) {
+                        req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
+                    }
                 }
-                if (tile_dev_bytes + req_temp <= rem_budget) {
-                    tile_lmo = candidate;
-                    chosen_var_bytes = var_try;
-                    queried_temp_bytes = req_temp;
-                    break;
+                if (ok) {
+                    min_queried_temp = std::min(min_queried_temp, req_temp);
+                    if (tile_dev_bytes + req_temp <= rem_budget) {
+                        tile_lmo = candidate;
+                        chosen_var_bytes = var_try;
+                        queried_temp_bytes = req_temp;
+                        break;
+                    }
                 }
             }
             if (candidate == 1) break;
@@ -1489,8 +1510,12 @@ void DLPNO::compute_qia_cuest() {
     if (tile_lmo == 0) {
         std::ostringstream msg;
         msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << budget
-            << " B (fixed=" << fixed_bytes << " B, 1-LMO buffers=" << per_lmo_dev_bytes
-            << " B, free=" << free_bytes << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
+            << " B (fixed=" << fixed_bytes << " B, 1-LMO buffers=" << per_lmo_dev_bytes << " B";
+        if (min_queried_temp != std::numeric_limits<size_t>::max()) {
+            msg << ", min DFMO scratch=" << min_queried_temp << " B";
+        }
+        msg << ", free=" << free_bytes
+            << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
         throw PSIEXCEPTION(msg.str());
     }
 

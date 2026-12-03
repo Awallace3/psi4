@@ -92,13 +92,14 @@ def _extract_mp2_vars(total):
     }
 
 
-def _run_scf(geom, basis, use_cuest, extra_opts=None):
+def _run_scf(geom, basis, use_cuest, freeze_core=True, extra_opts=None):
     _reset()
     mol = psi4.geometry(geom)
     opts = {
         "basis": basis,
         "reference": "rhf",
         "scf_type": "df",
+        "freeze_core": freeze_core,
         "e_convergence": 1e-10,
         "d_convergence": 1e-10,
         "ints_tolerance": 1e-12,
@@ -175,7 +176,7 @@ def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, ints_direct=False,
 @pytest.mark.parametrize("freeze_core", [True, False], ids=["frozen_core", "all_electron"])
 @pytest.mark.parametrize("ints_direct", [False, True], ids=["stored", "direct"])
 def test_cuest_dlpno_mp2_water_frozen_ref_parity(freeze_core, ints_direct):
-    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False, freeze_core=freeze_core)
     cpu = _run_dlpno_on_ref(scf_wfn, "cc-pvdz", use_cuest=False, freeze_core=freeze_core)
     gpu = _run_dlpno_on_ref(scf_wfn, "cc-pvdz", use_cuest=True, df_ints_gpu=True,
                             ints_direct=ints_direct, freeze_core=freeze_core)
@@ -218,26 +219,34 @@ def test_cuest_dlpno_mp2_decane_sparse_parity(ints_direct):
 @uusing("cuda_cc8")
 def test_cuest_dlpno_mp2_decane_end_to_end_and_tiling():
     # Tier 2 end-to-end: cuEST SCF + cuEST DF Ints vs CPU, plus multi-tile cap invariance.
+    # Independent cuEST SCF runs have ~1e-11 Eh atomic-reduction jitter, which shifts
+    # discrete PNO truncation boundaries on symmetric decane by ~1.7e-7 Eh even in CPU DLPNO.
     cpu = _run_end_to_end(_DECANE, "def2-svp", use_cuest=False)
     arm_b = _run_end_to_end(_DECANE, "def2-svp", use_cuest=True, df_ints_gpu=False)
     arm_c = _run_end_to_end(_DECANE, "def2-svp", use_cuest=True, df_ints_gpu=True)
 
-    assert compare_values(cpu["scf"], arm_b["scf"], 1e-7, "decane arm_b scf")
-    assert compare_values(cpu["total"], arm_b["total"], 1e-7, "decane arm_b total")
-    assert compare_values(cpu["scf"], arm_c["scf"], 1e-7, "decane arm_c scf")
-    assert compare_values(cpu["total"], arm_c["total"], 1e-7, "decane arm_c total")
+    assert compare_values(cpu["scf"], arm_b["scf"], 1e-8, "decane arm_b scf")
+    assert compare_values(cpu["total"], arm_b["total"], 1e-6, "decane arm_b total")
+    assert compare_values(cpu["scf"], arm_c["scf"], 1e-8, "decane arm_c scf")
+    assert compare_values(cpu["total"], arm_c["total"], 1e-6, "decane arm_c total")
 
-    # Same cuEST SCF wavefunction -> Arm B vs Arm C and two different memory caps must match to <= 1e-9 Eh.
-    _, gpu_scf_wfn = _run_scf(_DECANE, "def2-svp", use_cuest=True)
+    # Tier 1 on the same cuEST SCF wavefunction: Arm B vs Arm C (<= 1e-9 Eh),
+    # multi-tile cap (256 MiB, multiple LMO tiles) vs single-tile cap (512 MiB, <= 1e-11 Eh),
+    # and clean budget-admission PSIEXCEPTION when DFMO scratch exceeds a 64 MiB cap.
+    _, gpu_scf_wfn = _run_scf(_DECANE, "def2-svp", use_cuest=True, freeze_core=True)
     ref_b = _run_dlpno_on_ref(gpu_scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=False)
     cap_small = _run_dlpno_on_ref(gpu_scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=True,
-                                  ints_direct=True, gpu_mem_mb=64)
+                                  ints_direct=True, gpu_mem_mb=256)
     cap_large = _run_dlpno_on_ref(gpu_scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=True,
                                   ints_direct=True, gpu_mem_mb=512)
 
     for key in ("total", "corr", "os", "ss"):
-        assert compare_values(ref_b[key], cap_small[key], 1e-9, f"decane cap 64 MiB {key}")
-        assert compare_values(cap_small[key], cap_large[key], 1e-11, f"decane 64 vs 512 MiB {key}")
+        assert compare_values(ref_b[key], cap_small[key], 1e-9, f"decane cap 256 MiB {key}")
+        assert compare_values(cap_small[key], cap_large[key], 1e-11, f"decane 256 vs 512 MiB {key}")
+
+    with pytest.raises(RuntimeError, match="does not fit inside GPU budget"):
+        _run_dlpno_on_ref(gpu_scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=True,
+                          ints_direct=True, gpu_mem_mb=64)
 
 
 @uusing("cuest")

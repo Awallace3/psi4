@@ -292,6 +292,57 @@ cuestWorkspaceDescriptor_t cuESTMOInts::query_3c_ints_workspace(const std::vecto
     return temporaryWorkspaceDescriptor;
 }
 
+bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft,
+                                              const std::vector<uint64_t>& nright,
+                                              size_t variable_device_bytes,
+                                              cuestWorkspaceDescriptor_t* out_desc) const {
+    if (!out_desc) {
+        throw PSIEXCEPTION("cuESTMOInts::try_query_3c_ints_workspace: out_desc must not be null.");
+    }
+    if (nleft.empty() || nleft.size() != nright.size()) {
+        throw PSIEXCEPTION(
+            "cuESTMOInts::try_query_3c_ints_workspace: need one or more (left, right) coefficient pairs.");
+    }
+    for (size_t i = 0; i < nleft.size(); ++i) {
+        if (nleft[i] == 0 || nright[i] == 0) {
+            throw PSIEXCEPTION(
+                "cuESTMOInts::try_query_3c_ints_workspace: cuEST requires at least one left and one right orbital.");
+        }
+    }
+    if (variable_device_bytes == 0) {
+        return false;
+    }
+
+    cuESTMOIntsParamGuard<cuestDFMOIntegralsComputeParameters_t> params(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t variableBufferSize{};
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = variable_device_bytes;
+
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor{};
+    cuestStatus_t status = cuestDFMOIntegralsComputeWorkspaceQuery(
+        cuest_handle,
+        cuest_df_plan_,
+        params.get(),
+        &variableBufferSize,
+        &temporaryWorkspaceDescriptor,
+        nleft.size(),
+        nleft.data(),
+        nright.data(),
+        nullptr,
+        nullptr,
+        nullptr);
+    if (status == CUEST_STATUS_SUCCESS) {
+        *out_desc = temporaryWorkspaceDescriptor;
+        return true;
+    }
+    if (status == CUEST_STATUS_EXCEPTION || status == CUEST_STATUS_INVALID_ARGUMENT ||
+        status == CUEST_STATUS_INVALID_SIZE) {
+        return false;
+    }
+    CHECK_CUEST(status);
+    return false;
+}
+
 void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                   const double* d_Cleft, const double* d_Cright, double* d_out) {
     size_t variable_device_bytes = 2000000000ULL;
