@@ -687,7 +687,7 @@ struct DlpnoGpuCcsdState::Impl {
         std::stringstream toc_entry;
         toc_entry << "QIA (PNO) " << pair_idx;
         auto q_ov = std::make_shared<Matrix>(toc_entry.str(), naux, nlmo * npno);
-        q_ov->load(psio, PSIF_DLPNO_QIA_PNO, psi::Matrix::SubBlocks);
+        q_ov->load(psio.get(), PSIF_DLPNO_QIA_PNO, psi::Matrix::SubBlocks);
         return q_ov;
     }
 
@@ -695,7 +695,7 @@ struct DlpnoGpuCcsdState::Impl {
         std::stringstream toc_entry;
         toc_entry << "QAB (PNO) " << pair_idx;
         auto q_vv = std::make_shared<Matrix>(toc_entry.str(), naux, npno * npno);
-        q_vv->load(psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
+        q_vv->load(psio.get(), PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
         return q_vv;
     }
 
