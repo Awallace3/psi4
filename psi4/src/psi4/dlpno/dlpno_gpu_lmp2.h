@@ -98,6 +98,50 @@ class DlpnoGpuLmp2 {
     std::unique_ptr<Impl> impl_;
 };
 
+struct DoiBlockSpan {
+    int npts = 0;        // number of points in this grid block
+    int nbf_blk = 0;     // number of active AOs in this grid block
+    size_t phi_off = 0;  // offset in h_phi_packed (row-major [npts, nbf_blk])
+    int pts_off = 0;     // point offset in [0, chunk_pts)
+    int bf_off = 0;      // offset in h_bf_map
+};
+
+/**
+ * GPU-accelerated Differential Overlap Integral (DOI) quadrature accumulator:
+ *   DOI_ij(i, j) = sqrt( sum_p w_p * phi_lmo(p, i)^2 * phi_lmo(p, j)^2 )
+ *   DOI_iu(i, u) = sqrt( sum_p w_p * phi_lmo(p, i)^2 * phi_pao(p, u)^2 )
+ *   DOI_uv(u, v) = sqrt( sum_p w_p * phi_pao(p, u)^2 * phi_pao(p, v)^2 )  (if need_uv)
+ *
+ * Host OpenMP threads evaluate AO values per grid block into compact chunks;
+ * GPU handles coalesced C_lmo/C_pao row gather, grouped-batched AO->LMO/PAO projections,
+ * fused square+weight scaling, and dense cuBLAS accumulation within DLPNO_GPU_MEMORY_MB.
+ */
+class DlpnoGpuDoi {
+   public:
+    DlpnoGpuDoi(const SharedMatrix& C_lmo, const SharedMatrix& C_pao, bool need_uv, Options& options);
+    ~DlpnoGpuDoi() noexcept;
+
+    DlpnoGpuDoi(const DlpnoGpuDoi&) = delete;
+    DlpnoGpuDoi& operator=(const DlpnoGpuDoi&) = delete;
+
+    size_t chunk_budget_bytes() const;
+
+    void accumulate_chunk(
+        const std::vector<DoiBlockSpan>& blocks,
+        const double* h_phi_packed,
+        size_t phi_elems,
+        const double* h_w_packed,
+        int chunk_pts,
+        const int* h_bf_map,
+        int total_bf_entries);
+
+    void finalize(SharedMatrix& DOI_ij, SharedMatrix& DOI_iu, SharedMatrix& DOI_uv);
+
+   private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace dlpno
 }  // namespace psi
 

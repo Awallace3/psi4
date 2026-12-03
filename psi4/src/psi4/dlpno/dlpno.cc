@@ -64,6 +64,7 @@
 #include <cusolverDn.h>
 #include <cuest.h>
 
+#include "dlpno_gpu_lmp2.h"
 #include "dlpno_gpu_pno.h"
 #include "psi4/lib3index/cuESTMOInts.h"
 #include "psi4/libfock/cuESTCommon.h"
@@ -471,6 +472,124 @@ void DLPNO::compute_overlap_ints() {
 #endif
     const bool need_uv = (algorithm_ != DLPNOMethod::MP2);
     const int max_points = grid.max_points();
+    const bool use_gpu_doi =
+        options_.get_bool("USE_CUEST") &&
+        (options_.get_bool("DLPNO_CUEST_DF_INTS") ||
+         options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM") ||
+         options_.get_bool("DLPNO_CUEST_LMP2"));
+
+    if (use_gpu_doi) {
+#ifdef USING_cuEST
+        std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
+        for (size_t thread = 0; thread < nthread; thread++) {
+            point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, max_points, nbf);
+        }
+
+        DOI_ij_ = std::make_shared<Matrix>("(i,j) Differential Overlap Integrals", naocc, naocc);
+        DOI_iu_ = std::make_shared<Matrix>("(i,u) Differential Overlap Integrals", naocc, npao);
+        if (need_uv) {
+            DOI_uv_ = std::make_shared<Matrix>("(u,v) Differential Overlap Integrals", npao, npao);
+        }
+
+        timer_on("Integration");
+        DlpnoGpuDoi gpu_doi(C_lmo_, C_pao_, need_uv, options_);
+        const size_t chunk_budget = gpu_doi.chunk_budget_bytes();
+        const auto& all_blocks = grid.blocks();
+        const size_t n_total_blocks = all_blocks.size();
+
+        std::vector<double> h_phi_packed;
+        std::vector<double> h_w_packed;
+        std::vector<int> h_bf_map;
+        std::vector<DoiBlockSpan> chunk_spans;
+        std::vector<size_t> chunk_q_idx;
+
+        size_t q_pos = 0;
+        while (q_pos < n_total_blocks) {
+            chunk_spans.clear();
+            chunk_q_idx.clear();
+            size_t phi_elems = 0;
+            int chunk_pts = 0;
+            int bf_entries = 0;
+
+            while (q_pos < n_total_blocks) {
+                const auto& blk = all_blocks[q_pos];
+                const int npts_b = blk->npoints();
+                const int nbf_b = blk->local_nbf();
+                if (npts_b <= 0 || nbf_b <= 0) {
+                    ++q_pos;
+                    continue;
+                }
+                const size_t next_phi = phi_elems + static_cast<size_t>(npts_b) * static_cast<size_t>(nbf_b);
+                const int next_pts = chunk_pts + npts_b;
+                const int next_bf = bf_entries + nbf_b;
+                const size_t est_bytes =
+                    (next_phi + static_cast<size_t>(next_pts) +
+                     static_cast<size_t>(next_bf) * static_cast<size_t>(naocc + npao) +
+                     static_cast<size_t>(next_pts) *
+                         static_cast<size_t>(2 * naocc + (need_uv ? 2 : 1) * npao)) *
+                        sizeof(double) +
+                    static_cast<size_t>(next_bf) * sizeof(int) +
+                    (chunk_spans.size() + 1) * 5 * sizeof(void*);
+                if (!chunk_spans.empty() && (next_pts > 16384 || est_bytes > chunk_budget)) {
+                    break;
+                }
+                chunk_spans.push_back({npts_b, nbf_b, phi_elems, chunk_pts, bf_entries});
+                chunk_q_idx.push_back(q_pos);
+                phi_elems = next_phi;
+                chunk_pts = next_pts;
+                bf_entries = next_bf;
+                ++q_pos;
+            }
+            if (chunk_spans.empty()) continue;
+
+            h_phi_packed.resize(phi_elems);
+            h_w_packed.resize(static_cast<size_t>(chunk_pts));
+            h_bf_map.resize(static_cast<size_t>(bf_entries));
+
+            const int n_chunk_blks = static_cast<int>(chunk_spans.size());
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int c = 0; c < n_chunk_blks; ++c) {
+                size_t thread = 0;
+#ifdef _OPENMP
+                thread = omp_get_thread_num();
+#endif
+                const auto& blk = all_blocks[chunk_q_idx[c]];
+                const auto& sp = chunk_spans[c];
+
+                point_funcs[thread]->compute_functions(blk);
+                auto point_values = point_funcs[thread]->basis_values()["PHI"];
+                const double* phi_ptr = point_values->pointer()[0];
+                const int lda_phi = point_values->ncol();
+
+                double* dst_phi = h_phi_packed.data() + sp.phi_off;
+                if (lda_phi == sp.nbf_blk) {
+                    std::memcpy(dst_phi, phi_ptr,
+                                static_cast<size_t>(sp.npts) * static_cast<size_t>(sp.nbf_blk) * sizeof(double));
+                } else {
+                    for (int p = 0; p < sp.npts; ++p) {
+                        std::memcpy(dst_phi + static_cast<size_t>(p) * static_cast<size_t>(sp.nbf_blk),
+                                    phi_ptr + static_cast<size_t>(p) * static_cast<size_t>(lda_phi),
+                                    static_cast<size_t>(sp.nbf_blk) * sizeof(double));
+                    }
+                }
+                std::memcpy(h_w_packed.data() + sp.pts_off, blk->w(),
+                            static_cast<size_t>(sp.npts) * sizeof(double));
+                const auto& bf_map = blk->functions_local_to_global();
+                std::memcpy(h_bf_map.data() + sp.bf_off, bf_map.data(),
+                            static_cast<size_t>(sp.nbf_blk) * sizeof(int));
+            }
+
+            gpu_doi.accumulate_chunk(chunk_spans, h_phi_packed.data(), phi_elems,
+                                     h_w_packed.data(), chunk_pts, h_bf_map.data(), bf_entries);
+        }
+
+        gpu_doi.finalize(DOI_ij_, DOI_iu_, DOI_uv_);
+        timer_off("Integration");
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO GPU options requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
 
     std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
     std::vector<Matrix> DOI_ij_temps(nthread);

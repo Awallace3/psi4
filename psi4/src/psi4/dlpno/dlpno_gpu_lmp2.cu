@@ -831,6 +831,53 @@ __global__ void pair_os_energy_kernel(
     }
 }
 
+// Coalesced row gather from row-major d_C_lmo[nbf, naocc] and d_C_pao[nbf, npao]
+// into packed block coefficient rows indexed by d_bf_map[0..total_bf_entries-1].
+__global__ void gather_doi_c_rows_kernel(
+    int total_bf_entries,
+    int naocc,
+    int npao,
+    const int* __restrict__ d_bf_map,
+    const double* __restrict__ d_C_lmo,
+    const double* __restrict__ d_C_pao,
+    double* __restrict__ d_c_lmo_blk,
+    double* __restrict__ d_c_pao_blk) {
+    const int k = blockIdx.x;
+    if (k >= total_bf_entries) return;
+
+    const int g = d_bf_map[k];
+    const double* src_lmo = d_C_lmo + static_cast<size_t>(g) * static_cast<size_t>(naocc);
+    double* dst_lmo = d_c_lmo_blk + static_cast<size_t>(k) * static_cast<size_t>(naocc);
+    for (int i = threadIdx.x; i < naocc; i += blockDim.x) {
+        dst_lmo[i] = src_lmo[i];
+    }
+
+    const double* src_pao = d_C_pao + static_cast<size_t>(g) * static_cast<size_t>(npao);
+    double* dst_pao = d_c_pao_blk + static_cast<size_t>(k) * static_cast<size_t>(npao);
+    for (int u = threadIdx.x; u < npao; u += blockDim.x) {
+        dst_pao[u] = src_pao[u];
+    }
+}
+
+// Fused in-place squaring of row-major phi_mo[chunk_pts, ncol] and optional point-weight scaling.
+__global__ void square_and_weight_doi_kernel(
+    size_t total_elems,
+    int ncol,
+    const double* __restrict__ d_w,
+    double* __restrict__ d_phi_mo,
+    double* __restrict__ d_phi_mo_w) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) return;
+
+    const double v = d_phi_mo[idx];
+    const double v2 = v * v;
+    d_phi_mo[idx] = v2;
+    if (d_phi_mo_w != nullptr) {
+        const size_t p = idx / static_cast<size_t>(ncol);
+        d_phi_mo_w[idx] = v2 * d_w[p];
+    }
+}
+
 // Tiny dense linear solver with partial pivoting for Pulay DIIS (dim <= ~16).
 bool solve_small_linear_system(std::vector<double>& A, std::vector<double>& b, int n) {
     for (int col = 0; col < n; ++col) {
@@ -2286,6 +2333,296 @@ DlpnoGpuLmp2Result DlpnoGpuLmp2::solve_lmp2(
         use_gpu_diis ? "GPU" : "host");
 
     return result;
+}
+
+struct DlpnoGpuDoi::Impl {
+    int nbf = 0;
+    int naocc = 0;
+    int npao = 0;
+    bool need_uv = false;
+    size_t rem_budget = 0;
+    size_t chunk_budget = 0;
+
+    GpuBuf<double> d_C_lmo;
+    GpuBuf<double> d_C_pao;
+    GpuBuf<double> d_DOI_ij;
+    GpuBuf<double> d_DOI_iu;
+    GpuBuf<double> d_DOI_uv;
+
+    size_t n_chunks = 0;
+    size_t n_blocks = 0;
+    size_t n_points = 0;
+    double t_gpu_s = 0.0;
+};
+
+DlpnoGpuDoi::DlpnoGpuDoi(const SharedMatrix& C_lmo, const SharedMatrix& C_pao, bool need_uv, Options& options)
+    : impl_(std::make_unique<Impl>()) {
+    cuest_common::ensure_cuest_initialized();
+
+    impl_->nbf = C_lmo->nrow();
+    impl_->naocc = C_lmo->ncol();
+    impl_->npao = C_pao->ncol();
+    impl_->need_uv = need_uv;
+
+    size_t free_bytes = 0;
+    const size_t budget = compute_gpu_budget(options, &free_bytes);
+
+    const size_t c_lmo_elems = static_cast<size_t>(impl_->nbf) * static_cast<size_t>(impl_->naocc);
+    const size_t c_pao_elems = static_cast<size_t>(impl_->nbf) * static_cast<size_t>(impl_->npao);
+    const size_t doi_ij_elems = static_cast<size_t>(impl_->naocc) * static_cast<size_t>(impl_->naocc);
+    const size_t doi_iu_elems = static_cast<size_t>(impl_->naocc) * static_cast<size_t>(impl_->npao);
+    const size_t doi_uv_elems = need_uv ? (static_cast<size_t>(impl_->npao) * static_cast<size_t>(impl_->npao)) : 0;
+    const size_t fixed_bytes = (c_lmo_elems + c_pao_elems + doi_ij_elems + doi_iu_elems + doi_uv_elems) * sizeof(double);
+
+    if (fixed_bytes >= budget) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DOI Integration: fixed matrix state (" << fixed_bytes
+            << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    impl_->rem_budget = budget - fixed_bytes;
+    impl_->chunk_budget = std::min<size_t>(256ULL << 20, (impl_->rem_budget * 3) / 4);
+
+    impl_->d_C_lmo = GpuBuf<double>(c_lmo_elems, "DLPNO DOI C_lmo");
+    impl_->d_C_pao = GpuBuf<double>(c_pao_elems, "DLPNO DOI C_pao");
+    impl_->d_DOI_ij = GpuBuf<double>(doi_ij_elems, "DLPNO DOI_ij");
+    impl_->d_DOI_iu = GpuBuf<double>(doi_iu_elems, "DLPNO DOI_iu");
+    if (need_uv) {
+        impl_->d_DOI_uv = GpuBuf<double>(doi_uv_elems, "DLPNO DOI_uv");
+    }
+
+    if (c_lmo_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(impl_->d_C_lmo.get(), C_lmo->pointer()[0], c_lmo_elems * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream_handle));
+    }
+    if (c_pao_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(impl_->d_C_pao.get(), C_pao->pointer()[0], c_pao_elems * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream_handle));
+    }
+    if (doi_ij_elems > 0) {
+        CHECK_CUDA(cudaMemsetAsync(impl_->d_DOI_ij.get(), 0, doi_ij_elems * sizeof(double), stream_handle));
+    }
+    if (doi_iu_elems > 0) {
+        CHECK_CUDA(cudaMemsetAsync(impl_->d_DOI_iu.get(), 0, doi_iu_elems * sizeof(double), stream_handle));
+    }
+    if (doi_uv_elems > 0) {
+        CHECK_CUDA(cudaMemsetAsync(impl_->d_DOI_uv.get(), 0, doi_uv_elems * sizeof(double), stream_handle));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+}
+
+DlpnoGpuDoi::~DlpnoGpuDoi() noexcept = default;
+
+size_t DlpnoGpuDoi::chunk_budget_bytes() const { return impl_->chunk_budget; }
+
+void DlpnoGpuDoi::accumulate_chunk(
+    const std::vector<DoiBlockSpan>& blocks,
+    const double* h_phi_packed,
+    size_t phi_elems,
+    const double* h_w_packed,
+    int chunk_pts,
+    const int* h_bf_map,
+    int total_bf_entries) {
+    if (blocks.empty() || chunk_pts <= 0 || total_bf_entries <= 0 || impl_->naocc <= 0 || impl_->npao <= 0) {
+        return;
+    }
+
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+    CublasStateGuard cublas_guard;
+
+    const int naocc = impl_->naocc;
+    const int npao = impl_->npao;
+    const size_t nblk = blocks.size();
+
+    const size_t c_lmo_blk_elems = static_cast<size_t>(total_bf_entries) * static_cast<size_t>(naocc);
+    const size_t c_pao_blk_elems = static_cast<size_t>(total_bf_entries) * static_cast<size_t>(npao);
+    const size_t phi_lmo_elems = static_cast<size_t>(chunk_pts) * static_cast<size_t>(naocc);
+    const size_t phi_pao_elems = static_cast<size_t>(chunk_pts) * static_cast<size_t>(npao);
+    const size_t chunk_bytes =
+        (phi_elems + static_cast<size_t>(chunk_pts) + c_lmo_blk_elems + c_pao_blk_elems +
+         2 * phi_lmo_elems + (impl_->need_uv ? 2 : 1) * phi_pao_elems) * sizeof(double) +
+        static_cast<size_t>(total_bf_entries) * sizeof(int) +
+        5 * nblk * sizeof(void*);
+
+    if (chunk_bytes > impl_->rem_budget) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DOI Integration: chunk working set (" << chunk_bytes
+            << " B) exceeds remaining GPU budget " << impl_->rem_budget << " B.";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    GpuBuf<double> d_phi(phi_elems, "DLPNO DOI phi");
+    GpuBuf<double> d_w(static_cast<size_t>(chunk_pts), "DLPNO DOI w");
+    GpuBuf<int> d_bf_map(static_cast<size_t>(total_bf_entries), "DLPNO DOI bf_map");
+    GpuBuf<double> d_c_lmo_blk(c_lmo_blk_elems, "DLPNO DOI c_lmo_blk");
+    GpuBuf<double> d_c_pao_blk(c_pao_blk_elems, "DLPNO DOI c_pao_blk");
+    GpuBuf<double> d_phi_lmo(phi_lmo_elems, "DLPNO DOI phi_lmo");
+    GpuBuf<double> d_phi_lmo_w(phi_lmo_elems, "DLPNO DOI phi_lmo_w");
+    GpuBuf<double> d_phi_pao(phi_pao_elems, "DLPNO DOI phi_pao");
+    GpuBuf<double> d_phi_pao_w(impl_->need_uv ? phi_pao_elems : 0, "DLPNO DOI phi_pao_w");
+
+    CHECK_CUDA(cudaMemcpyAsync(d_phi.get(), h_phi_packed, phi_elems * sizeof(double),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_w.get(), h_w_packed, static_cast<size_t>(chunk_pts) * sizeof(double),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_bf_map.get(), h_bf_map, static_cast<size_t>(total_bf_entries) * sizeof(int),
+                               cudaMemcpyHostToDevice, stream_handle));
+
+    gather_doi_c_rows_kernel<<<static_cast<unsigned int>(total_bf_entries), 256, 0, stream_handle>>>(
+        total_bf_entries, naocc, npao, d_bf_map.get(),
+        impl_->d_C_lmo.get(), impl_->d_C_pao.get(),
+        d_c_lmo_blk.get(), d_c_pao_blk.get());
+    CHECK_CUDA(cudaGetLastError());
+
+    // Group grid blocks by (npts, nbf_blk) for cublasDgemmGroupedBatched AO -> LMO/PAO projections.
+    std::vector<int> order(nblk);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return std::make_pair(blocks[a].npts, blocks[a].nbf_blk) <
+               std::make_pair(blocks[b].npts, blocks[b].nbf_blk);
+    });
+
+    std::vector<const double*> h_A_lmo(nblk), h_A_pao(nblk), h_B_phi(nblk);
+    std::vector<double*> h_C_lmo_out(nblk), h_C_pao_out(nblk);
+    std::vector<cublasOperation_t> opN;
+    std::vector<int> m_lmo, m_pao, n_arr, k_arr, lda_lmo, lda_pao, ldb_arr, gsize;
+    std::vector<double> alpha_arr, beta_arr;
+
+    for (size_t idx = 0; idx < nblk; ++idx) {
+        const auto& sp = blocks[order[idx]];
+        h_A_lmo[idx] = d_c_lmo_blk.get() + static_cast<size_t>(sp.bf_off) * static_cast<size_t>(naocc);
+        h_A_pao[idx] = d_c_pao_blk.get() + static_cast<size_t>(sp.bf_off) * static_cast<size_t>(npao);
+        h_B_phi[idx] = d_phi.get() + sp.phi_off;
+        h_C_lmo_out[idx] = d_phi_lmo.get() + static_cast<size_t>(sp.pts_off) * static_cast<size_t>(naocc);
+        h_C_pao_out[idx] = d_phi_pao.get() + static_cast<size_t>(sp.pts_off) * static_cast<size_t>(npao);
+
+        if (!gsize.empty() && n_arr.back() == sp.npts && k_arr.back() == sp.nbf_blk) {
+            gsize.back() += 1;
+        } else {
+            opN.push_back(CUBLAS_OP_N);
+            m_lmo.push_back(naocc);
+            m_pao.push_back(npao);
+            n_arr.push_back(sp.npts);
+            k_arr.push_back(sp.nbf_blk);
+            lda_lmo.push_back(naocc);
+            lda_pao.push_back(npao);
+            ldb_arr.push_back(sp.nbf_blk);
+            alpha_arr.push_back(1.0);
+            beta_arr.push_back(0.0);
+            gsize.push_back(1);
+        }
+    }
+
+    GpuBuf<const double*> d_A_lmo(nblk, "DLPNO DOI ptr A_lmo");
+    GpuBuf<const double*> d_A_pao(nblk, "DLPNO DOI ptr A_pao");
+    GpuBuf<const double*> d_B_phi(nblk, "DLPNO DOI ptr B_phi");
+    GpuBuf<double*> d_C_lmo_out(nblk, "DLPNO DOI ptr C_lmo");
+    GpuBuf<double*> d_C_pao_out(nblk, "DLPNO DOI ptr C_pao");
+
+    CHECK_CUDA(cudaMemcpyAsync(d_A_lmo.get(), h_A_lmo.data(), nblk * sizeof(const double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_A_pao.get(), h_A_pao.data(), nblk * sizeof(const double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_B_phi.get(), h_B_phi.data(), nblk * sizeof(const double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_C_lmo_out.get(), h_C_lmo_out.data(), nblk * sizeof(double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_C_pao_out.get(), h_C_pao_out.data(), nblk * sizeof(double*),
+                               cudaMemcpyHostToDevice, stream_handle));
+
+    const int n_groups = static_cast<int>(gsize.size());
+    CHECK_CUBLAS(cublasDgemmGroupedBatched(
+        cublas_handle, opN.data(), opN.data(),
+        m_lmo.data(), n_arr.data(), k_arr.data(),
+        alpha_arr.data(),
+        d_A_lmo.get(), lda_lmo.data(),
+        d_B_phi.get(), ldb_arr.data(),
+        beta_arr.data(),
+        d_C_lmo_out.get(), lda_lmo.data(),
+        n_groups, gsize.data()));
+
+    CHECK_CUBLAS(cublasDgemmGroupedBatched(
+        cublas_handle, opN.data(), opN.data(),
+        m_pao.data(), n_arr.data(), k_arr.data(),
+        alpha_arr.data(),
+        d_A_pao.get(), lda_pao.data(),
+        d_B_phi.get(), ldb_arr.data(),
+        beta_arr.data(),
+        d_C_pao_out.get(), lda_pao.data(),
+        n_groups, gsize.data()));
+
+    const unsigned int lmo_grid = static_cast<unsigned int>((phi_lmo_elems + 255) / 256);
+    square_and_weight_doi_kernel<<<lmo_grid, 256, 0, stream_handle>>>(
+        phi_lmo_elems, naocc, d_w.get(), d_phi_lmo.get(), d_phi_lmo_w.get());
+    CHECK_CUDA(cudaGetLastError());
+
+    const unsigned int pao_grid = static_cast<unsigned int>((phi_pao_elems + 255) / 256);
+    square_and_weight_doi_kernel<<<pao_grid, 256, 0, stream_handle>>>(
+        phi_pao_elems, npao, d_w.get(), d_phi_pao.get(), impl_->need_uv ? d_phi_pao_w.get() : nullptr);
+    CHECK_CUDA(cudaGetLastError());
+
+    // Dense chunk-wide accumulation across all chunk_pts points in one BLAS-3 GEMM per DOI matrix.
+    const double one = 1.0;
+    CHECK_CUBLAS(cublasDgemm(
+        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+        naocc, naocc, chunk_pts,
+        &one, d_phi_lmo.get(), naocc,
+        d_phi_lmo_w.get(), naocc,
+        &one, impl_->d_DOI_ij.get(), naocc));
+
+    CHECK_CUBLAS(cublasDgemm(
+        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+        npao, naocc, chunk_pts,
+        &one, d_phi_pao.get(), npao,
+        d_phi_lmo_w.get(), naocc,
+        &one, impl_->d_DOI_iu.get(), npao));
+
+    if (impl_->need_uv) {
+        CHECK_CUBLAS(cublasDgemm(
+            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+            npao, npao, chunk_pts,
+            &one, d_phi_pao.get(), npao,
+            d_phi_pao_w.get(), npao,
+            &one, impl_->d_DOI_uv.get(), npao));
+    }
+
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    impl_->n_chunks += 1;
+    impl_->n_blocks += nblk;
+    impl_->n_points += static_cast<size_t>(chunk_pts);
+    impl_->t_gpu_s += std::chrono::duration<double>(clock::now() - t0).count();
+}
+
+void DlpnoGpuDoi::finalize(SharedMatrix& DOI_ij, SharedMatrix& DOI_iu, SharedMatrix& DOI_uv) {
+    const size_t doi_ij_elems = static_cast<size_t>(impl_->naocc) * static_cast<size_t>(impl_->naocc);
+    const size_t doi_iu_elems = static_cast<size_t>(impl_->naocc) * static_cast<size_t>(impl_->npao);
+    const size_t doi_uv_elems = impl_->need_uv ? (static_cast<size_t>(impl_->npao) * static_cast<size_t>(impl_->npao)) : 0;
+
+    if (doi_ij_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(DOI_ij->pointer()[0], impl_->d_DOI_ij.get(), doi_ij_elems * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream_handle));
+    }
+    if (doi_iu_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(DOI_iu->pointer()[0], impl_->d_DOI_iu.get(), doi_iu_elems * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream_handle));
+    }
+    if (doi_uv_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(DOI_uv->pointer()[0], impl_->d_DOI_uv.get(), doi_uv_elems * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream_handle));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    DOI_ij->sqrt_this();
+    DOI_iu->sqrt_this();
+    if (impl_->need_uv) {
+        DOI_uv->sqrt_this();
+    }
+
+    outfile->Printf(
+        "\n    cuEST DOI Integration summary: chunks=%zu, blocks=%zu, points=%zu, gpu=%.3fs\n\n",
+        impl_->n_chunks, impl_->n_blocks, impl_->n_points, impl_->t_gpu_s);
 }
 
 }  // namespace dlpno
