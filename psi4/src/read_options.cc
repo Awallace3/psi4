@@ -260,6 +260,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     not change the result. This is not a cap on total device memory: plans, AO
     matrices and fixed SDK workspace come on top. !expert -*/
     options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
+    /*- Densities passed to one cuEST Grid-K exchange call (CPKS right-hand sides,
+    F-SAPT per-orbital exchange). Must be positive. Each extra density holds two
+    more nbf x nbf device matrices; the result does not change. !expert -*/
+    options.add_int("CUEST_GRIDK_DENSITY_BATCH", 1);
     /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
     (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;
     changing this cutoff affects only the exchange fit, not the SCF orbital
@@ -1525,6 +1529,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         reuse its cached scalar DF integrals or the occupied-virtual DF storage
         exceeds the FISAPT memory budget on cuEST. -*/
         options.add_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM", "AUTO", "AUTO DF CUEST_JK CUEST_DFMO CUEST_DFMO_DIRECT");
+        /*- With non-DF cuEST J/K (|globals__cuest_j_build| DIRECT or |globals__cuest_k_build|
+        GRID*), evaluate the (a b'|a' b) F-SAPT exchange term from integral-direct cuEST DF
+        pair dots in |scf__df_basis_scf| instead of one Grid-K build per localized orbital.
+        Much faster for large systems, but the fragment exchange then no longer sums
+        exactly to the scalar Grid-K exchange (it differs by the DF-vs-Grid-K error). !expert -*/
+        options.add_bool("FISAPT_FSAPT_EXCH_DF", false);
         /*- Do F-SAPT induction scaling? (ratio of HF induction to F-SAPT induction) -*/
         options.add_bool("FISAPT_FSAPT_IND_SCALE", true);
         /*- Do F-SAPT coupled response? Uses the HF-like gap + 4J - K - K^T Hessian

@@ -5504,22 +5504,60 @@ void with_orbital_jk(const std::shared_ptr<cuESTJK>& cached, const std::shared_p
 
 // J[L_i L_i^T] gives the orbital Coulomb potential. With right coefficients,
 // K[L_i R_i^T] gives the mixed exchange operator for this single orbital pair.
+// Build a cuEST DF plan while the SCF runs Direct-J / Grid-K: the builder reads
+// CUEST_J_BUILD / CUEST_K_BUILD from the global options, so switch them to DF for
+// this scope and restore them afterwards.
+class ScopedDFBuild {
+   public:
+    ScopedDFBuild(Options& options, bool active) : options_(options), active_(active) {
+        if (!active_) return;
+        j_ = options_.get_str("CUEST_J_BUILD");
+        k_ = options_.get_str("CUEST_K_BUILD");
+        options_.set_global_str("CUEST_J_BUILD", "DF");
+        options_.set_global_str("CUEST_K_BUILD", "DF");
+    }
+    ~ScopedDFBuild() {
+        if (!active_) return;
+        options_.set_global_str("CUEST_J_BUILD", j_);
+        options_.set_global_str("CUEST_K_BUILD", k_);
+    }
+    ScopedDFBuild(const ScopedDFBuild&) = delete;
+    ScopedDFBuild& operator=(const ScopedDFBuild&) = delete;
+
+   private:
+    Options& options_;
+    bool active_;
+    std::string j_, k_;
+};
+
 void visit_orbital_jk(JK& jk, const SharedMatrix& left, const SharedMatrix& right,
-                      const std::function<void(int, SharedMatrix)>& consume) {
+                      const std::function<void(int, SharedMatrix)>& consume, int batch = 1) {
+    // Up to `batch` single-orbital densities per compute(); cuEST Grid-K takes
+    // them in one call (CUEST_GRIDK_DENSITY_BATCH), other builders loop.
+    const int n = left->ncol();
+    const int width = std::max(1, std::min(batch, n));
     jk.C_left().clear();
     jk.C_right().clear();
-    auto column = std::make_shared<Matrix>("Left orbital", left->nrow(), 1);
-    jk.C_left().push_back(column);
-    SharedMatrix rcolumn;
-    if (right) {
-        rcolumn = std::make_shared<Matrix>("Right orbital", right->nrow(), 1);
-        jk.C_right().push_back(rcolumn);
+    std::vector<SharedMatrix> columns, rcolumns;
+    for (int k = 0; k < width; ++k) {
+        columns.push_back(std::make_shared<Matrix>("Left orbital", left->nrow(), 1));
+        if (right) rcolumns.push_back(std::make_shared<Matrix>("Right orbital", right->nrow(), 1));
     }
-    for (int i = 0; i < left->ncol(); ++i) {
-        C_DCOPY(left->nrow(), &left->pointer()[0][i], left->ncol(), column->pointer()[0], 1);
-        if (right) C_DCOPY(right->nrow(), &right->pointer()[0][i], right->ncol(), rcolumn->pointer()[0], 1);
+    for (int first = 0; first < n; first += width) {
+        const int count = std::min(width, n - first);
+        jk.C_left().clear();
+        jk.C_right().clear();
+        for (int k = 0; k < count; ++k) {
+            const int i = first + k;
+            C_DCOPY(left->nrow(), &left->pointer()[0][i], left->ncol(), columns[k]->pointer()[0], 1);
+            jk.C_left().push_back(columns[k]);
+            if (right) {
+                C_DCOPY(right->nrow(), &right->pointer()[0][i], right->ncol(), rcolumns[k]->pointer()[0], 1);
+                jk.C_right().push_back(rcolumns[k]);
+            }
+        }
         jk.compute();
-        consume(i, right ? jk.K().front() : jk.J().front());
+        for (int k = 0; k < count; ++k) consume(first + k, right ? jk.K()[k] : jk.J()[k]);
     }
 }
 
@@ -5946,17 +5984,26 @@ void FISAPT::fexch() {
     auto b_proj = scf::cpscf::doublet(options_, CvirA, Sbr, false, true);
     auto a_proj = scf::cpscf::doublet(options_, CvirB, Sas, false, true);
 #ifdef USING_cuEST
-    if (!dfh_->is_initialized() && options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK" &&
-        !fsapt_non_df_jk(options_)) {
-        outfile->Printf("    F-SAPT exchange: tiled cuEST DFMO orbital-pair dots\n");
-        auto gpu = fragment_plan_;
+    // FISAPT_FSAPT_EXCH_DF: under Direct-J / Grid-K, take this term from an
+    // integral-direct DF plan (na*nb*naux tiles, no AO three-index tensor) instead
+    // of min(na, nb) Grid-K builds. Fragment exchange then differs from the scalar
+    // Grid-K exchange by the DF error.
+    const bool exch_df = fsapt_non_df_jk(options_) && options_.get_bool("FISAPT_FSAPT_EXCH_DF");
+    if (!dfh_->is_initialized() &&
+        (exch_df || (options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK" && !fsapt_non_df_jk(options_)))) {
+        outfile->Printf("    F-SAPT exchange: %s\n", exch_df ? "integral-direct cuEST DF orbital-pair dots (FISAPT_FSAPT_EXCH_DF)"
+                                                         : "tiled cuEST DFMO orbital-pair dots");
+        std::shared_ptr<cuESTJK> gpu = exch_df ? nullptr : fragment_plan_;
+        const bool owned = !gpu;
+        ScopedDFBuild df_scope(options_, exch_df);
         if (!gpu) gpu = std::dynamic_pointer_cast<cuESTJK>(
             orbital_jk_plan(primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_, false));
         if (!gpu) throw PSIEXCEPTION("F-SAPT DFMO exchange requires a cuEST JK object.");
+        if (exch_df) gpu->enable_integral_direct();
         E_exch3 = gpu->df_pair_dots(LoccA, b_proj, a_proj, LoccB);
         E_exch3->scale(-2.0);
         E_exch3p = E_exch3->pointer();
-        if (!fragment_plan_) gpu->finalize();
+        if (owned) gpu->finalize();
     } else
 #endif
     if (!dfh_->is_initialized()) {
@@ -5975,7 +6022,7 @@ void FISAPT::fexch() {
                                           &kr->pointer()[0][j], kr->ncol());
                     E_exch3p[from_a ? i : j][from_a ? j : i] = -2.0 * value;
                 }
-            });
+            }, options_.get_int("CUEST_GRIDK_DENSITY_BATCH"));
         });
     } else {
         // Contract the virtual overlaps into the MO coefficients before the DF transform:
