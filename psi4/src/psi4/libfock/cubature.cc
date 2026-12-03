@@ -3099,6 +3099,7 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
 
     if (scheme_ == SBECKE) {
         constexpr double invRCut = 0.2;
+        constexpr double kSubnormalFloor = 1e-280;
         for (int i = 0; i < natom; ++i) {
             const double di = dist[i];
             double pi = prod[i];
@@ -3114,11 +3115,14 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
                 const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                 const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
                 pi *= (1.0 - p3) * 0.5;
-                prod[j] *= (1.0 + p3) * 0.5;
+                if (pi < kSubnormalFloor) pi = 0.0;
+                double pj = prod[j] * ((1.0 + p3) * 0.5);
+                prod[j] = (pj >= kSubnormalFloor) ? pj : 0.0;
             }
             prod[i] = pi;
         }
     } else {
+        constexpr double kSubnormalFloor = 1e-280;
         for (int i = 0; i < natom; ++i) {
             const double di = dist[i];
             double pi = prod[i];
@@ -3131,7 +3135,9 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
                 const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                 const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
                 pi *= (1.0 - p3) * 0.5;
-                prod[j] *= (1.0 + p3) * 0.5;
+                if (pi < kSubnormalFloor) pi = 0.0;
+                double pj = prod[j] * ((1.0 + p3) * 0.5);
+                prod[j] = (pj >= kSubnormalFloor) ? pj : 0.0;
             }
             prod[i] = pi;
         }
@@ -3203,6 +3209,11 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
             }
         }
 
+        // Prevent IEEE-754 FP64 subnormal/denormal traps in prod_blk on large molecules:
+        // since s = (1 +/- p3)/2 is either 0.0 or >= 2^-54 (~5.55e-17), flushing prod < 1e-280
+        // to 0.0 guarantees prod * s >= 5.55e-297 >> 2.225e-308 (never subnormal!) with zero
+        // numerical impact (264 orders of magnitude below FP64 machine epsilon).
+        constexpr double kSubnormalFloor = 1e-280;
         if (scheme_ == SBECKE) {
             constexpr double invRCut = 0.2;
             for (int i = 0; i < natom; ++i) {
@@ -3227,8 +3238,10 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
                         const double p1 = nu * (3.0 - nu * nu) * 0.5;
                         const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                         const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
-                        pi[k] *= (1.0 - p3) * 0.5;
-                        pj[k] *= (1.0 + p3) * 0.5;
+                        const double npi = pi[k] * ((1.0 - p3) * 0.5);
+                        const double npj = pj[k] * ((1.0 + p3) * 0.5);
+                        pi[k] = (npi >= kSubnormalFloor) ? npi : 0.0;
+                        pj[k] = (npj >= kSubnormalFloor) ? npj : 0.0;
                     }
                 }
                 for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
@@ -3255,8 +3268,10 @@ void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int coun
                         const double p1 = nu * (3.0 - nu * nu) * 0.5;
                         const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
                         const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
-                        pi[k] *= (1.0 - p3) * 0.5;
-                        pj[k] *= (1.0 + p3) * 0.5;
+                        const double npi = pi[k] * ((1.0 - p3) * 0.5);
+                        const double npj = pj[k] * ((1.0 + p3) * 0.5);
+                        pi[k] = (npi >= kSubnormalFloor) ? npi : 0.0;
+                        pj[k] = (npj >= kSubnormalFloor) ? npj : 0.0;
                     }
                 }
                 for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
