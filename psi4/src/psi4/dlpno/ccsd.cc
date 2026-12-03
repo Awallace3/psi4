@@ -46,6 +46,9 @@
 #include "psi4/libpsi4util/process.h"
 #include "psi4/libqt/qt.h"
 
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <algorithm>
 
@@ -55,6 +58,63 @@
 
 namespace psi {
 namespace dlpno {
+
+namespace {
+
+// Work-buffer budget (in doubles) for one call of accumulate_dressed_A_term. The auxiliary index is
+// processed in chunks sized to fit this budget, so the scratch does not grow with the pair's
+// auxiliary domain: 2^17 doubles = 1 MiB per thread.
+constexpr size_t A_TERM_CHUNK_DOUBLES = size_t(1) << 17;
+
+// A_{ij}^{ab} += \sum_Q \widetilde{B}^{Q}_{ac} t_{ij}^{cd} \widetilde{B}^{Q}_{bd}  (Jiang Eq. 76)
+// with the T1-dressed integrals formed on the fly,
+// \widetilde{B}^{Q}_{ac} = B^{Q}_{ac} - t_{k}^{a} B^{Q}_{kc}  (Jiang Eq. 93).
+//
+// For a chunk of nq auxiliary functions the dressed integrals are stored as X[a, (Q, c)], so that
+//   1. X[a, (Q,c)]  = B[a, (Q,c)] - T_n^T[a, k] B[k, (Q,c)]   (one GEMM)
+//   2. Y[(a,Q), d]  = X[(a,Q), c] t[c, d]                     (one GEMM)
+//   3. A[a, b]     += Y[a, (Q,d)] X[b, (Q,d)]                 (one GEMM, sums over Q and d)
+//
+// Qab: naux * (npno, npno), Qma: naux * (nlmo, npno), T_n: (nlmo, npno), T_ij and A: (npno, npno)
+void accumulate_dressed_A_term(const std::vector<SharedMatrix>& Qab, const std::vector<SharedMatrix>& Qma,
+                               Matrix& T_n, Matrix& T_ij, Matrix& A, size_t chunk_doubles) {
+    const size_t naux = Qab.size();
+    const size_t npno = A.rowdim();
+    const size_t nlmo = T_n.rowdim();
+    if (naux == 0 || npno == 0) return;
+
+    const size_t doubles_per_aux = (2 * npno + nlmo) * npno;
+    const size_t naux_chunk = std::max<size_t>(1, std::min(naux, chunk_doubles / doubles_per_aux));
+
+    std::vector<double> X(npno * naux_chunk * npno);
+    std::vector<double> Y(npno * naux_chunk * npno);
+    std::vector<double> M(nlmo * naux_chunk * npno);
+
+    for (size_t q_start = 0; q_start < naux; q_start += naux_chunk) {
+        const size_t nq = std::min(naux_chunk, naux - q_start);
+        const size_t ld = nq * npno;
+
+        // Pack B^Q_{ac} -> X[a, (Q,c)] and B^Q_{kc} -> M[k, (Q,c)]
+        for (size_t q = 0; q < nq; ++q) {
+            const double* qab = Qab[q_start + q]->pointer()[0];
+            for (size_t a = 0; a < npno; ++a) {
+                std::copy_n(qab + a * npno, npno, X.data() + a * ld + q * npno);
+            }
+            const double* qma = Qma[q_start + q]->pointer()[0];
+            for (size_t k = 0; k < nlmo; ++k) {
+                std::copy_n(qma + k * npno, npno, M.data() + k * ld + q * npno);
+            }
+        }
+
+        if (nlmo > 0) {
+            C_DGEMM('T', 'N', npno, ld, nlmo, -1.0, T_n.pointer()[0], npno, M.data(), ld, 1.0, X.data(), ld);
+        }
+        C_DGEMM('N', 'N', npno * nq, npno, npno, 1.0, X.data(), npno, T_ij.pointer()[0], npno, 0.0, Y.data(), npno);
+        C_DGEMM('N', 'T', npno, npno, ld, 1.0, Y.data(), ld, X.data(), ld, 1.0, A.pointer()[0], npno);
+    }
+}
+
+}  // namespace
 
 DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {}
 DLPNOCCSD::~DLPNOCCSD() {}
@@ -2382,10 +2442,24 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
     }
 
+    // BENCH-ONLY instrumentation
+    const char* bench_env = std::getenv("DLPNO_ATERM");
+    const bool bench_old = bench_env && std::string(bench_env) == "old";
+    const bool bench_check = std::getenv("DLPNO_ATERM_CHECK") != nullptr;
+    const size_t bench_chunk = std::getenv("DLPNO_ATERM_CHUNK") ? std::stoull(std::getenv("DLPNO_ATERM_CHUNK")) : A_TERM_CHUNK_DOUBLES;
+    std::vector<double> bench_load(nthreads, 0.0), bench_aterm(nthreads, 0.0), bench_pair(nthreads, 0.0);
+    std::vector<double> bench_maxdiff(nthreads, 0.0), bench_maxabs(nthreads, 0.0);
+    auto bench_loop_t0 = std::chrono::steady_clock::now();
+
     // Compute residual for doubles amplitude
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
         int ij = ij_sorted_by_cost[ij_idx];
+        int bench_thread = 0;
+#ifdef _OPENMP
+        bench_thread = omp_get_thread_num();
+#endif
+        auto bench_pair_t0 = std::chrono::steady_clock::now();
 
         auto &[i, j] = ij_to_i_j_[ij];
         bool is_weak_pair = (i_j_to_ij_strong_[i][j] == -1);
@@ -2410,8 +2484,12 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             auto A_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
             A_ij->zero();
 
+            // BENCH-ONLY instrumentation (DLPNO_ATERM=old|new, DLPNO_ATERM_CHECK=1)
+            auto bench_t0 = std::chrono::steady_clock::now();
             auto qma_ij = QIA_PNO(ij); // naux_ij * (nlmo_ij, npno_ij)
             auto qab_ij = QAB_PNO(ij); // naux_ij * (npno_ij, npno_ij)
+            auto bench_t1 = std::chrono::steady_clock::now();
+            if (bench_old || bench_check) {
             for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
                 // This performs the T1-dressing of Qab on the fly, as this intermeidate is only used once
                 // \widetilde{B}^{Q}_{ab} = B^{Q}_{ab} - t_{k}^{a} B^{Q}_{kb} (Jiang Eq. 93)
@@ -2421,6 +2499,26 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
                 // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
                 A_ij->add(linalg::triplet(Qab_t1, T_iajb_[ij], Qab_t1, false, false, true)); // (a, c) (c, d) (b, d)
             } // end q_ij
+            }
+            if (!bench_old || bench_check) {
+                auto A_new = std::make_shared<Matrix>(npno_ij, npno_ij);
+                accumulate_dressed_A_term(qab_ij, qma_ij, *T_n_ij_[ij], *T_iajb_[ij], *A_new, bench_chunk);
+                if (bench_check) {
+                    double d = 0.0, amax = 0.0;
+                    for (int a = 0; a < npno_ij; ++a)
+                        for (int b = 0; b < npno_ij; ++b) {
+                            d = std::max(d, std::fabs(A_new->get(a, b) - A_ij->get(a, b)));
+                            amax = std::max(amax, std::fabs(A_ij->get(a, b)));
+                        }
+                    bench_maxdiff[bench_thread] = std::max(bench_maxdiff[bench_thread], d);
+                    bench_maxabs[bench_thread] = std::max(bench_maxabs[bench_thread], amax);
+                } else {
+                    A_ij = A_new;
+                }
+            }
+            auto bench_t2 = std::chrono::steady_clock::now();
+            bench_load[bench_thread] += std::chrono::duration<double>(bench_t1 - bench_t0).count();
+            bench_aterm[bench_thread] += std::chrono::duration<double>(bench_t2 - bench_t1).count();
             R_iajb[ij]->add(A_ij);
             if (i != j) R_iajb[ji]->add(A_ij->transpose());
 
@@ -2546,7 +2644,19 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             G_ij->subtract(T_ik);
         }
         Rn_iajb[ij]->add(G_ij);
+        bench_pair[bench_thread] += std::chrono::duration<double>(std::chrono::steady_clock::now() - bench_pair_t0).count();
     } // end ij
+
+    {  // BENCH-ONLY report
+        double loop_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - bench_loop_t0).count();
+        double s_load = 0.0, s_aterm = 0.0, s_pair = 0.0, mdiff = 0.0, mabs = 0.0;
+        for (int t = 0; t < nthreads; ++t) {
+            s_load += bench_load[t]; s_aterm += bench_aterm[t]; s_pair += bench_pair[t];
+            mdiff = std::max(mdiff, bench_maxdiff[t]); mabs = std::max(mabs, bench_maxabs[t]);
+        }
+        outfile->Printf("  @ATERM algo=%s threads=%d chunk=%zu load_tsum=%.4f aterm_tsum=%.4f pairloop_tsum=%.4f pairloop_wall=%.4f maxdiff=%.3e maxabsA=%.3e\n",
+                        bench_check ? "check" : (bench_old ? "old" : "new"), nthreads, bench_chunk, s_load, s_aterm, s_pair, loop_wall, mdiff, mabs);
+    }
 
     // Add the contributions from projection corrections
 #pragma omp parallel for schedule(dynamic, 1)
