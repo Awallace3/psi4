@@ -2882,6 +2882,8 @@ class NuclearWeightMgr {
     ~NuclearWeightMgr();
     double GetStratmannCutoff(int A) const;
     double computeNuclearWeight(MassPoint mp, int A, double stratmannCutoff) const;
+    void computeNuclearWeightsBatch(const MassPoint *pts, int count, int A, double stratmannCutoff,
+                                    double *weights_out) const;
 };
 
 const char *NuclearWeightMgr::nuclearschemenames[] = {"NAIVE", "BECKE", "TREUTLER", "STRATMANN",
@@ -3138,6 +3140,140 @@ double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratm
     double denominator = 0.0;
     for (int i = 0; i < natom; ++i) denominator += prod[i];
     return prod[A] / denominator;
+}
+
+void NuclearWeightMgr::computeNuclearWeightsBatch(const MassPoint *pts, int count, int A, double stratmannCutoff,
+                                                  double *weights_out) const {
+    if (count <= 0) return;
+    const int natom = static_cast<int>(atom_x_.size());
+    if (natom <= 1) {
+        for (int k = 0; k < count; ++k) weights_out[k] = 1.0;
+        return;
+    }
+    if (scheme_ == STRATMANN) {
+        for (int k = 0; k < count; ++k) {
+            weights_out[k] = computeNuclearWeight(pts[k], A, stratmannCutoff);
+        }
+        return;
+    }
+
+    // Evaluate 8 grid points simultaneously across the upper triangle (j > i):
+    // each point lane k = 0..7 is completely independent, eliminating the scalar
+    // loop-carried FP multiplication chain so -O3 -march=native auto-vectorizes cleanly
+    // (AVX2/AVX-512) with bit-for-bit exact per-point arithmetic.
+    constexpr int VEC = 8;
+    thread_local std::vector<double> dist_vec;
+    thread_local std::vector<double> prod_vec;
+    const size_t needed = static_cast<size_t>(natom) * VEC;
+    if (dist_vec.size() < needed) {
+        dist_vec.resize(needed);
+        prod_vec.resize(needed);
+    }
+
+    const double *__restrict ax = atom_x_.data();
+    const double *__restrict ay = atom_y_.data();
+    const double *__restrict az = atom_z_.data();
+    double *__restrict dist_blk = dist_vec.data();
+    double *__restrict prod_blk = prod_vec.data();
+
+    for (int base = 0; base < count; base += VEC) {
+        const int nb = (count - base < VEC) ? (count - base) : VEC;
+        alignas(64) double px[VEC], py[VEC], pz[VEC];
+        for (int k = 0; k < nb; ++k) {
+            px[k] = pts[base + k].x;
+            py[k] = pts[base + k].y;
+            pz[k] = pts[base + k].z;
+        }
+        for (int k = nb; k < VEC; ++k) {
+            px[k] = px[0];
+            py[k] = py[0];
+            pz[k] = pz[0];
+        }
+
+        for (int l = 0; l < natom; ++l) {
+            const double alx = ax[l], aly = ay[l], alz = az[l];
+            double *__restrict dl = dist_blk + static_cast<size_t>(l) * VEC;
+            double *__restrict pl = prod_blk + static_cast<size_t>(l) * VEC;
+            for (int k = 0; k < VEC; ++k) {
+                const double dx = px[k] - alx;
+                const double dy = py[k] - aly;
+                const double dz = pz[k] - alz;
+                dl[k] = sqrt(dx * dx + dy * dy + dz * dz);
+                pl[k] = 1.0;
+            }
+        }
+
+        if (scheme_ == SBECKE) {
+            constexpr double invRCut = 0.2;
+            for (int i = 0; i < natom; ++i) {
+                const double *__restrict di_ptr = dist_blk + static_cast<size_t>(i) * VEC;
+                double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
+                alignas(64) double di[VEC], pi[VEC];
+                for (int k = 0; k < VEC; ++k) {
+                    di[k] = di_ptr[k];
+                    pi[k] = pi_ptr[k];
+                }
+                const double *__restrict inv_i = inv_dist_[i];
+                const double *__restrict a_i = amatrix_[i];
+                for (int j = i + 1; j < natom; ++j) {
+                    const double inv_r = (inv_i[j] > invRCut) ? inv_i[j] : invRCut;
+                    const double a_ij = a_i[j];
+                    const double *__restrict dj = dist_blk + static_cast<size_t>(j) * VEC;
+                    double *__restrict pj = prod_blk + static_cast<size_t>(j) * VEC;
+                    for (int k = 0; k < VEC; ++k) {
+                        double mu = (di[k] - dj[k]) * inv_r;
+                        mu = (mu < -1.0) ? -1.0 : ((mu > 1.0) ? 1.0 : mu);
+                        const double nu = mu + a_ij * (1.0 - mu * mu);
+                        const double p1 = nu * (3.0 - nu * nu) * 0.5;
+                        const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
+                        const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
+                        pi[k] *= (1.0 - p3) * 0.5;
+                        pj[k] *= (1.0 + p3) * 0.5;
+                    }
+                }
+                for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
+            }
+        } else {
+            for (int i = 0; i < natom; ++i) {
+                const double *__restrict di_ptr = dist_blk + static_cast<size_t>(i) * VEC;
+                double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
+                alignas(64) double di[VEC], pi[VEC];
+                for (int k = 0; k < VEC; ++k) {
+                    di[k] = di_ptr[k];
+                    pi[k] = pi_ptr[k];
+                }
+                const double *__restrict inv_i = inv_dist_[i];
+                const double *__restrict a_i = amatrix_[i];
+                for (int j = i + 1; j < natom; ++j) {
+                    const double inv_ij = inv_i[j];
+                    const double a_ij = a_i[j];
+                    const double *__restrict dj = dist_blk + static_cast<size_t>(j) * VEC;
+                    double *__restrict pj = prod_blk + static_cast<size_t>(j) * VEC;
+                    for (int k = 0; k < VEC; ++k) {
+                        const double mu = (di[k] - dj[k]) * inv_ij;
+                        const double nu = mu + a_ij * (1.0 - mu * mu);
+                        const double p1 = nu * (3.0 - nu * nu) * 0.5;
+                        const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
+                        const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
+                        pi[k] *= (1.0 - p3) * 0.5;
+                        pj[k] *= (1.0 + p3) * 0.5;
+                    }
+                }
+                for (int k = 0; k < VEC; ++k) pi_ptr[k] = pi[k];
+            }
+        }
+
+        alignas(64) double denom[VEC];
+        for (int k = 0; k < VEC; ++k) denom[k] = 0.0;
+        for (int i = 0; i < natom; ++i) {
+            const double *__restrict pi_ptr = prod_blk + static_cast<size_t>(i) * VEC;
+            for (int k = 0; k < VEC; ++k) denom[k] += pi_ptr[k];
+        }
+        const double *__restrict num_ptr = prod_blk + static_cast<size_t>(A) * VEC;
+        for (int k = 0; k < nb; ++k) {
+            weights_out[base + k] = num_ptr[k] / denom[k];
+        }
+    }
 }
 
 class OrientationMgr {
@@ -4021,7 +4157,7 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
     }
 
 // Iterate over atoms
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 1)
     for (int A = 0; A < molecule_->natom(); A++) {
         int Z = molecule_->true_atomic_number(A);
         double stratmannCutoff = nuc.GetStratmannCutoff(A);
@@ -4077,16 +4213,24 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
 
                 // RMP: And this stuff! This whole thing is completely and utterly FUBAR.
                 spherical_grids_[A].push_back(SphericalGrid::build("Unknown", numAngPts, anggrid));
-                for (int j = 0; j < numAngPts; j++) {
-                    MassPoint mp = {r[i] * anggrid[j].x, r[i] * anggrid[j].y, r[i] * anggrid[j].z,
-                                    wr[i] * anggrid[j].w};
-                    mp = std_orientation.MoveIntoPosition(mp, A);
-                    mp.w *= nuc.computeNuclearWeight(mp, A, stratmannCutoff);
-
-                    if (std::abs(mp.w) > weightcut) {
-                        atomic_grids_[A].push_back(mp);
+                MassPoint mp_batch[64];
+                double w_batch[64];
+                for (int j0 = 0; j0 < numAngPts; j0 += 64) {
+                    const int nb = (numAngPts - j0 < 64) ? (numAngPts - j0) : 64;
+                    for (int k = 0; k < nb; ++k) {
+                        const int j = j0 + k;
+                        MassPoint mp = {r[i] * anggrid[j].x, r[i] * anggrid[j].y, r[i] * anggrid[j].z,
+                                        wr[i] * anggrid[j].w};
+                        mp_batch[k] = std_orientation.MoveIntoPosition(mp, A);
                     }
-                    assert(!std::isnan(mp.w));
+                    nuc.computeNuclearWeightsBatch(mp_batch, nb, A, stratmannCutoff, w_batch);
+                    for (int k = 0; k < nb; ++k) {
+                        mp_batch[k].w *= w_batch[k];
+                        if (std::abs(mp_batch[k].w) > weightcut) {
+                            atomic_grids_[A].push_back(mp_batch[k]);
+                        }
+                        assert(!std::isnan(mp_batch[k].w));
+                    }
                 }
             }
         } else {
@@ -4100,13 +4244,21 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
             const MassPoint *sg =
                 (opt.namedGrid == 0) ? StandardGridMgr::GetSG0grid(Z) : StandardGridMgr::GetSG1grid(Z);
 
-            for (int i = 0; i < npts; i++) {
-                MassPoint mp = std_orientation.MoveIntoPosition(sg[i], A);
-                mp.w *= nuc.computeNuclearWeight(mp, A, stratmannCutoff);
-                if (std::abs(mp.w) > weightcut) {
-                    atomic_grids_[A].push_back(mp);
+            MassPoint mp_batch[64];
+            double w_batch[64];
+            for (int i0 = 0; i0 < npts; i0 += 64) {
+                const int nb = (npts - i0 < 64) ? (npts - i0) : 64;
+                for (int k = 0; k < nb; ++k) {
+                    mp_batch[k] = std_orientation.MoveIntoPosition(sg[i0 + k], A);
                 }
-                assert(!std::isnan(mp.w));
+                nuc.computeNuclearWeightsBatch(mp_batch, nb, A, stratmannCutoff, w_batch);
+                for (int k = 0; k < nb; ++k) {
+                    mp_batch[k].w *= w_batch[k];
+                    if (std::abs(mp_batch[k].w) > weightcut) {
+                        atomic_grids_[A].push_back(mp_batch[k]);
+                    }
+                    assert(!std::isnan(mp_batch[k].w));
+                }
             }
         }
     }
