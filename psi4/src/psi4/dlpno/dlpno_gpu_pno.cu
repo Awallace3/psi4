@@ -1096,6 +1096,9 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     double t_d2h_scatter_s = 0.0;
     int potrf_fallbacks = 0;
     size_t n_chunks_total = 0;
+    double sum_naux_eff = 0.0, sum_A_eff = 0.0;
+    double sum_ncan_eff = 0.0, sum_C_eff = 0.0;
+    double sum_npao_eff = 0.0, sum_P_eff = 0.0;
 
     const double one = 1.0, zero = 0.0;
 
@@ -1253,6 +1256,14 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             int max_n_can = 0;
             for (int b = 0; b < B; ++b) max_n_can = std::max(max_n_can, h_n_can[b]);
             const int C = (max_n_can > 0) ? std::min(P, quantize_dim(max_n_can)) : 0;
+            for (int b = 0; b < B; ++b) {
+                sum_naux_eff += static_cast<double>(h_meta[b].naux_u);
+                sum_A_eff += static_cast<double>(A);
+                sum_npao_eff += static_cast<double>(h_meta[b].npao_u);
+                sum_P_eff += static_cast<double>(P);
+                sum_ncan_eff += static_cast<double>(h_n_can[b]);
+                sum_C_eff += static_cast<double>(C);
+            }
 
             if (C == 0) {
                 d_L_full.reset();
@@ -1964,11 +1975,14 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     outfile->Printf("    PNO truncation energy = %.12f\n", out.de_pno_total);
     outfile->Printf(
         "\n    cuEST PNO Transform summary: gather=%.3fs, metric+K=%.3fs, orth+can=%.3fs, pno_eig=%.3fs, d2h+scatter=%.3fs\n"
-        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d\n\n",
+        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
         t_gather_s, t_metric_k_s, t_orth_can_s, t_pno_eig_s, t_d2h_scatter_s,
         n_unique, p_buckets.size(), n_chunks_total,
         has_gpu_qia ? "GPU-resident" : "host-pinned",
-        potrf_fallbacks);
+        potrf_fallbacks,
+        (sum_naux_eff > 0.0) ? (sum_A_eff / sum_naux_eff) : 1.0,
+        (sum_npao_eff > 0.0) ? (sum_P_eff / sum_npao_eff) : 1.0,
+        (sum_ncan_eff > 0.0) ? (sum_C_eff / sum_ncan_eff) : 1.0);
 
 #pragma omp parallel for schedule(static, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {

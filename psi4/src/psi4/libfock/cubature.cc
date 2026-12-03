@@ -2850,12 +2850,16 @@ class NuclearWeightMgr {
     std::shared_ptr<Molecule> molecule_;
     double **inv_dist_;
     double **amatrix_;
+    std::vector<double> atom_x_;
+    std::vector<double> atom_y_;
+    std::vector<double> atom_z_;
     ////
 
     inline double distToAtom(MassPoint mp, int A) const {
-        return sqrt((mp.x - molecule_->x(A)) * (mp.x - molecule_->x(A)) +
-                    (mp.y - molecule_->y(A)) * (mp.y - molecule_->y(A)) +
-                    (mp.z - molecule_->z(A)) * (mp.z - molecule_->z(A)));
+        const double dx = mp.x - atom_x_[A];
+        const double dy = mp.y - atom_y_[A];
+        const double dz = mp.z - atom_z_[A];
+        return sqrt(dx * dx + dy * dy + dz * dz);
     }
 
     static double BeckeMu(double ri, double rj, double inv_rij);
@@ -2889,6 +2893,14 @@ NuclearWeightMgr::NuclearWeightMgr(std::shared_ptr<Molecule> mol, int scheme) {
     molecule_ = mol;
     inv_dist_ = block_matrix(natom, natom);
     amatrix_ = block_matrix(natom, natom);
+    atom_x_.resize(natom);
+    atom_y_.resize(natom);
+    atom_z_.resize(natom);
+    for (int A = 0; A < natom; A++) {
+        atom_x_[A] = mol->x(A);
+        atom_y_[A] = mol->y(A);
+        atom_z_[A] = mol->z(A);
+    }
 
     // inv_dist[A][B] = 1/(distance between atoms A and B)
     for (int A = 0; A < natom; A++) {
@@ -3023,33 +3035,109 @@ double NuclearWeightMgr::GetStratmannCutoff(int A) const {
 
 double NuclearWeightMgr::computeNuclearWeight(MassPoint mp, int A, double stratmannCutoff) const {
     // Stratmann's step function gives us this handy check
-    if (scheme_ == STRATMANN && distToAtom(mp, A) <= stratmannCutoff) return 1;
+    if (scheme_ == STRATMANN && distToAtom(mp, A) <= stratmannCutoff) return 1.0;
 
-    int natom = molecule_->natom();
-    // Find the distance from point mp to each atom in the molecule.
-    std::vector<double> dist(natom);
-    for (int l = 0; l < natom; l++) dist[l] = distToAtom(mp, l);
+    const int natom = static_cast<int>(atom_x_.size());
+    if (natom <= 1) return 1.0;
 
-    double (*stepFunction)(double) = (scheme_ == STRATMANN) ? StratmannStepFunction : BeckeStepFunction;
-    double (*muFunction)(double, double, double) = (scheme_ == SBECKE) ? SmoothBeckeMu : BeckeMu;
-
-    double numerator = NAN;
-    double denominator = 0;
-    for (int i = 0; i < natom; i++) {
-        double prod = 1;
-        for (int j = 0; j < natom; j++) {
-            if (i == j) continue;
-            // if ( dist[j] >= (dist[i]+RCut) ) continue; // sugested cutoff
-            double mu = muFunction(dist[i], dist[j], inv_dist_[i][j]);
-            double nu = mu + amatrix_[i][j] * (1 - mu * mu);  // Adjust for ratios between atomic radii
-            double s = stepFunction(nu);
-            prod *= s;
-            if (prod == 0) break;  // Under the Stratmann scheme, this should happen often enough to be worth the test.
-        }
-        if (i == A) numerator = prod;  // Meow: If we do `i == A' first, then we can check to see if numerator == 0...
-        denominator += prod;
+    // Reusable per-thread scratch buffers avoid per-grid-point heap allocations.
+    thread_local std::vector<double> dist_buf;
+    thread_local std::vector<double> prod_buf;
+    if (static_cast<int>(dist_buf.size()) < natom) {
+        dist_buf.resize(natom);
+        prod_buf.resize(natom);
     }
-    return numerator / denominator;
+    double *__restrict dist = dist_buf.data();
+    const double *__restrict ax = atom_x_.data();
+    const double *__restrict ay = atom_y_.data();
+    const double *__restrict az = atom_z_.data();
+    const double px_mp = mp.x, py_mp = mp.y, pz_mp = mp.z;
+    for (int l = 0; l < natom; ++l) {
+        const double dx = px_mp - ax[l];
+        const double dy = py_mp - ay[l];
+        const double dz = pz_mp - az[l];
+        dist[l] = sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    if (scheme_ == STRATMANN) {
+        auto eval_atom = [&](int i) -> double {
+            const double di = dist[i];
+            const double *__restrict inv_i = inv_dist_[i];
+            double prod = 1.0;
+            for (int j = 0; j < natom; ++j) {
+                if (i == j) continue;
+                const double mu = (di - dist[j]) * inv_i[j];
+                if (mu > 0.64) return 0.0;
+                if (mu >= -0.64) {
+                    const double x = mu * (1.0 / 0.64);
+                    const double x2 = x * x;
+                    const double z = x * (35.0 + x2 * (-35.0 + x2 * (21.0 + x2 * -5.0))) * (1.0 / 16.0);
+                    prod *= (1.0 - z) * 0.5;
+                    if (prod == 0.0) return 0.0;
+                }
+            }
+            return prod;
+        };
+        const double numerator = eval_atom(A);
+        if (numerator == 0.0) return 0.0;
+        double denominator = numerator;
+        for (int i = 0; i < natom; ++i) {
+            if (i == A) continue;
+            denominator += eval_atom(i);
+        }
+        return numerator / denominator;
+    }
+
+    // NAIVE, BECKE, TREUTLER, and SBECKE all satisfy exact antisymmetry:
+    //   mu(j, i) = -mu(i, j), amatrix[j][i] = -amatrix[i][j]  =>  nu(j, i) = -nu(i, j)
+    //   BeckeStep(-nu) = 1.0 - BeckeStep(nu),
+    // so only the upper triangle (j > i) needs evaluation with no indirect function calls.
+    double *__restrict prod = prod_buf.data();
+    for (int i = 0; i < natom; ++i) prod[i] = 1.0;
+
+    if (scheme_ == SBECKE) {
+        constexpr double invRCut = 0.2;
+        for (int i = 0; i < natom; ++i) {
+            const double di = dist[i];
+            double pi = prod[i];
+            const double *__restrict inv_i = inv_dist_[i];
+            const double *__restrict a_i = amatrix_[i];
+            for (int j = i + 1; j < natom; ++j) {
+                const double inv_r = (inv_i[j] > invRCut) ? inv_i[j] : invRCut;
+                double mu = (di - dist[j]) * inv_r;
+                if (mu < -1.0) mu = -1.0;
+                else if (mu > 1.0) mu = 1.0;
+                const double nu = mu + a_i[j] * (1.0 - mu * mu);
+                const double p1 = nu * (3.0 - nu * nu) * 0.5;
+                const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
+                const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
+                pi *= (1.0 - p3) * 0.5;
+                prod[j] *= (1.0 + p3) * 0.5;
+            }
+            prod[i] = pi;
+        }
+    } else {
+        for (int i = 0; i < natom; ++i) {
+            const double di = dist[i];
+            double pi = prod[i];
+            const double *__restrict inv_i = inv_dist_[i];
+            const double *__restrict a_i = amatrix_[i];
+            for (int j = i + 1; j < natom; ++j) {
+                const double mu = (di - dist[j]) * inv_i[j];
+                const double nu = mu + a_i[j] * (1.0 - mu * mu);
+                const double p1 = nu * (3.0 - nu * nu) * 0.5;
+                const double p2 = p1 * (3.0 - p1 * p1) * 0.5;
+                const double p3 = p2 * (3.0 - p2 * p2) * 0.5;
+                pi *= (1.0 - p3) * 0.5;
+                prod[j] *= (1.0 + p3) * 0.5;
+            }
+            prod[i] = pi;
+        }
+    }
+
+    double denominator = 0.0;
+    for (int i = 0; i < natom; ++i) denominator += prod[i];
+    return prod[A] / denominator;
 }
 
 class OrientationMgr {
