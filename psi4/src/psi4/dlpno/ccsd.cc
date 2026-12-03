@@ -29,6 +29,7 @@
 #include "dlpno.h"
 #include "sparse.h"
 #ifdef USING_cuEST
+#include "dlpno_gpu_ccsd.h"
 #include "dlpno_gpu_lmp2.h"
 #include "dlpno_gpu_pno.h"
 #endif
@@ -1747,57 +1748,85 @@ void DLPNOCCSD::compute_pno_integrals() {
     std::time_t time_start = std::time(nullptr);
     std::time_t time_lap = std::time(nullptr);
 
-    // Sort pairs by the approximate number of operations (for maximal parallel efficiency)
-    std::vector<std::pair<int, size_t>> ij_cost_tuple(n_lmo_pairs);
-    
+    std::vector<int> ij_sorted_by_cost;
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+#ifdef USING_cuEST
+        DlpnoGpuCcsdIntArgs gpu_args{
+            basisset_, ribasis_, molecule_->natom(), static_cast<int>(i_j_to_ij_.size()),
+            full_metric_, qij_, qia_, qab_,
+            riatom_to_lmos_ext_, riatom_to_paos_ext_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_, riatom_to_pao_pairs_dense_,
+            ij_to_i_j_, i_j_to_ij_, ij_to_ji_, i_j_to_ij_strong_,
+            lmo_to_paos_, lmopair_to_lmos_, lmopair_to_paos_, lmopair_to_ribfs_,
+            X_pno_, n_pno_, K_iajb_,
+            options_, write_qia_pno_, write_qab_pno_, psio_,
+            K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
+            J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
+            Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_
+        };
+        ij_sorted_by_cost = compute_pno_integrals_gpu(gpu_args);
+        if (ij_sorted_by_cost.empty()) {
+            std::time_t time_stop = std::time(nullptr);
+            int time_elapsed = (int)time_stop - (int)time_start;
+            outfile->Printf("    Integral Computation Complete!!! Time Elapsed: %4d seconds\n\n", time_elapsed);
+            return;
+        }
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_CCSD=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    } else {
+        // Sort pairs by the approximate number of operations (for maximal parallel efficiency)
+        std::vector<std::pair<int, size_t>> ij_cost_tuple(n_lmo_pairs);
+
 #pragma omp parallel for
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
 
-        const int npao_ij = lmopair_to_paos_[ij].size();
-        const int naux_ij = lmopair_to_ribfs_[ij].size();
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        
-        size_t cost = 0;
+            const int npao_ij = lmopair_to_paos_[ij].size();
+            const int naux_ij = lmopair_to_ribfs_[ij].size();
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
-        if (i <= j) {
-            // Cost of transforming q_vv from PAO to PNO basis
-            cost += naux_ij * npao_ij * npao_ij * n_pno_[ij];
-            cost += naux_ij * npao_ij * n_pno_[ij] * n_pno_[ij];
-            // Cost of transforming q_ov from PAO to PNO basis
-            cost += naux_ij * npao_ij * nlmo_ij * n_pno_[ij];
+            size_t cost = 0;
 
-            // For strong pairs, there are the non-projected integrals
-            if (i_j_to_ij_strong_[i][j] != -1) {
+            if (i <= j) {
+                // Cost of transforming q_vv from PAO to PNO basis
+                cost += naux_ij * npao_ij * npao_ij * n_pno_[ij];
+                cost += naux_ij * npao_ij * n_pno_[ij] * n_pno_[ij];
+                // Cost of transforming q_ov from PAO to PNO basis
+                cost += naux_ij * npao_ij * nlmo_ij * n_pno_[ij];
 
-                std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
+                // For strong pairs, there are the non-projected integrals
+                if (i_j_to_ij_strong_[i][j] != -1) {
+                    std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
 
-                for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                    int k = lmopair_to_lmos_[ij][k_ij];
-                    extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
-                }
+                    for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                        int k = lmopair_to_lmos_[ij][k_ij];
+                        extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
+                    }
 
-                const int npao_ext_ij = extended_pao_domain.size();
-                cost += naux_ij * npao_ext_ij * npao_ij * n_pno_[ij]; // Most expensive step in forming non-projected integrals
-            } // end if
+                    const int npao_ext_ij = extended_pao_domain.size();
+                    cost += naux_ij * npao_ext_ij * npao_ij * n_pno_[ij]; // Most expensive step in forming non-projected integrals
+                } // end if
+            }
+
+            ij_cost_tuple[ij] = std::make_pair(ij, cost);
         }
 
-        ij_cost_tuple[ij] = std::make_pair(ij, cost);
-    }
-    
-    std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+        std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
+            return (a.second > b.second);
+        });
 
-    std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
-    
+        ij_sorted_by_cost.resize(n_lmo_pairs);
+
 #pragma omp parallel for
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
+        for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
+            ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
+        }
     }
 
+    const int n_work_pairs = static_cast<int>(ij_sorted_by_cost.size());
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
+    for (int ij_idx = 0; ij_idx < n_work_pairs; ++ij_idx) {
         int ij = ij_sorted_by_cost[ij_idx];
 
         auto &[i, j] = ij_to_i_j_[ij];

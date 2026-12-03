@@ -1603,7 +1603,7 @@ void DLPNO::compute_qia_cuest() {
 
     if (!ribasis_->has_puream()) {
         throw PSIEXCEPTION(
-            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2); '" +
+            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2 / DF_BASIS_CC); '" +
             ribasis_->name() + "' is Cartesian.");
     }
 
@@ -1951,7 +1951,7 @@ void DLPNO::compute_qij_qab_cuest() {
 
     if (!ribasis_->has_puream()) {
         throw PSIEXCEPTION(
-            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2); '" +
+            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2 / DF_BASIS_CC); '" +
             ribasis_->name() + "' is Cartesian.");
     }
 

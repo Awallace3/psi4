@@ -169,8 +169,8 @@ def test_cuest_dlpno_ccsd_stage_toggles():
 @uusing("cuest")
 def test_cuest_dlpno_ccsd_cartesian_aux_rejected():
     _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
-    with pytest.raises(psi4.PsiException, match="Cartesian"):
+    with pytest.raises(RuntimeError, match="Cartesian"):
         _run_dlpno_cc(
             scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True,
-            extra_opts={"df_basis_mp2": "6-31+g*", "puream": False},
+            extra_opts={"df_basis_cc": "6-31+g*", "puream": False},
         )

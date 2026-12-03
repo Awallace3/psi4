@@ -1,0 +1,117 @@
+/*
+ * @BEGIN LICENSE
+ *
+ * Psi4: an open-source quantum chemistry software package
+ *
+ * Copyright (c) 2007-2026 The Psi4 Developers.
+ *
+ * The copyrights for code used from other parties are included in
+ * the corresponding files.
+ *
+ * This file is part of Psi4.
+ *
+ * Psi4 is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * Psi4 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Psi4; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * @END LICENSE
+ */
+
+#ifndef PSI4_SRC_PSI4_DLPNO_DLPNO_GPU_CCSD_H_
+#define PSI4_SRC_PSI4_DLPNO_DLPNO_GPU_CCSD_H_
+
+#ifdef USING_cuEST
+
+#include "psi4/libmints/typedefs.h"
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace psi {
+
+class BasisSet;
+class Options;
+class PSIO;
+
+namespace dlpno {
+
+struct DlpnoGpuCcsdIntArgs {
+    // Global static inputs
+    const std::shared_ptr<BasisSet>& basisset;
+    const std::shared_ptr<BasisSet>& ribasis;
+    int natom;
+    int naocc;
+    const SharedMatrix& full_metric;
+    const std::vector<SharedMatrix>& qij;
+    const std::vector<SharedMatrix>& qia;
+    const std::vector<SharedMatrix>& qab;
+    const std::vector<std::vector<int>>& riatom_to_lmos_ext;
+    const std::vector<std::vector<int>>& riatom_to_paos_ext;
+    const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense;
+    const std::vector<std::vector<int>>& riatom_to_paos_ext_dense;
+    const std::vector<std::vector<std::vector<int>>>& riatom_to_pao_pairs_dense;
+
+    // Pair maps and PNOs
+    const std::vector<std::pair<int, int>>& ij_to_i_j;
+    const std::vector<std::vector<int>>& i_j_to_ij;
+    const std::vector<int>& ij_to_ji;
+    const std::vector<std::vector<int>>& i_j_to_ij_strong;
+    const std::vector<std::vector<int>>& lmo_to_paos;
+    const std::vector<std::vector<int>>& lmopair_to_lmos;
+    const std::vector<std::vector<int>>& lmopair_to_paos;
+    const std::vector<std::vector<int>>& lmopair_to_ribfs;
+    const std::vector<SharedMatrix>& X_pno;
+    const std::vector<int>& n_pno;
+    const std::vector<SharedMatrix>& K_iajb;
+
+    // Options and disk IO
+    Options& options;
+    bool write_qia_pno;
+    bool write_qab_pno;
+    std::shared_ptr<PSIO> psio;
+
+    // Outputs
+    std::vector<SharedMatrix>& K_mibj;
+    std::vector<SharedMatrix>& J_ijmb;
+    std::vector<SharedMatrix>& L_mibj;
+    std::vector<SharedMatrix>& L_iajb;
+    std::vector<std::vector<SharedMatrix>>& J_ikac_non_proj;
+    std::vector<std::vector<SharedMatrix>>& K_iakc_non_proj;
+    std::vector<SharedMatrix>& K_ivvv;
+    std::vector<std::vector<SharedMatrix>>& Qma_ij;
+    std::vector<std::vector<SharedMatrix>>& Qab_ij;
+    std::vector<SharedMatrix>& i_Qk_ij;
+    std::vector<SharedMatrix>& i_Qa_ij;
+};
+
+/**
+ * GPU-accelerated implementation of DLPNOCCSD::compute_pno_integrals().
+ *
+ * Replaces per-pair 11x LU + 1x DSYEV metric solves with chunk-batched Cholesky
+ * J_ij = L * L^T (cusolverDnDpotrfBatched) + L^{-1} / L^{-T} TRSM (100% invariant
+ * across all Q-index contractions in DLPNO-CCSD), eliminates redundant strong-pair
+ * PAO->PNO half-transforms (reusing q_vv_partial for both J_ikac and q_vv, and
+ * q_ov_ext for both K_iakc and q_ov), and executes all gathers, transforms, and
+ * contractions on GPU under DLPNO_GPU_MEMORY_MB (with automatic host-streaming
+ * fallback for sparse DF inputs when memory is tight).
+ */
+// Returns list of unique pair indices where batched Cholesky was non-SPD (empty in normal runs)
+// so the caller can evaluate only those pairs via host eigensolve/LU fallback.
+std::vector<int> compute_pno_integrals_gpu(DlpnoGpuCcsdIntArgs& args);
+
+}  // namespace dlpno
+}  // namespace psi
+
+#endif  // USING_cuEST
+
+#endif  // PSI4_SRC_PSI4_DLPNO_DLPNO_GPU_CCSD_H_
