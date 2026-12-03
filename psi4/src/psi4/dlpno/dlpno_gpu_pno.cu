@@ -843,6 +843,7 @@ __global__ void count_pnos_ccsd_kernel(
         __syncthreads();
     }
     const double occ_total = s_red[0];
+    __syncthreads();
 
     const double thresh = m.pno_thresh;
     const double e_target = t_cut_energy * fabs(d_e_init[b]);
@@ -891,6 +892,7 @@ __global__ void count_pnos_ccsd_kernel(
                 __syncthreads();
             }
             e_sub += s_red[0];
+            __syncthreads();
         }
         ++cnt;
     }
