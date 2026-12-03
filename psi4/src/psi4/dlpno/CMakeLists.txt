@@ -6,6 +6,11 @@ list(APPEND sources
   wrapper.cc
   sparse.cc
   )
+if(TARGET cuEST::cuEST)
+    list(APPEND sources
+        dlpno_gpu_lmp2.cu
+        )
+endif()
 psi4_add_module(bin dlpno sources)
 if (psi4_ENABLE_PRECOMPILE_HEADERS)
     target_precompile_headers(dlpno REUSE_FROM psio)

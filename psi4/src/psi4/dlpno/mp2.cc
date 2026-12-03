@@ -28,6 +28,9 @@
 
 #include "dlpno.h"
 #include "sparse.h"
+#ifdef USING_cuEST
+#include "dlpno_gpu_lmp2.h"
+#endif
 
 #include "psi4/lib3index/3index.h"
 #include "psi4/libdiis/diismanager.h"
@@ -59,6 +62,18 @@ DLPNOMP2::DLPNOMP2(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn
 DLPNOMP2::~DLPNOMP2() {}
 
 void DLPNOMP2::compute_pno_overlaps() {
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_LMP2")) {
+#ifdef USING_cuEST
+        gpu_lmp2_ = std::make_unique<DlpnoGpuLmp2>();
+        gpu_lmp2_->compute_pno_overlaps(
+            nalpha_ - nfrzc(), S_pao_, F_lmo_, ij_to_i_j_, i_j_to_ij_, ij_to_ji_,
+            lmopair_to_paos_, X_pno_, n_pno_, options_);
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_LMP2=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
 
@@ -99,6 +114,23 @@ void DLPNOMP2::compute_pno_overlaps() {
 }
 
 void DLPNOMP2::lmp2_iterations() {
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_LMP2")) {
+#ifdef USING_cuEST
+        if (!gpu_lmp2_) {
+            throw PSIEXCEPTION("DLPNOMP2::lmp2_iterations: GPU LMP2 state not initialized by compute_pno_overlaps.");
+        }
+        auto res = gpu_lmp2_->solve_lmp2(
+            F_lmo_, ij_to_i_j_, ij_to_ji_, K_iajb_, T_iajb_, Tt_iajb_, e_pno_, n_pno_, options_);
+        e_lmp2_ = res.e_lmp2;
+        e_lmp2_os_ = res.e_lmp2_os;
+        e_lmp2_ss_ = res.e_lmp2_ss;
+        gpu_lmp2_.reset();
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_LMP2=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
 
@@ -324,6 +356,7 @@ void DLPNOMP2::print_header() {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         const bool df_ints_gpu = options_.get_bool("DLPNO_CUEST_DF_INTS");
+        const bool lmp2_gpu = options_.get_bool("DLPNO_CUEST_LMP2");
         const char* math_mode = options_.get_bool("CUEST_MIXED_PRECISION") ? "mixed (default)" : "native FP64";
         const char* ints_mode = options_.get_bool("CUEST_INTS_DIRECT") ? "direct" : "stored";
         const int gpu_mem_mb = options_.get_int("DLPNO_GPU_MEMORY_MB");
@@ -331,6 +364,7 @@ void DLPNOMP2::print_header() {
         outfile->Printf("    GPU-Accelerated DLPNO-MP2 (NVIDIA cuEST)\n");
         outfile->Printf("  --------------------------------------------\n");
         outfile->Printf("    DF Ints on GPU:        %s\n", df_ints_gpu ? "enabled" : "disabled (CPU)");
+        outfile->Printf("    Overlaps+LMP2 on GPU:  %s\n", lmp2_gpu ? "enabled" : "disabled (CPU)");
         outfile->Printf("    cuEST math mode:       %s\n", math_mode);
         outfile->Printf("    3-index integral mode: %s\n", ints_mode);
         if (gpu_mem_mb > 0) {

@@ -46,6 +46,10 @@
 namespace psi {
 namespace dlpno {
 
+#ifdef USING_cuEST
+class DlpnoGpuLmp2;
+#endif
+
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
 
 // Equations refer to Pinski et al. (JCP 143, 034108, 2015; DOI: 10.1063/1.4926879)
@@ -279,6 +283,9 @@ class DLPNOMP2 : public DLPNO {
     // PNO overlap matrices
     std::vector<std::vector<SharedMatrix>> S_pno_ij_kj_; ///< pno overlaps
     std::vector<std::vector<SharedMatrix>> S_pno_ij_ik_; ///< pnooverlaps
+#ifdef USING_cuEST
+    std::unique_ptr<DlpnoGpuLmp2> gpu_lmp2_;
+#endif
     
     // final energies
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy

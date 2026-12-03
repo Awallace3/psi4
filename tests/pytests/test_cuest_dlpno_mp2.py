@@ -114,7 +114,7 @@ def _run_scf(geom, basis, use_cuest, freeze_core=True, extra_opts=None):
     return e_scf, scf_wfn
 
 
-def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, ints_direct=False, gpu_mem_mb=0,
+def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=False, ints_direct=False, gpu_mem_mb=0,
                       freeze_core=True, extra_opts=None):
     psi4.core.clean_options()
     psi4.core.clean_variables()
@@ -134,6 +134,7 @@ def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, ints_direct=F
         "cuest_mixed_precision": False,
         "cuest_ints_direct": ints_direct,
         "dlpno_cuest_df_ints": df_ints_gpu,
+        "dlpno_cuest_lmp2": lmp2_gpu,
         "dlpno_gpu_memory_mb": gpu_mem_mb,
     }
     if extra_opts:
@@ -143,7 +144,8 @@ def _run_dlpno_on_ref(scf_wfn, basis, use_cuest, df_ints_gpu=True, ints_direct=F
     return _extract_mp2_vars(total)
 
 
-def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, ints_direct=False, freeze_core=True, extra_opts=None):
+def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, lmp2_gpu=False, ints_direct=False,
+                    freeze_core=True, extra_opts=None):
     _reset()
     mol = psi4.geometry(geom)
     opts = {
@@ -162,6 +164,7 @@ def _run_end_to_end(geom, basis, use_cuest, df_ints_gpu=True, ints_direct=False,
         "cuest_mixed_precision": False,
         "cuest_ints_direct": ints_direct,
         "dlpno_cuest_df_ints": df_ints_gpu,
+        "dlpno_cuest_lmp2": lmp2_gpu,
     }
     if extra_opts:
         opts.update(extra_opts)
@@ -285,3 +288,50 @@ def test_cuest_dlpno_mp2_cartesian_aux_rejected_and_mixed_puream_passes():
                             extra_opts={"puream": True, "df_basis_mp2": "def2-svp-ri"})
     for key in ("total", "corr", "os", "ss"):
         assert compare_values(cpu[key], gpu[key], 1e-9, f"cartesian-primary spherical-aux {key}")
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.quick
+def test_cuest_dlpno_mp2_gpu_lmp2_water_and_h2_parity():
+    # Single-LMO H2 (zero coupling edges) + multi-LMO water (resident GPU overlaps + LMP2).
+    h2 = """
+    0 1
+    H 0.0 0.0 0.0
+    H 0.0 0.0 0.74
+    units angstrom
+    symmetry c1
+    no_reorient
+    no_com
+    """
+    _, h2_wfn = _run_scf(h2, "cc-pvdz", use_cuest=False, freeze_core=False)
+    h2_cpu = _run_dlpno_on_ref(h2_wfn, "cc-pvdz", use_cuest=False, freeze_core=False)
+    h2_gpu = _run_dlpno_on_ref(h2_wfn, "cc-pvdz", use_cuest=True, df_ints_gpu=True, lmp2_gpu=True, freeze_core=False)
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(h2_cpu[key], h2_gpu[key], 1e-9, f"h2 gpu-lmp2 {key}")
+
+    _, w_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False, freeze_core=True)
+    w_cpu = _run_dlpno_on_ref(w_wfn, "cc-pvdz", use_cuest=False, freeze_core=True)
+    w_gpu = _run_dlpno_on_ref(w_wfn, "cc-pvdz", use_cuest=True, df_ints_gpu=True, lmp2_gpu=True, freeze_core=True)
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(w_cpu[key], w_gpu[key], 1e-9, f"water gpu-lmp2 {key}")
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_dlpno_mp2_gpu_lmp2_decane_resident_and_streamed():
+    # Sparse decane: test isolated GPU Overlaps+LMP2, combined DF Ints+Overlaps+LMP2,
+    # and forced host-streamed S_pno + host DIIS under a tight 32 MiB cap.
+    _, scf_wfn = _run_scf(_DECANE, "def2-svp", use_cuest=False, freeze_core=True)
+    cpu = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=False, freeze_core=True)
+    lmp2_only = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=False, lmp2_gpu=True,
+                                  freeze_core=True)
+    combined = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=True, lmp2_gpu=True,
+                                 freeze_core=True)
+    streamed = _run_dlpno_on_ref(scf_wfn, "def2-svp", use_cuest=True, df_ints_gpu=False, lmp2_gpu=True,
+                                 gpu_mem_mb=32, freeze_core=True)
+
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(cpu[key], lmp2_only[key], 1e-9, f"decane gpu-lmp2-only {key}")
+        assert compare_values(cpu[key], combined[key], 1e-9, f"decane gpu-df+lmp2 {key}")
+        assert compare_values(lmp2_only[key], streamed[key], 1e-11, f"decane resident vs 32MiB streamed {key}")
