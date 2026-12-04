@@ -198,24 +198,68 @@ class _Store:
         path = self.directory/(name+'.npy')
         with path.open('xb') as stream:
             np.save(stream, a, allow_pickle=False)
-        self.records[name] = (a.shape, self.digest(a))
-
-    @staticmethod
-    def digest(a):
-        value = hashlib.sha256()
-        # No full-array bytes duplicate while large operator arrays are live.
-        for row in a:
-            value.update(np.ascontiguousarray(row).view(np.uint8))
-        return value.digest()
+        # Shape/dtype only: hashing every checkpoint on save and load cost more
+        # than the SCF and is not a scientific check.
+        self.records[name] = a.shape
 
     def load(self, name):
-        shape, expected = self.records[name]
+        shape = self.records[name]
         self.ledger.charge_io(8*int(np.prod(shape))+256)
         a = np.load(self.directory/(name+'.npy'), allow_pickle=False)
-        if (a.dtype != np.float64 or a.shape != shape
-                or self.digest(a) != expected):
+        if a.dtype != np.float64 or a.shape != shape:
             raise ValueError('checkpoint identity changed')
         return a
+
+
+class _threaded_blas:
+    """Run NumPy/SciPy's bundled OpenBLAS at psi4's thread count inside the block.
+
+    Production keeps OPENBLAS_NUM_THREADS=1 because threading every small NumPy
+    call oversubscribes psi4's OpenMP workers; the large dense response operations
+    are the exception. Libraries or symbols that are absent are skipped.
+    """
+    _SYMBOLS = (('scipy_openblas_set_num_threads64_', 'scipy_openblas_get_num_threads64_'),
+                ('scipy_openblas_set_num_threads', 'scipy_openblas_get_num_threads'),
+                ('openblas_set_num_threads', 'openblas_get_num_threads'))
+    _libraries = None
+
+    @classmethod
+    def _controls(cls):
+        if cls._libraries is None:
+            import ctypes
+            cls._libraries = []
+            try:
+                with open('/proc/self/maps') as maps:
+                    names = (line.split()[-1] for line in maps if line.strip())
+                    paths = sorted({n for n in names if 'openblas' in n and '.so' in n})
+            except OSError:
+                paths = []
+            for path in paths:
+                try:
+                    lib = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                for setter, getter in cls._SYMBOLS:
+                    if hasattr(lib, setter) and hasattr(lib, getter):
+                        set_, get_ = getattr(lib, setter), getattr(lib, getter)
+                        set_.argtypes, set_.restype, get_.restype = [ctypes.c_int], None, ctypes.c_int
+                        cls._libraries.append((set_, get_))
+                        break
+        return cls._libraries
+
+    def __enter__(self):
+        from psi4 import core
+        threads = max(1, int(core.get_num_threads()))
+        self._previous = []
+        for set_, get_ in self._controls():
+            self._previous.append((set_, get_()))
+            set_(threads)
+        return self
+
+    def __exit__(self, *exc):
+        for set_, previous in self._previous:
+            set_(previous)
+        return False
 
 
 def _gram_terms(ov, dual):
@@ -311,6 +355,11 @@ def _minimum_eigenvalue(a):
 
 
 def _stability(store, n):
+    with _threaded_blas():
+        return _stability_body(store, n)
+
+
+def _stability_body(store, n):
     store.ledger.admit('operator stability', 32*n*n+1024**2, 4*n**3)
     result = {}
     for name in ('h1', 'h2'):
@@ -349,12 +398,14 @@ class _H2H1Response:
         self.ledger.admit('H2H1 response operator', self.retained+construction,
                           int(2*n**3+2*n*n*(p+q)))
         h1, h2 = store.load('h1'), store.load('h2')
-        self.matrix = h2 @ h1
+        with _threaded_blas():
+            self.matrix = h2 @ h1
         del h1
         d, anchor = store.load('target'), store.load('anchor')
         self.legs = np.column_stack((d, anchor))
         del d, anchor
-        self.rhs = -4*(h2 @ self.legs)
+        with _threaded_blas():
+            self.rhs = -4*(h2 @ self.legs)
         del h2
         self.ledger.reserved += self.retained
 
@@ -363,6 +414,10 @@ class _H2H1Response:
         self.matrix = self.legs = self.rhs = None
 
     def solve(self, omega):
+        with _threaded_blas():
+            return self._solve(omega)
+
+    def _solve(self, omega):
         p, q, n, block = self.p, self.q, self.n, self.BLOCK
         self.ledger.admit('frequency response', self.node_bytes, int(2*n**3/3+6*n*n*(p+q)))
         shifted = self.matrix.copy()

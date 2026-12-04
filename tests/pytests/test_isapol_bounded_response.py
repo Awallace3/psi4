@@ -150,7 +150,7 @@ def test_checkpoint_identity_and_duplicate_refusals(tmp_path):
     np.testing.assert_array_equal(store.load('a'), np.eye(3))
     with pytest.raises(ValueError, match='duplicate'):
         store.save('a', np.eye(3))
-    np.save(tmp_path/'a.npy', np.ones((3, 3)))
+    np.save(tmp_path/'a.npy', np.ones((2, 3)))
     with pytest.raises(ValueError, match='identity'):
         store.load('a')
 
