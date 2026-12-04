@@ -100,11 +100,22 @@ class DlpnoGpuLmp2 {
     std::unique_ptr<Impl> impl_;
 };
 
+struct DlpnoGpuDeviceOverlaps {
+    size_t already_held_bytes = 0;  // Input: VRAM already held by caller (accounted against DLPNO_GPU_MEMORY_MB)
+    double* d_S_pno = nullptr;      // Output: owned cudaMalloc buffer [total_elems] (row-major per unique_u_edge)
+    size_t total_elems = 0;
+    std::vector<size_t> ovl_off;
+    std::vector<int> ovl_nrow;
+    std::vector<int> ovl_ncol;
+};
+
 /**
  * Compute arbitrary deduplicated PNO overlap matrices S(u, v) = X_pno[u]^T * S_pao * X_pno[v]
  * on GPU using the chunked S_pao * X GEMM + coalesced gather + tiled {16, 24, 32} / cuBLAS engine.
  * unique_u_edges[e] = {u, v} indexes into unique_pairs (canonical i <= j pair indices).
- * Populates out_overlaps[e] with shape [n_pno[unique_pairs[u]], n_pno[unique_pairs[v]]].
+ * If out_device_overlaps != nullptr and the full flat S_pno buffer fits within the GPU budget,
+ * packs row-major overlaps directly into out_device_overlaps->d_S_pno with zero D2H and leaves
+ * out_overlaps empty; otherwise populates host out_overlaps[e].
  */
 void compute_pno_overlaps_batch_gpu(
     const SharedMatrix& S_pao,
@@ -114,7 +125,8 @@ void compute_pno_overlaps_batch_gpu(
     const std::vector<int>& n_pno,
     const std::vector<std::pair<int, int>>& unique_u_edges,
     Options& options,
-    std::vector<SharedMatrix>& out_overlaps);
+    std::vector<SharedMatrix>& out_overlaps,
+    DlpnoGpuDeviceOverlaps* out_device_overlaps = nullptr);
 
 struct DoiBlockSpan {
     int npts = 0;        // number of points in this grid block

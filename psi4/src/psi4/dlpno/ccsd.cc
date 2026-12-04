@@ -409,8 +409,25 @@ void DLPNOCCSD::compute_pno_overlaps() {
         }
 
         std::vector<SharedMatrix> unique_ovls;
+        const bool try_dev_ovl = (gpu_ccsd_state_ && gpu_ccsd_state_->q_resident() && !low_memory_overlap_);
+        DlpnoGpuDeviceOverlaps dev_ovls;
+        if (try_dev_ovl) {
+            dev_ovls.already_held_bytes = gpu_ccsd_state_->q_resident_bytes();
+        }
         compute_pno_overlaps_batch_gpu(
-            S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls);
+            S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls,
+            try_dev_ovl ? &dev_ovls : nullptr);
+
+        if (try_dev_ovl && dev_ovls.d_S_pno != nullptr) {
+            gpu_ccsd_state_->attach_pno_overlaps_device(
+                dev_ovls.d_S_pno, dev_ovls.total_elems,
+                std::move(unique_u_edges),
+                std::move(dev_ovls.ovl_off),
+                std::move(dev_ovls.ovl_nrow),
+                std::move(dev_ovls.ovl_ncol),
+                std::move(pair_to_upair));
+            return;
+        }
 
         if (gpu_ccsd_state_) {
             gpu_ccsd_state_->attach_pno_overlaps(unique_u_edges, unique_ovls, pair_to_upair);
@@ -3033,6 +3050,63 @@ void DLPNOCCSD::lccsd_iterations() {
         };
         if (solve_lccsd_gpu(gpu_lccsd_args)) {
             return;
+        }
+        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while S_pno stayed GPU-resident,
+        // materialize host S_pno_ij_* matrices cleanly before falling back to CPU LCCSD iterations.
+        if (gpu_ccsd_state_->has_device_overlaps()) {
+            std::vector<std::pair<int, int>> u_edges;
+            std::vector<SharedMatrix> unique_ovls;
+            std::vector<int> pair_to_upair;
+            gpu_ccsd_state_->materialize_device_overlaps_to_host(u_edges, unique_ovls, pair_to_upair);
+            const size_t n_uedges = u_edges.size();
+            std::unordered_map<uint64_t, size_t> edge_map;
+            edge_map.reserve(n_uedges * 2);
+            for (size_t eid = 0; eid < n_uedges; ++eid) {
+                const uint64_t key =
+                    (static_cast<uint64_t>(u_edges[eid].first) << 32) | static_cast<uint64_t>(u_edges[eid].second);
+                edge_map.emplace(key, eid);
+            }
+            std::vector<SharedMatrix> unique_ovls_T(n_uedges);
+#pragma omp parallel for schedule(static)
+            for (size_t eid = 0; eid < n_uedges; ++eid) {
+                if (u_edges[eid].first != u_edges[eid].second) {
+                    unique_ovls_T[eid] = unique_ovls[eid]->transpose();
+                }
+            }
+            auto fetch_ovl = [&](int u1, int u2) -> SharedMatrix {
+                const int lo = (u1 <= u2) ? u1 : u2;
+                const int hi = (u1 <= u2) ? u2 : u1;
+                const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+                const size_t eid = edge_map.at(key);
+                return (u1 <= u2) ? unique_ovls[eid] : unique_ovls_T[eid];
+            };
+#pragma omp parallel for schedule(static)
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                int i, j;
+                std::tie(i, j) = ij_to_i_j_[ij];
+                const int u_ij = pair_to_upair[ij];
+                const int nlmo_ij = lmopair_to_lmos_[ij].size();
+                for (int k = 0; k < naocc; ++k) {
+                    const int kj = i_j_to_ij_[k][j];
+                    if (kj != -1) S_pno_ij_kj_[ij][k] = fetch_ovl(u_ij, pair_to_upair[kj]);
+                }
+                if (i > j) continue;
+                for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                    const int k = lmopair_to_lmos_[ij][k_ij];
+                    const int kk = i_j_to_ij_[k][k];
+                    S_pno_ij_nn_[ij][k] = fetch_ovl(u_ij, pair_to_upair[kk]);
+                }
+                if (!low_memory_overlap_) {
+                    for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                        const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                        const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                        const int mn = i_j_to_ij_[m][n];
+                        if (i == m || i == n || j == m || j == n || m == n) continue;
+                        if (mn == -1 || m_ij > n_ij) continue;
+                        S_pno_ij_mn_[ij][mn_ij] = fetch_ovl(u_ij, pair_to_upair[mn]);
+                    }
+                }
+            }
         }
     }
 #endif

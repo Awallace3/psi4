@@ -137,11 +137,35 @@ class DlpnoGpuCcsdState {
         const std::vector<std::pair<int, int>>& unique_u_edges,
         const std::vector<SharedMatrix>& unique_ovls,
         const std::vector<int>& pair_to_upair);
+    // Zero-copy device-resident PNO overlap handoff (takes ownership of cudaMalloc'd d_S_pno).
+    void attach_pno_overlaps_device(
+        double* d_S_pno,
+        size_t total_elems,
+        std::vector<std::pair<int, int>> unique_u_edges,
+        std::vector<size_t> ovl_off,
+        std::vector<int> ovl_nrow,
+        std::vector<int> ovl_ncol,
+        std::vector<int> pair_to_upair);
     bool has_attached_overlaps() const noexcept;
+    bool has_device_overlaps() const noexcept;
+    size_t device_overlaps_bytes() const noexcept;
     void get_attached_overlaps(
         const std::vector<std::pair<int, int>>*& edges_out,
         const std::vector<SharedMatrix>*& ovls_out,
         const std::vector<int>*& pair_to_upair_out) const;
+    void get_device_overlaps(
+        const double*& d_S_pno_out,
+        size_t& total_elems_out,
+        const std::vector<std::pair<int, int>>*& edges_out,
+        const std::vector<size_t>*& ovl_off_out,
+        const std::vector<int>*& ovl_nrow_out,
+        const std::vector<int>*& ovl_ncol_out,
+        const std::vector<int>*& pair_to_upair_out) const;
+    // Fallback materializer if GPU LCCSD declines due to VRAM cap: copies d_S_pno to host and frees device memory.
+    void materialize_device_overlaps_to_host(
+        std::vector<std::pair<int, int>>& out_edges,
+        std::vector<SharedMatrix>& out_unique_ovls,
+        std::vector<int>& out_pair_to_upair);
     void clear_attached_overlaps() noexcept;
 
     // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver (requires q_resident()).

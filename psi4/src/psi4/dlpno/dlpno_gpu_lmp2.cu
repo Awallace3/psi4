@@ -115,7 +115,38 @@ class GpuBuf {
     T* get() const { return ptr_; }
     size_t count() const { return count_; }
     size_t bytes() const { return count_ * sizeof(T); }
+    T* release_raw() noexcept {
+        T* p = ptr_;
+        ptr_ = nullptr;
+        count_ = 0;
+        return p;
+    }
 };
+
+struct GpuOvlUnpackDesc {
+    size_t dst_off;
+    size_t src_off;
+    int n_d;
+    int n_s;
+};
+
+__global__ void unpack_s_batch_col_to_row_kernel(
+    int n_edges,
+    const GpuOvlUnpackDesc* __restrict__ descs,
+    const double* __restrict__ d_S_batch,
+    double* __restrict__ d_S_pno_flat) {
+    const int ei = blockIdx.x;
+    if (ei >= n_edges) return;
+    const GpuOvlUnpackDesc d = descs[ei];
+    const int total = d.n_d * d.n_s;
+    const double* src = d_S_batch + d.src_off;
+    double* dst = d_S_pno_flat + d.dst_off;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int r = t / d.n_s;
+        const int c = t - r * d.n_s;
+        dst[t] = src[static_cast<size_t>(c) * d.n_d + r];
+    }
+}
 
 class CublasStateGuard {
     cublasMath_t prev_math_ = CUBLAS_DEFAULT_MATH;
@@ -2349,7 +2380,8 @@ void compute_pno_overlaps_batch_gpu(
     const std::vector<int>& n_pno,
     const std::vector<std::pair<int, int>>& unique_u_edges,
     Options& options,
-    std::vector<SharedMatrix>& out_overlaps) {
+    std::vector<SharedMatrix>& out_overlaps,
+    DlpnoGpuDeviceOverlaps* out_device_overlaps) {
     using clock = std::chrono::steady_clock;
     auto secs_since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
@@ -2358,8 +2390,15 @@ void compute_pno_overlaps_batch_gpu(
     const int n_upairs = static_cast<int>(unique_pairs.size());
     const size_t n_req = unique_u_edges.size();
     out_overlaps.clear();
-    out_overlaps.resize(n_req);
+    if (out_device_overlaps) {
+        out_device_overlaps->d_S_pno = nullptr;
+        out_device_overlaps->total_elems = 0;
+        out_device_overlaps->ovl_off.clear();
+        out_device_overlaps->ovl_nrow.clear();
+        out_device_overlaps->ovl_ncol.clear();
+    }
     if (n_upairs == 0 || n_req == 0) {
+        out_overlaps.resize(n_req);
         return;
     }
 
@@ -2380,14 +2419,19 @@ void compute_pno_overlaps_batch_gpu(
     std::vector<int> src_has_edges(n_upairs, 0);
     size_t total_active_edges = 0;
     size_t total_ovl_elems = 0;
+    std::vector<size_t> ovl_off(n_req, 0);
+    std::vector<int> ovl_nrow(n_req, 0);
+    std::vector<int> ovl_ncol(n_req, 0);
 
     for (size_t e = 0; e < n_req; ++e) {
         const int u = unique_u_edges[e].first;
         const int v = unique_u_edges[e].second;
         const int n_d = n_pno[unique_pairs[u]];
         const int n_s = n_pno[unique_pairs[v]];
+        ovl_nrow[e] = n_d;
+        ovl_ncol[e] = n_s;
+        ovl_off[e] = total_ovl_elems;
         if (n_d <= 0 || n_s <= 0) {
-            out_overlaps[e] = std::make_shared<Matrix>(n_d, n_s);
             continue;
         }
         u_edges[u].push_back({u, v, n_d, n_s, e});
@@ -2397,6 +2441,10 @@ void compute_pno_overlaps_batch_gpu(
     }
 
     if (total_active_edges == 0) {
+        out_overlaps.resize(n_req);
+        for (size_t e = 0; e < n_req; ++e) {
+            out_overlaps[e] = std::make_shared<Matrix>(ovl_nrow[e], ovl_ncol[e]);
+        }
         return;
     }
 
@@ -2477,7 +2525,38 @@ void compute_pno_overlaps_batch_gpu(
     CHECK_CUDA(cudaMemcpyAsync(d_pao_idx.get(), h_pao_idx.data(), total_pao_idx * sizeof(int),
                                cudaMemcpyHostToDevice, stream_handle));
 
-    const size_t rem_ovl = (budget > s_pao_bytes + x_compact_bytes) ? (budget - s_pao_bytes - x_compact_bytes) : 0;
+    const size_t dev_ovl_bytes = total_ovl_elems * sizeof(double);
+    size_t keep_budget = budget;
+    if (out_device_overlaps != nullptr) {
+        const int cap_mb_ovl = options.get_int("DLPNO_GPU_MEMORY_MB");
+        if (cap_mb_ovl > 0) {
+            const size_t cap_b = static_cast<size_t>(cap_mb_ovl) << 20;
+            keep_budget = (cap_b > out_device_overlaps->already_held_bytes)
+                              ? std::min(budget, cap_b - out_device_overlaps->already_held_bytes)
+                              : 0;
+        }
+    }
+    const bool keep_on_gpu =
+        (out_device_overlaps != nullptr) &&
+        (dev_ovl_bytes <= (keep_budget * 3) / 5) &&
+        (dev_ovl_bytes + s_pao_bytes + x_compact_bytes + min_chunk_bytes <= keep_budget);
+
+    if (!keep_on_gpu) {
+        out_overlaps.resize(n_req);
+        for (size_t e = 0; e < n_req; ++e) {
+            if (ovl_nrow[e] <= 0 || ovl_ncol[e] <= 0) {
+                out_overlaps[e] = std::make_shared<Matrix>(ovl_nrow[e], ovl_ncol[e]);
+            }
+        }
+    }
+
+    GpuBuf<double> d_S_pno_out;
+    if (keep_on_gpu) {
+        d_S_pno_out = GpuBuf<double>(total_ovl_elems, "DLPNO CCSD GPU-resident S_pno");
+    }
+
+    const size_t fixed_ovl_bytes = s_pao_bytes + x_compact_bytes + (keep_on_gpu ? dev_ovl_bytes : 0);
+    const size_t rem_ovl = (budget > fixed_ovl_bytes) ? (budget - fixed_ovl_bytes) : 0;
     const size_t w_chunk_budget = std::min<size_t>(512ULL << 20, rem_ovl / 2);
     const size_t max_chunk_cols =
         std::max<size_t>(static_cast<size_t>(max_np),
@@ -2764,25 +2843,44 @@ void compute_pno_overlaps_batch_gpu(
             timer_off("cuEST CCSD Overlaps: Gather + X^T*W");
 
             auto t2 = clock::now();
-            std::vector<double> h_S_batch(batch_s_elems);
-            CHECK_CUDA(cudaMemcpyAsync(h_S_batch.data(), d_S_batch.get(),
-                                       batch_s_elems * sizeof(double),
-                                       cudaMemcpyDeviceToHost, stream_handle));
-            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-
-            const size_t n_unpack = unpack_descs.size();
-#pragma omp parallel for schedule(static)
-            for (size_t ui = 0; ui < n_unpack; ++ui) {
-                const auto& ud = unpack_descs[ui];
-                auto mat = std::make_shared<Matrix>(ud.n_d, ud.n_s);
-                double** mp = mat->pointer();
-                const double* src = h_S_batch.data() + ud.s_batch_off;
-                for (int r = 0; r < ud.n_d; ++r) {
-                    for (int c = 0; c < ud.n_s; ++c) {
-                        mp[r][c] = src[static_cast<size_t>(c) * ud.n_d + r];
+            if (keep_on_gpu) {
+                const size_t n_unpack = unpack_descs.size();
+                if (n_unpack > 0) {
+                    std::vector<GpuOvlUnpackDesc> h_gup(n_unpack);
+                    for (size_t ui = 0; ui < n_unpack; ++ui) {
+                        const auto& ud = unpack_descs[ui];
+                        h_gup[ui] = {ovl_off[ud.orig_idx], ud.s_batch_off, ud.n_d, ud.n_s};
                     }
+                    GpuBuf<GpuOvlUnpackDesc> d_gup(n_unpack, "DLPNO CCSD ovl gpu unpack descs");
+                    CHECK_CUDA(cudaMemcpyAsync(d_gup.get(), h_gup.data(),
+                                               n_unpack * sizeof(GpuOvlUnpackDesc),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    unpack_s_batch_col_to_row_kernel<<<static_cast<unsigned int>(n_unpack), 128, 0, stream_handle>>>(
+                        static_cast<int>(n_unpack), d_gup.get(), d_S_batch.get(), d_S_pno_out.get());
+                    CHECK_CUDA(cudaGetLastError());
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
-                out_overlaps[ud.orig_idx] = std::move(mat);
+            } else {
+                std::vector<double> h_S_batch(batch_s_elems);
+                CHECK_CUDA(cudaMemcpyAsync(h_S_batch.data(), d_S_batch.get(),
+                                           batch_s_elems * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                const size_t n_unpack = unpack_descs.size();
+#pragma omp parallel for schedule(static)
+                for (size_t ui = 0; ui < n_unpack; ++ui) {
+                    const auto& ud = unpack_descs[ui];
+                    auto mat = std::make_shared<Matrix>(ud.n_d, ud.n_s);
+                    double** mp = mat->pointer();
+                    const double* src = h_S_batch.data() + ud.s_batch_off;
+                    for (int r = 0; r < ud.n_d; ++r) {
+                        for (int c = 0; c < ud.n_s; ++c) {
+                            mp[r][c] = src[static_cast<size_t>(c) * ud.n_d + r];
+                        }
+                    }
+                    out_overlaps[ud.orig_idx] = std::move(mat);
+                }
             }
             t_d2h_s += secs_since(t2);
         }
@@ -2790,12 +2888,21 @@ void compute_pno_overlaps_batch_gpu(
         v_start = v_end;
     }
 
+    if (keep_on_gpu) {
+        out_device_overlaps->d_S_pno = d_S_pno_out.release_raw();
+        out_device_overlaps->total_elems = total_ovl_elems;
+        out_device_overlaps->ovl_off = std::move(ovl_off);
+        out_device_overlaps->ovl_nrow = std::move(ovl_nrow);
+        out_device_overlaps->ovl_ncol = std::move(ovl_ncol);
+    }
+
     outfile->Printf(
-        "\n    cuEST CCSD PNO Overlaps summary: upload=%.3fs, S*X=%.3fs, gather+X^T*W=%.3fs, d2h+unpack=%.3fs\n"
-        "      unique_pairs=%d, unique_overlaps=%zu, fused_gemms=%zu, S_pno=%.3f GiB, src_chunks=%zu\n\n",
-        t_upload_s, t_sx_s, t_xt_w_s, t_d2h_s,
+        "\n    cuEST CCSD PNO Overlaps summary: upload=%.3fs, S*X=%.3fs, gather+X^T*W=%.3fs, %s=%.3fs\n"
+        "      unique_pairs=%d, unique_overlaps=%zu, fused_gemms=%zu, S_pno=%.3f GiB (%s), src_chunks=%zu\n\n",
+        t_upload_s, t_sx_s, t_xt_w_s, keep_on_gpu ? "gpu_pack" : "d2h+unpack", t_d2h_s,
         n_upairs, total_active_edges, n_fused_gemms,
         static_cast<double>(total_ovl_elems * sizeof(double)) / (1024.0 * 1024.0 * 1024.0),
+        keep_on_gpu ? "GPU-resident, 0 D2H" : "host",
         n_src_chunks);
 }
 

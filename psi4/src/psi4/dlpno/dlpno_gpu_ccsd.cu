@@ -617,10 +617,15 @@ struct DlpnoGpuCcsdState::Impl {
     CcsdPinnedBuf<double> h_qma_stage, h_qab_stage;
     CcsdPinnedBuf<double> h_qk_stage, h_qk_ji_stage, h_qa_stage, h_qa_ji_stage;
 
-    // Attached unique PNO overlaps from compute_pno_overlaps() for full GPU LCCSD (Phase 3B)
+    // Attached unique PNO overlaps from compute_pno_overlaps() for full GPU LCCSD (Phase 3B / Phase 5B)
     std::vector<std::pair<int, int>> ovl_unique_u_edges;
     std::vector<SharedMatrix> ovl_unique_mats;
     std::vector<int> ovl_pair_to_upair;
+    double* d_S_pno_dev = nullptr;  // Owned cudaMalloc buffer when GPU-resident overlaps are attached (Phase 5B)
+    size_t ovl_dev_elems = 0;
+    std::vector<size_t> ovl_dev_off;
+    std::vector<int> ovl_dev_nrow;
+    std::vector<int> ovl_dev_ncol;
 
     // Cumulative telemetry across LCCSD iterations
     size_t n_t1_ints_calls = 0;
@@ -835,6 +840,14 @@ struct DlpnoGpuCcsdState::Impl {
         ovl_unique_u_edges.clear();
         ovl_unique_mats.clear();
         ovl_pair_to_upair.clear();
+        if (d_S_pno_dev) {
+            cudaFree(d_S_pno_dev);
+            d_S_pno_dev = nullptr;
+        }
+        ovl_dev_elems = 0;
+        ovl_dev_off.clear();
+        ovl_dev_nrow.clear();
+        ovl_dev_ncol.clear();
         q_resident = false;
         lccsd_static_uploaded = false;
     }
@@ -861,12 +874,46 @@ void DlpnoGpuCcsdState::attach_pno_overlaps(
     const std::vector<SharedMatrix>& unique_ovls,
     const std::vector<int>& pair_to_upair) {
     if (!impl_) return;
+    clear_attached_overlaps();
     impl_->ovl_unique_u_edges = unique_u_edges;
     impl_->ovl_unique_mats = unique_ovls;
     impl_->ovl_pair_to_upair = pair_to_upair;
 }
 
+void DlpnoGpuCcsdState::attach_pno_overlaps_device(
+    double* d_S_pno,
+    size_t total_elems,
+    std::vector<std::pair<int, int>> unique_u_edges,
+    std::vector<size_t> ovl_off,
+    std::vector<int> ovl_nrow,
+    std::vector<int> ovl_ncol,
+    std::vector<int> pair_to_upair) {
+    if (!impl_) {
+        if (d_S_pno) cudaFree(d_S_pno);
+        return;
+    }
+    clear_attached_overlaps();
+    impl_->d_S_pno_dev = d_S_pno;
+    impl_->ovl_dev_elems = total_elems;
+    impl_->ovl_unique_u_edges = std::move(unique_u_edges);
+    impl_->ovl_dev_off = std::move(ovl_off);
+    impl_->ovl_dev_nrow = std::move(ovl_nrow);
+    impl_->ovl_dev_ncol = std::move(ovl_ncol);
+    impl_->ovl_pair_to_upair = std::move(pair_to_upair);
+}
+
+bool DlpnoGpuCcsdState::has_device_overlaps() const noexcept {
+    return impl_ && impl_->d_S_pno_dev != nullptr && !impl_->ovl_unique_u_edges.empty() &&
+           impl_->ovl_unique_u_edges.size() == impl_->ovl_dev_off.size() &&
+           !impl_->ovl_pair_to_upair.empty();
+}
+
+size_t DlpnoGpuCcsdState::device_overlaps_bytes() const noexcept {
+    return has_device_overlaps() ? (impl_->ovl_dev_elems * sizeof(double)) : 0;
+}
+
 bool DlpnoGpuCcsdState::has_attached_overlaps() const noexcept {
+    if (has_device_overlaps()) return true;
     return impl_ && !impl_->ovl_unique_u_edges.empty() &&
            impl_->ovl_unique_u_edges.size() == impl_->ovl_unique_mats.size() &&
            !impl_->ovl_pair_to_upair.empty();
@@ -881,11 +928,81 @@ void DlpnoGpuCcsdState::get_attached_overlaps(
     pair_to_upair_out = impl_ ? &impl_->ovl_pair_to_upair : nullptr;
 }
 
+void DlpnoGpuCcsdState::get_device_overlaps(
+    const double*& d_S_pno_out,
+    size_t& total_elems_out,
+    const std::vector<std::pair<int, int>>*& edges_out,
+    const std::vector<size_t>*& ovl_off_out,
+    const std::vector<int>*& ovl_nrow_out,
+    const std::vector<int>*& ovl_ncol_out,
+    const std::vector<int>*& pair_to_upair_out) const {
+    if (!has_device_overlaps()) {
+        d_S_pno_out = nullptr;
+        total_elems_out = 0;
+        edges_out = nullptr;
+        ovl_off_out = nullptr;
+        ovl_nrow_out = nullptr;
+        ovl_ncol_out = nullptr;
+        pair_to_upair_out = nullptr;
+        return;
+    }
+    d_S_pno_out = impl_->d_S_pno_dev;
+    total_elems_out = impl_->ovl_dev_elems;
+    edges_out = &impl_->ovl_unique_u_edges;
+    ovl_off_out = &impl_->ovl_dev_off;
+    ovl_nrow_out = &impl_->ovl_dev_nrow;
+    ovl_ncol_out = &impl_->ovl_dev_ncol;
+    pair_to_upair_out = &impl_->ovl_pair_to_upair;
+}
+
+void DlpnoGpuCcsdState::materialize_device_overlaps_to_host(
+    std::vector<std::pair<int, int>>& out_edges,
+    std::vector<SharedMatrix>& out_unique_ovls,
+    std::vector<int>& out_pair_to_upair) {
+    out_edges.clear();
+    out_unique_ovls.clear();
+    out_pair_to_upair.clear();
+    if (!has_device_overlaps()) return;
+
+    const size_t n_req = impl_->ovl_unique_u_edges.size();
+    std::vector<double> h_flat(impl_->ovl_dev_elems);
+    if (impl_->ovl_dev_elems > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(h_flat.data(), impl_->d_S_pno_dev,
+                                   impl_->ovl_dev_elems * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    }
+
+    out_unique_ovls.resize(n_req);
+#pragma omp parallel for schedule(static)
+    for (size_t eid = 0; eid < n_req; ++eid) {
+        const int nr = impl_->ovl_dev_nrow[eid];
+        const int nc = impl_->ovl_dev_ncol[eid];
+        auto mat = std::make_shared<Matrix>(nr, nc);
+        const size_t el = static_cast<size_t>(nr) * static_cast<size_t>(nc);
+        if (el > 0) {
+            std::memcpy(mat->pointer()[0], h_flat.data() + impl_->ovl_dev_off[eid], el * sizeof(double));
+        }
+        out_unique_ovls[eid] = std::move(mat);
+    }
+    out_edges = std::move(impl_->ovl_unique_u_edges);
+    out_pair_to_upair = std::move(impl_->ovl_pair_to_upair);
+    clear_attached_overlaps();
+}
+
 void DlpnoGpuCcsdState::clear_attached_overlaps() noexcept {
     if (!impl_) return;
     impl_->ovl_unique_u_edges.clear();
     impl_->ovl_unique_mats.clear();
     impl_->ovl_pair_to_upair.clear();
+    if (impl_->d_S_pno_dev) {
+        cudaFree(impl_->d_S_pno_dev);
+        impl_->d_S_pno_dev = nullptr;
+    }
+    impl_->ovl_dev_elems = 0;
+    impl_->ovl_dev_off.clear();
+    impl_->ovl_dev_nrow.clear();
+    impl_->ovl_dev_ncol.clear();
 }
 
 void DlpnoGpuCcsdState::ensure_device_outputs(

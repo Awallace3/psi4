@@ -1473,6 +1473,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdCublasGuard cublas_guard;
 
     // 1. Check GPU memory budget before allocating full-solver state.
+    const bool use_dev_ovl = args.state.has_device_overlaps();
     const int cap_mb = args.options.get_int("DLPNO_GPU_MEMORY_MB");
     size_t free_bytes = 0, total_bytes = 0;
     if (!cuest_common::device_memory(&free_bytes, &total_bytes)) return false;
@@ -1481,19 +1482,28 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     size_t avail_budget = avail_free;
     if (cap_mb > 0) {
         const size_t cap_bytes = static_cast<size_t>(cap_mb) << 20;
-        const size_t already_held = args.state.q_resident_bytes();
+        const size_t already_held = args.state.q_resident_bytes() + args.state.device_overlaps_bytes();
         if (cap_bytes <= already_held + (64ULL << 20)) return false;
         avail_budget = std::min(avail_free, cap_bytes - already_held);
     }
 
     auto t_setup0 = clock::now();
 
+    const double* dev_ovl_ptr = nullptr;
+    size_t dev_ovl_elems = 0;
     const std::vector<std::pair<int, int>>* ovl_edges_ptr = nullptr;
     const std::vector<SharedMatrix>* ovl_mats_ptr = nullptr;
+    const std::vector<size_t>* dev_ovl_off_ptr = nullptr;
+    const std::vector<int>* dev_ovl_nrow_ptr = nullptr;
+    const std::vector<int>* dev_ovl_ncol_ptr = nullptr;
     const std::vector<int>* pair_to_upair_ptr = nullptr;
-    args.state.get_attached_overlaps(ovl_edges_ptr, ovl_mats_ptr, pair_to_upair_ptr);
+    if (use_dev_ovl) {
+        args.state.get_device_overlaps(dev_ovl_ptr, dev_ovl_elems, ovl_edges_ptr,
+                                       dev_ovl_off_ptr, dev_ovl_nrow_ptr, dev_ovl_ncol_ptr, pair_to_upair_ptr);
+    } else {
+        args.state.get_attached_overlaps(ovl_edges_ptr, ovl_mats_ptr, pair_to_upair_ptr);
+    }
     const auto& ovl_edges = *ovl_edges_ptr;
-    const auto& ovl_mats = *ovl_mats_ptr;
     const auto& pair_to_upair = *pair_to_upair_ptr;
 
     std::vector<int> unique_pairs;
@@ -1516,17 +1526,32 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
 
     // Build flat element offsets for all static & dynamic GPU arrays.
-    std::vector<size_t> ovl_off(ovl_edges.size(), 0);
+    std::vector<size_t> ovl_off_local;
+    const std::vector<size_t>* ovl_off_active = nullptr;
     size_t tot_ovl = 0;
     std::unordered_map<uint64_t, size_t> ovl_map;
     ovl_map.reserve(ovl_edges.size() * 2);
-    for (size_t eid = 0; eid < ovl_edges.size(); ++eid) {
-        const uint64_t key =
-            (static_cast<uint64_t>(ovl_edges[eid].first) << 32) | static_cast<uint64_t>(ovl_edges[eid].second);
-        ovl_map.emplace(key, eid);
-        ovl_off[eid] = tot_ovl;
-        tot_ovl += static_cast<size_t>(ovl_mats[eid]->nrow()) * static_cast<size_t>(ovl_mats[eid]->ncol());
+    if (use_dev_ovl) {
+        ovl_off_active = dev_ovl_off_ptr;
+        tot_ovl = dev_ovl_elems;
+        for (size_t eid = 0; eid < ovl_edges.size(); ++eid) {
+            const uint64_t key =
+                (static_cast<uint64_t>(ovl_edges[eid].first) << 32) | static_cast<uint64_t>(ovl_edges[eid].second);
+            ovl_map.emplace(key, eid);
+        }
+    } else {
+        const auto& ovl_mats = *ovl_mats_ptr;
+        ovl_off_local.assign(ovl_edges.size(), 0);
+        for (size_t eid = 0; eid < ovl_edges.size(); ++eid) {
+            const uint64_t key =
+                (static_cast<uint64_t>(ovl_edges[eid].first) << 32) | static_cast<uint64_t>(ovl_edges[eid].second);
+            ovl_map.emplace(key, eid);
+            ovl_off_local[eid] = tot_ovl;
+            tot_ovl += static_cast<size_t>(ovl_mats[eid]->nrow()) * static_cast<size_t>(ovl_mats[eid]->ncol());
+        }
+        ovl_off_active = &ovl_off_local;
     }
+    const auto& ovl_off = *ovl_off_active;
 
     std::vector<size_t> i_t1_off(naocc, 0);
     size_t tot_t1 = 0;
@@ -1599,8 +1624,10 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
     const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN) * bf_ws_each;
 
+    // When use_dev_ovl == true, d_S_pno is ALREADY allocated on the GPU (reflected in free_bytes & already_held).
+    const size_t ovl_new_elems = use_dev_ovl ? 0 : tot_ovl;
     const size_t solver_fixed_bytes =
-        (tot_ovl + 2 * tot_vv + 3 * tot_ov + tot_ivvv + 2 * tot_nonproj + tot_v1 +
+        (ovl_new_elems + 2 * tot_vv + 3 * tot_ov + tot_ivvv + 2 * tot_nonproj + tot_v1 +
          2 * n_diis + 5 * tot_vv + tot_mkl + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 5 * tot_fab_s + tot_t1 +
          5 * static_cast<size_t>(naocc) * naocc) *
             sizeof(double) +
@@ -1622,7 +1649,14 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     bool missing_ovl = false;
 
     // 2. Allocate and upload static LCCSD tensors onto GPU.
-    LccsdGpuBuf<double> d_S_pno(std::max<size_t>(1, tot_ovl), "LCCSD S_pno");
+    LccsdGpuBuf<double> d_S_pno_owned;
+    const double* d_S_pno_ptr = nullptr;
+    if (use_dev_ovl) {
+        d_S_pno_ptr = dev_ovl_ptr;
+    } else {
+        d_S_pno_owned.ensure(std::max<size_t>(1, tot_ovl), "LCCSD S_pno");
+        d_S_pno_ptr = d_S_pno_owned.get();
+    }
     LccsdGpuBuf<double> d_K_iajb(std::max<size_t>(1, tot_vv), "LCCSD K_iajb");
     LccsdGpuBuf<double> d_L_iajb(std::max<size_t>(1, tot_vv), "LCCSD L_iajb");
     LccsdGpuBuf<double> d_K_mibj(std::max<size_t>(1, tot_ov), "LCCSD K_mibj");
@@ -1634,7 +1668,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdGpuBuf<double> d_e_pno_all(std::max<size_t>(1, tot_v1), "LCCSD e_pno_all");
     LccsdGpuBuf<double> d_F_lmo(static_cast<size_t>(naocc) * naocc, "LCCSD F_lmo");
 
-    {
+    if (!use_dev_ovl) {
+        const auto& ovl_mats = *ovl_mats_ptr;
         std::vector<double> h_buf(tot_ovl);
 #pragma omp parallel for schedule(static)
         for (size_t eid = 0; eid < ovl_edges.size(); ++eid) {
@@ -1642,7 +1677,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             if (el > 0) std::memcpy(h_buf.data() + ovl_off[eid], ovl_mats[eid]->pointer()[0], el * sizeof(double));
         }
         if (tot_ovl > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_S_pno.get(), h_buf.data(), tot_ovl * sizeof(double),
+            CHECK_CUDA(cudaMemcpyAsync(d_S_pno_owned.get(), h_buf.data(), tot_ovl * sizeof(double),
                                        cudaMemcpyHostToDevice, stream_handle));
         }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
@@ -1660,9 +1695,9 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             return {nullptr, 1, 0};
         }
         const size_t eid = it->second;
-        const int ld = ovl_mats[eid]->ncol();  // npno_hi
+        const int ld = use_dev_ovl ? (*dev_ovl_ncol_ptr)[eid] : (*ovl_mats_ptr)[eid]->ncol();  // npno_hi
         const int trans = ((u1 > u2) ? 1 : 0) ^ (want_trans ? 1 : 0);
-        return {d_S_pno.get() + ovl_off[eid], ld, trans};
+        return {d_S_pno_ptr + ovl_off[eid], ld, trans};
     };
 
     {
@@ -2845,8 +2880,11 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
 
-    // Clear host SharedMatrix refs to unique overlaps now that d_S_pno is uploaded.
-    args.state.clear_attached_overlaps();
+    // Clear host SharedMatrix refs to unique overlaps now that d_S_pno is uploaded
+    // (keep device-resident d_S_pno alive until iterations complete!).
+    if (!use_dev_ovl) {
+        args.state.clear_attached_overlaps();
+    }
 
     // GPU Pulay DIIS history buffers
     std::vector<LccsdGpuBuf<double>> diis_T(max_diis);
@@ -3280,11 +3318,16 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     args.e_lccsd = e_curr - e_weak;
     args.de_weak = e_weak;
 
+    if (use_dev_ovl) {
+        args.state.clear_attached_overlaps();
+    }
+
     outfile->Printf(
-        "\n    cuEST GPU-Resident LCCSD summary (%d iters, S_pno=%.1f MiB, fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
+        "\n    cuEST GPU-Resident LCCSD summary (%d iters, S_pno=%.1f MiB (%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
+        use_dev_ovl ? "zero-copy" : "uploaded",
         static_cast<double>(solver_fixed_bytes) / (1024.0 * 1024.0),
         static_cast<double>(edge_scratch_budget) / (1024.0 * 1024.0),
         bf_chunks.size(),
