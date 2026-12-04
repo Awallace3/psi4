@@ -250,8 +250,11 @@ def test_tail_fit_policy_when_enabled_gates_on_the_entering_flag():
     assert tails(always.step(first.next).next.tails) == tails(second.next.tails)
 
     # OFF step keeps the stored (defined) tail; the input state is not modified.
+    # One site is an exact ISA-A fixed point, so the step change can be exactly zero and
+    # converge even at 1e-30; this test is about the tail schedule, so keep stepping.
     stored = second.next
     stored.apply_tails = False
+    stored.converged = False
     before = tails(stored.tails)
     third = gated.step(stored)
     assert tails(third.next.tails) == before == tails(stored.tails)
@@ -261,6 +264,7 @@ def test_tail_fit_policy_when_enabled_gates_on_the_entering_flag():
     # Reactivation fits again, with the stored tail as the exponent fallback.
     reactivated = third.next
     reactivated.apply_tails = True
+    reactivated.converged = False
     refit = gated.step(reactivated)
     assert refit.tail_fits[0].status == 'fitted'
     assert tails(refit.next.tails) == tails(always.step(reactivated).next.tails)

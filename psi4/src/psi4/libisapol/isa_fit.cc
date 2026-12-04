@@ -24,21 +24,40 @@
 namespace psi {
 namespace isapol {
 namespace {
+[[noreturn]] void fail(const std::string& message) { throw std::runtime_error("ISA-A fit: " + message); }
+// Literal messages: no std::string is built unless the check fails.
+void require(bool ok, const char* message) {
+    if (!ok) fail(message);
+}
 void require(bool ok, const std::string& message) {
-    if (!ok) throw std::runtime_error("ISA-A fit: " + message);
+    if (!ok) fail(message);
 }
-void finite_vector(const std::vector<double>& v, size_t n, const std::string& name) {
-    require(v.size() == n, name + " has the wrong size");
-    for (double x : v)
-        if (!std::isfinite(x)) require(false, name + " contains a nonfinite value");
+// Branch-free scan: |x| <= DBL_MAX is false exactly for inf and NaN.
+bool all_finite(const double* x, size_t n) {
+    unsigned bad = 0;
+    for (size_t i = 0; i < n; ++i) bad |= !(std::abs(x[i]) <= std::numeric_limits<double>::max());
+    return bad == 0;
 }
-void finite_matrix(const std::shared_ptr<Matrix>& m, int rows, int cols, const std::string& name) {
-    require(m && m->nirrep() == 1 && m->symmetry() == 0, name + " must be a C1 matrix");
-    require(m->nrow() == rows && m->ncol() == cols, name + " has the wrong dimensions");
-    auto values = m->pointer();
-    for (int i = 0; i < rows; ++i)
-        for (int j = 0; j < cols; ++j)
-            if (!std::isfinite(values[i][j])) require(false, name + " contains a nonfinite value");
+void finite_vector(const std::vector<double>& v, size_t n, const char* name) {
+    if (v.size() != n) fail(std::string(name) + " has the wrong size");
+    if (!all_finite(v.data(), n)) fail(std::string(name) + " contains a nonfinite value");
+}
+void finite_matrix(const std::shared_ptr<Matrix>& m, int rows, int cols, const char* name) {
+    if (!(m && m->nirrep() == 1 && m->symmetry() == 0)) fail(std::string(name) + " must be a C1 matrix");
+    if (!(m->nrow() == rows && m->ncol() == cols)) fail(std::string(name) + " has the wrong dimensions");
+    if (rows == 0 || cols == 0) return;
+    // A C1 Matrix is one contiguous block. Large ones (collocation) scan in parallel.
+    const double* values = m->pointer()[0];
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    constexpr size_t chunk = size_t(1) << 18;
+    const size_t chunks = (total + chunk - 1) / chunk;
+    std::vector<unsigned char> ok(chunks, 1);
+    detail::parallel_work(chunks, 2, [&](size_t c) {
+        const size_t begin = c * chunk;
+        ok[c] = all_finite(values + begin, std::min(chunk, total - begin));
+    });
+    for (unsigned char x : ok)
+        if (!x) fail(std::string(name) + " contains a nonfinite value");
 }
 double symmetric_metric(const std::shared_ptr<Matrix>& m, int n) {
     finite_matrix(m, n, n, "overlap");
@@ -225,22 +244,19 @@ IsaAFitResult isa_a_fit_step(const IsaAFitData& d, const IsaAFitOptions& o) {
         partition_density[p] = rho_a;
         tail_weights[p] = o.w_eps > 0.0 ? std::exp(std::min(o.w_eps * d.radius_squared[p], 230.0)) : 1.0;
     }
-    // Independent functions; each RHS sees every point in its original order.
-    // Population and denominator diagnostics above retain serial point order.
-    detail::parallel_work(nf,np >= 256 ? 1 : nf+1,[&](size_t k) {
-        for (size_t p = 0; p < np; ++p) {
-            const double rho_a = partition_density[p], tail_weight = tail_weights[p];
-            double term;
-            if (d.angular_momenta[k] == 0) {
-                // Damping survives the denominator cutoff, just as in the source.
-                term = d.weights[p] * phi[p][k] * (rho_a + o.damping * d.shape[p]) * tail_weight;
-            } else {
-                term = d.weights[p] * phi[p][k] * rho_a;
-                if (!o.s_block_only) term *= tail_weight;
-            }
-            rhs[k][0] += term;
-        }
-    });
+    // RHS_k = sum_p phi[p][k] f(p), where f depends only on whether k is an s function:
+    //   s:      w (rho_a + damping shape) tail   (damping survives the denominator cutoff)
+    //   non-s:  w rho_a [tail unless s_block_only]
+    // One DGEMM phi^T [f_s f_other]; blocked summation, so last-bit differences only.
+    std::vector<double> factors(2 * np);
+    for (size_t p = 0; p < np; ++p) {
+        const double w = d.weights[p], rho_a = partition_density[p], tail_weight = tail_weights[p];
+        factors[2 * p] = w * (rho_a + o.damping * d.shape[p]) * tail_weight;
+        factors[2 * p + 1] = o.s_block_only ? w * rho_a : w * rho_a * tail_weight;
+    }
+    std::vector<double> both(2 * nf, 0.0);
+    C_DGEMM('T', 'N', n, 2, static_cast<int>(np), 1.0, phi[0], n, factors.data(), 2, 0.0, both.data(), 2);
+    for (size_t k = 0; k < nf; ++k) rhs[k][0] = both[2 * k + (d.angular_momenta[k] == 0 ? 0 : 1)];
     finite_matrix(out.metric, n, n, "modified metric");
     finite_matrix(out.rhs, n, 1, "accumulated RHS");
     require(std::isfinite(out.population), "population overflow");

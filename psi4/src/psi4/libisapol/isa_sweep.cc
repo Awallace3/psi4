@@ -73,8 +73,16 @@ std::vector<IsaAFitData> IsaASweep::prepare(const std::vector<IsaNoTailGrid>& gr
     std::vector<IsaAFitData> prepared;
     for (size_t a = 0; a < grids.size(); ++a) {
         if (!full) {
+            // Every site usually integrates over the same molecular grid: identical
+            // ordered points and density sites give bit-identical samples, so copy them.
             IsaAFitData data;
-            data.density = providers_[a].density_.evaluate(grids[a].points,grids[a].density_sites);
+            for (size_t b = 0; b < a; ++b)
+                if (grids[b].points == grids[a].points && grids[b].density_sites == grids[a].density_sites) {
+                    data.density = prepared[b].density;
+                    break;
+                }
+            if (data.density.empty())
+                data.density = providers_[a].density_.evaluate(grids[a].points,grids[a].density_sites);
             prepared.push_back(std::move(data));
             continue;
         }
