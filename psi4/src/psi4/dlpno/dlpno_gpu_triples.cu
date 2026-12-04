@@ -1,0 +1,2696 @@
+/*
+ * @BEGIN LICENSE
+ *
+ * Psi4: an open-source quantum chemistry software package
+ *
+ * Copyright (c) 2007-2026 The Psi4 Developers.
+ *
+ * The copyrights for code used from other parties are included in
+ * the corresponding files.
+ *
+ * This file is part of Psi4.
+ *
+ * Psi4 is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * Psi4 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Psi4; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * @END LICENSE
+ */
+
+#ifdef USING_cuEST
+
+#include "dlpno_gpu_triples.h"
+
+#include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libmints/basisset.h"
+#include "psi4/libmints/matrix.h"
+#include "psi4/libmints/vector.h"
+#include "psi4/liboptions/liboptions.h"
+#include "psi4/libpsio/psio.h"
+#include "psi4/libpsi4util/PsiOutStream.h"
+#include "psi4/libpsi4util/exception.h"
+#include "psi4/psifiles.h"
+#include "psi4/psi4-dec.h"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cusolverDn.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+extern cublasHandle_t cublas_handle;
+extern cusolverDnHandle_t cusolver_handle;
+extern cudaStream_t stream_handle;
+
+namespace psi {
+namespace dlpno {
+
+namespace {
+
+template <typename T>
+class TriplesGpuBuf {
+    T* ptr_ = nullptr;
+    size_t cap_ = 0;
+
+   public:
+    TriplesGpuBuf() = default;
+    explicit TriplesGpuBuf(size_t count, const char* label = "DLPNO Triples GPU buffer") {
+        ensure(count, label);
+    }
+    ~TriplesGpuBuf() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (ptr_) {
+            cudaFree(ptr_);
+            ptr_ = nullptr;
+            cap_ = 0;
+        }
+    }
+
+    void ensure(size_t count, const char* label = "DLPNO Triples GPU buffer") {
+        if (count <= cap_) return;
+        reset();
+        if (count == 0) return;
+        const size_t bytes = count * sizeof(T);
+        cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&ptr_), bytes);
+        if (err != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            std::ostringstream msg;
+            msg << label << ": cudaMalloc of " << bytes << " B failed: " << cudaGetErrorString(err);
+            if (cuest_common::device_memory(&free_b, &total_b)) {
+                msg << " (free=" << free_b << " B, total=" << total_b << " B)";
+            }
+            throw PSIEXCEPTION(msg.str());
+        }
+        cap_ = count;
+    }
+
+    TriplesGpuBuf(const TriplesGpuBuf&) = delete;
+    TriplesGpuBuf& operator=(const TriplesGpuBuf&) = delete;
+    TriplesGpuBuf(TriplesGpuBuf&& o) noexcept : ptr_(o.ptr_), cap_(o.cap_) {
+        o.ptr_ = nullptr;
+        o.cap_ = 0;
+    }
+    TriplesGpuBuf& operator=(TriplesGpuBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr_ = o.ptr_;
+            cap_ = o.cap_;
+            o.ptr_ = nullptr;
+            o.cap_ = 0;
+        }
+        return *this;
+    }
+
+    T* get() const { return ptr_; }
+    size_t capacity() const { return cap_; }
+};
+
+template <typename T>
+class TriplesPinnedBuf {
+    T* ptr_ = nullptr;
+    size_t cap_ = 0;
+
+   public:
+    TriplesPinnedBuf() = default;
+    ~TriplesPinnedBuf() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (ptr_) {
+            cudaFreeHost(ptr_);
+            ptr_ = nullptr;
+            cap_ = 0;
+        }
+    }
+
+    void ensure(size_t count, const char* label = "DLPNO Triples pinned buffer") {
+        if (count <= cap_) return;
+        reset();
+        if (count == 0) return;
+        const size_t bytes = count * sizeof(T);
+        cudaError_t err = cudaMallocHost(reinterpret_cast<void**>(&ptr_), bytes);
+        if (err != cudaSuccess) {
+            std::ostringstream msg;
+            msg << label << ": cudaMallocHost of " << bytes << " B failed: " << cudaGetErrorString(err);
+            throw PSIEXCEPTION(msg.str());
+        }
+        cap_ = count;
+    }
+
+    TriplesPinnedBuf(const TriplesPinnedBuf&) = delete;
+    TriplesPinnedBuf& operator=(const TriplesPinnedBuf&) = delete;
+
+    T* get() const { return ptr_; }
+    size_t capacity() const { return cap_; }
+};
+
+class TriplesCublasGuard {
+    cublasMath_t prev_math_ = CUBLAS_DEFAULT_MATH;
+    cublasPointerMode_t prev_ptr_mode_ = CUBLAS_POINTER_MODE_HOST;
+    bool restore_math_ = false;
+    bool restore_ptr_mode_ = false;
+
+   public:
+    TriplesCublasGuard() {
+        CHECK_CUBLAS(cublasSetStream(cublas_handle, stream_handle));
+        CHECK_CUSOLVER(cusolverDnSetStream(cusolver_handle, stream_handle));
+        CHECK_CUBLAS(cublasGetMathMode(cublas_handle, &prev_math_));
+        if (prev_math_ != CUBLAS_DEFAULT_MATH) {
+            CHECK_CUBLAS(cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH));
+            restore_math_ = true;
+        }
+        CHECK_CUBLAS(cublasGetPointerMode(cublas_handle, &prev_ptr_mode_));
+        if (prev_ptr_mode_ != CUBLAS_POINTER_MODE_HOST) {
+            CHECK_CUBLAS(cublasSetPointerMode(cublas_handle, CUBLAS_POINTER_MODE_HOST));
+            restore_ptr_mode_ = true;
+        }
+    }
+    ~TriplesCublasGuard() noexcept {
+        if (restore_ptr_mode_) cublasSetPointerMode(cublas_handle, prev_ptr_mode_);
+        if (restore_math_) cublasSetMathMode(cublas_handle, prev_math_);
+    }
+    TriplesCublasGuard(const TriplesCublasGuard&) = delete;
+    TriplesCublasGuard& operator=(const TriplesCublasGuard&) = delete;
+};
+
+class TriplesSyevParamsGuard {
+    cusolverDnParams_t params_ = nullptr;
+
+   public:
+    TriplesSyevParamsGuard() { CHECK_CUSOLVER(cusolverDnCreateParams(&params_)); }
+    ~TriplesSyevParamsGuard() noexcept {
+        if (params_) cusolverDnDestroyParams(params_);
+    }
+    cusolverDnParams_t get() const { return params_; }
+    TriplesSyevParamsGuard(const TriplesSyevParamsGuard&) = delete;
+    TriplesSyevParamsGuard& operator=(const TriplesSyevParamsGuard&) = delete;
+};
+
+inline int triples_quantize_dim(int d) {
+    if (d <= 32) return 32;
+    if (d <= 128) return ((d + 15) / 16) * 16;
+    if (d <= 512) return ((d + 31) / 32) * 32;
+    return ((d + 63) / 64) * 64;
+}
+
+inline int triples_quantize_q(int d) {
+    if (d <= 16) return 16;
+    if (d <= 128) return ((d + 15) / 16) * 16;
+    if (d <= 512) return ((d + 31) / 32) * 32;
+    return ((d + 63) / 64) * 64;
+}
+
+size_t triples_compute_gpu_budget(Options& options, size_t already_held_bytes, size_t* free_out = nullptr) {
+    const int cap_mb = options.get_int("DLPNO_GPU_MEMORY_MB");
+    if (cap_mb < 0) {
+        throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!cuest_common::device_memory(&free_bytes, &total_bytes)) {
+        throw PSIEXCEPTION("DLPNO cuEST Triples: failed to query GPU memory via cudaMemGetInfo.");
+    }
+    if (free_out) *free_out = free_bytes;
+    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
+    const size_t avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
+    if (cap_mb > 0) {
+        const size_t cap_bytes = static_cast<size_t>(cap_mb) << 20;
+        const size_t rem_cap = (cap_bytes > already_held_bytes) ? (cap_bytes - already_held_bytes) : 0;
+        return std::min(rem_cap, avail_free);
+    }
+    return avail_free;
+}
+
+// ---- Kernels for GPU Triples Static State & TNO Transform ----
+
+// Gather rows of global S_pao [nbf, nbf] for a pair's PAOs: out[r, c] = S_pao[paos[r], c].
+__global__ void triples_gather_s_rows_kernel(
+    int npao_u,
+    int nbf,
+    const int* __restrict__ d_paos,
+    const double* __restrict__ d_S_pao,
+    double* __restrict__ d_out) {
+    const int r = blockIdx.x;
+    if (r >= npao_u) return;
+    const int gr = d_paos[r];
+    const double* src = d_S_pao + static_cast<size_t>(gr) * nbf;
+    double* dst = d_out + static_cast<size_t>(r) * nbf;
+    for (int c = threadIdx.x; c < nbf; c += blockDim.x) {
+        dst[c] = src[c];
+    }
+}
+
+struct TnoChunkMeta {
+    int pao_off;
+    int npao_u;
+    int u_ij;
+    int u_jk;
+    int u_ik;
+    double tno_thresh;
+};
+
+// GPU batched PartialCholesky matching BasisSetOrthogonalization::PartialCholesky(S, S_CUT).
+__global__ void triples_partial_cholesky_kernel(
+    int B,
+    int P,
+    int nbf,
+    double s_cut,
+    const TnoChunkMeta* __restrict__ meta,
+    const int* __restrict__ pao_idx,
+    const double* __restrict__ d_S_pao,
+    double* __restrict__ d_S_norm,
+    double* __restrict__ d_L_full,
+    double* __restrict__ d_inv_sqrt,
+    double* __restrict__ d_od,
+    double* __restrict__ d_diag,
+    int* __restrict__ d_order,
+    int* __restrict__ d_piv,
+    int* __restrict__ d_kept_pao,
+    int* __restrict__ d_n_can) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+
+    const int tid = threadIdx.x;
+    const TnoChunkMeta m = meta[b];
+    const int n = m.npao_u;
+
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const size_t pp_off = static_cast<size_t>(b) * static_cast<size_t>(P) * static_cast<size_t>(P);
+
+    double* S_norm = d_S_norm + pp_off;
+    double* L = d_L_full + pp_off;
+    double* inv_sqrt = d_inv_sqrt + p_off;
+    double* od = d_od + p_off;
+    double* diag = d_diag + p_off;
+    int* order = d_order + p_off;
+    int* piv = d_piv + p_off;
+    int* kept_pao = d_kept_pao + p_off;
+
+    for (int r = tid; r < P; r += blockDim.x) {
+        double v = 0.0;
+        if (r < n) {
+            const int g = pao_idx[m.pao_off + r];
+            const double d = d_S_pao[static_cast<size_t>(g) * static_cast<size_t>(nbf) + g];
+            v = (d > 0.0) ? rsqrt(d) : 0.0;
+        }
+        inv_sqrt[r] = v;
+    }
+    __syncthreads();
+
+    if (n <= 0) {
+        if (tid == 0) d_n_can[b] = 0;
+        for (int mi = tid; mi < P; mi += blockDim.x) kept_pao[mi] = 0;
+        return;
+    }
+
+    const int n2 = n * n;
+    for (int t = tid; t < n2; t += blockDim.x) {
+        const int r = t % n;
+        const int c = t / n;
+        const int gr = pao_idx[m.pao_off + r];
+        const int gc = pao_idx[m.pao_off + c];
+        S_norm[r + static_cast<size_t>(c) * P] =
+            d_S_pao[static_cast<size_t>(gr) * static_cast<size_t>(nbf) + gc] * inv_sqrt[r] * inv_sqrt[c];
+    }
+    __syncthreads();
+
+    for (int r = tid; r < n; r += blockDim.x) {
+        double sum = 0.0;
+        for (int c = 0; c < n; ++c) {
+            if (c != r) sum += fabs(S_norm[r + static_cast<size_t>(c) * P]);
+        }
+        od[r] = sum;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < n; i += blockDim.x) {
+        const double oi = od[i];
+        int rk = 0;
+        for (int j = 0; j < n; ++j) {
+            const double oj = od[j];
+            if (oj < oi || (oj == oi && j < i)) ++rk;
+        }
+        order[rk] = i;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int idx = order[i];
+        piv[i] = idx;
+        diag[i] = S_norm[idx + static_cast<size_t>(idx) * P];
+    }
+    __syncthreads();
+
+    __shared__ double s_val[256];
+    __shared__ int s_idx[256];
+    __shared__ double s_Lk[1536];
+    __shared__ int s_rank;
+
+    if (tid == 0) s_rank = n;
+    __syncthreads();
+
+    for (int k = 0; k < n; ++k) {
+        double best_v = -1.0;
+        int best_p = n;
+        for (int p = k + tid; p < n; p += blockDim.x) {
+            const double v = diag[p];
+            if (v > best_v || (v == best_v && p < best_p)) {
+                best_v = v;
+                best_p = p;
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_p;
+        __syncthreads();
+
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                const double v2 = s_val[tid + stride];
+                const int p2 = s_idx[tid + stride];
+                if (v2 > s_val[tid] || (v2 == s_val[tid] && p2 < s_idx[tid])) {
+                    s_val[tid] = v2;
+                    s_idx[tid] = p2;
+                }
+            }
+            __syncthreads();
+        }
+
+        const double ajj = s_val[0];
+        const int pvt = s_idx[0];
+        if (!(ajj > s_cut) || pvt >= n) {
+            if (tid == 0) s_rank = k;
+            __syncthreads();
+            break;
+        }
+
+        if (pvt != k) {
+            if (tid == 0) {
+                const int tp = piv[k];
+                piv[k] = piv[pvt];
+                piv[pvt] = tp;
+                const double td = diag[k];
+                diag[k] = diag[pvt];
+                diag[pvt] = td;
+            }
+            for (int j = tid; j < k; j += blockDim.x) {
+                const size_t col_off = static_cast<size_t>(j) * P;
+                const double tmp = L[k + col_off];
+                L[k + col_off] = L[pvt + col_off];
+                L[pvt + col_off] = tmp;
+            }
+        }
+        __syncthreads();
+
+        const double lkk = sqrt(ajj);
+        const double inv_lkk = 1.0 / lkk;
+        const int piv_k = piv[k];
+        const bool use_sh = (k <= 1536);
+        if (use_sh) {
+            for (int j = tid; j < k; j += blockDim.x) {
+                s_Lk[j] = L[k + static_cast<size_t>(j) * P];
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            L[k + static_cast<size_t>(k) * P] = lkk;
+            diag[k] = 0.0;
+        }
+        for (int i = k + 1 + tid; i < n; i += blockDim.x) {
+            const int piv_i = piv[i];
+            double sum = S_norm[piv_i + static_cast<size_t>(piv_k) * P];
+            if (use_sh) {
+                for (int j = 0; j < k; ++j) sum -= L[i + static_cast<size_t>(j) * P] * s_Lk[j];
+            } else {
+                for (int j = 0; j < k; ++j) sum -= L[i + static_cast<size_t>(j) * P] * L[k + static_cast<size_t>(j) * P];
+            }
+            const double lik = sum * inv_lkk;
+            L[i + static_cast<size_t>(k) * P] = lik;
+            diag[i] -= lik * lik;
+        }
+        __syncthreads();
+    }
+
+    const int rank = s_rank;
+    if (tid == 0) d_n_can[b] = rank;
+    for (int mi = tid; mi < P; mi += blockDim.x) {
+        kept_pao[mi] = (mi < rank) ? piv[mi] : 0;
+    }
+}
+
+__global__ void triples_pack_lf_kernel(
+    int B,
+    int P,
+    int C,
+    int nbf,
+    const TnoChunkMeta* __restrict__ meta,
+    const int* __restrict__ pao_idx,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_kept_pao,
+    const double* __restrict__ d_inv_sqrt,
+    const double* __restrict__ d_L_full,
+    const double* __restrict__ d_F_pao,
+    double* __restrict__ d_L_sub,
+    double* __restrict__ d_F_sub) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+
+    const TnoChunkMeta m = meta[b];
+    const int rank = d_n_can[b];
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const size_t pp_off = static_cast<size_t>(b) * static_cast<size_t>(P) * static_cast<size_t>(P);
+    const size_t cc_off = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(C);
+
+    const int* kept = d_kept_pao + p_off;
+    const double* inv_sqrt = d_inv_sqrt + p_off;
+    const double* L_full = d_L_full + pp_off;
+
+    const int n2 = C * C;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % C;
+        const int c = t / C;
+        double l_val = 0.0;
+        double f_val = 0.0;
+        if (r < rank && c < rank) {
+            l_val = (r >= c) ? L_full[r + static_cast<size_t>(c) * P] : 0.0;
+            const int pr = kept[r];
+            const int pc = kept[c];
+            const double scale = inv_sqrt[pr] * inv_sqrt[pc];
+            const int gr = pao_idx[m.pao_off + pr];
+            const int gc = pao_idx[m.pao_off + pc];
+            f_val = d_F_pao[static_cast<size_t>(gr) * static_cast<size_t>(nbf) + gc] * scale;
+        } else if (r == c) {
+            l_val = 1.0;
+        }
+        d_L_sub[cc_off + t] = l_val;
+        d_F_sub[cc_off + t] = f_val;
+    }
+}
+
+__global__ void triples_pad_sym_diag_kernel(
+    int B,
+    int N,
+    double sign_dir,
+    double base_offset,
+    const int* __restrict__ d_n_active,
+    double* __restrict__ d_mat) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+
+    const int na = d_n_active[b];
+    const size_t m_off = static_cast<size_t>(b) * static_cast<size_t>(N) * static_cast<size_t>(N);
+    const int n2 = N * N;
+
+    double local_sq = 0.0;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % N;
+        const int c = t / N;
+        if (r < na && c < na) {
+            const double v = d_mat[m_off + t];
+            local_sq += v * v;
+        }
+    }
+    __shared__ double s_sq[256];
+    s_sq[threadIdx.x] = local_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s_sq[threadIdx.x] += s_sq[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const double sentinel = sign_dir * (sqrt(s_sq[0]) + base_offset);
+
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % N;
+        const int c = t / N;
+        if (r >= na || c >= na) {
+            d_mat[m_off + t] = (r == c) ? sentinel : 0.0;
+        }
+    }
+}
+
+__global__ void triples_finalize_eigvecs_kernel(
+    int B,
+    int N,
+    bool reverse_active,
+    const int* __restrict__ d_n_active,
+    const double* __restrict__ d_U_in,
+    const double* __restrict__ d_W_in,
+    double* __restrict__ d_U_out,
+    double* __restrict__ d_W_out) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+
+    const int na = d_n_active[b];
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(N);
+    const size_t m_off = static_cast<size_t>(b) * static_cast<size_t>(N) * static_cast<size_t>(N);
+
+    for (int k = threadIdx.x; k < N; k += blockDim.x) {
+        if (k < na) {
+            const int src_k = reverse_active ? (na - 1 - k) : k;
+            d_W_out[p_off + k] = d_W_in[p_off + src_k];
+        } else {
+            d_W_out[p_off + k] = 0.0;
+        }
+    }
+
+    const int n2 = N * N;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % N;
+        const int c = t / N;
+        double val = 0.0;
+        if (r < na && c < na) {
+            const int src_c = reverse_active ? (na - 1 - c) : c;
+            val = d_U_in[m_off + r + static_cast<size_t>(src_c) * N];
+        }
+        d_U_out[m_off + t] = val;
+    }
+}
+
+// Gather M_slot[slot, Qp, C] (col-major) and D_slot[slot, Qp, Qp] (col-major) for all 3*B triplet-pair slots
+// using precomputed d_G_pno[u] = X_pno[u]^T * S_pao[paos_u, :] ([npno_u, nbf], row-major).
+__global__ void triples_pack_pair_proj_from_g_kernel(
+    int B,
+    int P,
+    int C,
+    int Qp,
+    int nbf,
+    const TnoChunkMeta* __restrict__ meta,
+    const int* __restrict__ pao_idx,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_kept_pao,
+    const double* __restrict__ d_inv_sqrt,
+    const int* __restrict__ d_u_npno,
+    const size_t* __restrict__ d_u_g_off,
+    const size_t* __restrict__ d_u_d_off,
+    const double* __restrict__ d_G_pno,
+    const double* __restrict__ d_D_pair,
+    double* __restrict__ d_M_slot,
+    double* __restrict__ d_D_slot) {
+    const int slot = blockIdx.x;
+    if (slot >= 3 * B) return;
+
+    const int b = slot / 3;
+    const int m_idx = slot - 3 * b;
+    const TnoChunkMeta m = meta[b];
+    const int u = (m_idx == 0) ? m.u_ij : ((m_idx == 1) ? m.u_jk : m.u_ik);
+    const int npno_u = d_u_npno[u];
+    const int rank = d_n_can[b];
+
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const int* kept = d_kept_pao + p_off;
+    const double* inv_sqrt = d_inv_sqrt + p_off;
+    const double* G_u = d_G_pno + d_u_g_off[u];
+    const double* D_u = d_D_pair + d_u_d_off[u];
+
+    const size_t m_base = static_cast<size_t>(slot) * static_cast<size_t>(Qp) * static_cast<size_t>(C);
+    const int m_tot = Qp * C;
+    for (int t = threadIdx.x; t < m_tot; t += blockDim.x) {
+        const int a = t % Qp;
+        const int r = t / Qp;
+        double val = 0.0;
+        if (a < npno_u && r < rank) {
+            const int pr = kept[r];
+            const int gp = pao_idx[m.pao_off + pr];
+            val = G_u[static_cast<size_t>(a) * nbf + gp] * inv_sqrt[pr];
+        }
+        d_M_slot[m_base + t] = val;
+    }
+
+    const size_t d_base = static_cast<size_t>(slot) * static_cast<size_t>(Qp) * static_cast<size_t>(Qp);
+    const int d_tot = Qp * Qp;
+    for (int t = threadIdx.x; t < d_tot; t += blockDim.x) {
+        const int r = t % Qp;
+        const int c = t / Qp;
+        double val = 0.0;
+        if (r < npno_u && c < npno_u) {
+            val = D_u[static_cast<size_t>(r) * npno_u + c];
+        }
+        d_D_slot[d_base + t] = val;
+    }
+}
+
+// Fallback kernel when !g_pno_on_gpu: pack D_slot only (M_slot computed on-the-fly from S_pao & X_pno).
+__global__ void triples_pack_d_slot_kernel(
+    int B,
+    int Qp,
+    const TnoChunkMeta* __restrict__ meta,
+    const int* __restrict__ d_u_npno,
+    const size_t* __restrict__ d_u_d_off,
+    const double* __restrict__ d_D_pair,
+    double* __restrict__ d_D_slot) {
+    const int slot = blockIdx.x;
+    if (slot >= 3 * B) return;
+    const int b = slot / 3;
+    const int m_idx = slot - 3 * b;
+    const TnoChunkMeta m = meta[b];
+    const int u = (m_idx == 0) ? m.u_ij : ((m_idx == 1) ? m.u_jk : m.u_ik);
+    const int npno_u = d_u_npno[u];
+    const double* D_u = d_D_pair + d_u_d_off[u];
+    const size_t d_base = static_cast<size_t>(slot) * static_cast<size_t>(Qp) * static_cast<size_t>(Qp);
+    const int d_tot = Qp * Qp;
+    for (int t = threadIdx.x; t < d_tot; t += blockDim.x) {
+        const int r = t % Qp;
+        const int c = t / Qp;
+        d_D_slot[d_base + t] = (r < npno_u && c < npno_u) ? D_u[static_cast<size_t>(r) * npno_u + c] : 0.0;
+    }
+}
+
+// Gather scaled S_pao[paos_u, paos_ijk[kept[0..rank-1]]] (row-major [npao_u, rank]) for fallback !g_pno_on_gpu.
+__global__ void triples_gather_s_sub_scaled_kernel(
+    int npao_u,
+    int rank,
+    int nbf,
+    const int* __restrict__ d_paos_u,
+    const int* __restrict__ d_paos_ijk,
+    const int* __restrict__ d_kept,
+    const double* __restrict__ d_inv_sqrt,
+    const double* __restrict__ d_S_pao,
+    double* __restrict__ d_out) {
+    const int r = blockIdx.x;
+    if (r >= npao_u) return;
+    const int gr = d_paos_u[r];
+    const double* src = d_S_pao + static_cast<size_t>(gr) * nbf;
+    double* dst = d_out + static_cast<size_t>(r) * rank;
+    for (int c = threadIdx.x; c < rank; c += blockDim.x) {
+        const int pr = d_kept[c];
+        dst[c] = src[d_paos_ijk[pr]] * d_inv_sqrt[pr];
+    }
+}
+
+// Copy row-major [npno_u, rank] into padded col-major [Qp, C].
+__global__ void triples_copy_rowmaj_to_padded_colmaj_kernel(
+    int npno_u,
+    int rank,
+    int Qp,
+    int C,
+    const double* __restrict__ src_rowmaj,
+    double* __restrict__ dst_colmaj) {
+    const int tot = Qp * C;
+    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < tot; t += gridDim.x * blockDim.x) {
+        const int r = t % Qp;
+        const int c = t / Qp;
+        dst_colmaj[t] = (r < npno_u && c < rank) ? src_rowmaj[static_cast<size_t>(r) * rank + c] : 0.0;
+    }
+}
+
+// Count retained TNOs from ascending eigenvalues of D_ijk (physical eigenvalues at [C-n_can .. C-1]).
+__global__ void triples_count_tnos_kernel(
+    int B,
+    int C,
+    int min_tnos,
+    const TnoChunkMeta* __restrict__ meta,
+    const int* __restrict__ d_n_can,
+    const double* __restrict__ d_W_D,
+    int* __restrict__ d_n_tno) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int na = d_n_can[b];
+    if (na <= 0) {
+        d_n_tno[b] = 0;
+        return;
+    }
+    const size_t c_off = static_cast<size_t>(b) * static_cast<size_t>(C);
+    const double thresh = meta[b].tno_thresh;
+    int kept = 0;
+    for (int a = 0; a < na; ++a) {
+        const double occ = d_W_D[c_off + (C - 1 - a)];
+        if (fabs(occ) >= thresh || a < min_tnos) {
+            ++kept;
+        }
+    }
+    if (kept < 1) kept = 1;
+    if (kept > na) kept = na;
+    d_n_tno[b] = kept;
+}
+
+// Pack top n_tno[b] descending eigenvectors of D_ijk ([C, C]) into X_tno_raw [B, C, Qt] and FX_tno_raw.
+__global__ void triples_pack_tno_raw_kernel(
+    int B,
+    int C,
+    int Qt,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_n_tno,
+    const double* __restrict__ d_e_pao,
+    const double* __restrict__ d_V_D,
+    double* __restrict__ d_X_raw,
+    double* __restrict__ d_FX_raw) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int na = d_n_can[b];
+    const int nt = d_n_tno[b];
+    const size_t c_off = static_cast<size_t>(b) * static_cast<size_t>(C);
+    const size_t src_base = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(C);
+    const size_t dst_base = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(Qt);
+    const int tot = C * Qt;
+    for (int t = threadIdx.x; t < tot; t += blockDim.x) {
+        const int r = t % C;
+        const int col = t / C;
+        double val = 0.0;
+        double fval = 0.0;
+        if (r < na && col < nt) {
+            const int src_col = C - 1 - col;
+            val = d_V_D[src_base + r + static_cast<size_t>(src_col) * C];
+            fval = d_e_pao[c_off + r] * val;
+        }
+        d_X_raw[dst_base + t] = val;
+        d_FX_raw[dst_base + t] = fval;
+    }
+}
+
+// Scatter final col-major W_final [B, C, Qt] directly into packed row-major X_tno outputs [npao_u, ntno_u]!
+__global__ void triples_scatter_x_tno_rowmaj_kernel(
+    int B,
+    int P,
+    int C,
+    int Qt,
+    const size_t* __restrict__ d_out_off,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_n_tno,
+    const int* __restrict__ d_kept_pao,
+    const double* __restrict__ d_inv_sqrt,
+    const double* __restrict__ d_W_final,
+    double* __restrict__ d_X_rowmaj_all) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int rank = d_n_can[b];
+    const int nt = d_n_tno[b];
+    if (rank <= 0 || nt <= 0) return;
+
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const size_t cq_off = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(Qt);
+    const int* kept = d_kept_pao + p_off;
+    const double* inv_sqrt = d_inv_sqrt + p_off;
+    double* dst = d_X_rowmaj_all + d_out_off[b];
+
+    const int tot = rank * nt;
+    for (int t = threadIdx.x; t < tot; t += blockDim.x) {
+        const int r = t % rank;
+        const int col = t / rank;
+        const int pr = kept[r];
+        dst[static_cast<size_t>(pr) * nt + col] =
+            inv_sqrt[pr] * d_W_final[cq_off + r + static_cast<size_t>(col) * C];
+    }
+}
+
+// ---- Kernels for GPU compute_lccsd_t0 ----
+
+struct TriplesMetricSpan {
+    int ribf_off;
+    int naux_u;
+};
+
+__global__ void triples_gather_metric_padded_kernel(
+    int B,
+    int A,
+    int naux_global,
+    const TriplesMetricSpan* __restrict__ spans,
+    const int* __restrict__ ribf_idx,
+    const double* __restrict__ d_full_metric,
+    double* __restrict__ d_L_chunk) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const TriplesMetricSpan sp = spans[b];
+    const size_t base = static_cast<size_t>(b) * static_cast<size_t>(A) * static_cast<size_t>(A);
+    const int n2 = A * A;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % A;
+        const int c = t / A;
+        double val = 0.0;
+        if (r < sp.naux_u && c < sp.naux_u) {
+            const int gr = ribf_idx[sp.ribf_off + r];
+            const int gc = ribf_idx[sp.ribf_off + c];
+            val = d_full_metric[static_cast<size_t>(gr) * naux_global + gc];
+        } else if (r == c) {
+            val = 1.0;
+        }
+        d_L_chunk[base + t] = val;
+    }
+}
+
+// Gather q_io, q_jo, q_ko [naux_u, nlmo_u] and q_iv, q_jv, q_kv [naux_u, npao_u] on GPU from sparse DF arrays.
+__global__ void triples_gather_qij_qia_kernel(
+    int i_lmo,
+    int j_lmo,
+    int k_lmo,
+    int naux_u,
+    int nlmo_u,
+    int npao_u,
+    int naocc,
+    int nbf,
+    const int* __restrict__ d_ribfs,
+    const int* __restrict__ d_lmos,
+    const int* __restrict__ d_paos,
+    const int* __restrict__ d_q_to_center,
+    const int* __restrict__ d_atom_nlmo,
+    const int* __restrict__ d_atom_npao,
+    const int* __restrict__ d_atom_lmo_dense,
+    const int* __restrict__ d_atom_pao_dense,
+    const size_t* __restrict__ d_qij_off,
+    const size_t* __restrict__ d_qia_off,
+    const double* __restrict__ d_qij_data,
+    const double* __restrict__ d_qia_data,
+    double* __restrict__ d_q_io,
+    double* __restrict__ d_q_jo,
+    double* __restrict__ d_q_ko,
+    double* __restrict__ d_q_iv,
+    double* __restrict__ d_q_jv,
+    double* __restrict__ d_q_kv) {
+    const int q_loc = blockIdx.x;
+    if (q_loc >= naux_u) return;
+
+    const int q = d_ribfs[q_loc];
+    const int c = d_q_to_center[q];
+    const int nl_c = d_atom_nlmo[c];
+    const int np_c = d_atom_npao[c];
+    const int* lmo_d = d_atom_lmo_dense + static_cast<size_t>(c) * naocc;
+    const int* pao_d = d_atom_pao_dense + static_cast<size_t>(c) * nbf;
+    const int i_q = lmo_d[i_lmo];
+    const int j_q = lmo_d[j_lmo];
+    const int k_q = lmo_d[k_lmo];
+
+    const double* qij_q = d_qij_data + d_qij_off[q];
+    const double* qia_q = d_qia_data + d_qia_off[q];
+
+    double* io_row = d_q_io + static_cast<size_t>(q_loc) * nlmo_u;
+    double* jo_row = d_q_jo + static_cast<size_t>(q_loc) * nlmo_u;
+    double* ko_row = d_q_ko + static_cast<size_t>(q_loc) * nlmo_u;
+    for (int l = threadIdx.x; l < nlmo_u; l += blockDim.x) {
+        const int l_q = lmo_d[d_lmos[l]];
+        io_row[l] = qij_q[static_cast<size_t>(i_q) * nl_c + l_q];
+        jo_row[l] = qij_q[static_cast<size_t>(j_q) * nl_c + l_q];
+        ko_row[l] = qij_q[static_cast<size_t>(k_q) * nl_c + l_q];
+    }
+
+    double* iv_row = d_q_iv + static_cast<size_t>(q_loc) * npao_u;
+    double* jv_row = d_q_jv + static_cast<size_t>(q_loc) * npao_u;
+    double* kv_row = d_q_kv + static_cast<size_t>(q_loc) * npao_u;
+    for (int u = threadIdx.x; u < npao_u; u += blockDim.x) {
+        const int u_q = pao_d[d_paos[u]];
+        iv_row[u] = qia_q[static_cast<size_t>(i_q) * np_c + u_q];
+        jv_row[u] = qia_q[static_cast<size_t>(j_q) * np_c + u_q];
+        kv_row[u] = qia_q[static_cast<size_t>(k_q) * np_c + u_q];
+    }
+}
+
+// Gather q_vv tile [qb, npao_u, npao_u] on GPU from sparse d_qab_data.
+__global__ void triples_gather_qab_tile_kernel(
+    int q0,
+    int qb,
+    int npao_u,
+    int nbf,
+    const int* __restrict__ d_ribfs,
+    const int* __restrict__ d_paos,
+    const int* __restrict__ d_q_to_center,
+    const int* __restrict__ d_atom_npao,
+    const int* __restrict__ d_atom_pao_dense,
+    const size_t* __restrict__ d_atom_uv_off,
+    const int* __restrict__ d_atom_uv_map,
+    const size_t* __restrict__ d_qab_off,
+    const double* __restrict__ d_qab_data,
+    double* __restrict__ d_vv_tile) {
+    const int ql = blockIdx.x;
+    if (ql >= qb) return;
+    const int q = d_ribfs[q0 + ql];
+    const int c = d_q_to_center[q];
+    const int np_c = d_atom_npao[c];
+    const int* pao_d = d_atom_pao_dense + static_cast<size_t>(c) * nbf;
+    const int* uv_map = d_atom_uv_map + d_atom_uv_off[c];
+    const double* qab_q = d_qab_data + d_qab_off[q];
+
+    double* dst = d_vv_tile + static_cast<size_t>(ql) * npao_u * npao_u;
+    const int tot = npao_u * npao_u;
+    for (int t = threadIdx.x; t < tot; t += blockDim.x) {
+        const int u_loc = t / npao_u;
+        const int v_loc = t - u_loc * npao_u;
+        const int u_c = pao_d[d_paos[u_loc]];
+        const int v_c = pao_d[d_paos[v_loc]];
+        double val = 0.0;
+        if (u_c >= 0 && v_c >= 0) {
+            const int uv = uv_map[static_cast<size_t>(u_c) * np_c + v_c];
+            if (uv >= 0) val = qab_q[uv];
+        }
+        dst[t] = val;
+    }
+}
+
+// Gather stacked G_pno rows for a list of unique pairs into M_stack [sum_npno, npao_u] (row-major).
+struct TriplesStackSpan {
+    size_t g_off;
+    int row_off;
+    int npno_u;
+};
+
+__global__ void triples_gather_g_stack_kernel(
+    int n_u,
+    int npao_u,
+    int nbf,
+    const TriplesStackSpan* __restrict__ spans,
+    const int* __restrict__ d_paos_ijk,
+    const double* __restrict__ d_G_pno,
+    double* __restrict__ d_M_stack) {
+    const int ui = blockIdx.x;
+    if (ui >= n_u) return;
+    const TriplesStackSpan sp = spans[ui];
+    const double* G_u = d_G_pno + sp.g_off;
+    double* dst = d_M_stack + static_cast<size_t>(sp.row_off) * npao_u;
+    const int tot = sp.npno_u * npao_u;
+    for (int t = threadIdx.x; t < tot; t += blockDim.x) {
+        const int a = t / npao_u;
+        const int p = t - a * npao_u;
+        dst[t] = G_u[static_cast<size_t>(a) * nbf + d_paos_ijk[p]];
+    }
+}
+
+// Gather S_pao[paos_u, paos_ijk] (row-major [npao_u, npao_ijk]) for fallback !g_pno_on_gpu.
+__global__ void triples_gather_s_rect_kernel(
+    int npao_u,
+    int npao_ijk,
+    int nbf,
+    const int* __restrict__ d_paos_u,
+    const int* __restrict__ d_paos_ijk,
+    const double* __restrict__ d_S_pao,
+    double* __restrict__ d_out) {
+    const int r = blockIdx.x;
+    if (r >= npao_u) return;
+    const int gr = d_paos_u[r];
+    const double* src = d_S_pao + static_cast<size_t>(gr) * nbf;
+    double* dst = d_out + static_cast<size_t>(r) * npao_ijk;
+    for (int c = threadIdx.x; c < npao_ijk; c += blockDim.x) {
+        dst[c] = src[d_paos_ijk[c]];
+    }
+}
+
+// Batched small 16x16 register-tiled row-major GEMM for projecting all T_iajb[p] -> T_tno[p] per triplet:
+//   Step 1: tmp[m][ntno, npno_p] = S_p^T * T2[p]   (transA=1, transB=0)
+//   Step 2: out[m][ntno, ntno]   = tmp[m] * S_p     (transA=0, transB=0)
+struct TriplesProjGemmTask {
+    const double* A;
+    const double* B;
+    double* C;
+    int M;
+    int N;
+    int K;
+    int lda;
+    int ldb;
+    int ldc;
+    int transA;
+};
+
+__global__ void __launch_bounds__(64, 12) triples_proj_gemm16_kernel(
+    int n_tasks,
+    int max_tm,
+    int max_tn,
+    const TriplesProjGemmTask* __restrict__ tasks) {
+    constexpr int R = 2;
+    constexpr int TILE = 16;
+    constexpr int BK = 16;
+    constexpr int S_PAD = 1;
+    constexpr int NLOADS = (TILE * BK) / 64;
+
+    const int task_idx = blockIdx.z;
+    if (task_idx >= n_tasks) return;
+    const TriplesProjGemmTask d = tasks[task_idx];
+    const int m0 = static_cast<int>(blockIdx.y) * TILE;
+    const int n0 = static_cast<int>(blockIdx.x) * TILE;
+    if (m0 >= d.M || n0 >= d.N) return;
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 7;
+    const int ty = tid >> 3;
+
+    __shared__ double sA[BK][TILE + S_PAD];
+    __shared__ double sB[BK][TILE + S_PAD];
+
+    double acc[R][R];
+#pragma unroll
+    for (int ir = 0; ir < R; ++ir) {
+#pragma unroll
+        for (int jc = 0; jc < R; ++jc) acc[ir][jc] = 0.0;
+    }
+
+    const int M = d.M, N = d.N, K = d.K;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int p = 0; p < NLOADS; ++p) {
+            const int idx = tid + p * 64;
+            const int ii = idx & 15;
+            const int kk = idx >> 4;
+            const int gr = m0 + ii;
+            const int gk = k0 + kk;
+            double vA = 0.0;
+            if (gr < M && gk < K) {
+                vA = d.transA ? d.A[static_cast<size_t>(gk) * d.lda + gr]
+                              : d.A[static_cast<size_t>(gr) * d.lda + gk];
+            }
+            sA[kk][ii] = vA;
+
+            const int tk = idx & 15;
+            const int tj = idx >> 4;
+            const int gc = n0 + tj;
+            const int gk_b = k0 + tk;
+            double vB = 0.0;
+            if (gk_b < K && gc < N) {
+                vB = d.B[static_cast<size_t>(gk_b) * d.ldb + gc];
+            }
+            sB[tk][tj] = vB;
+        }
+        __syncthreads();
+
+        const int klim = (k0 + BK <= K) ? BK : (K - k0);
+        for (int kk = 0; kk < klim; ++kk) {
+            double a[R], b[R];
+#pragma unroll
+            for (int ir = 0; ir < R; ++ir) a[ir] = sA[kk][tx + ir * 8];
+#pragma unroll
+            for (int jc = 0; jc < R; ++jc) b[jc] = sB[kk][ty + jc * 8];
+#pragma unroll
+            for (int ir = 0; ir < R; ++ir) {
+#pragma unroll
+                for (int jc = 0; jc < R; ++jc) acc[ir][jc] = fma(a[ir], b[jc], acc[ir][jc]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ir = 0; ir < R; ++ir) {
+        const int r = m0 + tx + ir * 8;
+        if (r < M) {
+#pragma unroll
+            for (int jc = 0; jc < R; ++jc) {
+                const int c = n0 + ty + jc * 8;
+                if (c < N) d.C[static_cast<size_t>(r) * d.ldc + c] = acc[ir][jc];
+            }
+        }
+    }
+}
+
+// Form W_ijk, V_ijk, T_ijk [ntno, ntno, ntno] from the 6 Wperms, projected singles T_i/j/k, K_jk/ik/ij, e_tno, f_ijk.
+__global__ void triples_form_wvt_kernel(
+    int n,
+    double f_ijk,
+    const double* __restrict__ W0,
+    const double* __restrict__ W1,
+    const double* __restrict__ W2,
+    const double* __restrict__ W3,
+    const double* __restrict__ W4,
+    const double* __restrict__ W5,
+    const double* __restrict__ T_i,
+    const double* __restrict__ T_j,
+    const double* __restrict__ T_k,
+    const double* __restrict__ K_jk,
+    const double* __restrict__ K_ik,
+    const double* __restrict__ K_ij,
+    const double* __restrict__ e_tno,
+    double* __restrict__ W_out,
+    double* __restrict__ V_out,
+    double* __restrict__ T_out) {
+    const int n2 = n * n;
+    const int n3 = n2 * n;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n3) return;
+
+    const int a = idx / n2;
+    const int rem = idx - a * n2;
+    const int b = rem / n;
+    const int c = rem - b * n;
+
+    const double w =
+        W0[(a * n + b) * n + c] +
+        W1[(a * n + c) * n + b] +
+        W2[(b * n + a) * n + c] +
+        W3[(b * n + c) * n + a] +
+        W4[(c * n + a) * n + b] +
+        W5[(c * n + b) * n + a];
+
+    const double v = w + T_i[a] * K_jk[b * n + c] + T_j[b] * K_ik[a * n + c] + T_k[c] * K_ij[a * n + b];
+    const double denom = e_tno[a] + e_tno[b] + e_tno[c] - f_ijk;
+    const double t = -w / denom;
+
+    W_out[idx] = w;
+    V_out[idx] = v;
+    T_out[idx] = t;
+}
+
+// Compute exact (T) energy for one triplet ijk without forming permuted copies of V:
+//   e_ijk = prefactor * sum_{a,b,c} T(a,b,c) * (8*V(a,b,c) - 4*V(c,b,a) - 4*V(a,c,b) - 4*V(b,a,c) + 2*V(b,c,a) + 2*V(c,a,b))
+__global__ void triples_t_energy_kernel(
+    int n,
+    double prefactor,
+    const double* __restrict__ V,
+    const double* __restrict__ T,
+    double* __restrict__ d_e_out) {
+    const int n2 = n * n;
+    const int n3 = n2 * n;
+
+    double sum = 0.0;
+    for (int idx = threadIdx.x; idx < n3; idx += blockDim.x) {
+        const int a = idx / n2;
+        const int rem = idx - a * n2;
+        const int b = rem / n;
+        const int c = rem - b * n;
+
+        const double v_abc = V[idx];
+        const double v_cba = V[(c * n + b) * n + a];
+        const double v_acb = V[(a * n + c) * n + b];
+        const double v_bac = V[(b * n + a) * n + c];
+        const double v_bca = V[(b * n + c) * n + a];
+        const double v_cab = V[(c * n + a) * n + b];
+
+        const double comb = 8.0 * v_abc - 4.0 * (v_cba + v_acb + v_bac) + 2.0 * (v_bca + v_cab);
+        sum = fma(T[idx], comb, sum);
+    }
+
+    __shared__ double s_red[256];
+    s_red[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) s_red[threadIdx.x] += s_red[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        *d_e_out = prefactor * s_red[0];
+    }
+}
+
+}  // namespace
+
+// ---- DlpnoGpuTriplesState::Impl ----
+
+struct DlpnoGpuTriplesState::Impl {
+    int nbf = 0;
+    int naux = 0;
+    int natom = 0;
+    int naocc = 0;
+    int n_lmo_pairs = 0;
+    int n_upairs = 0;
+
+    std::vector<int> q_to_center;
+    std::vector<int> unique_pairs;
+    std::vector<int> pair_to_upair;
+    std::vector<std::vector<int>> i_j_to_ij;
+    std::vector<std::vector<int>> u_paos;
+    std::vector<int> u_npno;
+    std::vector<int> pair_npno;
+    std::vector<double> f_lmo_diag;
+
+    std::vector<size_t> u_x_off;
+    std::vector<size_t> u_g_off;
+    std::vector<size_t> u_d_off;
+    std::vector<size_t> p_t2_off;
+    std::vector<size_t> i_t1_off;
+    size_t tot_x_pno = 0;
+    size_t tot_g_pno = 0;
+    size_t tot_d_pair = 0;
+    size_t tot_t2 = 0;
+    size_t tot_t1 = 0;
+
+    bool g_pno_on_gpu = false;
+    bool df_on_gpu = false;
+    size_t static_held_bytes = 0;
+
+    // Static device arrays cached across all 3 TNO passes + 3 (T0) passes + iterative (T)
+    TriplesGpuBuf<double> d_full_metric;
+    TriplesGpuBuf<double> d_S_pao;
+    TriplesGpuBuf<double> d_F_pao;
+    TriplesGpuBuf<double> d_X_pno;
+    TriplesGpuBuf<double> d_D_pair;
+    TriplesGpuBuf<double> d_G_pno;
+    TriplesGpuBuf<double> d_T1;
+    TriplesGpuBuf<double> d_T2;
+
+    TriplesGpuBuf<int> d_u_npno;
+    TriplesGpuBuf<size_t> d_u_g_off;
+    TriplesGpuBuf<size_t> d_u_d_off;
+
+    // Optional GPU-resident sparse DF arrays (when within memory budget)
+    TriplesGpuBuf<int> d_q_to_center, d_atom_nlmo, d_atom_npao, d_atom_lmo_dense, d_atom_pao_dense, d_atom_uv_map;
+    TriplesGpuBuf<size_t> d_atom_uv_off, d_qij_off, d_qia_off, d_qab_off;
+    TriplesGpuBuf<double> d_qij_data, d_qia_data, d_qab_data;
+
+    void release() noexcept {
+        d_full_metric.reset();
+        d_S_pao.reset();
+        d_F_pao.reset();
+        d_X_pno.reset();
+        d_D_pair.reset();
+        d_G_pno.reset();
+        d_T1.reset();
+        d_T2.reset();
+        d_u_npno.reset();
+        d_u_g_off.reset();
+        d_u_d_off.reset();
+        d_q_to_center.reset();
+        d_atom_nlmo.reset();
+        d_atom_npao.reset();
+        d_atom_lmo_dense.reset();
+        d_atom_pao_dense.reset();
+        d_atom_uv_map.reset();
+        d_atom_uv_off.reset();
+        d_qij_off.reset();
+        d_qia_off.reset();
+        d_qab_off.reset();
+        d_qij_data.reset();
+        d_qia_data.reset();
+        d_qab_data.reset();
+        g_pno_on_gpu = false;
+        df_on_gpu = false;
+        static_held_bytes = 0;
+    }
+};
+
+DlpnoGpuTriplesState::DlpnoGpuTriplesState() : impl_(std::make_unique<Impl>()) {}
+DlpnoGpuTriplesState::~DlpnoGpuTriplesState() noexcept {
+    if (impl_) impl_->release();
+}
+void DlpnoGpuTriplesState::release() noexcept {
+    if (impl_) impl_->release();
+}
+
+std::unique_ptr<DlpnoGpuTriplesState> init_triples_gpu_state(const DlpnoGpuTriplesInitArgs& args) {
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+
+    cuest_common::ensure_cuest_initialized();
+    TriplesCublasGuard cublas_guard;
+
+    auto state = std::make_unique<DlpnoGpuTriplesState>();
+    auto& st = *state->impl_;
+
+    st.nbf = args.basisset->nbf();
+    st.naux = args.ribasis->nbf();
+    st.natom = args.natom;
+    st.naocc = args.naocc;
+    st.n_lmo_pairs = static_cast<int>(args.ij_to_i_j.size());
+    st.i_j_to_ij = args.i_j_to_ij;
+    st.pair_npno = args.n_pno;
+    st.f_lmo_diag.resize(st.naocc, 0.0);
+    for (int i = 0; i < st.naocc; ++i) st.f_lmo_diag[i] = args.F_lmo->get(i, i);
+
+    st.q_to_center.resize(st.naux);
+    for (int q = 0; q < st.naux; ++q) st.q_to_center[q] = args.ribasis->function_to_center(q);
+
+    st.pair_to_upair.assign(st.n_lmo_pairs, -1);
+    st.unique_pairs.reserve(st.n_lmo_pairs);
+    for (int ij = 0; ij < st.n_lmo_pairs; ++ij) {
+        if (args.ij_to_i_j[ij].first <= args.ij_to_i_j[ij].second) {
+            const int u = static_cast<int>(st.unique_pairs.size());
+            st.unique_pairs.push_back(ij);
+            st.pair_to_upair[ij] = u;
+            st.pair_to_upair[args.ij_to_ji[ij]] = u;
+        }
+    }
+    st.n_upairs = static_cast<int>(st.unique_pairs.size());
+
+    st.u_paos.resize(st.n_upairs);
+    st.u_npno.resize(st.n_upairs, 0);
+    st.u_x_off.assign(st.n_upairs, 0);
+    st.u_g_off.assign(st.n_upairs, 0);
+    st.u_d_off.assign(st.n_upairs, 0);
+    st.tot_x_pno = st.tot_g_pno = st.tot_d_pair = 0;
+    for (int u = 0; u < st.n_upairs; ++u) {
+        const int ij = st.unique_pairs[u];
+        st.u_paos[u] = args.lmopair_to_paos[ij];
+        const int np = args.n_pno[ij];
+        const size_t npa = st.u_paos[u].size();
+        st.u_npno[u] = np;
+        st.u_x_off[u] = st.tot_x_pno;
+        st.tot_x_pno += npa * static_cast<size_t>(np);
+        st.u_g_off[u] = st.tot_g_pno;
+        st.tot_g_pno += static_cast<size_t>(np) * static_cast<size_t>(st.nbf);
+        st.u_d_off[u] = st.tot_d_pair;
+        st.tot_d_pair += static_cast<size_t>(np) * static_cast<size_t>(np);
+    }
+
+    st.p_t2_off.assign(st.n_lmo_pairs, 0);
+    st.tot_t2 = 0;
+    for (int ij = 0; ij < st.n_lmo_pairs; ++ij) {
+        st.p_t2_off[ij] = st.tot_t2;
+        const size_t np = static_cast<size_t>(args.n_pno[ij]);
+        st.tot_t2 += np * np;
+    }
+
+    st.i_t1_off.assign(st.naocc, 0);
+    st.tot_t1 = 0;
+    for (int i = 0; i < st.naocc; ++i) {
+        st.i_t1_off[i] = st.tot_t1;
+        const int ii = args.i_j_to_ij[i][i];
+        st.tot_t1 += static_cast<size_t>(args.n_pno[ii]);
+    }
+
+    size_t free_bytes = 0;
+    const size_t budget = triples_compute_gpu_budget(args.options, 0, &free_bytes);
+
+    const size_t core_bytes =
+        (static_cast<size_t>(st.naux) * st.naux + 2 * static_cast<size_t>(st.nbf) * st.nbf +
+         st.tot_x_pno + st.tot_d_pair + st.tot_t2 + st.tot_t1) *
+        sizeof(double);
+    if (core_bytes + (16ULL << 20) > budget) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST Triples: core static arrays (" << core_bytes << " B) exceed GPU budget "
+            << budget << " B (free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    // Precompute pair densities D_pair[u] = Tt_ij * T_ij^T + Tt_ij^T * T_ij (scaled by 0.5 if i == j) in parallel.
+    std::vector<double> h_X_pno(st.tot_x_pno);
+    std::vector<double> h_D_pair(st.tot_d_pair);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int u = 0; u < st.n_upairs; ++u) {
+        const int ij = st.unique_pairs[u];
+        const int i = args.ij_to_i_j[ij].first;
+        const int j = args.ij_to_i_j[ij].second;
+        const int np = st.u_npno[u];
+        const size_t x_el = st.u_paos[u].size() * static_cast<size_t>(np);
+        if (x_el > 0) {
+            std::memcpy(h_X_pno.data() + st.u_x_off[u], args.X_pno[ij]->pointer()[0], x_el * sizeof(double));
+        }
+        if (np > 0) {
+            auto D_ij = linalg::doublet(args.Tt_iajb[ij], args.T_iajb[ij], false, true);
+            D_ij->add(linalg::doublet(args.Tt_iajb[ij], args.T_iajb[ij], true, false));
+            if (i == j) D_ij->scale(0.5);
+            std::memcpy(h_D_pair.data() + st.u_d_off[u], D_ij->pointer()[0],
+                        static_cast<size_t>(np) * np * sizeof(double));
+        }
+    }
+
+    std::vector<double> h_T2(st.tot_t2), h_T1(st.tot_t1);
+#pragma omp parallel for schedule(static)
+    for (int ij = 0; ij < st.n_lmo_pairs; ++ij) {
+        const size_t el = static_cast<size_t>(args.n_pno[ij]) * static_cast<size_t>(args.n_pno[ij]);
+        if (el > 0) std::memcpy(h_T2.data() + st.p_t2_off[ij], args.T_iajb[ij]->pointer()[0], el * sizeof(double));
+    }
+    for (int i = 0; i < st.naocc; ++i) {
+        const int ii = args.i_j_to_ij[i][i];
+        const size_t np = static_cast<size_t>(args.n_pno[ii]);
+        if (np > 0) std::memcpy(h_T1.data() + st.i_t1_off[i], args.T_ia[i]->pointer()[0], np * sizeof(double));
+    }
+
+    st.d_full_metric.ensure(static_cast<size_t>(st.naux) * st.naux, "Triples full_metric");
+    st.d_S_pao.ensure(static_cast<size_t>(st.nbf) * st.nbf, "Triples S_pao");
+    st.d_F_pao.ensure(static_cast<size_t>(st.nbf) * st.nbf, "Triples F_pao");
+    st.d_X_pno.ensure(std::max<size_t>(1, st.tot_x_pno), "Triples X_pno");
+    st.d_D_pair.ensure(std::max<size_t>(1, st.tot_d_pair), "Triples D_pair");
+    st.d_T2.ensure(std::max<size_t>(1, st.tot_t2), "Triples T2");
+    st.d_T1.ensure(std::max<size_t>(1, st.tot_t1), "Triples T1");
+    st.d_u_npno.ensure(std::max<size_t>(1, st.n_upairs), "Triples u_npno");
+    st.d_u_d_off.ensure(std::max<size_t>(1, st.n_upairs), "Triples u_d_off");
+
+    CHECK_CUDA(cudaMemcpyAsync(st.d_full_metric.get(), args.full_metric->pointer()[0],
+                               static_cast<size_t>(st.naux) * st.naux * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(st.d_S_pao.get(), args.S_pao->pointer()[0],
+                               static_cast<size_t>(st.nbf) * st.nbf * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(st.d_F_pao.get(), args.F_pao->pointer()[0],
+                               static_cast<size_t>(st.nbf) * st.nbf * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (st.tot_x_pno > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_X_pno.get(), h_X_pno.data(), st.tot_x_pno * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (st.tot_d_pair > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_D_pair.get(), h_D_pair.data(), st.tot_d_pair * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (st.tot_t2 > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_T2.get(), h_T2.data(), st.tot_t2 * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (st.tot_t1 > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_T1.get(), h_T1.data(), st.tot_t1 * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (st.n_upairs > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(st.d_u_npno.get(), st.u_npno.data(), st.n_upairs * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_u_d_off.get(), st.u_d_off.data(), st.n_upairs * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    st.static_held_bytes = core_bytes;
+    size_t rem_budget = budget - core_bytes;
+
+    // Precompute G_pno[u] = X_pno[u]^T * S_pao[paos_u, :] ([npno_u, nbf], row-major) when within budget.
+    const size_t g_bytes = st.tot_g_pno * sizeof(double);
+    if (st.tot_g_pno > 0 && g_bytes <= rem_budget / 3 && (rem_budget - g_bytes >= std::min<size_t>(48ULL << 20, rem_budget / 2))) {
+        st.g_pno_on_gpu = true;
+        st.d_G_pno.ensure(st.tot_g_pno, "Triples G_pno");
+        st.d_u_g_off.ensure(st.n_upairs, "Triples u_g_off");
+        CHECK_CUDA(cudaMemcpyAsync(st.d_u_g_off.get(), st.u_g_off.data(), st.n_upairs * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+
+        size_t max_npao_u = 0;
+        for (int u = 0; u < st.n_upairs; ++u) max_npao_u = std::max(max_npao_u, st.u_paos[u].size());
+        TriplesGpuBuf<int> d_paos_tmp(std::max<size_t>(1, max_npao_u), "Triples G paos tmp");
+        TriplesGpuBuf<double> d_S_rows(std::max<size_t>(1, max_npao_u * st.nbf), "Triples G S_rows");
+        const double one = 1.0, zero = 0.0;
+        for (int u = 0; u < st.n_upairs; ++u) {
+            const int np = st.u_npno[u];
+            const int npa = static_cast<int>(st.u_paos[u].size());
+            if (np == 0 || npa == 0) continue;
+            CHECK_CUDA(cudaMemcpyAsync(d_paos_tmp.get(), st.u_paos[u].data(), npa * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            triples_gather_s_rows_kernel<<<static_cast<unsigned int>(npa), 128, 0, stream_handle>>>(
+                npa, st.nbf, d_paos_tmp.get(), st.d_S_pao.get(), d_S_rows.get());
+            CHECK_CUDA(cudaGetLastError());
+            // Row-major G[np, nbf] = X[npa, np]^T * S_rows[npa, nbf]
+            // Col-major G^T[nbf, np] = S_rows^T[nbf, npa] * X^T[np, npa]^T
+            CHECK_CUBLAS(cublasDgemm(
+                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                st.nbf, np, npa, &one,
+                d_S_rows.get(), st.nbf,
+                st.d_X_pno.get() + st.u_x_off[u], np,
+                &zero, st.d_G_pno.get() + st.u_g_off[u], st.nbf));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        st.static_held_bytes += g_bytes;
+        rem_budget -= g_bytes;
+    }
+
+    // Upload sparse DF arrays (qij, qia, qab) once onto GPU if within remaining budget.
+    size_t qij_elems = 0, qia_elems = 0, qab_elems = 0, uv_map_elems = 0;
+    std::vector<size_t> h_qij_off(st.naux, 0), h_qia_off(st.naux, 0), h_qab_off(st.naux, 0);
+    for (int q = 0; q < st.naux; ++q) {
+        h_qij_off[q] = qij_elems;
+        h_qia_off[q] = qia_elems;
+        h_qab_off[q] = qab_elems;
+        qij_elems += static_cast<size_t>(args.qij[q]->nrow()) * static_cast<size_t>(args.qij[q]->ncol());
+        qia_elems += static_cast<size_t>(args.qia[q]->nrow()) * static_cast<size_t>(args.qia[q]->ncol());
+        qab_elems += static_cast<size_t>(args.qab[q]->nrow());
+    }
+    std::vector<int> h_atom_nlmo(st.natom, 0), h_atom_npao(st.natom, 0);
+    std::vector<size_t> h_atom_uv_off(st.natom, 0);
+    for (int a = 0; a < st.natom; ++a) {
+        h_atom_nlmo[a] = static_cast<int>(args.riatom_to_lmos_ext[a].size());
+        h_atom_npao[a] = static_cast<int>(args.riatom_to_paos_ext[a].size());
+        h_atom_uv_off[a] = uv_map_elems;
+        uv_map_elems += static_cast<size_t>(h_atom_npao[a]) * static_cast<size_t>(h_atom_npao[a]);
+    }
+    const size_t df_bytes =
+        (qij_elems + qia_elems + qab_elems) * sizeof(double) +
+        (static_cast<size_t>(st.natom) * st.naocc + static_cast<size_t>(st.natom) * st.nbf + uv_map_elems + 2 * st.natom + st.naux) *
+            sizeof(int) +
+        (3 * static_cast<size_t>(st.naux) + static_cast<size_t>(st.natom)) * sizeof(size_t);
+
+    if (df_bytes <= rem_budget / 2 && (rem_budget - df_bytes >= std::min<size_t>(64ULL << 20, rem_budget / 2))) {
+        st.df_on_gpu = true;
+        std::vector<int> h_atom_lmo_dense(static_cast<size_t>(st.natom) * st.naocc, -1);
+        std::vector<int> h_atom_pao_dense(static_cast<size_t>(st.natom) * st.nbf, -1);
+        std::vector<int> h_atom_uv_map(uv_map_elems, -1);
+        for (int a = 0; a < st.natom; ++a) {
+            std::memcpy(h_atom_lmo_dense.data() + static_cast<size_t>(a) * st.naocc,
+                        args.riatom_to_lmos_ext_dense[a].data(), static_cast<size_t>(st.naocc) * sizeof(int));
+            std::memcpy(h_atom_pao_dense.data() + static_cast<size_t>(a) * st.nbf,
+                        args.riatom_to_paos_ext_dense[a].data(), static_cast<size_t>(st.nbf) * sizeof(int));
+            const auto& paos_a = args.riatom_to_paos_ext[a];
+            const int m = static_cast<int>(paos_a.size());
+            int* dst_uv = h_atom_uv_map.data() + h_atom_uv_off[a];
+            for (int ul = 0; ul < m; ++ul) {
+                const int u = paos_a[ul];
+                const auto& row_dense = args.riatom_to_pao_pairs_dense[a][u];
+                for (int vl = 0; vl < m; ++vl) {
+                    dst_uv[static_cast<size_t>(ul) * m + vl] = row_dense[paos_a[vl]];
+                }
+            }
+        }
+        std::vector<double> h_qij_data(qij_elems), h_qia_data(qia_elems), h_qab_data(qab_elems);
+#pragma omp parallel for schedule(static)
+        for (int q = 0; q < st.naux; ++q) {
+            const size_t nij = static_cast<size_t>(args.qij[q]->nrow()) * static_cast<size_t>(args.qij[q]->ncol());
+            if (nij > 0) std::memcpy(h_qij_data.data() + h_qij_off[q], args.qij[q]->pointer()[0], nij * sizeof(double));
+            const size_t nia = static_cast<size_t>(args.qia[q]->nrow()) * static_cast<size_t>(args.qia[q]->ncol());
+            if (nia > 0) std::memcpy(h_qia_data.data() + h_qia_off[q], args.qia[q]->pointer()[0], nia * sizeof(double));
+            const size_t nab = static_cast<size_t>(args.qab[q]->nrow());
+            if (nab > 0) std::memcpy(h_qab_data.data() + h_qab_off[q], args.qab[q]->pointer()[0], nab * sizeof(double));
+        }
+
+        st.d_q_to_center.ensure(st.naux, "Triples q_to_center");
+        st.d_atom_nlmo.ensure(st.natom, "Triples atom_nlmo");
+        st.d_atom_npao.ensure(st.natom, "Triples atom_npao");
+        st.d_atom_lmo_dense.ensure(h_atom_lmo_dense.size(), "Triples atom_lmo_dense");
+        st.d_atom_pao_dense.ensure(h_atom_pao_dense.size(), "Triples atom_pao_dense");
+        st.d_atom_uv_off.ensure(st.natom, "Triples atom_uv_off");
+        st.d_atom_uv_map.ensure(std::max<size_t>(1, uv_map_elems), "Triples atom_uv_map");
+        st.d_qij_off.ensure(st.naux, "Triples qij_off");
+        st.d_qia_off.ensure(st.naux, "Triples qia_off");
+        st.d_qab_off.ensure(st.naux, "Triples qab_off");
+        st.d_qij_data.ensure(std::max<size_t>(1, qij_elems), "Triples qij_data");
+        st.d_qia_data.ensure(std::max<size_t>(1, qia_elems), "Triples qia_data");
+        st.d_qab_data.ensure(std::max<size_t>(1, qab_elems), "Triples qab_data");
+
+        CHECK_CUDA(cudaMemcpyAsync(st.d_q_to_center.get(), st.q_to_center.data(), st.naux * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_atom_nlmo.get(), h_atom_nlmo.data(), st.natom * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_atom_npao.get(), h_atom_npao.data(), st.natom * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_atom_lmo_dense.get(), h_atom_lmo_dense.data(), h_atom_lmo_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_atom_pao_dense.get(), h_atom_pao_dense.data(), h_atom_pao_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_atom_uv_off.get(), h_atom_uv_off.data(), st.natom * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        if (uv_map_elems > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_atom_uv_map.get(), h_atom_uv_map.data(), uv_map_elems * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_qij_off.get(), h_qij_off.data(), st.naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_qia_off.get(), h_qia_off.data(), st.naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(st.d_qab_off.get(), h_qab_off.data(), st.naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        if (qij_elems > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_qij_data.get(), h_qij_data.data(), qij_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+        if (qia_elems > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_qia_data.get(), h_qia_data.data(), qia_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+        if (qab_elems > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_qab_data.get(), h_qab_data.data(), qab_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        st.static_held_bytes += df_bytes;
+    }
+
+    const double dt = std::chrono::duration<double>(clock::now() - t0).count();
+    outfile->Printf(
+        "    cuEST Triples GPU state initialized in %.3fs (held=%.1f MiB, G_pno=%s, DF=%s)\n",
+        dt, static_cast<double>(st.static_held_bytes) / (1024.0 * 1024.0),
+        st.g_pno_on_gpu ? "GPU-resident" : "on-the-fly",
+        st.df_on_gpu ? "GPU-resident" : "host-streamed");
+    return state;
+}
+
+// ---- GPU Batched TNO Transform ----
+
+void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
+    using clock = std::chrono::steady_clock;
+    auto t_all0 = clock::now();
+
+    auto& st = *impl_;
+    const int n_triplets = static_cast<int>(args.ijk_to_i_j_k.size());
+    args.X_tno.assign(n_triplets, nullptr);
+    args.e_tno.assign(n_triplets, nullptr);
+    args.n_tno.assign(n_triplets, 0);
+    if (n_triplets == 0) return;
+
+    cuest_common::ensure_cuest_initialized();
+    TriplesCublasGuard cublas_guard;
+    TriplesSyevParamsGuard syev_params;
+
+    const size_t work_budget = triples_compute_gpu_budget(args.options, st.static_held_bytes);
+    const size_t chunk_mem_target = std::max<size_t>(32ULL << 20, (work_budget * 3) / 5);
+
+    std::vector<int> sorted_triplets(n_triplets);
+    for (int t = 0; t < n_triplets; ++t) sorted_triplets[t] = t;
+    std::sort(sorted_triplets.begin(), sorted_triplets.end(), [&](int a, int b) {
+        return args.lmotriplet_to_paos[a].size() < args.lmotriplet_to_paos[b].size();
+    });
+
+    auto chunk_fits = [&](int B, int P, int Qp) -> bool {
+        const size_t pp = static_cast<size_t>(P) * P;
+        const size_t qp_p = static_cast<size_t>(Qp) * P;
+        const size_t qp2 = static_cast<size_t>(Qp) * Qp;
+        // Upper bound assuming C <= P and Qt <= P:
+        // PartialCholesky + F_orth/X_can/D_ijk + 3*B*(M/S/W/D_slot) + syev workspace (~3*B*P*P)
+        const size_t est =
+            (static_cast<size_t>(B) * (9 * pp + 9 * qp_p + 3 * qp2) * sizeof(double)) + (16ULL << 20);
+        return est <= chunk_mem_target;
+    };
+
+    const double one = 1.0, zero = 0.0, one_third = 1.0 / 3.0;
+    size_t n_chunks = 0;
+
+    // Reusable fallback scratch when !g_pno_on_gpu
+    TriplesGpuBuf<int> d_fb_paos_u;
+    TriplesGpuBuf<double> d_fb_s_sub, d_fb_m_tmp;
+
+    int pos = 0;
+    while (pos < n_triplets) {
+        const int p_first = static_cast<int>(args.lmotriplet_to_paos[sorted_triplets[pos]].size());
+        const int P_first = triples_quantize_dim(std::max(1, p_first));
+        int P = P_first;
+        int Qp = 16;
+        auto triplet_max_npno = [&](int ijk) {
+            int i, j, k;
+            std::tie(i, j, k) = args.ijk_to_i_j_k[ijk];
+            const int ij = st.i_j_to_ij[i][j], jk = st.i_j_to_ij[j][k], ik = st.i_j_to_ij[i][k];
+            return std::max({st.pair_npno[ij], st.pair_npno[jk], st.pair_npno[ik], 1});
+        };
+        Qp = triples_quantize_q(triplet_max_npno(sorted_triplets[pos]));
+
+        int end_pos = pos + 1;
+        while (end_pos < n_triplets) {
+            const int B_try = end_pos - pos + 1;
+            const int P_try = triples_quantize_dim(std::max(1, static_cast<int>(args.lmotriplet_to_paos[sorted_triplets[end_pos]].size())));
+            const int Qp_try = std::max(Qp, triples_quantize_q(triplet_max_npno(sorted_triplets[end_pos])));
+            if (B_try > 64) break;
+            if (B_try > 8 && P_try > (P_first * 9) / 8) break;
+            if (!chunk_fits(B_try, P_try, Qp_try)) break;
+            P = P_try;
+            Qp = Qp_try;
+            ++end_pos;
+        }
+        const int B = end_pos - pos;
+        ++n_chunks;
+
+        std::vector<TnoChunkMeta> h_meta(B);
+        std::vector<int> h_pao_idx;
+        h_pao_idx.reserve(static_cast<size_t>(B) * P);
+        for (int b = 0; b < B; ++b) {
+            const int ijk = sorted_triplets[pos + b];
+            int i, j, k;
+            std::tie(i, j, k) = args.ijk_to_i_j_k[ijk];
+            const auto& paos = args.lmotriplet_to_paos[ijk];
+            h_meta[b] = {
+                static_cast<int>(h_pao_idx.size()),
+                static_cast<int>(paos.size()),
+                st.pair_to_upair[st.i_j_to_ij[i][j]],
+                st.pair_to_upair[st.i_j_to_ij[j][k]],
+                st.pair_to_upair[st.i_j_to_ij[i][k]],
+                args.tno_scale[ijk] * args.t_cut_tno,
+            };
+            h_pao_idx.insert(h_pao_idx.end(), paos.begin(), paos.end());
+        }
+
+        const size_t bp = static_cast<size_t>(B) * P;
+        const size_t bpp = bp * P;
+        TriplesGpuBuf<TnoChunkMeta> d_meta(B, "TNO meta");
+        TriplesGpuBuf<int> d_pao_idx(std::max<size_t>(1, h_pao_idx.size()), "TNO pao_idx");
+        TriplesGpuBuf<double> d_S_norm(bpp, "TNO S_norm");
+        TriplesGpuBuf<double> d_L_full(bpp, "TNO L_full");
+        TriplesGpuBuf<double> d_inv_sqrt(bp, "TNO inv_sqrt");
+        TriplesGpuBuf<double> d_od(bp, "TNO od");
+        TriplesGpuBuf<double> d_diag(bp, "TNO diag");
+        TriplesGpuBuf<int> d_order(bp, "TNO order");
+        TriplesGpuBuf<int> d_piv(bp, "TNO piv");
+        TriplesGpuBuf<int> d_kept_pao(bp, "TNO kept_pao");
+        TriplesGpuBuf<int> d_n_can(B, "TNO n_can");
+
+        CHECK_CUDA(cudaMemcpyAsync(d_meta.get(), h_meta.data(), B * sizeof(TnoChunkMeta), cudaMemcpyHostToDevice, stream_handle));
+        if (!h_pao_idx.empty()) {
+            CHECK_CUDA(cudaMemcpyAsync(d_pao_idx.get(), h_pao_idx.data(), h_pao_idx.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        }
+        CHECK_CUDA(cudaMemsetAsync(d_L_full.get(), 0, bpp * sizeof(double), stream_handle));
+
+        // 1. Batched PartialCholesky PAO orthogonalization
+        triples_partial_cholesky_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, P, st.nbf, args.s_cut, d_meta.get(), d_pao_idx.get(), st.d_S_pao.get(),
+            d_S_norm.get(), d_L_full.get(), d_inv_sqrt.get(), d_od.get(), d_diag.get(),
+            d_order.get(), d_piv.get(), d_kept_pao.get(), d_n_can.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        std::vector<int> h_n_can(B, 0);
+        CHECK_CUDA(cudaMemcpyAsync(h_n_can.data(), d_n_can.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+        // Release PartialCholesky scratch not needed downstream
+        d_S_norm.reset();
+        d_od.reset();
+        d_diag.reset();
+        d_order.reset();
+        d_piv.reset();
+
+        int max_n_can = 0;
+        for (int b = 0; b < B; ++b) max_n_can = std::max(max_n_can, h_n_can[b]);
+        if (max_n_can == 0) {
+            for (int b = 0; b < B; ++b) {
+                const int ijk = sorted_triplets[pos + b];
+                args.X_tno[ijk] = std::make_shared<Matrix>(h_meta[b].npao_u, 0);
+                args.e_tno[ijk] = std::make_shared<Vector>(0);
+                args.n_tno[ijk] = 0;
+            }
+            pos = end_pos;
+            continue;
+        }
+        const int C = triples_quantize_dim(max_n_can);
+        const size_t cc = static_cast<size_t>(C) * C;
+
+        // 2. Pack compact [C, C] L_sub and F_sub -> canonicalize F_orth -> form X_can = L_sub^{-T} * U_F
+        TriplesGpuBuf<double> d_L_sub(static_cast<size_t>(B) * cc, "TNO L_sub");
+        TriplesGpuBuf<double> d_F_work(static_cast<size_t>(B) * cc, "TNO F_work");
+        triples_pack_lf_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, P, C, st.nbf, d_meta.get(), d_pao_idx.get(), d_n_can.get(), d_kept_pao.get(),
+            d_inv_sqrt.get(), d_L_full.get(), st.d_F_pao.get(), d_L_sub.get(), d_F_work.get());
+        CHECK_CUDA(cudaGetLastError());
+        d_L_full.reset();
+
+        std::vector<double*> h_L_ptrs(B), h_F_ptrs(B);
+        for (int b = 0; b < B; ++b) {
+            h_L_ptrs[b] = d_L_sub.get() + static_cast<size_t>(b) * cc;
+            h_F_ptrs[b] = d_F_work.get() + static_cast<size_t>(b) * cc;
+        }
+        TriplesGpuBuf<double*> d_L_ptrs(B, "TNO L_ptrs");
+        TriplesGpuBuf<double*> d_F_ptrs(B, "TNO F_ptrs");
+        CHECK_CUDA(cudaMemcpyAsync(d_L_ptrs.get(), h_L_ptrs.data(), B * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(d_F_ptrs.get(), h_F_ptrs.data(), B * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+
+        CHECK_CUBLAS(cublasDtrsmBatched(cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                                        C, C, &one, d_L_ptrs.get(), C, d_F_ptrs.get(), C, B));
+        CHECK_CUBLAS(cublasDtrsmBatched(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                                        C, C, &one, d_L_ptrs.get(), C, d_F_ptrs.get(), C, B));
+        triples_pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, C, 1.0, 10.0, d_n_can.get(), d_F_work.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        size_t c_syev_d = 0, c_syev_h = 0;
+        CHECK_CUSOLVER(cusolverDnXsyevBatched_bufferSize(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(C), CUDA_R_64F, d_F_work.get(), static_cast<int64_t>(C),
+            CUDA_R_64F, d_F_work.get(), CUDA_R_64F, &c_syev_d, &c_syev_h, static_cast<int64_t>(B)));
+
+        TriplesGpuBuf<double> d_X_can(static_cast<size_t>(B) * cc, "TNO X_can");
+        TriplesGpuBuf<double> d_W_c(static_cast<size_t>(B) * C, "TNO W_c");
+        TriplesGpuBuf<double> d_e_pao(static_cast<size_t>(B) * C, "TNO e_pao");
+        TriplesGpuBuf<int> d_syev_info(B, "TNO syev_info");
+        TriplesGpuBuf<char> d_syev_work(std::max<size_t>(1, c_syev_d), "TNO syev_work");
+        std::vector<char> h_syev_work(c_syev_h, 0);
+
+        CHECK_CUDA(cudaMemsetAsync(d_W_c.get(), 0, static_cast<size_t>(B) * C * sizeof(double), stream_handle));
+        if (c_syev_d > 0) CHECK_CUDA(cudaMemsetAsync(d_syev_work.get(), 0, c_syev_d, stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_syev_info.get(), 0, B * sizeof(int), stream_handle));
+
+        CHECK_CUSOLVER(cusolverDnXsyevBatched(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(C), CUDA_R_64F, d_F_work.get(), static_cast<int64_t>(C),
+            CUDA_R_64F, d_W_c.get(), CUDA_R_64F,
+            d_syev_work.get(), c_syev_d, h_syev_work.empty() ? nullptr : h_syev_work.data(), c_syev_h,
+            d_syev_info.get(), static_cast<int64_t>(B)));
+
+        std::vector<int> h_syev_info(B, 0);
+        CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        for (int b = 0; b < B; ++b) {
+            if (h_syev_info[b] != 0) {
+                throw PSIEXCEPTION("DLPNO cuEST TNO transform: cusolverDnXsyevBatched failed on F_orth (info=" +
+                                   std::to_string(h_syev_info[b]) + ").");
+            }
+        }
+
+        triples_finalize_eigvecs_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, C, true, d_n_can.get(), d_F_work.get(), d_W_c.get(), d_X_can.get(), d_e_pao.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        // X_can = L_sub^{-T} * U_F
+        std::vector<double*> h_Xcan_ptrs(B);
+        for (int b = 0; b < B; ++b) h_Xcan_ptrs[b] = d_X_can.get() + static_cast<size_t>(b) * cc;
+        CHECK_CUDA(cudaMemcpyAsync(d_F_ptrs.get(), h_Xcan_ptrs.data(), B * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUBLAS(cublasDtrsmBatched(cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                                        C, C, &one, d_L_ptrs.get(), C, d_F_ptrs.get(), C, B));
+        d_L_sub.reset();
+
+        // 3. Build D_ijk = (1/3) * sum_{p in {ij,jk,ik}} S_p^T * D_pair[p] * S_p (reuse d_F_work for D_ijk!)
+        {
+            const size_t n_slots = static_cast<size_t>(3) * B;
+            const size_t qpc = static_cast<size_t>(Qp) * C;
+            const size_t qpq = static_cast<size_t>(Qp) * Qp;
+            TriplesGpuBuf<double> d_M_slot(n_slots * qpc, "TNO M_slot");
+            TriplesGpuBuf<double> d_S_slot(n_slots * qpc, "TNO S_slot");
+            TriplesGpuBuf<double> d_W_slot(n_slots * qpc, "TNO W_slot");
+            TriplesGpuBuf<double> d_D_slot(n_slots * qpq, "TNO D_slot");
+
+            if (st.g_pno_on_gpu) {
+                triples_pack_pair_proj_from_g_kernel<<<static_cast<unsigned int>(n_slots), 256, 0, stream_handle>>>(
+                    B, P, C, Qp, st.nbf, d_meta.get(), d_pao_idx.get(), d_n_can.get(), d_kept_pao.get(),
+                    d_inv_sqrt.get(), st.d_u_npno.get(), st.d_u_g_off.get(), st.d_u_d_off.get(),
+                    st.d_G_pno.get(), st.d_D_pair.get(), d_M_slot.get(), d_D_slot.get());
+                CHECK_CUDA(cudaGetLastError());
+            } else {
+                triples_pack_d_slot_kernel<<<static_cast<unsigned int>(n_slots), 256, 0, stream_handle>>>(
+                    B, Qp, d_meta.get(), st.d_u_npno.get(), st.d_u_d_off.get(), st.d_D_pair.get(), d_D_slot.get());
+                CHECK_CUDA(cudaGetLastError());
+                for (int slot = 0; slot < static_cast<int>(n_slots); ++slot) {
+                    const int b = slot / 3;
+                    const int m_idx = slot - 3 * b;
+                    const int u = (m_idx == 0) ? h_meta[b].u_ij : ((m_idx == 1) ? h_meta[b].u_jk : h_meta[b].u_ik);
+                    const int npno_u = st.u_npno[u];
+                    const int npao_u = static_cast<int>(st.u_paos[u].size());
+                    const int rank = h_n_can[b];
+                    double* dst = d_M_slot.get() + static_cast<size_t>(slot) * qpc;
+                    if (npno_u == 0 || npao_u == 0 || rank == 0) {
+                        CHECK_CUDA(cudaMemsetAsync(dst, 0, qpc * sizeof(double), stream_handle));
+                        continue;
+                    }
+                    d_fb_paos_u.ensure(npao_u, "TNO fb paos_u");
+                    d_fb_s_sub.ensure(static_cast<size_t>(npao_u) * rank, "TNO fb s_sub");
+                    d_fb_m_tmp.ensure(static_cast<size_t>(npno_u) * rank, "TNO fb m_tmp");
+                    CHECK_CUDA(cudaMemcpyAsync(d_fb_paos_u.get(), st.u_paos[u].data(), npao_u * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+                    triples_gather_s_sub_scaled_kernel<<<static_cast<unsigned int>(npao_u), 128, 0, stream_handle>>>(
+                        npao_u, rank, st.nbf, d_fb_paos_u.get(), d_pao_idx.get() + h_meta[b].pao_off,
+                        d_kept_pao.get() + static_cast<size_t>(b) * P, d_inv_sqrt.get() + static_cast<size_t>(b) * P,
+                        st.d_S_pao.get(), d_fb_s_sub.get());
+                    CHECK_CUDA(cudaGetLastError());
+                    // Row-major m_tmp[npno_u, rank] = X_pno[npao_u, npno_u]^T * s_sub[npao_u, rank]
+                    CHECK_CUBLAS(cublasDgemm(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        rank, npno_u, npao_u, &one,
+                        d_fb_s_sub.get(), rank,
+                        st.d_X_pno.get() + st.u_x_off[u], npno_u,
+                        &zero, d_fb_m_tmp.get(), rank));
+                    const unsigned int nb = static_cast<unsigned int>((qpc + 255) / 256);
+                    triples_copy_rowmaj_to_padded_colmaj_kernel<<<nb, 256, 0, stream_handle>>>(
+                        npno_u, rank, Qp, C, d_fb_m_tmp.get(), dst);
+                    CHECK_CUDA(cudaGetLastError());
+                }
+            }
+
+            // S_slot[slot] = M_slot[slot] * X_can[slot/3] (batched over all 3*B slots!)
+            std::vector<const double*> h_pA(n_slots), h_pB(n_slots);
+            std::vector<double*> h_pC(n_slots);
+            for (size_t s = 0; s < n_slots; ++s) {
+                h_pA[s] = d_M_slot.get() + s * qpc;
+                h_pB[s] = d_X_can.get() + (s / 3) * cc;
+                h_pC[s] = d_S_slot.get() + s * qpc;
+            }
+            TriplesGpuBuf<const double*> d_pA(n_slots, "TNO pA");
+            TriplesGpuBuf<const double*> d_pB(n_slots, "TNO pB");
+            TriplesGpuBuf<double*> d_pC(n_slots, "TNO pC");
+            CHECK_CUDA(cudaMemcpyAsync(d_pA.get(), h_pA.data(), n_slots * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_pB.get(), h_pB.data(), n_slots * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_pC.get(), h_pC.data(), n_slots * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+
+            CHECK_CUBLAS(cublasDgemmBatched(
+                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                Qp, C, C, &one, d_pA.get(), Qp, d_pB.get(), C, &zero, d_pC.get(), Qp, static_cast<int>(n_slots)));
+
+            // W_slot[slot] = D_slot[slot] * S_slot[slot]
+            CHECK_CUBLAS(cublasDgemmStridedBatched(
+                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                Qp, C, Qp, &one,
+                d_D_slot.get(), Qp, static_cast<long long>(qpq),
+                d_S_slot.get(), Qp, static_cast<long long>(qpc),
+                &zero, d_W_slot.get(), Qp, static_cast<long long>(qpc),
+                static_cast<int>(n_slots)));
+
+            // D_ijk[b] = sum_{m=0..2} (1/3) * S_slot[3*b+m]^T * W_slot[3*b+m]
+            for (int m_idx = 0; m_idx < 3; ++m_idx) {
+                const double beta = (m_idx == 0) ? 0.0 : 1.0;
+                CHECK_CUBLAS(cublasDgemmStridedBatched(
+                    cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    C, C, Qp, &one_third,
+                    d_S_slot.get() + static_cast<size_t>(m_idx) * qpc, Qp, static_cast<long long>(3 * qpc),
+                    d_W_slot.get() + static_cast<size_t>(m_idx) * qpc, Qp, static_cast<long long>(3 * qpc),
+                    &beta, d_F_work.get(), C, static_cast<long long>(cc),
+                    B));
+            }
+        }
+
+        // 4. Diagonalize D_ijk (negative sentinel so top n_can physical eigenvalues sit at [C-n_can..C-1])
+        triples_pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, C, -1.0, 10.0, d_n_can.get(), d_F_work.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        CHECK_CUDA(cudaMemsetAsync(d_W_c.get(), 0, static_cast<size_t>(B) * C * sizeof(double), stream_handle));
+        if (c_syev_d > 0) CHECK_CUDA(cudaMemsetAsync(d_syev_work.get(), 0, c_syev_d, stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_syev_info.get(), 0, B * sizeof(int), stream_handle));
+
+        CHECK_CUSOLVER(cusolverDnXsyevBatched(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(C), CUDA_R_64F, d_F_work.get(), static_cast<int64_t>(C),
+            CUDA_R_64F, d_W_c.get(), CUDA_R_64F,
+            d_syev_work.get(), c_syev_d, h_syev_work.empty() ? nullptr : h_syev_work.data(), c_syev_h,
+            d_syev_info.get(), static_cast<int64_t>(B)));
+
+        TriplesGpuBuf<int> d_n_tno(B, "TNO n_tno");
+        triples_count_tnos_kernel<<<static_cast<unsigned int>((B + 63) / 64), 64, 0, stream_handle>>>(
+            B, C, args.min_tnos, d_meta.get(), d_n_can.get(), d_W_c.get(), d_n_tno.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        std::vector<int> h_n_tno(B, 0);
+        CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(h_n_tno.data(), d_n_tno.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        for (int b = 0; b < B; ++b) {
+            if (h_syev_info[b] != 0) {
+                throw PSIEXCEPTION("DLPNO cuEST TNO transform: cusolverDnXsyevBatched failed on D_ijk (info=" +
+                                   std::to_string(h_syev_info[b]) + ").");
+            }
+        }
+
+        int max_ntno = 0;
+        for (int b = 0; b < B; ++b) max_ntno = std::max(max_ntno, h_n_tno[b]);
+        const int Qt = triples_quantize_q(std::max(1, max_ntno));
+        const size_t cqt = static_cast<size_t>(C) * Qt;
+        const size_t qt2 = static_cast<size_t>(Qt) * Qt;
+
+        // 5. Canonicalize retained TNOs: F_tno = X_raw^T * diag(e_pao) * X_raw -> diagonalize -> X_tno_final
+        TriplesGpuBuf<double> d_X_raw(static_cast<size_t>(B) * cqt, "TNO X_raw");
+        TriplesGpuBuf<double> d_FX_raw(static_cast<size_t>(B) * cqt, "TNO FX_raw");
+        TriplesGpuBuf<double> d_F_tno(static_cast<size_t>(B) * qt2, "TNO F_tno");
+        triples_pack_tno_raw_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, C, Qt, d_n_can.get(), d_n_tno.get(), d_e_pao.get(), d_F_work.get(), d_X_raw.get(), d_FX_raw.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        // Free C x C syev buffers before Qt x Qt syev
+        d_F_work.reset();
+        d_syev_work.reset();
+
+        CHECK_CUBLAS(cublasDgemmStridedBatched(
+            cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            Qt, Qt, C, &one,
+            d_X_raw.get(), C, static_cast<long long>(cqt),
+            d_FX_raw.get(), C, static_cast<long long>(cqt),
+            &zero, d_F_tno.get(), Qt, static_cast<long long>(qt2), B));
+
+        triples_pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, Qt, 1.0, 10.0, d_n_tno.get(), d_F_tno.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        size_t q_syev_d = 0, q_syev_h = 0;
+        CHECK_CUSOLVER(cusolverDnXsyevBatched_bufferSize(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(Qt), CUDA_R_64F, d_F_tno.get(), static_cast<int64_t>(Qt),
+            CUDA_R_64F, d_F_tno.get(), CUDA_R_64F, &q_syev_d, &q_syev_h, static_cast<int64_t>(B)));
+
+        TriplesGpuBuf<double> d_tno_canon(static_cast<size_t>(B) * qt2, "TNO tno_canon");
+        TriplesGpuBuf<double> d_W_q(static_cast<size_t>(B) * Qt, "TNO W_q");
+        TriplesGpuBuf<double> d_e_tno_out(static_cast<size_t>(B) * Qt, "TNO e_tno");
+        TriplesGpuBuf<char> d_q_syev_work(std::max<size_t>(1, q_syev_d), "TNO q_syev_work");
+        std::vector<char> h_q_syev_work(q_syev_h, 0);
+
+        CHECK_CUDA(cudaMemsetAsync(d_W_q.get(), 0, static_cast<size_t>(B) * Qt * sizeof(double), stream_handle));
+        if (q_syev_d > 0) CHECK_CUDA(cudaMemsetAsync(d_q_syev_work.get(), 0, q_syev_d, stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_syev_info.get(), 0, B * sizeof(int), stream_handle));
+
+        CHECK_CUSOLVER(cusolverDnXsyevBatched(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(Qt), CUDA_R_64F, d_F_tno.get(), static_cast<int64_t>(Qt),
+            CUDA_R_64F, d_W_q.get(), CUDA_R_64F,
+            d_q_syev_work.get(), q_syev_d, h_q_syev_work.empty() ? nullptr : h_q_syev_work.data(), q_syev_h,
+            d_syev_info.get(), static_cast<int64_t>(B)));
+
+        CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        for (int b = 0; b < B; ++b) {
+            if (h_syev_info[b] != 0) {
+                throw PSIEXCEPTION("DLPNO cuEST TNO transform: cusolverDnXsyevBatched failed on F_tno (info=" +
+                                   std::to_string(h_syev_info[b]) + ").");
+            }
+        }
+
+        triples_finalize_eigvecs_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, Qt, true, d_n_tno.get(), d_F_tno.get(), d_W_q.get(), d_tno_canon.get(), d_e_tno_out.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        // d_FX_raw = X_raw * tno_canon, then d_X_raw = X_can * d_FX_raw (col-major [C, Qt])
+        CHECK_CUBLAS(cublasDgemmStridedBatched(
+            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            C, Qt, Qt, &one,
+            d_X_raw.get(), C, static_cast<long long>(cqt),
+            d_tno_canon.get(), Qt, static_cast<long long>(qt2),
+            &zero, d_FX_raw.get(), C, static_cast<long long>(cqt), B));
+        CHECK_CUBLAS(cublasDgemmStridedBatched(
+            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            C, Qt, C, &one,
+            d_X_can.get(), C, static_cast<long long>(cc),
+            d_FX_raw.get(), C, static_cast<long long>(cqt),
+            &zero, d_X_raw.get(), C, static_cast<long long>(cqt), B));
+
+        // Scatter directly into packed row-major [npao_u, ntno_u] outputs
+        std::vector<size_t> h_out_off(B, 0);
+        size_t tot_out_el = 0;
+        for (int b = 0; b < B; ++b) {
+            h_out_off[b] = tot_out_el;
+            tot_out_el += static_cast<size_t>(h_meta[b].npao_u) * static_cast<size_t>(h_n_tno[b]);
+        }
+        TriplesGpuBuf<size_t> d_out_off(B, "TNO out_off");
+        TriplesGpuBuf<double> d_X_rowmaj(std::max<size_t>(1, tot_out_el), "TNO X_rowmaj");
+        CHECK_CUDA(cudaMemcpyAsync(d_out_off.get(), h_out_off.data(), B * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        if (tot_out_el > 0) {
+            CHECK_CUDA(cudaMemsetAsync(d_X_rowmaj.get(), 0, tot_out_el * sizeof(double), stream_handle));
+            triples_scatter_x_tno_rowmaj_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                B, P, C, Qt, d_out_off.get(), d_n_can.get(), d_n_tno.get(), d_kept_pao.get(),
+                d_inv_sqrt.get(), d_X_raw.get(), d_X_rowmaj.get());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        std::vector<double> h_X_rowmaj(tot_out_el);
+        std::vector<double> h_e_tno(static_cast<size_t>(B) * Qt);
+        if (tot_out_el > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(h_X_rowmaj.data(), d_X_rowmaj.get(), tot_out_el * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        }
+        CHECK_CUDA(cudaMemcpyAsync(h_e_tno.data(), d_e_tno_out.get(), static_cast<size_t>(B) * Qt * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+#pragma omp parallel for schedule(static)
+        for (int b = 0; b < B; ++b) {
+            const int ijk = sorted_triplets[pos + b];
+            const int npa = h_meta[b].npao_u;
+            const int nt = h_n_tno[b];
+            auto Xm = std::make_shared<Matrix>(npa, nt);
+            auto ev = std::make_shared<Vector>(nt);
+            if (npa > 0 && nt > 0) {
+                std::memcpy(Xm->pointer()[0], h_X_rowmaj.data() + h_out_off[b],
+                            static_cast<size_t>(npa) * nt * sizeof(double));
+            }
+            if (nt > 0) {
+                std::memcpy(ev->pointer(), h_e_tno.data() + static_cast<size_t>(b) * Qt,
+                            static_cast<size_t>(nt) * sizeof(double));
+            }
+            args.X_tno[ijk] = std::move(Xm);
+            args.e_tno[ijk] = std::move(ev);
+            args.n_tno[ijk] = nt;
+        }
+
+        pos = end_pos;
+    }
+
+    const double dt = std::chrono::duration<double>(clock::now() - t_all0).count();
+    outfile->Printf("    cuEST GPU TNO transform: %d triplets in %zu chunks (%.3fs)\n", n_triplets, n_chunks, dt);
+}
+
+// ---- GPU LCCSD(T0) ----
+
+double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+    auto t_all0 = clock::now();
+
+    auto& st = *impl_;
+    const int n_triplets = static_cast<int>(args.ijk_to_i_j_k.size());
+    args.e_ijk.assign(n_triplets, 0.0);
+    args.fallback_triplets.clear();
+    if (args.save_memory) {
+        args.W_iajbkc.assign(n_triplets, nullptr);
+        args.V_iajbkc.assign(n_triplets, nullptr);
+        args.T_iajbkc.assign(n_triplets, nullptr);
+    }
+    if (n_triplets == 0) return 0.0;
+
+    cuest_common::ensure_cuest_initialized();
+    TriplesCublasGuard cublas_guard;
+
+    const size_t work_budget = triples_compute_gpu_budget(args.options, st.static_held_bytes);
+
+    // Pack all X_tno and e_tno flat onto GPU once for this pass.
+    std::vector<size_t> t_x_off(n_triplets, 0), t_e_off(n_triplets, 0);
+    size_t tot_xt = 0, tot_et = 0;
+    std::vector<int> active_triplets;
+    active_triplets.reserve(n_triplets);
+    for (int ijk = 0; ijk < n_triplets; ++ijk) {
+        t_x_off[ijk] = tot_xt;
+        t_e_off[ijk] = tot_et;
+        const int nt = args.n_tno[ijk];
+        const size_t npa = args.lmotriplet_to_paos[ijk].size();
+        tot_xt += npa * static_cast<size_t>(nt);
+        tot_et += static_cast<size_t>(nt);
+        if (nt > 0) active_triplets.push_back(ijk);
+    }
+    if (active_triplets.empty()) return 0.0;
+
+    std::vector<double> h_xt(tot_xt), h_et(tot_et);
+#pragma omp parallel for schedule(static)
+    for (int ijk = 0; ijk < n_triplets; ++ijk) {
+        const int nt = args.n_tno[ijk];
+        if (nt == 0) continue;
+        const size_t npa = args.lmotriplet_to_paos[ijk].size();
+        if (npa > 0) {
+            std::memcpy(h_xt.data() + t_x_off[ijk], args.X_tno[ijk]->pointer()[0], npa * nt * sizeof(double));
+        }
+        std::memcpy(h_et.data() + t_e_off[ijk], args.e_tno[ijk]->pointer(), static_cast<size_t>(nt) * sizeof(double));
+    }
+
+    TriplesGpuBuf<double> d_X_tno_all(std::max<size_t>(1, tot_xt), "T0 X_tno_all");
+    TriplesGpuBuf<double> d_e_tno_all(std::max<size_t>(1, tot_et), "T0 e_tno_all");
+    if (tot_xt > 0) CHECK_CUDA(cudaMemcpyAsync(d_X_tno_all.get(), h_xt.data(), tot_xt * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (tot_et > 0) CHECK_CUDA(cudaMemcpyAsync(d_e_tno_all.get(), h_et.data(), tot_et * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    const size_t xt_bytes = (tot_xt + tot_et) * sizeof(double);
+    const size_t rem_work = (work_budget > xt_bytes + (16ULL << 20)) ? (work_budget - xt_bytes) : (16ULL << 20);
+    const size_t max_L_chunk_bytes = std::min<size_t>(128ULL << 20, rem_work / 4);
+    const size_t tile_scratch_budget = std::max<size_t>(16ULL << 20, std::min<size_t>(256ULL << 20, rem_work / 3));
+
+    // Sort active triplets by naux_ijk ascending for tight batched Cholesky chunks.
+    std::sort(active_triplets.begin(), active_triplets.end(), [&](int a, int b) {
+        return args.lmotriplet_to_ribfs[a].size() < args.lmotriplet_to_ribfs[b].size();
+    });
+
+    // Pre-size reusable per-triplet GPU buffers to avoid mid-loop cudaFree sync stalls!
+    size_t max_naux = 1, max_nlmo = 1, max_npao = 1, max_ntno = 1;
+    for (int ijk : active_triplets) {
+        max_naux = std::max(max_naux, args.lmotriplet_to_ribfs[ijk].size());
+        max_nlmo = std::max(max_nlmo, args.lmotriplet_to_lmos[ijk].size());
+        max_npao = std::max(max_npao, args.lmotriplet_to_paos[ijk].size());
+        max_ntno = std::max(max_ntno, static_cast<size_t>(args.n_tno[ijk]));
+    }
+    const size_t max_ntno2 = max_ntno * max_ntno;
+    const size_t max_ntno3 = max_ntno2 * max_ntno;
+
+    TriplesGpuBuf<TriplesMetricSpan> d_spans(64, "T0 spans");
+    TriplesGpuBuf<int> d_chunk_ribfs;
+    TriplesGpuBuf<double> d_L_chunk;
+    TriplesGpuBuf<double*> d_L_ptrs(64, "T0 L_ptrs");
+    TriplesGpuBuf<int> d_potrf_info(64, "T0 potrf_info");
+
+    TriplesGpuBuf<int> d_ribfs(max_naux, "T0 ribfs");
+    TriplesGpuBuf<int> d_lmos(max_nlmo, "T0 lmos");
+    TriplesGpuBuf<int> d_paos(max_npao, "T0 paos");
+
+    TriplesGpuBuf<double> d_q_io(max_naux * max_nlmo, "T0 q_io");
+    TriplesGpuBuf<double> d_q_jo(max_naux * max_nlmo, "T0 q_jo");
+    TriplesGpuBuf<double> d_q_ko(max_naux * max_nlmo, "T0 q_ko");
+    TriplesGpuBuf<double> d_q_iv_pao(max_naux * max_npao, "T0 q_iv_pao");
+    TriplesGpuBuf<double> d_q_jv_pao(max_naux * max_npao, "T0 q_jv_pao");
+    TriplesGpuBuf<double> d_q_kv_pao(max_naux * max_npao, "T0 q_kv_pao");
+    TriplesGpuBuf<double> d_Y_iv(max_naux * max_ntno, "T0 Y_iv");
+    TriplesGpuBuf<double> d_Y_jv(max_naux * max_ntno, "T0 Y_jv");
+    TriplesGpuBuf<double> d_Y_kv(max_naux * max_ntno, "T0 Y_kv");
+    TriplesGpuBuf<double> d_Z_iv(max_naux * max_ntno, "T0 Z_iv");
+    TriplesGpuBuf<double> d_Z_jv(max_naux * max_ntno, "T0 Z_jv");
+    TriplesGpuBuf<double> d_Z_kv(max_naux * max_ntno, "T0 Z_kv");
+
+    TriplesGpuBuf<double> d_K_ivvv(max_ntno3, "T0 K_ivvv");
+    TriplesGpuBuf<double> d_K_jvvv(max_ntno3, "T0 K_jvvv");
+    TriplesGpuBuf<double> d_K_kvvv(max_ntno3, "T0 K_kvvv");
+    // 6 K_ooov: [0]=jokv, [1]=kojv, [2]=iokv, [3]=koiv, [4]=iojv, [5]=joiv
+    TriplesGpuBuf<double> d_K_ooov(6 * max_nlmo * max_ntno, "T0 K_ooov");
+    // 3 K_vv: [0]=jk, [1]=ik, [2]=ij
+    TriplesGpuBuf<double> d_K_vv(3 * max_ntno2, "T0 K_vv");
+
+    TriplesGpuBuf<double> d_vv_tile1, d_vv_tile2, d_vv_tile3;
+    TriplesGpuBuf<double> d_M_stack, d_S_stack;
+    TriplesGpuBuf<TriplesStackSpan> d_stack_spans;
+    TriplesGpuBuf<int> d_fb_paos_u;
+    TriplesGpuBuf<double> d_fb_s_rect, d_fb_m_pair;
+
+    TriplesGpuBuf<TriplesProjGemmTask> d_proj_s1, d_proj_s2;
+    TriplesGpuBuf<double> d_proj_tmp;
+    TriplesGpuBuf<double> d_T_rk_all(6 * max_ntno2, "T0 T_rk_all");
+    TriplesGpuBuf<double> d_T_l_all(3 * max_nlmo * max_ntno2, "T0 T_l_all");
+    TriplesGpuBuf<double> d_Wperms(6 * max_ntno3, "T0 Wperms");
+    TriplesGpuBuf<double> d_T1_tno(3 * max_ntno, "T0 T1_tno");
+    TriplesGpuBuf<double> d_W_ijk(max_ntno3, "T0 W_ijk");
+    TriplesGpuBuf<double> d_V_ijk(max_ntno3, "T0 V_ijk");
+    TriplesGpuBuf<double> d_T_ijk(max_ntno3, "T0 T_ijk");
+    TriplesGpuBuf<double> d_e_ijk_all(n_triplets, "T0 e_ijk_all");
+    CHECK_CUDA(cudaMemsetAsync(d_e_ijk_all.get(), 0, static_cast<size_t>(n_triplets) * sizeof(double), stream_handle));
+
+    TriplesPinnedBuf<double> h_stage_q, h_stage_vv;
+    TriplesPinnedBuf<double> h_W_pin, h_V_pin, h_T_pin;
+    if (args.save_memory) {
+        h_W_pin.ensure(max_ntno3, "T0 W_pin");
+        h_V_pin.ensure(max_ntno3, "T0 V_pin");
+        h_T_pin.ensure(max_ntno3, "T0 T_pin");
+    }
+
+    double t_chol_s = 0.0, t_qvv_s = 0.0, t_wvt_s = 0.0, t_save_s = 0.0;
+    const double one = 1.0, zero = 0.0, minus_one = -1.0;
+
+    // Host lookup scratch reused per triplet (no reallocations)
+    std::vector<int> u_seen(st.n_upairs, -1);
+    std::vector<int> u_list;
+    u_list.reserve(64);
+    std::vector<TriplesStackSpan> h_stack_spans;
+    std::vector<TriplesProjGemmTask> h_s1, h_s2;
+
+    const int n_act = static_cast<int>(active_triplets.size());
+    int pos = 0;
+    while (pos < n_act) {
+        const int nf = static_cast<int>(args.lmotriplet_to_ribfs[active_triplets[pos]].size());
+        const int A_first = triples_quantize_dim(std::max(1, nf));
+        int end_pos = pos + 1;
+        int A = A_first;
+        while (end_pos < n_act) {
+            const int B_try = end_pos - pos + 1;
+            const int A_try = triples_quantize_dim(std::max(1, static_cast<int>(args.lmotriplet_to_ribfs[active_triplets[end_pos]].size())));
+            if (B_try > 64) break;
+            if (B_try > 8 && A_try > (A_first * 9) / 8) break;
+            if (static_cast<size_t>(B_try) * A_try * A_try * sizeof(double) > max_L_chunk_bytes) break;
+            A = A_try;
+            ++end_pos;
+        }
+        const int B = end_pos - pos;
+
+        // 1. Chunk-batched Cholesky J_ijk = L_ijk * L_ijk^T
+        auto tc0 = clock::now();
+        std::vector<TriplesMetricSpan> h_spans(B);
+        std::vector<int> h_chunk_ribfs;
+        h_chunk_ribfs.reserve(static_cast<size_t>(B) * A);
+        for (int b = 0; b < B; ++b) {
+            const int ijk = active_triplets[pos + b];
+            const auto& ribfs = args.lmotriplet_to_ribfs[ijk];
+            h_spans[b] = {static_cast<int>(h_chunk_ribfs.size()), static_cast<int>(ribfs.size())};
+            h_chunk_ribfs.insert(h_chunk_ribfs.end(), ribfs.begin(), ribfs.end());
+        }
+        const size_t aa_stride = static_cast<size_t>(A) * A;
+        d_chunk_ribfs.ensure(std::max<size_t>(1, h_chunk_ribfs.size()), "T0 chunk_ribfs");
+        d_L_chunk.ensure(static_cast<size_t>(B) * aa_stride, "T0 L_chunk");
+        CHECK_CUDA(cudaMemcpyAsync(d_spans.get(), h_spans.data(), B * sizeof(TriplesMetricSpan), cudaMemcpyHostToDevice, stream_handle));
+        if (!h_chunk_ribfs.empty()) {
+            CHECK_CUDA(cudaMemcpyAsync(d_chunk_ribfs.get(), h_chunk_ribfs.data(), h_chunk_ribfs.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        }
+        triples_gather_metric_padded_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+            B, A, st.naux, d_spans.get(), d_chunk_ribfs.get(), st.d_full_metric.get(), d_L_chunk.get());
+        CHECK_CUDA(cudaGetLastError());
+
+        std::vector<double*> h_L_ptrs(B);
+        for (int b = 0; b < B; ++b) h_L_ptrs[b] = d_L_chunk.get() + static_cast<size_t>(b) * aa_stride;
+        CHECK_CUDA(cudaMemcpyAsync(d_L_ptrs.get(), h_L_ptrs.data(), B * sizeof(double*), cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUSOLVER(cusolverDnDpotrfBatched(
+            cusolver_handle, CUBLAS_FILL_MODE_LOWER, A, d_L_ptrs.get(), A, d_potrf_info.get(), B));
+
+        std::vector<int> h_potrf_info(B, 0);
+        CHECK_CUDA(cudaMemcpyAsync(h_potrf_info.data(), d_potrf_info.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        t_chol_s += secs_since(tc0);
+
+        // 2. Process each triplet in chunk using its Cholesky factor d_L_ijk
+        for (int b = 0; b < B; ++b) {
+            const int ijk = active_triplets[pos + b];
+            if (h_potrf_info[b] != 0) {
+                args.fallback_triplets.push_back(ijk);
+                continue;
+            }
+            int i, j, k;
+            std::tie(i, j, k) = args.ijk_to_i_j_k[ijk];
+            const auto& ribfs = args.lmotriplet_to_ribfs[ijk];
+            const auto& lmos = args.lmotriplet_to_lmos[ijk];
+            const auto& paos = args.lmotriplet_to_paos[ijk];
+            const int naux_u = static_cast<int>(ribfs.size());
+            const int nlmo_u = static_cast<int>(lmos.size());
+            const int npao_u = static_cast<int>(paos.size());
+            const int ntno_u = args.n_tno[ijk];
+            if (naux_u == 0 || npao_u == 0 || ntno_u == 0) continue;
+
+            const size_t ntno2 = static_cast<size_t>(ntno_u) * ntno_u;
+            const size_t ntno3 = ntno2 * ntno_u;
+            const double* d_L_ijk = d_L_chunk.get() + static_cast<size_t>(b) * aa_stride;
+            const double* d_X_tno = d_X_tno_all.get() + t_x_off[ijk];
+            const double* d_e_tno = d_e_tno_all.get() + t_e_off[ijk];
+
+            auto tq0 = clock::now();
+            CHECK_CUDA(cudaMemcpyAsync(d_ribfs.get(), ribfs.data(), naux_u * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            if (nlmo_u > 0) CHECK_CUDA(cudaMemcpyAsync(d_lmos.get(), lmos.data(), nlmo_u * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_paos.get(), paos.data(), npao_u * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+
+            // 2a. Gather q_io/jo/ko and q_iv/jv/kv_pao
+            if (st.df_on_gpu) {
+                triples_gather_qij_qia_kernel<<<static_cast<unsigned int>(naux_u), 128, 0, stream_handle>>>(
+                    i, j, k, naux_u, nlmo_u, npao_u, st.naocc, st.nbf,
+                    d_ribfs.get(), d_lmos.get(), d_paos.get(),
+                    st.d_q_to_center.get(), st.d_atom_nlmo.get(), st.d_atom_npao.get(),
+                    st.d_atom_lmo_dense.get(), st.d_atom_pao_dense.get(),
+                    st.d_qij_off.get(), st.d_qia_off.get(), st.d_qij_data.get(), st.d_qia_data.get(),
+                    d_q_io.get(), d_q_jo.get(), d_q_ko.get(),
+                    d_q_iv_pao.get(), d_q_jv_pao.get(), d_q_kv_pao.get());
+                CHECK_CUDA(cudaGetLastError());
+            } else {
+                const size_t io_el = static_cast<size_t>(naux_u) * nlmo_u;
+                const size_t iv_el = static_cast<size_t>(naux_u) * npao_u;
+                h_stage_q.ensure(3 * io_el + 3 * iv_el, "T0 host stage q");
+                double* h_io = h_stage_q.get();
+                double* h_jo = h_io + io_el;
+                double* h_ko = h_jo + io_el;
+                double* h_iv = h_ko + io_el;
+                double* h_jv = h_iv + iv_el;
+                double* h_kv = h_jv + iv_el;
+#pragma omp parallel for schedule(static) if (naux_u >= 64)
+                for (int ql = 0; ql < naux_u; ++ql) {
+                    const int q = ribfs[ql];
+                    const int c = st.q_to_center[q];
+                    const auto& ld = args.riatom_to_lmos_ext_dense[c];
+                    const auto& pd = args.riatom_to_paos_ext_dense[c];
+                    const int iq = ld[i], jq = ld[j], kq = ld[k];
+                    const double* const* qij_q = args.qij[q]->pointer();
+                    const double* const* qia_q = args.qia[q]->pointer();
+                    for (int l = 0; l < nlmo_u; ++l) {
+                        const int lq = ld[lmos[l]];
+                        h_io[static_cast<size_t>(ql) * nlmo_u + l] = qij_q[iq][lq];
+                        h_jo[static_cast<size_t>(ql) * nlmo_u + l] = qij_q[jq][lq];
+                        h_ko[static_cast<size_t>(ql) * nlmo_u + l] = qij_q[kq][lq];
+                    }
+                    for (int u = 0; u < npao_u; ++u) {
+                        const int uq = pd[paos[u]];
+                        h_iv[static_cast<size_t>(ql) * npao_u + u] = qia_q[iq][uq];
+                        h_jv[static_cast<size_t>(ql) * npao_u + u] = qia_q[jq][uq];
+                        h_kv[static_cast<size_t>(ql) * npao_u + u] = qia_q[kq][uq];
+                    }
+                }
+                if (io_el > 0) {
+                    CHECK_CUDA(cudaMemcpyAsync(d_q_io.get(), h_io, io_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_q_jo.get(), h_jo, io_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_q_ko.get(), h_ko, io_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_q_iv_pao.get(), h_iv, iv_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_jv_pao.get(), h_jv, iv_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_kv_pao.get(), h_kv, iv_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+            }
+
+            // Transform q_iv/jv/kv_pao -> Y_iv/jv/kv [naux_u, ntno_u] = q_pao * X_tno
+            // Col-major: Y^T[ntno, naux] = X_tno^T[ntno, npao] * q_pao^T[npao, naux]
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, ntno_u, naux_u, npao_u, &one, d_X_tno, ntno_u, d_q_iv_pao.get(), npao_u, &zero, d_Y_iv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, ntno_u, naux_u, npao_u, &one, d_X_tno, ntno_u, d_q_jv_pao.get(), npao_u, &zero, d_Y_jv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, ntno_u, naux_u, npao_u, &one, d_X_tno, ntno_u, d_q_kv_pao.get(), npao_u, &zero, d_Y_kv.get(), ntno_u));
+
+            // 2b. Solve L * Y = B (6 TRSMs) and L^T * Z = Y (3 TRSMs)
+            if (nlmo_u > 0) {
+                CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, nlmo_u, naux_u, &one, d_L_ijk, A, d_q_io.get(), nlmo_u));
+                CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, nlmo_u, naux_u, &one, d_L_ijk, A, d_q_jo.get(), nlmo_u));
+                CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, nlmo_u, naux_u, &one, d_L_ijk, A, d_q_ko.get(), nlmo_u));
+            }
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Y_iv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Y_jv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Y_kv.get(), ntno_u));
+
+            const size_t yv_bytes = static_cast<size_t>(naux_u) * ntno_u * sizeof(double);
+            CHECK_CUDA(cudaMemcpyAsync(d_Z_iv.get(), d_Y_iv.get(), yv_bytes, cudaMemcpyDeviceToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_Z_jv.get(), d_Y_jv.get(), yv_bytes, cudaMemcpyDeviceToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_Z_kv.get(), d_Y_kv.get(), yv_bytes, cudaMemcpyDeviceToDevice, stream_handle));
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Z_iv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Z_jv.get(), ntno_u));
+            CHECK_CUBLAS(cublasDtrsm(cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, ntno_u, naux_u, &one, d_L_ijk, A, d_Z_kv.get(), ntno_u));
+
+            // 2c. 6 K_ooov and 3 K_vv
+            const size_t ooov_el = static_cast<size_t>(nlmo_u) * ntno_u;
+            double* d_K_jokv = d_K_ooov.get() + 0 * ooov_el;
+            double* d_K_kojv = d_K_ooov.get() + 1 * ooov_el;
+            double* d_K_iokv = d_K_ooov.get() + 2 * ooov_el;
+            double* d_K_koiv = d_K_ooov.get() + 3 * ooov_el;
+            double* d_K_iojv = d_K_ooov.get() + 4 * ooov_el;
+            double* d_K_joiv = d_K_ooov.get() + 5 * ooov_el;
+            if (nlmo_u > 0) {
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_kv.get(), ntno_u, d_q_jo.get(), nlmo_u, &zero, d_K_jokv, ntno_u));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_jv.get(), ntno_u, d_q_ko.get(), nlmo_u, &zero, d_K_kojv, ntno_u));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_kv.get(), ntno_u, d_q_io.get(), nlmo_u, &zero, d_K_iokv, ntno_u));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_iv.get(), ntno_u, d_q_ko.get(), nlmo_u, &zero, d_K_koiv, ntno_u));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_jv.get(), ntno_u, d_q_io.get(), nlmo_u, &zero, d_K_iojv, ntno_u));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, nlmo_u, naux_u, &one, d_Y_iv.get(), ntno_u, d_q_jo.get(), nlmo_u, &zero, d_K_joiv, ntno_u));
+            }
+            double* d_K_jk = d_K_vv.get() + 0 * ntno2;
+            double* d_K_ik = d_K_vv.get() + 1 * ntno2;
+            double* d_K_ij = d_K_vv.get() + 2 * ntno2;
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, ntno_u, naux_u, &one, d_Y_kv.get(), ntno_u, d_Y_jv.get(), ntno_u, &zero, d_K_jk, ntno_u));
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, ntno_u, naux_u, &one, d_Y_kv.get(), ntno_u, d_Y_iv.get(), ntno_u, &zero, d_K_ik, ntno_u));
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, ntno_u, ntno_u, naux_u, &one, d_Y_jv.get(), ntno_u, d_Y_iv.get(), ntno_u, &zero, d_K_ij, ntno_u));
+
+            // 2d. Tiled q_vv PAO->TNO transform + direct accumulation into K_ivvv, K_jvvv, K_kvvv
+            const size_t per_q_vv = (static_cast<size_t>(npao_u) * npao_u + static_cast<size_t>(npao_u) * ntno_u + ntno2) * sizeof(double);
+            const int qb_max = static_cast<int>(std::max<size_t>(1, std::min<size_t>(naux_u, tile_scratch_budget / std::max<size_t>(1, per_q_vv))));
+            d_vv_tile1.ensure(static_cast<size_t>(qb_max) * npao_u * npao_u, "T0 vv_tile1");
+            d_vv_tile2.ensure(static_cast<size_t>(qb_max) * npao_u * ntno_u, "T0 vv_tile2");
+            d_vv_tile3.ensure(static_cast<size_t>(qb_max) * ntno2, "T0 vv_tile3");
+
+            for (int q0 = 0; q0 < naux_u; q0 += qb_max) {
+                const int qb = std::min(qb_max, naux_u - q0);
+                if (st.df_on_gpu) {
+                    triples_gather_qab_tile_kernel<<<static_cast<unsigned int>(qb), 256, 0, stream_handle>>>(
+                        q0, qb, npao_u, st.nbf, d_ribfs.get(), d_paos.get(),
+                        st.d_q_to_center.get(), st.d_atom_npao.get(), st.d_atom_pao_dense.get(),
+                        st.d_atom_uv_off.get(), st.d_atom_uv_map.get(), st.d_qab_off.get(),
+                        st.d_qab_data.get(), d_vv_tile1.get());
+                    CHECK_CUDA(cudaGetLastError());
+                } else {
+                    const size_t t_el = static_cast<size_t>(qb) * npao_u * npao_u;
+                    h_stage_vv.ensure(t_el, "T0 h_stage_vv");
+                    double* hp = h_stage_vv.get();
+                    std::memset(hp, 0, t_el * sizeof(double));
+#pragma omp parallel for schedule(static) if (qb >= 16)
+                    for (int ql = 0; ql < qb; ++ql) {
+                        const int q = ribfs[q0 + ql];
+                        const int c = st.q_to_center[q];
+                        const auto& pao_pair_d = args.riatom_to_pao_pairs_dense[c];
+                        const double* qab_q = (args.qab[q]->rowdim() > 0) ? args.qab[q]->pointer()[0] : nullptr;
+                        if (!qab_q) continue;
+                        double* dst_q = hp + static_cast<size_t>(ql) * npao_u * npao_u;
+                        for (int u = 0; u < npao_u; ++u) {
+                            const auto& pr = pao_pair_d[paos[u]];
+                            double* row = dst_q + static_cast<size_t>(u) * npao_u;
+                            for (int v = 0; v < npao_u; ++v) {
+                                const int uv = pr[paos[v]];
+                                if (uv >= 0) row[v] = qab_q[uv];
+                            }
+                        }
+                    }
+                    CHECK_CUDA(cudaMemcpyAsync(d_vv_tile1.get(), hp, t_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                }
+
+                // tile2[qb*npao, ntno] = tile1[qb*npao, npao] * X_tno[npao, ntno]
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    ntno_u, qb * npao_u, npao_u, &one,
+                    d_X_tno, ntno_u, d_vv_tile1.get(), npao_u,
+                    &zero, d_vv_tile2.get(), ntno_u));
+                // tile3[q][ntno, ntno] = X_tno[npao, ntno]^T * tile2[q][npao, ntno]
+                // Col-major: tile3^T[ntno, ntno] = tile2^T[ntno, npao] * X_tno[npao, ntno] (OP_T on d_X_tno)
+                CHECK_CUBLAS(cublasDgemmStridedBatched(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                    ntno_u, ntno_u, npao_u, &one,
+                    d_vv_tile2.get(), ntno_u, static_cast<long long>(npao_u) * ntno_u,
+                    d_X_tno, ntno_u, 0LL,
+                    &zero, d_vv_tile3.get(), ntno_u, static_cast<long long>(ntno2), qb));
+
+                const double beta = (q0 == 0) ? 0.0 : 1.0;
+                const size_t z_off = static_cast<size_t>(q0) * ntno_u;
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(ntno2), ntno_u, qb, &one, d_vv_tile3.get(), static_cast<int>(ntno2), d_Z_iv.get() + z_off, ntno_u, &beta, d_K_ivvv.get(), static_cast<int>(ntno2)));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(ntno2), ntno_u, qb, &one, d_vv_tile3.get(), static_cast<int>(ntno2), d_Z_jv.get() + z_off, ntno_u, &beta, d_K_jvvv.get(), static_cast<int>(ntno2)));
+                CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(ntno2), ntno_u, qb, &one, d_vv_tile3.get(), static_cast<int>(ntno2), d_Z_kv.get() + z_off, ntno_u, &beta, d_K_kvvv.get(), static_cast<int>(ntno2)));
+                if (!st.df_on_gpu) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            }
+            t_qvv_s += secs_since(tq0);
+
+            // 2e. Build S_u_ijk = G_pno[u][:, paos_ijk] * X_tno[ijk] for all unique pairs needed by triplet ijk
+            auto tw0 = clock::now();
+            u_list.clear();
+            auto reg_pair = [&](int p_idx) -> int {
+                const int u = st.pair_to_upair[p_idx];
+                if (u_seen[u] == -1) {
+                    u_seen[u] = static_cast<int>(u_list.size());
+                    u_list.push_back(u);
+                }
+                return u_seen[u];
+            };
+            const int perms[6][3] = {{i, j, k}, {i, k, j}, {j, i, k}, {j, k, i}, {k, i, j}, {k, j, i}};
+            int perm_rk[6];
+            for (int pi = 0; pi < 6; ++pi) {
+                perm_rk[pi] = st.i_j_to_ij[perms[pi][2]][perms[pi][1]];
+                reg_pair(perm_rk[pi]);
+            }
+            const int lead_lmos[3] = {i, j, k};
+            for (int g = 0; g < 3; ++g) {
+                for (int l_loc = 0; l_loc < nlmo_u; ++l_loc) {
+                    reg_pair(st.i_j_to_ij[lead_lmos[g]][lmos[l_loc]]);
+                }
+            }
+            const int ii_p = st.i_j_to_ij[i][i];
+            const int jj_p = st.i_j_to_ij[j][j];
+            const int kk_p = st.i_j_to_ij[k][k];
+            reg_pair(ii_p);
+            reg_pair(jj_p);
+            reg_pair(kk_p);
+
+            const int n_u = static_cast<int>(u_list.size());
+            h_stack_spans.resize(n_u);
+            int sum_npno = 0;
+            for (int ui = 0; ui < n_u; ++ui) {
+                const int u = u_list[ui];
+                h_stack_spans[ui] = {st.u_g_off[u], sum_npno, st.u_npno[u]};
+                sum_npno += st.u_npno[u];
+            }
+            d_S_stack.ensure(std::max<size_t>(1, static_cast<size_t>(sum_npno) * ntno_u), "T0 S_stack");
+
+            if (sum_npno > 0) {
+                if (st.g_pno_on_gpu) {
+                    d_stack_spans.ensure(n_u, "T0 stack_spans");
+                    d_M_stack.ensure(static_cast<size_t>(sum_npno) * npao_u, "T0 M_stack");
+                    CHECK_CUDA(cudaMemcpyAsync(d_stack_spans.get(), h_stack_spans.data(), n_u * sizeof(TriplesStackSpan), cudaMemcpyHostToDevice, stream_handle));
+                    triples_gather_g_stack_kernel<<<static_cast<unsigned int>(n_u), 256, 0, stream_handle>>>(
+                        n_u, npao_u, st.nbf, d_stack_spans.get(), d_paos.get(), st.d_G_pno.get(), d_M_stack.get());
+                    CHECK_CUDA(cudaGetLastError());
+                    // Row-major S_stack[sum_npno, ntno] = M_stack[sum_npno, npao] * X_tno[npao, ntno]
+                    CHECK_CUBLAS(cublasDgemm(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        ntno_u, sum_npno, npao_u, &one,
+                        d_X_tno, ntno_u, d_M_stack.get(), npao_u,
+                        &zero, d_S_stack.get(), ntno_u));
+                } else {
+                    for (int ui = 0; ui < n_u; ++ui) {
+                        const int u = u_list[ui];
+                        const int np = st.u_npno[u];
+                        const int npa_u = static_cast<int>(st.u_paos[u].size());
+                        if (np == 0 || npa_u == 0) continue;
+                        d_fb_paos_u.ensure(npa_u, "T0 fb paos_u");
+                        d_fb_s_rect.ensure(static_cast<size_t>(npa_u) * npao_u, "T0 fb s_rect");
+                        d_fb_m_pair.ensure(static_cast<size_t>(np) * npao_u, "T0 fb m_pair");
+                        CHECK_CUDA(cudaMemcpyAsync(d_fb_paos_u.get(), st.u_paos[u].data(), npa_u * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+                        triples_gather_s_rect_kernel<<<static_cast<unsigned int>(npa_u), 128, 0, stream_handle>>>(
+                            npa_u, npao_u, st.nbf, d_fb_paos_u.get(), d_paos.get(), st.d_S_pao.get(), d_fb_s_rect.get());
+                        CHECK_CUDA(cudaGetLastError());
+                        CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, npao_u, np, npa_u, &one, d_fb_s_rect.get(), npao_u, st.d_X_pno.get() + st.u_x_off[u], np, &zero, d_fb_m_pair.get(), npao_u));
+                        CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, ntno_u, np, npao_u, &one, d_X_tno, ntno_u, d_fb_m_pair.get(), npao_u, &zero, d_S_stack.get() + static_cast<size_t>(h_stack_spans[ui].row_off) * ntno_u, ntno_u));
+                    }
+                }
+            }
+
+            // 2f. Project all T_rk (6 perms) and T_l (3 * nlmo_u) onto TNO space via 2 batched 16x16 GEMM launches!
+            h_s1.clear();
+            h_s2.clear();
+            size_t tmp_cur = 0;
+            int max_np_proj = 1;
+            auto add_t2_proj = [&](int pair_idx, double* dst_ntno2) {
+                const int u = st.pair_to_upair[pair_idx];
+                const int ui = u_seen[u];
+                const int np = st.u_npno[u];
+                if (np == 0) {
+                    CHECK_CUDA(cudaMemsetAsync(dst_ntno2, 0, ntno2 * sizeof(double), stream_handle));
+                    return;
+                }
+                max_np_proj = std::max(max_np_proj, np);
+                const double* S_u = d_S_stack.get() + static_cast<size_t>(h_stack_spans[ui].row_off) * ntno_u;
+                const double* T2_p = st.d_T2.get() + st.p_t2_off[pair_idx];
+                h_s1.push_back({S_u, T2_p, nullptr, ntno_u, np, np, ntno_u, np, np, 1});
+                h_s2.push_back({nullptr, S_u, dst_ntno2, ntno_u, ntno_u, np, np, ntno_u, ntno_u, 0});
+                tmp_cur += static_cast<size_t>(ntno_u) * np;
+            };
+            for (int pi = 0; pi < 6; ++pi) {
+                add_t2_proj(perm_rk[pi], d_T_rk_all.get() + static_cast<size_t>(pi) * ntno2);
+            }
+            for (int g = 0; g < 3; ++g) {
+                double* tl_g = d_T_l_all.get() + static_cast<size_t>(g) * nlmo_u * ntno2;
+                for (int l_loc = 0; l_loc < nlmo_u; ++l_loc) {
+                    const int pl = st.i_j_to_ij[lead_lmos[g]][lmos[l_loc]];
+                    add_t2_proj(pl, tl_g + static_cast<size_t>(l_loc) * ntno2);
+                }
+            }
+            if (!h_s1.empty()) {
+                d_proj_tmp.ensure(tmp_cur, "T0 proj_tmp");
+                size_t off = 0;
+                for (size_t ti = 0; ti < h_s1.size(); ++ti) {
+                    double* tp = d_proj_tmp.get() + off;
+                    h_s1[ti].C = tp;
+                    h_s2[ti].A = tp;
+                    off += static_cast<size_t>(h_s1[ti].M) * h_s1[ti].N;
+                }
+                const int n_tasks = static_cast<int>(h_s1.size());
+                d_proj_s1.ensure(n_tasks, "T0 proj_s1");
+                d_proj_s2.ensure(n_tasks, "T0 proj_s2");
+                CHECK_CUDA(cudaMemcpyAsync(d_proj_s1.get(), h_s1.data(), n_tasks * sizeof(TriplesProjGemmTask), cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_proj_s2.get(), h_s2.data(), n_tasks * sizeof(TriplesProjGemmTask), cudaMemcpyHostToDevice, stream_handle));
+                const int g_nt = (ntno_u + 15) / 16;
+                const int g_np = (max_np_proj + 15) / 16;
+                triples_proj_gemm16_kernel<<<dim3(g_np, g_nt, n_tasks), 64, 0, stream_handle>>>(
+                    n_tasks, g_nt, g_np, d_proj_s1.get());
+                CHECK_CUDA(cudaGetLastError());
+                triples_proj_gemm16_kernel<<<dim3(g_nt, g_nt, n_tasks), 64, 0, stream_handle>>>(
+                    n_tasks, g_nt, g_nt, d_proj_s2.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
+
+            // 2g. Form 6 Wperms via Eq. 109a + Eq. 109b
+            const double* K_ovvv_ptrs[6] = {
+                d_K_ivvv.get(), d_K_ivvv.get(),
+                d_K_jvvv.get(), d_K_jvvv.get(),
+                d_K_kvvv.get(), d_K_kvvv.get(),
+            };
+            const double* K_ooov_ptrs[6] = {d_K_jokv, d_K_kojv, d_K_iokv, d_K_koiv, d_K_iojv, d_K_joiv};
+            for (int pi = 0; pi < 6; ++pi) {
+                double* d_Wp = d_Wperms.get() + static_cast<size_t>(pi) * ntno3;
+                const double* d_Trk = d_T_rk_all.get() + static_cast<size_t>(pi) * ntno2;
+                // Eq. 109a: Wperm[(a,b), c] = K_ovvv[(a,b), d] * T_rk[c, d]
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ntno_u, static_cast<int>(ntno2), ntno_u, &one,
+                    d_Trk, ntno_u, K_ovvv_ptrs[pi], ntno_u,
+                    &zero, d_Wp, ntno_u));
+                // Eq. 109b: Wperm[(a,b), c] -= T_l[l, (a,b)]^T * K_ooov[l, c]
+                if (nlmo_u > 0) {
+                    const double* d_Tl = d_T_l_all.get() + static_cast<size_t>(pi / 2) * nlmo_u * ntno2;
+                    CHECK_CUBLAS(cublasDgemm(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        ntno_u, static_cast<int>(ntno2), nlmo_u, &minus_one,
+                        K_ooov_ptrs[pi], ntno_u, d_Tl, static_cast<int>(ntno2),
+                        &one, d_Wp, ntno_u));
+                }
+            }
+
+            // Project singles T_i, T_j, T_k onto TNO space: T_p_tno = S_pp^T * T1[p]
+            // Row-major S_pp[npno, ntno] is col-major S_pp^T[ntno, npno] -> OP_N!
+            const int diag_pairs[3] = {ii_p, jj_p, kk_p};
+            const int diag_lmos[3] = {i, j, k};
+            for (int g = 0; g < 3; ++g) {
+                const int u = st.pair_to_upair[diag_pairs[g]];
+                const int ui = u_seen[u];
+                const int np = st.u_npno[u];
+                double* dst_t1 = d_T1_tno.get() + static_cast<size_t>(g) * ntno_u;
+                if (np > 0) {
+                    const double* S_u = d_S_stack.get() + static_cast<size_t>(h_stack_spans[ui].row_off) * ntno_u;
+                    CHECK_CUBLAS(cublasDgemv(
+                        cublas_handle, CUBLAS_OP_N, ntno_u, np, &one,
+                        S_u, ntno_u, st.d_T1.get() + st.i_t1_off[diag_lmos[g]], 1, &zero, dst_t1, 1));
+                } else {
+                    CHECK_CUDA(cudaMemsetAsync(dst_t1, 0, ntno_u * sizeof(double), stream_handle));
+                }
+            }
+
+            // Reset u_seen marks cleanly
+            for (int u : u_list) u_seen[u] = -1;
+
+            // 2h. Fused W, V, T formation + exact (T0) energy
+            const double f_ijk = st.f_lmo_diag[i] + st.f_lmo_diag[j] + st.f_lmo_diag[k];
+            const unsigned int nb_wvt = static_cast<unsigned int>((ntno3 + 255) / 256);
+            triples_form_wvt_kernel<<<nb_wvt, 256, 0, stream_handle>>>(
+                ntno_u, f_ijk,
+                d_Wperms.get() + 0 * ntno3, d_Wperms.get() + 1 * ntno3, d_Wperms.get() + 2 * ntno3,
+                d_Wperms.get() + 3 * ntno3, d_Wperms.get() + 4 * ntno3, d_Wperms.get() + 5 * ntno3,
+                d_T1_tno.get() + 0 * ntno_u, d_T1_tno.get() + 1 * ntno_u, d_T1_tno.get() + 2 * ntno_u,
+                d_K_jk, d_K_ik, d_K_ij, d_e_tno,
+                d_W_ijk.get(), d_V_ijk.get(), d_T_ijk.get());
+            CHECK_CUDA(cudaGetLastError());
+
+            double prefactor = 1.0;
+            if (i == j && j == k) {
+                prefactor /= 6.0;
+            } else if (i == j || j == k || i == k) {
+                prefactor /= 2.0;
+            }
+            triples_t_energy_kernel<<<1, 256, 0, stream_handle>>>(
+                ntno_u, prefactor, d_V_ijk.get(), d_T_ijk.get(), d_e_ijk_all.get() + ijk);
+            CHECK_CUDA(cudaGetLastError());
+            t_wvt_s += secs_since(tw0);
+
+            // 2i. If save_memory (for iterative (T)), D2H W, V, T to host/disk
+            if (args.save_memory) {
+                auto ts0 = clock::now();
+                CHECK_CUDA(cudaMemcpyAsync(h_W_pin.get(), d_W_ijk.get(), ntno3 * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(h_V_pin.get(), d_V_ijk.get(), ntno3 * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(h_T_pin.get(), d_T_ijk.get(), ntno3 * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                std::stringstream wn, vn, tn;
+                wn << "W " << ijk;
+                vn << "V " << ijk;
+                tn << "T " << ijk;
+                auto W_m = std::make_shared<Matrix>(wn.str(), ntno_u, static_cast<int>(ntno2));
+                auto V_m = std::make_shared<Matrix>(vn.str(), ntno_u, static_cast<int>(ntno2));
+                auto T_m = std::make_shared<Matrix>(tn.str(), ntno_u, static_cast<int>(ntno2));
+                std::memcpy(W_m->pointer()[0], h_W_pin.get(), ntno3 * sizeof(double));
+                std::memcpy(V_m->pointer()[0], h_V_pin.get(), ntno3 * sizeof(double));
+                std::memcpy(T_m->pointer()[0], h_T_pin.get(), ntno3 * sizeof(double));
+
+                if (!args.write_intermediates) {
+                    args.W_iajbkc[ijk] = std::move(W_m);
+                    args.V_iajbkc[ijk] = std::move(V_m);
+                } else {
+                    W_m->save(args.psio.get(), PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                    V_m->save(args.psio.get(), PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                }
+                if (!args.write_amplitudes) {
+                    args.T_iajbkc[ijk] = std::move(T_m);
+                } else {
+                    T_m->save(args.psio.get(), PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                }
+                t_save_s += secs_since(ts0);
+            }
+        }
+        pos = end_pos;
+    }
+
+    CHECK_CUDA(cudaMemcpyAsync(args.e_ijk.data(), d_e_ijk_all.get(),
+                               static_cast<size_t>(n_triplets) * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    double E_T0 = 0.0;
+    for (int ijk = 0; ijk < n_triplets; ++ijk) E_T0 += args.e_ijk[ijk];
+
+    const double dt_all = secs_since(t_all0);
+    outfile->Printf(
+        "    cuEST GPU LCCSD(T0) summary (%d triplets, save_mem=%s, total=%.3fs):\n"
+        "      chol=%.3fs, q_vv+K=%.3fs, W+V+T+E=%.3fs, save_d2h=%.3fs, fallbacks=%zu\n",
+        n_act, args.save_memory ? "true" : "false", dt_all,
+        t_chol_s, t_qvv_s, t_wvt_s, t_save_s, args.fallback_triplets.size());
+
+    return E_T0;
+}
+
+}  // namespace dlpno
+}  // namespace psi
+
+#endif  // USING_cuEST

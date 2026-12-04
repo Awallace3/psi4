@@ -2809,6 +2809,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("DLPNO_CUEST_LMP2", true);
         /*- Use cuEST GPU acceleration for DLPNO-CCSD PNO overlaps, PNO integrals, and LCCSD solver when USE_CUEST is true -*/
         options.add_bool("DLPNO_CUEST_CCSD", true);
+        /*- Use cuEST GPU acceleration for DLPNO-CCSD(T) TNO transform, (T0), and iterative (T) when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_TRIPLES", true);
         /*- Optional GPU device memory cap in MiB for DLPNO cuEST stages (0 = auto from cudaMemGetInfo) -*/
         options.add_int("DLPNO_GPU_MEMORY_MB", 0);
 

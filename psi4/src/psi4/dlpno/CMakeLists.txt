@@ -12,6 +12,7 @@ if(TARGET cuEST::cuEST)
         dlpno_gpu_lccsd.cu
         dlpno_gpu_lmp2.cu
         dlpno_gpu_pno.cu
+        dlpno_gpu_triples.cu
         )
 endif()
 psi4_add_module(bin dlpno sources)

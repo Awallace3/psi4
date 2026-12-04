@@ -51,6 +51,7 @@ namespace dlpno {
 class DlpnoGpuCcsdState;
 class DlpnoGpuLmp2;
 class DlpnoGpuQia;
+class DlpnoGpuTriplesState;
 #endif
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
@@ -492,6 +493,10 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     bool write_intermediates_ = false;
     /// Write amplitudes to disk?
     bool write_amplitudes_ = false;
+#ifdef USING_cuEST
+    /// Persistent GPU state shared across TNO transform, (T0), and iterative (T) passes
+    std::unique_ptr<DlpnoGpuTriplesState> gpu_triples_state_;
+#endif
 
     /// final energies
     double de_lccsd_t_screened_; ///< energy contribution from screened triplets
