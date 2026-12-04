@@ -1047,6 +1047,19 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
         }
     }
 
+#ifdef USING_cuEST
+    if (save_memory && gpu_triples_state_ && gpu_triples_state_->has_gpu_iter_state() && n_host_triplets > 0) {
+        for (int ijk : ijk_sorted_by_cost) {
+            if (W_iajbkc_[ijk] && V_iajbkc_[ijk] && T_iajbkc_[ijk]) {
+                gpu_triples_state_->upload_fallback_triplet_wvt(ijk, W_iajbkc_[ijk], V_iajbkc_[ijk], T_iajbkc_[ijk]);
+                W_iajbkc_[ijk].reset();
+                V_iajbkc_[ijk].reset();
+                T_iajbkc_[ijk].reset();
+            }
+        }
+    }
+#endif
+
     timer_off("LCCSD(T0)");
 
     std::time_t time_stop = std::time(nullptr);
@@ -1182,6 +1195,28 @@ SharedMatrix DLPNOCCSD_T::triples_permuter(const SharedMatrix &X, int i, int j, 
 
 double DLPNOCCSD_T::lccsd_t_iterations() {
     timer_on("LCCSD(T) Iterations");
+
+#ifdef USING_cuEST
+    if (gpu_triples_state_) {
+        if (gpu_triples_state_->has_gpu_iter_state()) {
+            DlpnoGpuTriplesIterArgs iter_args{
+                nalpha_ - nfrzc(),
+                options_,
+                F_lmo_,
+                ijk_to_i_j_k_,
+                i_j_k_to_ijk_,
+                lmotriplet_to_paos_,
+                n_tno_,
+                e_ijk_,
+            };
+            double e_curr = gpu_triples_state_->lccsd_t_iterations_gpu(iter_args);
+            timer_off("LCCSD(T) Iterations");
+            return e_curr;
+        }
+        outfile->Printf(
+            "    cuEST GPU LCCSD(T) iterations: using host path (disk I/O or GPU memory budget)\n");
+    }
+#endif
 
     int naocc = nalpha_ - nfrzc();
     int n_lmo_triplets = ijk_to_i_j_k_.size();

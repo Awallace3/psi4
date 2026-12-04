@@ -77,7 +77,7 @@ def _run_scf(geom, basis, use_cuest=False, freeze_core=True, extra_opts=None):
 
 
 def _run_dlpno_cc(scf_wfn, method, basis, use_cuest,
-                  df_ints=True, pno=True, lmp2=True, ccsd=True,
+                  df_ints=True, pno=True, lmp2=True, ccsd=True, triples=True,
                   gpu_mem_mb=0, freeze_core=True, extra_opts=None):
     psi4.core.clean_options()
     psi4.core.clean_variables()
@@ -91,6 +91,7 @@ def _run_dlpno_cc(scf_wfn, method, basis, use_cuest,
         "dlpno_cuest_pno_transform": pno,
         "dlpno_cuest_lmp2": lmp2,
         "dlpno_cuest_ccsd": ccsd,
+        "dlpno_cuest_triples": triples,
         "dlpno_gpu_memory_mb": gpu_mem_mb,
     }
     if extra_opts:
@@ -104,6 +105,8 @@ def _run_dlpno_cc(scf_wfn, method, basis, use_cuest,
         "weak": psi4.variable("DLPNO LMP2 WEAK PAIR ENERGY"),
         "sc": psi4.variable("DLPNO SC-LMP2 PAIR ENERGY"),
         "pno": psi4.variable("DLPNO PNO TRUNCATION ERROR"),
+        "t0": psi4.variable("DLPNO SEMICANONICAL (T0) ENERGY"),
+        "t_corr": psi4.variable("(T) CORRECTION ENERGY"),
     }
 
 
@@ -182,14 +185,42 @@ def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl():
     _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
     ref_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=False)
     gpu_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0)
-    compare_values(ref_t["ccsd"], gpu_t["ccsd"], 7, "pentane (T) gpu CCSD total")
-    compare_values(ref_t["total"], gpu_t["total"], 7, "pentane (T) gpu CCSD(T) total")
+    cap_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=96)
+    disk_t = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"write_triples_intermediates": True, "write_triples_amplitudes": True},
+    )
+    for label, res in [("gpu", gpu_t), ("cap96", cap_t), ("disk", disk_t)]:
+        compare_values(ref_t["ccsd"], res["ccsd"], 7, f"pentane (T) {label} CCSD total")
+        compare_values(ref_t["t0"], res["t0"], 8, f"pentane (T) {label} (T0) energy")
+        compare_values(ref_t["total"], res["total"], 7, f"pentane (T) {label} CCSD(T) total")
 
     low_ovl = _run_dlpno_cc(
         scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
         extra_opts={"low_memory_overlap": True},
     )
     compare_values(ref_t["ccsd"], low_ovl["ccsd"], 7, "pentane low_memory_overlap CCSD total")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_ccsdt_t0_and_stage_toggle():
+    _, scf_w = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    ref_w = _run_dlpno_cc(scf_w, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=False)
+    ccsd_only_t = _run_dlpno_cc(scf_w, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, triples=False)
+    triples_only = _run_dlpno_cc(
+        scf_w, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True,
+        df_ints=False, pno=False, lmp2=False, ccsd=False, triples=True,
+    )
+    compare_values(ref_w["total"], ccsd_only_t["total"], 8, "water (T) triples=False CCSD(T) total")
+    compare_values(ref_w["total"], triples_only["total"], 8, "water (T) triples_only CCSD(T) total")
+
+    _, scf_p = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
+    ref_t0 = _run_dlpno_cc(scf_p, "dlpno-ccsd(t0)", "def2-svp", use_cuest=False)
+    gpu_t0 = _run_dlpno_cc(scf_p, "dlpno-ccsd(t0)", "def2-svp", use_cuest=True, gpu_mem_mb=0)
+    cap_t0 = _run_dlpno_cc(scf_p, "dlpno-ccsd(t0)", "def2-svp", use_cuest=True, gpu_mem_mb=96)
+    for label, res in [("gpu", gpu_t0), ("cap96", cap_t0)]:
+        compare_values(ref_t0["t0"], res["t0"], 8, f"pentane (T0) {label} (T0) energy")
+        compare_values(ref_t0["total"], res["total"], 7, f"pentane (T0) {label} total")
 
 
 @uusing("cuest")

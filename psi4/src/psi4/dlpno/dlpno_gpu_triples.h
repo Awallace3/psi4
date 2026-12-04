@@ -126,6 +126,19 @@ struct DlpnoGpuT0Args {
     std::vector<int>& fallback_triplets;  // triplets where batched Cholesky was non-SPD (normally empty)
 };
 
+struct DlpnoGpuTriplesIterArgs {
+    int naocc;
+    Options& options;
+    const SharedMatrix& F_lmo;
+    const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k;
+    const std::unordered_map<int, int>& i_j_k_to_ijk;
+    const std::vector<std::vector<int>>& lmotriplet_to_paos;
+    const std::vector<int>& n_tno;
+
+    // In/Out (entry: Pass-3 (T0) energies; exit: converged (T) energies)
+    std::vector<double>& e_ijk;
+};
+
 /**
  * Persistent GPU state shared across all DLPNO-CCSD(T) stages:
  *   - 3x tno_transform() passes (prescreening, T0, full iterative (T))
@@ -148,6 +161,10 @@ class DlpnoGpuTriplesState {
 
     void tno_transform_gpu(DlpnoGpuTnoArgs& args);
     double compute_lccsd_t0_gpu(DlpnoGpuT0Args& args);
+
+    bool has_gpu_iter_state() const noexcept;
+    void upload_fallback_triplet_wvt(int ijk, const SharedMatrix& W, const SharedMatrix& V, const SharedMatrix& T);
+    double lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& args);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
