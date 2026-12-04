@@ -30,11 +30,14 @@ def test_request3_workspace_reaches_bounded_driver_through_all_public_layers(mon
             return NS(name=lambda: 'aug-cc-pVTZ', has_puream=lambda: True)
         def scalar_variables(self): return {}
         def array_variables(self): return {}
-    class Grid:
-        def __init__(self, *args): pass
+        def V_potential(self): return NS(grid=lambda: Grid())
+    class Block:
         def x(self): return [0.]
         y = z = x
         def w(self): return [1.]
+    class Grid:
+        def __init__(self, *args): pass
+        def blocks(self): return [Block()]
     class ReachedBounded(Exception):
         pass
     captured = {}
@@ -42,7 +45,6 @@ def test_request3_workspace_reaches_bounded_driver_through_all_public_layers(mon
         captured.update(kwargs)
         raise ReachedBounded
     monkeypatch.setattr(core, 'Wavefunction', Wfn)
-    monkeypatch.setattr(core, 'IsaGrid', Grid)
     monkeypatch.setattr(core, 'get_memory', lambda: 16*1024**3)
     monkeypatch.setattr(core, 'IOManager',
         NS(shared_object=lambda: NS(get_default_path=lambda: str(tmp_path))))

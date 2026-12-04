@@ -444,7 +444,7 @@ def test_response_runner_lifecycle_and_owned_results(small_water, tmp_path):
     wfn, recipe, args = small_water
     frequencies = args['quadrature'].frequencies
     runner = _runner(wfn, recipe, args, tmp_path)
-    assert runner.response == 'reference_h2h1' and runner.lw_residual_policy == 'production'
+    assert runner.response == 'reference_h2h1' and runner.lw_residual_policy == 'reported_input_sum_rule'
     with runner as response:
         assert len(list(tmp_path.iterdir())) == 1
         with pytest.raises(RuntimeError, match='prepared'):

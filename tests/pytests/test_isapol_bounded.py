@@ -134,7 +134,7 @@ def test_live_chain_completes_in_order_and_cleans_checkpoints(small_water, tmp_p
     assert all(d['response_diagnostics'] == () for d in result.diagnostics)
     assert result.provenance['distribution'] == 'df_centre_analytic'
     assert result.provenance['response'] == 'reference_h2h1'
-    assert result.provenance['lw_residual_policy'] == 'production'
+    assert result.provenance['lw_residual_policy'] == 'reported_input_sum_rule'
     assert result.provenance['partition']['model'] == 'df_centre_analytic'
     assert all(np.isfinite(c.value) for pair in result.dispersion.pairs for c in pair.coefficients)
     assert not list(tmp_path.iterdir())

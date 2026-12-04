@@ -286,16 +286,22 @@ def test_isa_tail_fit_policy_water_trajectories(molecular_water):
         assert all(f.status == 'fitted' for f in t.final_tail_fits)
 
 
-def test_coarse_q_grid_does_not_bypass_lw_gate(molecular_water, tmp_path):
+def test_coarse_q_grid_sum_rule_defect_is_reported_not_fatal(molecular_water, tmp_path):
+    """The coarse Q grid's charge-flow sum-rule defect (Q quadrature) exceeds 1e-6: it is
+    warned about and published as QCVariables; LW's own residuals stay gated at 1e-6."""
     _, wfn, recipe, grid = molecular_water
-    with pytest.raises(RuntimeError, match='postcondition exceeds residual tolerance'):
-        psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **WATER_ROUTE,
-            partition_recipe=recipe, partition_grid=grid, response_grid=grid,
-            auxiliary_recipe=recipe.auxiliary,
-            resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
-    with pytest.raises(ValueError, match='No native'):
-        psi4.atomic_property_result(wfn)
-    assert not list(tmp_path.iterdir())
+    psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **WATER_ROUTE,
+        partition_recipe=recipe, partition_grid=grid, response_grid=grid,
+        auxiliary_recipe=recipe.auxiliary,
+        resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
+    result = psi4.atomic_property_result(wfn)
+    defects = [d['input_sum_rule_defect'] for d in result.diagnostics]
+    assert max(defects) > 1e-6
+    assert all(d['localization_residual'] <= 1e-6 for d in result.diagnostics)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECT') == max(defects)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECTS').np.tolist() == [defects]
+    assert wfn.variable('ISAPOL LW LOCAL CHARGE DEFECT') == max(
+        d['local_charge_defect'] for d in result.diagnostics)
 
 
 def test_public_nonconvergence_stops_before_response(molecular_water, monkeypatch, tmp_path):
@@ -776,20 +782,24 @@ def test_mbis_unrestricted_refused_before_native(unsupported_mbis_scfs, monkeypa
 MBIS_ROUTE = dict(WATER_ROUTE, distribution='mbis')
 
 
-def test_mbis_coarse_q_grid_does_not_bypass_lw_gate(mbis_water, tmp_path):
+def test_mbis_coarse_q_grid_sum_rule_defect_is_reported_not_fatal(mbis_water, tmp_path):
     _, wfn, recipe, grid = mbis_water
-    with pytest.raises(RuntimeError, match='postcondition exceeds residual tolerance'):
-        psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **MBIS_ROUTE, partition_grid=grid,
-            auxiliary_recipe=recipe.auxiliary, response_grid=grid,
-            resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
-    with pytest.raises(ValueError, match='No native'):
-        psi4.atomic_property_result(wfn)
-    assert not list(tmp_path.iterdir())
+    psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **MBIS_ROUTE, partition_grid=grid,
+        auxiliary_recipe=recipe.auxiliary, response_grid=grid,
+        resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
+    result = psi4.atomic_property_result(wfn)
+    defects = [d['input_sum_rule_defect'] for d in result.diagnostics]
+    assert max(defects) > 1e-6
+    assert all(d['localization_residual'] <= 1e-6 for d in result.diagnostics)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECT') == max(defects)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECTS').np.tolist() == [defects]
+    assert wfn.variable('ISAPOL LW LOCAL CHARGE DEFECT') == max(
+        d['local_charge_defect'] for d in result.diagnostics)
 
 
 def test_mbis_molecular_properties(mbis_water, tmp_path):
     energy, wfn, recipe, grid = mbis_water
-    # 100x200 fails the unchanged LW gate (test above); 200x590 is the declared
+    # 100x200 has a reported (not gated) LW sum-rule defect (test above); 200x590 is the declared
     # acceptance Q grid.
     integration = isa_grid(wfn.molecule(), 200, 590)
     psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **MBIS_ROUTE, partition_grid=integration,

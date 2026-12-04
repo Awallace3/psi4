@@ -243,19 +243,22 @@ def test_molecular_integration_grid_forwarding_is_dense_and_other_policies_uncha
     class Molecule:
         def clone(self): return self
     molecule = Molecule()
+    class Block:
+        def __init__(self, i): self.i = i
+        def x(self): return np.array([0., 1.])[self.i:self.i+1]
+        def y(self): return np.array([2., 3.])[self.i:self.i+1]
+        def z(self): return np.array([4., 5.])[self.i:self.i+1]
+        def w(self): return np.array([.25, .75])[self.i:self.i+1]
+    class Grid:
+        def blocks(self):
+            captured['integration_grid'] = 'scf'
+            return [Block(0), Block(1)]
     class Wavefunction:
         def molecule(self): return molecule
         def basisset(self):
             return NS(name=lambda: 'AUG-CC-PVTZ', has_puream=lambda: True)
+        def V_potential(self): return NS(grid=lambda: Grid())
     wfn = Wavefunction()
-    class Grid:
-        def __init__(self, mol, options):
-            assert mol is molecule
-            captured['integration_grid'] = (options.radial_points, options.spherical_points)
-        def x(self): return np.array([0., 1.])
-        def y(self): return np.array([2., 3.])
-        def z(self): return np.array([4., 5.])
-        def w(self): return np.array([.25, .75])
     def backend(state, *tasks, **kwargs):
         assert state is wfn
         captured.update(tasks=tasks, settings=kwargs)
@@ -275,7 +278,7 @@ def test_molecular_integration_grid_forwarding_is_dense_and_other_policies_uncha
     replacements = dict(
         np=np,
         core=NS(Wavefunction=Wavefunction, get_memory=lambda: 40*1024**3,
-                IsaGridOptions=NS, IsaGrid=Grid, FitPointsOptions=NS,
+                FitPointsOptions=NS,
                 CasimirGrid=casimir),
         plan_molecular_refinement=lambda *args, **kwargs: None,
         require_scf_seal=lambda state: None,
@@ -292,10 +295,10 @@ def test_molecular_integration_grid_forwarding_is_dense_and_other_policies_uncha
     assert function(wfn, declaration, resources, max_replay_work=123,
                     scratch_directory='SYNTHETIC_SCRATCH',
                     pfit_maximum_work_bytes=456) is marker
-    assert captured['integration_grid'] == (400, 2030)
+    assert captured['integration_grid'] == 'scf'
     settings = captured['settings']
     assert settings['distribution'] == 'isa' and settings['auxiliary_recipe'] is auxiliary
-    assert settings['partition_grid'].shape == (2, 4)
+    assert settings['partition_grid'].tolist() == [[0., 2., 4., .25], [1., 3., 5., .75]]
     assert settings['quadrature'] is quadrature
     assert captured['casimir_arguments'] == (10, .5)
     assert settings['radial_points'] == 100 and settings['spherical_points'] == 200

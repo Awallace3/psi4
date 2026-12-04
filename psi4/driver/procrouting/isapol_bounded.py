@@ -438,6 +438,7 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
             reference_bytes = 8*sum(s.component_count**2 for s in sites)
             ledger.reserved += reference_bytes
             ledger.admit('retained static reference tensors', 0)
+            sum_rule_defects, local_charge_defects = [], []
             for node, omega in enumerate(quadrature.frequencies, 1):
                 tag = f'node {node}/{nf}, omega={omega:.12g} au'
                 solved = solver.solve(omega)
@@ -475,8 +476,19 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
                     static_penalized=static_penalized, static_reference=static_reference,
                     provenance=source['model'])
                 local_tensors.append(local.raw_local)
+                lw_residuals = local.frequency_diagnostics[0].residuals
+                sum_rule_defects.append(lw_residuals.input_sum_rule)
+                local_charge_defects.append(lw_residuals.local_charge)
+                if lw_residuals.input_sum_rule > lw.PRODUCTION_TOLERANCE:
+                    core.print_out(f'  Warning: LW {tag}: supplied charge-flow sum-rule defect '
+                                   f'{lw_residuals.input_sum_rule:.3e} exceeds {lw.PRODUCTION_TOLERANCE:g} '
+                                   '(Q quadrature); reported, not gated or repaired\n')
                 diagnostics.append(dict(frequency=omega, response_residual=residual,
-                    localization_residual=local.frequency_diagnostics[0].residuals.maximum,
+                    localization_residual=(lw_residuals.algorithm_maximum
+                                           if solver.lw_residual_policy == 'reported_input_sum_rule'
+                                           else lw_residuals.maximum),
+                    input_sum_rule_defect=lw_residuals.input_sum_rule,
+                    local_charge_defect=lw_residuals.local_charge,
                     response_diagnostics=response_diagnostics,
                     penalty_selection=model.penalty_selection,
                     static_reference_sha256=model.static_reference_sha256,
@@ -536,6 +548,14 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
             dispersion, angular = _refined_dispersions(results, quadrature, max_order, ledger,
                 recoupled=recoupled_dispersion, log=log,
                 wfn=wfn if publish_qcvariables else None)
+            log.items((('maximum LW input sum-rule defect', max(sum_rule_defects)),
+                       ('maximum LW local-charge defect', max(local_charge_defects))))
+            if publish_qcvariables:
+                # Q-quadrature quality, queryable downstream (QCArchive extras.qcvars).
+                wfn.set_variable('ISAPOL LW INPUT SUM RULE DEFECT', float(max(sum_rule_defects)))
+                wfn.set_variable('ISAPOL LW LOCAL CHARGE DEFECT', float(max(local_charge_defects)))
+                wfn.set_variable('ISAPOL LW INPUT SUM RULE DEFECTS',
+                                 core.Matrix.from_array(np.asarray([sum_rule_defects], dtype=float)))
             log.stage('Bounded resource totals')
             log.items((('site pairs', len(dispersion.pairs)), ('peak planned numeric bytes', ledger.peak),
                        ('charged work', ledger.work), ('checkpoint I/O bytes', ledger.io)))

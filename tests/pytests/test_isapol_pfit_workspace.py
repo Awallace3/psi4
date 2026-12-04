@@ -182,7 +182,7 @@ def test_bounded_gate_precedes_packed_allocation_targets_and_later_solves(monkey
         def x(self): return np.zeros(2000)
         y = z = x
     local = NS(raw_local=NS(array=np.zeros((1, 12, 24, 24))),
-               frequency_diagnostics=[NS(residuals=NS(maximum=0.))])
+               frequency_diagnostics=[NS(residuals=NS(maximum=0., algorithm_maximum=0., input_sum_rule=0., local_charge=0.))])
     def forbidden(*args, **kwargs):
         raise AssertionError('insufficient native workspace must precede target allocation/generation')
     native_empty = np.empty

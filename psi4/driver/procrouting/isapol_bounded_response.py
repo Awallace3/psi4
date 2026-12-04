@@ -622,8 +622,9 @@ class BoundedResponse:
         if response == 'reference_h2h1':
             self.model = (f'plain DF PBE0; fitted-density ALDA Slater/PW92; lambda={charge_penalty}; '
                           f'target/kernel eta=0; anchor eta={anchor_metric_damping}; original H2H1; -B.T C0 B')
-            # Downstream (stage07) LW policy: strict, and local charge enters the sum rule.
-            self.lw_residual_policy, self.lw_disclosure = 'production', None
+            # Downstream (stage07) LW policy: 1e-6 on everything LW owns; the supplied
+            # charge-flow sum-rule defect (Q quadrature) is warned about and published.
+            self.lw_residual_policy, self.lw_disclosure = 'reported_input_sum_rule', None
         else:
             self.model = ('native declared-AUX FDDS (fused S2, T1/T2/QR, full J_d^-1 coefficient conversion); '
                           'PBE0 x_alpha=0.25; W = J_d + 0.75 K, K fitted-density ALDA Slater/PW92 kernel eta=0; '

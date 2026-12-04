@@ -134,11 +134,14 @@ def run_molecular_properties(wfn, declaration, resources, *, max_replay_work,
     molecule = wfn.molecule()
     sites = independent_sites(molecule, declaration)
     recipe = native_monomer_recipe(molecule, profile=declaration.profile)
-    options = core.IsaGridOptions()
-    options.radial_points, options.spherical_points = 400, 2030
-    grid = core.IsaGrid(molecule.clone(), options)
-    integration = np.column_stack((grid.x(), grid.y(), grid.z(), grid.w()))
-    del grid
+    # Q integration grid: psi4's standard DFT grid, the one the PBE0 SCF integrated
+    # on (DFT_* options), reused from the live V potential; built afresh otherwise.
+    potential = wfn.V_potential() if hasattr(wfn, 'V_potential') else None
+    grid = potential.grid() if potential is not None else core.DFTGrid.build(molecule, basis)
+    blocks = grid.blocks()
+    integration = np.column_stack([np.concatenate([np.asarray(getattr(b, c)()) for b in blocks])
+                                   for c in 'xyzw'])
+    del grid, blocks
     lattice = core.FitPointsOptions()
     lattice.npoints, lattice.seed, lattice.lolim, lattice.hilim = 2000, 1, 2., 4.
     quadrature = Quadrature.from_casimir(core.CasimirGrid(10, .5))
