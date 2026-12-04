@@ -551,6 +551,68 @@ __global__ void lccsd_batched_gemv_accum_kernel(
     }
 }
 
+// Split-K batched multi-edge accumulating GEMV (for small n_dsts like R1 with naocc=30..80):
+//   Stage 1: partial[sp, di, r] = sum_{e in slice(sp)} alpha_e * opA(A_e) * x_e
+//   Stage 2: y[di, r] = beta * y[di, r] + sum_{sp=0..n_splits-1} partial[sp, di, r]
+__global__ void lccsd_batched_gemv_accum_split_kernel(
+    int n_dsts,
+    int n_splits,
+    size_t tot_m,
+    const LccsdGemvAccumDst* __restrict__ dsts,
+    const LccsdGemvAccumEdge* __restrict__ edges,
+    const size_t* __restrict__ dst_m_off,
+    double* __restrict__ d_partial) {
+    const int bid = blockIdx.x;
+    const int di = bid / n_splits;
+    const int sp = bid - di * n_splits;
+    if (di >= n_dsts) return;
+    const LccsdGemvAccumDst dst = dsts[di];
+    const int n_e = dst.edge_end - dst.edge_start;
+    const int e_per = (n_e + n_splits - 1) / n_splits;
+    const int e0 = dst.edge_start + sp * e_per;
+    const int e1 = (e0 + e_per < dst.edge_end) ? (e0 + e_per) : dst.edge_end;
+    double* out = d_partial + static_cast<size_t>(sp) * tot_m + dst_m_off[di];
+    for (int r = threadIdx.x; r < dst.M; r += blockDim.x) {
+        double acc = 0.0;
+        for (int e = e0; e < e1; ++e) {
+            const LccsdGemvAccumEdge ed = edges[e];
+            double s = 0.0;
+            if (ed.transA) {
+                for (int k = 0; k < ed.K; ++k) {
+                    s = fma(ed.A[static_cast<size_t>(k) * ed.lda + r], ed.x[k], s);
+                }
+            } else {
+                const double* arow = ed.A + static_cast<size_t>(r) * ed.lda;
+                for (int k = 0; k < ed.K; ++k) {
+                    s = fma(arow[k], ed.x[k], s);
+                }
+            }
+            acc = fma(ed.alpha, s, acc);
+        }
+        out[r] = acc;
+    }
+}
+
+__global__ void lccsd_batched_gemv_accum_reduce_kernel(
+    int n_dsts,
+    int n_splits,
+    size_t tot_m,
+    const LccsdGemvAccumDst* __restrict__ dsts,
+    const size_t* __restrict__ dst_m_off,
+    const double* __restrict__ d_partial) {
+    const int di = blockIdx.x;
+    if (di >= n_dsts) return;
+    const LccsdGemvAccumDst dst = dsts[di];
+    const size_t off = dst_m_off[di];
+    for (int r = threadIdx.x; r < dst.M; r += blockDim.x) {
+        double acc = 0.0;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            acc += d_partial[static_cast<size_t>(sp) * tot_m + off + r];
+        }
+        dst.y[r] = (dst.beta == 0.0) ? acc : (acc + dst.beta * dst.y[r]);
+    }
+}
+
 // ---- Reusable GPU plan wrappers (built once, launched every iteration!) ----
 
 struct LccsdTiledGemmPlan {
@@ -694,10 +756,16 @@ struct LccsdGemvPlan {
 struct LccsdGemvAccumPlan {
     LccsdGpuBuf<LccsdGemvAccumDst> d_dsts;
     LccsdGpuBuf<LccsdGemvAccumEdge> d_edges;
+    LccsdGpuBuf<size_t> d_dst_m_off;
+    LccsdGpuBuf<double> d_partial;
     int n_dsts = 0;
+    int n_splits = 1;
+    size_t tot_m = 0;
 
     void build(const std::vector<LccsdGemvAccumDst>& dsts, const std::vector<LccsdGemvAccumEdge>& edges) {
         n_dsts = static_cast<int>(dsts.size());
+        n_splits = 1;
+        tot_m = 0;
         if (n_dsts == 0) return;
         d_dsts.ensure(n_dsts, "LCCSD gemv accum dsts");
         CHECK_CUDA(cudaMemcpyAsync(d_dsts.get(), dsts.data(), dsts.size() * sizeof(LccsdGemvAccumDst),
@@ -707,15 +775,230 @@ struct LccsdGemvAccumPlan {
             CHECK_CUDA(cudaMemcpyAsync(d_edges.get(), edges.data(), edges.size() * sizeof(LccsdGemvAccumEdge),
                                        cudaMemcpyHostToDevice, stream_handle));
         }
+        int max_edges = 0;
+        std::vector<size_t> h_off(n_dsts, 0);
+        for (int i = 0; i < n_dsts; ++i) {
+            max_edges = std::max(max_edges, dsts[i].edge_end - dsts[i].edge_start);
+            h_off[i] = tot_m;
+            tot_m += static_cast<size_t>(std::max(0, dsts[i].M));
+        }
+        if (n_dsts < 256 && max_edges >= 64 && tot_m > 0) {
+            n_splits = std::min(16, std::max(1, 512 / n_dsts));
+            n_splits = std::min(n_splits, std::max(1, max_edges / 16));
+        }
+        if (n_splits > 1) {
+            d_dst_m_off.ensure(n_dsts, "LCCSD gemv accum m_off");
+            d_partial.ensure(static_cast<size_t>(n_splits) * tot_m, "LCCSD gemv accum partial");
+            CHECK_CUDA(cudaMemcpyAsync(d_dst_m_off.get(), h_off.data(), h_off.size() * sizeof(size_t),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
 
     void launch() const {
         if (n_dsts == 0) return;
-        lccsd_batched_gemv_accum_kernel<<<static_cast<unsigned int>(n_dsts), 64, 0, stream_handle>>>(
-            n_dsts, d_dsts.get(), d_edges.get());
-        CHECK_CUDA(cudaGetLastError());
+        if (n_splits > 1) {
+            lccsd_batched_gemv_accum_split_kernel<<<static_cast<unsigned int>(n_dsts * n_splits), 64, 0, stream_handle>>>(
+                n_dsts, n_splits, tot_m, d_dsts.get(), d_edges.get(), d_dst_m_off.get(), d_partial.get());
+            CHECK_CUDA(cudaGetLastError());
+            lccsd_batched_gemv_accum_reduce_kernel<<<static_cast<unsigned int>(n_dsts), 64, 0, stream_handle>>>(
+                n_dsts, n_splits, tot_m, d_dsts.get(), d_dst_m_off.get(), d_partial.get());
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            lccsd_batched_gemv_accum_kernel<<<static_cast<unsigned int>(n_dsts), 64, 0, stream_handle>>>(
+                n_dsts, d_dsts.get(), d_edges.get());
+            CHECK_CUDA(cudaGetLastError());
+        }
     }
+};
+
+// ---- Phase 5A Tensor-Core B_ij + F_bc'' Engine helpers ----
+// Packs M_u = [T2[p_lo]; E_sum[u]] (shape [2*n, n] row-major) where
+// E_sum[u] = -(E_kl[p_lo] + (p_lo != p_hi ? E_kl[p_hi] : 0)).
+struct LccsdBfMklPackDesc {
+    const double* T2_lo;
+    const double* E_lo;
+    const double* E_hi;  // nullptr if p_lo == p_hi
+    double* M_dst;
+    int n;
+};
+
+__global__ void lccsd_pack_bf_mkl_kernel(
+    int n_upairs,
+    const LccsdBfMklPackDesc* __restrict__ descs) {
+    const int u = blockIdx.x;
+    if (u >= n_upairs) return;
+    const LccsdBfMklPackDesc d = descs[u];
+    const int n2 = d.n * d.n;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        d.M_dst[t] = d.T2_lo[t];
+        d.M_dst[n2 + t] = (d.E_hi != nullptr) ? -(d.E_lo[t] + d.E_hi[t]) : -d.E_lo[t];
+    }
+}
+
+struct LccsdBfEdge {
+    const double* s_ptr;
+    const double* beta1_ptr;
+    const double* beta2_ptr;  // nullptr if k_ij == l_ij
+    double* s_u_base;         // S_by_u slab [n_kl, N_u]
+    double* w_u_base;         // W_by_u slab [2*n_kl, N_u]
+    double* s_s_base;         // S_by_s slab [K_s, np]
+    double* w3_s_base;        // W3_by_s slab [K_s, 3*np]
+    int n_kl;
+    int np;
+    int s_ld;
+    int s_trans;
+    int N_u;
+    int col_off;
+    int row_off;
+};
+
+__global__ void lccsd_bf_gather_su_kernel(
+    int n_edges,
+    const LccsdBfEdge* __restrict__ edges) {
+    const int ei = blockIdx.x;
+    if (ei >= n_edges) return;
+    const LccsdBfEdge e = edges[ei];
+    const int total = e.n_kl * e.np;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int r = t / e.np;
+        const int c = t - r * e.np;
+        const double v = e.s_trans ? e.s_ptr[static_cast<size_t>(c) * e.s_ld + r]
+                                   : e.s_ptr[static_cast<size_t>(r) * e.s_ld + c];
+        e.s_u_base[static_cast<size_t>(r) * e.N_u + static_cast<size_t>(e.col_off + c)] = v;
+    }
+}
+
+__global__ void lccsd_bf_repack_s_w3_kernel(
+    int n_edges,
+    const LccsdBfEdge* __restrict__ edges) {
+    const int ei = blockIdx.x;
+    if (ei >= n_edges) return;
+    const LccsdBfEdge e = edges[ei];
+    const double b1 = *e.beta1_ptr;
+    const double b2 = (e.beta2_ptr != nullptr) ? (*e.beta2_ptr) : 0.0;
+    const int total = e.n_kl * e.np;
+    const size_t n3 = static_cast<size_t>(3 * e.np);
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int r = t / e.np;
+        const int c = t - r * e.np;
+        const double vS = e.s_trans ? e.s_ptr[static_cast<size_t>(c) * e.s_ld + r]
+                                    : e.s_ptr[static_cast<size_t>(r) * e.s_ld + c];
+        const size_t row_s = static_cast<size_t>(e.row_off + r);
+        e.s_s_base[row_s * e.np + c] = vS;
+        const size_t wu_col = static_cast<size_t>(e.col_off + c);
+        const double wB = e.w_u_base[static_cast<size_t>(r) * e.N_u + wu_col];
+        const double wF = e.w_u_base[static_cast<size_t>(e.n_kl + r) * e.N_u + wu_col];
+        double* w3_row = e.w3_s_base + row_s * n3;
+        w3_row[c] = b1 * wB;
+        w3_row[e.np + c] = b2 * wB;
+        w3_row[2 * e.np + c] = wF;
+    }
+}
+
+struct LccsdBfUnpackDesc {
+    const double* C3;  // [np, 3*np] row-major holding [B1, B2, F_delta]
+    double* B_dst;
+    double* Fbc_dst;
+    int np;
+};
+
+__global__ void lccsd_bf_unpack_kernel(
+    int n_items,
+    const LccsdBfUnpackDesc* __restrict__ descs) {
+    const int idx = blockIdx.x;
+    if (idx >= n_items) return;
+    const LccsdBfUnpackDesc d = descs[idx];
+    const int n = d.np;
+    const int n2 = n * n;
+    const size_t n3 = static_cast<size_t>(3 * n);
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int a = t / n;
+        const int b = t - a * n;
+        d.B_dst[t] = d.C3[static_cast<size_t>(a) * n3 + b] + d.C3[static_cast<size_t>(b) * n3 + n + a];
+        d.Fbc_dst[t] += d.C3[static_cast<size_t>(a) * n3 + 2 * n + b];
+    }
+}
+
+struct LccsdBfStreams {
+    static constexpr int kN = 4;
+    cudaStream_t streams[kN] = {};
+    cublasHandle_t handles[kN] = {};
+    LccsdGpuBuf<uint8_t> ws[kN];
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_join[kN] = {};
+    size_t ws_bytes_each = 0;
+
+    void init(size_t ws_per_stream) {
+        ws_bytes_each = ws_per_stream;
+        CHECK_CUDA(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        for (int k = 0; k < kN; ++k) {
+            CHECK_CUDA(cudaStreamCreateWithFlags(&streams[k], cudaStreamNonBlocking));
+            CHECK_CUBLAS(cublasCreate(&handles[k]));
+            CHECK_CUBLAS(cublasSetStream(handles[k], streams[k]));
+            CHECK_CUBLAS(cublasSetMathMode(handles[k], CUBLAS_DEFAULT_MATH));
+            CHECK_CUBLAS(cublasSetPointerMode(handles[k], CUBLAS_POINTER_MODE_HOST));
+            if (ws_per_stream > 0) {
+                ws[k].ensure(ws_per_stream, "LCCSD BF cublas ws");
+                CHECK_CUBLAS(cublasSetWorkspace(handles[k], ws[k].get(), ws_per_stream));
+            }
+            CHECK_CUDA(cudaEventCreateWithFlags(&ev_join[k], cudaEventDisableTiming));
+        }
+    }
+
+    void fork_from(cudaStream_t main_stream) const {
+        CHECK_CUDA(cudaEventRecord(ev_fork, main_stream));
+        for (int k = 0; k < kN; ++k) {
+            CHECK_CUDA(cudaStreamWaitEvent(streams[k], ev_fork, 0));
+        }
+    }
+
+    void join_to(cudaStream_t main_stream) const {
+        for (int k = 0; k < kN; ++k) {
+            CHECK_CUDA(cudaEventRecord(ev_join[k], streams[k]));
+            CHECK_CUDA(cudaStreamWaitEvent(main_stream, ev_join[k], 0));
+        }
+    }
+
+    ~LccsdBfStreams() noexcept {
+        for (int k = 0; k < kN; ++k) {
+            if (handles[k]) cublasDestroy(handles[k]);
+            if (ev_join[k]) cudaEventDestroy(ev_join[k]);
+            if (streams[k]) cudaStreamDestroy(streams[k]);
+            ws[k].reset();
+        }
+        if (ev_fork) cudaEventDestroy(ev_fork);
+    }
+
+    LccsdBfStreams() = default;
+    LccsdBfStreams(const LccsdBfStreams&) = delete;
+    LccsdBfStreams& operator=(const LccsdBfStreams&) = delete;
+};
+
+struct LccsdEventTimer {
+    static constexpr int kMarks = 9;
+    cudaEvent_t ev[kMarks] = {};
+
+    LccsdEventTimer() {
+        for (int i = 0; i < kMarks; ++i) {
+            CHECK_CUDA(cudaEventCreate(&ev[i]));
+        }
+    }
+    ~LccsdEventTimer() noexcept {
+        for (int i = 0; i < kMarks; ++i) {
+            if (ev[i]) cudaEventDestroy(ev[i]);
+        }
+    }
+    void mark(int idx, cudaStream_t s) const {
+        CHECK_CUDA(cudaEventRecord(ev[idx], s));
+    }
+    double secs(int a, int b) const {
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev[a], ev[b]));
+        return static_cast<double>(ms) * 1.0e-3;
+    }
+    LccsdEventTimer(const LccsdEventTimer&) = delete;
+    LccsdEventTimer& operator=(const LccsdEventTimer&) = delete;
 };
 
 // ---- Small specialized LCCSD elementwise / reduction kernels ----
@@ -1305,19 +1588,30 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
     const size_t diis_bytes = static_cast<size_t>(max_diis) * 2 * n_diis * sizeof(double);
 
-    // Estimate static + dynamic + DIIS + edge scratch footprint.
+    // Estimate static + dynamic + DIIS + BF Tensor-Core buffers + edge scratch footprint.
+    std::vector<size_t> u_mkl_off(n_upairs, 0);
+    size_t tot_mkl = 0;
+    for (int u = 0; u < n_upairs; ++u) {
+        const size_t n = static_cast<size_t>(args.n_pno[unique_pairs[u]]);
+        u_mkl_off[u] = tot_mkl;
+        tot_mkl += 2 * n * n;
+    }
+    const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
+    const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN) * bf_ws_each;
+
     const size_t solver_fixed_bytes =
         (tot_ovl + 2 * tot_vv + 3 * tot_ov + tot_ivvv + 2 * tot_nonproj + tot_v1 +
-         2 * n_diis + 5 * tot_vv + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 2 * tot_fab_s + tot_t1 +
+         2 * n_diis + 5 * tot_vv + tot_mkl + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 5 * tot_fab_s + tot_t1 +
          5 * static_cast<size_t>(naocc) * naocc) *
             sizeof(double) +
-        diis_bytes;
+        diis_bytes + bf_ws_total;
     const size_t min_edge_scratch = 64ULL << 20;
     if (solver_fixed_bytes + min_edge_scratch > (avail_budget * 4) / 5) {
         return false;
     }
+    const size_t max_edge_cap = (total_bytes > (36ULL << 30)) ? (3072ULL << 20) : (1024ULL << 20);
     const size_t edge_scratch_budget =
-        std::max<size_t>(min_edge_scratch, std::min<size_t>(256ULL << 20, (avail_budget - solver_fixed_bytes) / 2));
+        std::max<size_t>(min_edge_scratch, std::min<size_t>(max_edge_cap, (avail_budget - solver_fixed_bytes) / 3));
 
     // Helper to look up S_PNO(p, q) (or its transpose if want_trans == true).
     struct OvlRef {
@@ -1512,13 +1806,27 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     double* d_KA_ptr = nullptr;
     args.state.ensure_device_outputs(d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, d_beta_ptr, d_KA_ptr);
 
-    // Shared ping-pong scratch buffers for chunked multi-edge plans (bounded strictly by edge_scratch_budget).
-    const size_t scratch_half_doubles = std::max<size_t>(1ULL << 20, edge_scratch_budget / (2 * sizeof(double)));
-    LccsdGpuBuf<double> d_scr1(scratch_half_doubles, "LCCSD edge scr1");
-    LccsdGpuBuf<double> d_scr2(scratch_half_doubles, "LCCSD edge scr2");
-    // Extra small scratch for C_ij/D_ij gamma_total/delta_total & C_ij chunk accumulator (shares scr budget).
-    const size_t scr_third_doubles = std::max<size_t>(1ULL << 19, edge_scratch_budget / (3 * sizeof(double)));
-    LccsdGpuBuf<double> d_scr3;  // allocated only if needed (bounded by scr_third_doubles)
+    // Unified scratch pool bounded strictly by edge_scratch_budget.
+    // Aliased cleanly across sequential stages:
+    //   - Fkj'' / gamma / delta / C / D / G: d_scr1 (42%), d_scr2 (42%), d_scr3 (16%)
+    //   - B_ij + F_bc'' Tensor-Core engine: d_bf_S (1/6), d_bf_Wu (2/6), d_bf_W3s (3/6)
+    const size_t edge_pool_doubles = std::max<size_t>(6ULL << 20, edge_scratch_budget / sizeof(double));
+    LccsdGpuBuf<double> d_edge_pool(edge_pool_doubles, "LCCSD edge pool");
+    const size_t scratch_half_doubles = (edge_pool_doubles * 42) / 100;
+    const size_t scr_third_doubles = edge_pool_doubles - 2 * scratch_half_doubles;
+    double* d_scr1 = d_edge_pool.get();
+    double* d_scr2 = d_scr1 + scratch_half_doubles;
+    double* d_scr3 = d_scr2 + scratch_half_doubles;
+
+    const size_t bf_tot_s_cap = edge_pool_doubles / 6;
+    double* d_bf_S = d_edge_pool.get();
+    double* d_bf_Wu = d_bf_S + bf_tot_s_cap;
+    double* d_bf_W3s = d_bf_Wu + 2 * bf_tot_s_cap;
+
+    LccsdGpuBuf<double> d_M_ukl(std::max<size_t>(1, tot_mkl), "LCCSD BF M_ukl");
+    LccsdGpuBuf<double> d_bf_C3(std::max<size_t>(1, 3 * tot_fab_s), "LCCSD BF C3");
+    LccsdBfStreams bf_streams;
+    bf_streams.init(bf_ws_each);
 
     // 4. Pre-build ALL static GPU execution plans ONCE!
 
@@ -1713,8 +2021,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     if (n_li == 0 || n_lj == 0) continue;
                     auto ov1 = get_ovl(li, lj);
                     auto ov2 = get_ovl(lj, li);
-                    double* ptr1 = d_scr1.get() + s1_cur;
-                    double* ptr2 = d_scr2.get() + s2_cur;
+                    double* ptr1 = d_scr1 + s1_cur;
+                    double* ptr2 = d_scr2 + s2_cur;
                     m1.push_back({ov1.ptr, d_U2.get() + p_vv_off[lj], ptr1,
                                   n_li, n_lj, n_lj, ov1.ld, n_lj, n_lj, 1.0, 0.0, nullptr, ov1.trans});
                     m2.push_back({ptr1, ov2.ptr, ptr2,
@@ -1875,7 +2183,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     const int i_kl = args.lmopair_to_lmos_dense[kl][i2];
                     if (np_kl > 0 && i_kl >= 0) {
                         if (g83c_v1_off + np_kl > scratch_half_doubles) return false;
-                        double* v_ptr = d_scr1.get() + g83c_v1_off;
+                        double* v_ptr = d_scr1 + g83c_v1_off;
                         g83c_v1_off += np_kl;
                         mg1.push_back({d_K_iajb.get() + p_vv_off[kl],
                                        d_T_n.get() + pair_tn_off[kl] + static_cast<size_t>(i_kl) * np_kl,
@@ -1892,7 +2200,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     const int i_lk = args.lmopair_to_lmos_dense[lk][i1];
                     if (np_lk > 0 && i_lk >= 0) {
                         if (d84c_v1_off + np_lk > scratch_half_doubles) return false;
-                        double* v_ptr = d_scr1.get() + d84c_v1_off;
+                        double* v_ptr = d_scr1 + d84c_v1_off;
                         d84c_v1_off += np_lk;
                         md1.push_back({d_L_iajb.get() + p_vv_off[lk],
                                        d_T_n.get() + pair_tn_off[lk] + static_cast<size_t>(i_lk) * np_lk,
@@ -1968,8 +2276,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                             auto ov_p_q1 = get_ovl(p, q1);
                             auto ov_q1_q2 = get_ovl(q1, q2);
                             auto ov_q2_p = get_ovl(q2, p);
-                            double* b1 = d_scr1.get() + s1_cur;
-                            double* b2 = d_scr2.get() + s2_cur;
+                            double* b1 = d_scr1 + s1_cur;
+                            double* b2 = d_scr2 + s2_cur;
                             const double* mat_amp = (is_delta ? d_U2.get() : d_T2) + p_vv_off[q1];
                             const double* mat_int = (is_delta ? d_L_iajb.get() : d_K_iajb.get()) + p_vv_off[q2];
                             // s1: b1 [np, n1] = S(p, q1) * amp[q1]
@@ -2044,80 +2352,228 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         }
     }
 
-    // B_ij & F_bc'' chunked plans (strong unique pairs s = 0..n_strong_u-1)
-    struct BfChunk {
-        LccsdTiledGemmPlan b_s1;
-        LccsdTiledAccumPlan b_s2;
-        LccsdTiledGemmPlan f_s1;
-        LccsdTiledAccumPlan f_s2;
-    };
-    std::vector<BfChunk> bf_chunks;
+    // B_ij & F_bc'' Tensor-Core Engine ({k <= l} deduplication + grouped-by-u_kl s1 + stacked [B1, B2, F] s2)
+    LccsdGpuBuf<LccsdBfMklPackDesc> d_bf_mkl_descs;
+    int n_bf_mkl_descs = 0;
     {
-        int s0 = 0;
-        while (s0 < n_strong_u) {
-            std::vector<LccsdGemmMeta> mb1, mf1;
-            std::vector<LccsdAccumDst> db, df;
-            std::vector<LccsdAccumEdge> eb, ef;
-            size_t scr_cur = 0;
-            int s1 = s0;
-            while (s1 < n_strong_u) {
-                const auto& sp = strong_refs[s1];
+        std::vector<LccsdBfMklPackDesc> h_mkl;
+        h_mkl.reserve(n_upairs);
+        for (int u = 0; u < n_upairs; ++u) {
+            const int p_lo = unique_pairs[u];
+            const int p_hi = args.ij_to_ji[p_lo];
+            const int n = args.n_pno[p_lo];
+            if (n == 0) continue;
+            h_mkl.push_back({d_T2 + p_vv_off[p_lo],
+                             d_E_kl.get() + p_vv_off[p_lo],
+                             (p_hi != p_lo) ? (d_E_kl.get() + p_vv_off[p_hi]) : nullptr,
+                             d_M_ukl.get() + u_mkl_off[u],
+                             n});
+        }
+        n_bf_mkl_descs = static_cast<int>(h_mkl.size());
+        if (!h_mkl.empty()) {
+            d_bf_mkl_descs.ensure(h_mkl.size(), "LCCSD BF mkl descs");
+            CHECK_CUDA(cudaMemcpyAsync(d_bf_mkl_descs.get(), h_mkl.data(),
+                                       h_mkl.size() * sizeof(LccsdBfMklPackDesc), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        }
+    }
+
+    struct BfUSlab {
+        int u_kl;
+        int n_kl;
+        int N_u;
+        const double* M_ptr;
+        double* S_u_ptr;
+        double* W_u_ptr;
+    };
+    struct BfSSlab {
+        int s;
+        int np;
+        int K_s;
+        double beta_c;
+        double* S_s_ptr;
+        double* W3_s_ptr;
+        double* C3_ptr;
+    };
+    struct BfTensorChunk {
+        LccsdGpuBuf<LccsdBfEdge> d_edges;
+        int n_edges = 0;
+        std::vector<BfUSlab> u_slabs;
+        std::vector<BfSSlab> s_slabs;
+    };
+    std::vector<BfTensorChunk> bf_chunks;
+    LccsdGpuBuf<LccsdBfUnpackDesc> d_bf_unpack_descs;
+    int n_bf_unpack = 0;
+    {
+        struct RawBfEdge {
+            int s;
+            int u_kl;
+            int n_kl;
+            int np;
+            OvlRef ov;
+            const double* beta1_ptr;
+            const double* beta2_ptr;
+        };
+        std::vector<RawBfEdge> raw_edges;
+        std::vector<char> s_has_edge(n_strong_u, 0);
+        for (int s = 0; s < n_strong_u; ++s) {
+            const auto& sp = strong_refs[s];
+            const int np = sp.npno;
+            if (np == 0) continue;
+            const auto& lmos = args.lmopair_to_lmos[sp.ij];
+            const int nl = sp.nlmo;
+            const double* beta_base = d_beta_ptr + sp.beta_off;
+            for (int k_ij = 0; k_ij < nl; ++k_ij) {
+                const int k = lmos[k_ij];
+                for (int l_ij = k_ij; l_ij < nl; ++l_ij) {
+                    const int l = lmos[l_ij];
+                    const int kl = args.i_j_to_ij[k][l];
+                    if (kl == -1 || args.n_pno[kl] == 0) continue;
+                    const int u_kl = pair_to_upair[kl];
+                    const int p_lo = unique_pairs[u_kl];
+                    const int n_kl = args.n_pno[p_lo];
+                    if (static_cast<size_t>(n_kl) * static_cast<size_t>(np) > bf_tot_s_cap) {
+                        return false;
+                    }
+                    auto ov = get_ovl(p_lo, sp.ij, false);
+                    const double* b1 = nullptr;
+                    const double* b2 = nullptr;
+                    if (k_ij == l_ij) {
+                        b1 = beta_base + static_cast<size_t>(k_ij) * nl + k_ij;
+                        b2 = nullptr;
+                    } else if (kl == p_lo) {
+                        b1 = beta_base + static_cast<size_t>(k_ij) * nl + l_ij;
+                        b2 = beta_base + static_cast<size_t>(l_ij) * nl + k_ij;
+                    } else {
+                        b1 = beta_base + static_cast<size_t>(l_ij) * nl + k_ij;
+                        b2 = beta_base + static_cast<size_t>(k_ij) * nl + l_ij;
+                    }
+                    raw_edges.push_back({s, u_kl, n_kl, np, ov, b1, b2});
+                    s_has_edge[s] = 1;
+                }
+            }
+        }
+
+        std::vector<char> s_seen(n_strong_u, 0);
+        std::vector<int> u_to_local(n_upairs, -1);
+        std::vector<int> s_to_local(n_strong_u, -1);
+        size_t e0 = 0;
+        while (e0 < raw_edges.size()) {
+            size_t e1 = e0;
+            size_t s_elems = 0;
+            while (e1 < raw_edges.size()) {
+                const size_t el = static_cast<size_t>(raw_edges[e1].n_kl) * static_cast<size_t>(raw_edges[e1].np);
+                if (e1 > e0 && s_elems + el > bf_tot_s_cap) break;
+                s_elems += el;
+                ++e1;
+            }
+
+            BfTensorChunk ch;
+            const size_t n_e = e1 - e0;
+            std::vector<int> active_u, active_s;
+            std::vector<int> u_N, s_K;
+            for (size_t ei = e0; ei < e1; ++ei) {
+                const auto& re = raw_edges[ei];
+                if (u_to_local[re.u_kl] < 0) {
+                    u_to_local[re.u_kl] = static_cast<int>(active_u.size());
+                    active_u.push_back(re.u_kl);
+                    u_N.push_back(0);
+                }
+                u_N[u_to_local[re.u_kl]] += re.np;
+                if (s_to_local[re.s] < 0) {
+                    s_to_local[re.s] = static_cast<int>(active_s.size());
+                    active_s.push_back(re.s);
+                    s_K.push_back(0);
+                }
+                s_K[s_to_local[re.s]] += re.n_kl;
+            }
+
+            // Assign contiguous slab offsets in d_bf_S / d_bf_Wu (for u_slabs) and d_bf_S / d_bf_W3s (for s_slabs).
+            size_t su_off = 0, wu_off = 0;
+            ch.u_slabs.resize(active_u.size());
+            std::vector<int> u_col_cur(active_u.size(), 0);
+            for (size_t lu = 0; lu < active_u.size(); ++lu) {
+                const int u_kl = active_u[lu];
+                const int n_kl = args.n_pno[unique_pairs[u_kl]];
+                const int N_u = u_N[lu];
+                ch.u_slabs[lu] = {u_kl, n_kl, N_u, d_M_ukl.get() + u_mkl_off[u_kl],
+                                  d_bf_S + su_off, d_bf_Wu + wu_off};
+                su_off += static_cast<size_t>(n_kl) * static_cast<size_t>(N_u);
+                wu_off += static_cast<size_t>(2 * n_kl) * static_cast<size_t>(N_u);
+            }
+
+            size_t ss_off = 0, w3_off = 0;
+            ch.s_slabs.resize(active_s.size());
+            std::vector<int> s_row_cur(active_s.size(), 0);
+            for (size_t ls = 0; ls < active_s.size(); ++ls) {
+                const int s = active_s[ls];
+                const auto& sp = strong_refs[s];
                 const int np = sp.npno;
-                const auto& lmos = args.lmopair_to_lmos[sp.ij];
-                const int nl = sp.nlmo;
-                size_t add = 0;
-                if (np > 0) {
-                    for (int k_ij = 0; k_ij < nl; ++k_ij) {
-                        const int k = lmos[k_ij];
-                        for (int l_ij = 0; l_ij < nl; ++l_ij) {
-                            const int kl = args.i_j_to_ij[k][lmos[l_ij]];
-                            if (kl == -1 || args.n_pno[kl] == 0) continue;
-                            add += static_cast<size_t>(np) * static_cast<size_t>(args.n_pno[kl]);
-                        }
-                    }
-                }
-                if (s1 > s0 && scr_cur + add > scratch_half_doubles) break;
-                if (add > scratch_half_doubles) return false;
-                if (np > 0) {
-                    const int es_b = static_cast<int>(eb.size());
-                    const int es_f = static_cast<int>(ef.size());
-                    for (int k_ij = 0; k_ij < nl; ++k_ij) {
-                        const int k = lmos[k_ij];
-                        for (int l_ij = 0; l_ij < nl; ++l_ij) {
-                            const int kl = args.i_j_to_ij[k][lmos[l_ij]];
-                            if (kl == -1 || args.n_pno[kl] == 0) continue;
-                            const int n_kl = args.n_pno[kl];
-                            auto ov_t = get_ovl(kl, sp.ij, true);
-                            auto ov = get_ovl(kl, sp.ij, false);
-                            double* tmp_ptr = d_scr1.get() + scr_cur;
-                            const double* beta_el = d_beta_ptr + sp.beta_off + static_cast<size_t>(k_ij) * nl + l_ij;
-                            // B_ij: tmp = beta[k,l] * S(kl,ij)^T * T2[kl]; B_ij += sum tmp * S(kl,ij)
-                            mb1.push_back({ov_t.ptr, d_T2 + p_vv_off[kl], tmp_ptr,
-                                           np, n_kl, n_kl, ov_t.ld, n_kl, n_kl, 1.0, 0.0, beta_el, ov_t.trans});
-                            eb.push_back({tmp_ptr, ov.ptr, n_kl, n_kl, ov.ld, 1.0, nullptr, ov.trans << 1});
-                            // F_bc'': tmp = (-1) * S(kl,ij)^T * E_kl[kl]; F_bc'' += sum tmp * S(kl,ij)
-                            mf1.push_back({ov_t.ptr, d_E_kl.get() + p_vv_off[kl], tmp_ptr,
-                                           np, n_kl, n_kl, ov_t.ld, n_kl, n_kl, -1.0, 0.0, nullptr, ov_t.trans});
-                            ef.push_back({tmp_ptr, ov.ptr, n_kl, n_kl, ov.ld, 1.0, nullptr, ov.trans << 1});
-                            scr_cur += static_cast<size_t>(np) * static_cast<size_t>(n_kl);
-                        }
-                    }
-                    if (static_cast<int>(eb.size()) > es_b) {
-                        db.push_back({d_B_or_E.get() + sp.fab_off, np, np, np, es_b, static_cast<int>(eb.size()), 0.0});
-                        df.push_back({d_Fbc_dt.get() + sp.fab_off, np, np, np, es_f, static_cast<int>(ef.size()), 1.0});
-                    }
-                }
-                ++s1;
+                const int K_s = s_K[ls];
+                const double beta_c = s_seen[s] ? 1.0 : 0.0;
+                s_seen[s] = 1;
+                ch.s_slabs[ls] = {s, np, K_s, beta_c, d_bf_S + ss_off, d_bf_W3s + w3_off,
+                                  d_bf_C3.get() + 3 * sp.fab_off};
+                ss_off += static_cast<size_t>(K_s) * static_cast<size_t>(np);
+                w3_off += static_cast<size_t>(K_s) * static_cast<size_t>(3 * np);
             }
-            if (!db.empty()) {
-                BfChunk ch;
-                ch.b_s1.build(mb1);
-                ch.b_s2.build(db, eb);
-                ch.f_s1.build(mf1);
-                ch.f_s2.build(df, ef);
-                bf_chunks.push_back(std::move(ch));
+
+            std::vector<LccsdBfEdge> h_edges(n_e);
+            for (size_t ei = e0; ei < e1; ++ei) {
+                const auto& re = raw_edges[ei];
+                const int lu = u_to_local[re.u_kl];
+                const int ls = s_to_local[re.s];
+                const auto& us = ch.u_slabs[lu];
+                const auto& ss = ch.s_slabs[ls];
+                h_edges[ei - e0] = {
+                    re.ov.ptr, re.beta1_ptr, re.beta2_ptr,
+                    us.S_u_ptr, us.W_u_ptr, ss.S_s_ptr, ss.W3_s_ptr,
+                    re.n_kl, re.np, re.ov.ld, re.ov.trans,
+                    us.N_u, u_col_cur[lu], s_row_cur[ls]
+                };
+                u_col_cur[lu] += re.np;
+                s_row_cur[ls] += re.n_kl;
             }
-            s0 = s1;
+
+            // Reset local maps for next chunk.
+            for (int u_kl : active_u) u_to_local[u_kl] = -1;
+            for (int s : active_s) s_to_local[s] = -1;
+
+            // LPT-sort u_slabs and s_slabs by descending FLOPs for balanced 4-stream dispatch.
+            std::sort(ch.u_slabs.begin(), ch.u_slabs.end(), [](const BfUSlab& a, const BfUSlab& b) {
+                return static_cast<int64_t>(a.n_kl) * a.n_kl * a.N_u >
+                       static_cast<int64_t>(b.n_kl) * b.n_kl * b.N_u;
+            });
+            std::sort(ch.s_slabs.begin(), ch.s_slabs.end(), [](const BfSSlab& a, const BfSSlab& b) {
+                return static_cast<int64_t>(a.np) * a.np * a.K_s >
+                       static_cast<int64_t>(b.np) * b.np * b.K_s;
+            });
+
+            ch.n_edges = static_cast<int>(h_edges.size());
+            ch.d_edges.ensure(h_edges.size(), "LCCSD BF edges");
+            CHECK_CUDA(cudaMemcpyAsync(ch.d_edges.get(), h_edges.data(),
+                                       h_edges.size() * sizeof(LccsdBfEdge), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            bf_chunks.push_back(std::move(ch));
+            e0 = e1;
+        }
+
+        std::vector<LccsdBfUnpackDesc> h_unpack;
+        h_unpack.reserve(n_strong_u);
+        for (int s = 0; s < n_strong_u; ++s) {
+            if (!s_has_edge[s]) continue;
+            const auto& sp = strong_refs[s];
+            h_unpack.push_back({d_bf_C3.get() + 3 * sp.fab_off,
+                                d_B_or_E.get() + sp.fab_off,
+                                d_Fbc_dt.get() + sp.fab_off,
+                                sp.npno});
+        }
+        n_bf_unpack = static_cast<int>(h_unpack.size());
+        if (!h_unpack.empty()) {
+            d_bf_unpack_descs.ensure(h_unpack.size(), "LCCSD BF unpack descs");
+            CHECK_CUDA(cudaMemcpyAsync(d_bf_unpack_descs.get(), h_unpack.data(),
+                                       h_unpack.size() * sizeof(LccsdBfUnpackDesc), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         }
     }
 
@@ -2137,7 +2593,6 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     {
         auto build_cd = [&](bool is_D, std::vector<CdChunk>& out_chunks) {
             const int n_sa = static_cast<int>(strong_all_pairs.size());
-            if (!is_D) d_scr3.ensure(scr_third_doubles, "LCCSD C_ij chunk acc");
             int s0 = 0;
             while (s0 < n_sa) {
                 std::vector<LccsdGemmMeta> m1, m2, m3;
@@ -2198,8 +2653,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                             const int n1 = args.n_pno[p1_idx];
                             const int n2 = args.n_pno[p2_idx];
                             if (n2 == 0) continue;
-                            double* b1 = d_scr1.get() + s1_cur;
-                            double* b2 = d_scr2.get() + (np_edge_off[ij][k_ij] - copy_base);
+                            double* b1 = d_scr1 + s1_cur;
+                            double* b2 = d_scr2 + (np_edge_off[ij][k_ij] - copy_base);
                             if (n1 > 0) {
                                 auto ov_ij_p1 = get_ovl(ij, p1_idx);
                                 auto ov_p1_p2 = get_ovl(p1_idx, p2_idx);
@@ -2221,7 +2676,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                             if (is_D) {
                                 dsts.push_back({d_Rn2.get() + p_vv_off[ij], np, np, np, es, static_cast<int>(edges.size()), 1.0});
                             } else {
-                                double* c_ptr = d_scr3.get() + s3_cur;
+                                double* c_ptr = d_scr3 + s3_cur;
                                 dsts.push_back({c_ptr, np, np, np, es, static_cast<int>(edges.size()), 0.0});
                                 c_adds.push_back({c_ptr, d_Rn2.get() + p_vv_off[ij], np});
                                 s3_cur += add3;
@@ -2292,7 +2747,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                         const int n_ik = args.n_pno[ik];
                         auto ov1 = get_ovl(ij, ik);
                         auto ov2 = get_ovl(ik, ij);
-                        double* tmp = d_scr1.get() + scr_cur;
+                        double* tmp = d_scr1 + scr_cur;
                         const double* fkj_ptr = d_Fkj_dt.get() + k * naocc + j;
                         m1.push_back({ov1.ptr, d_T2 + p_vv_off[ik], tmp,
                                       np, n_ik, n_ik, ov1.ld, n_ik, n_ik, -1.0, 0.0, fkj_ptr, ov1.trans});
@@ -2416,22 +2871,20 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     std::vector<double> h_rms(naocc + n_lmo_pairs, 0.0);
     std::vector<double> h_epair(n_lmo_pairs, 0.0);
 
-    double t_q_s = 0.0, t_fock_r1_s = 0.0, t_gd_s = 0.0, t_r2_s = 0.0, t_upd_s = 0.0;
+    double t_q_s = 0.0, t_fock_r1_s = 0.0, t_gd_s = 0.0, t_bf_s = 0.0, t_cdeg_s = 0.0, t_upd_s = 0.0;
+    LccsdEventTimer ev_timer;
 
     while (!(e_converged && r_converged)) {
         std::time_t time_start = std::time(nullptr);
         auto it0 = clock::now();
 
         // Stage 2: T1-dressed Q-integrals (on GPU, using current d_T_n; iter 1 already has d_T_n == 0).
-        // (On iter 1, d_i_Qk_t1/d_i_Qa_t1/d_Fkc_bar/d_Fab_bar/d_Fai_bar/d_beta/d_KA were already warmed above?
-        // Re-run cleanly on every iter so iter 1 uses exact initial d_T_n = 0 and d_T2 = MP2!)
-        auto tq0 = clock::now();
+        ev_timer.mark(0, stream_handle);
         args.state.t1_ints_device(d_T_n.get(), pair_tn_off);
         args.state.t1_fock_q_terms_device(d_T_n.get(), pair_tn_off, d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr);
-        t_q_s += secs_since(tq0);
+        ev_timer.mark(1, stream_handle);
 
         // Stage 3: T1-Fock (Fij_bar, Fkj, Fkc, Fab, Fai) + Stage 4 (Fkj'') + Stage 5 (R1)
-        auto tfr0 = clock::now();
         CHECK_CUDA(cudaMemcpyAsync(d_Fij_bar.get(), d_F_lmo.get(),
                                    static_cast<size_t>(naocc) * naocc * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
         lccsd_fij_bar_kernel<<<static_cast<unsigned int>(n_lmo_pairs), 128, 0, stream_handle>>>(
@@ -2501,16 +2954,14 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                 n_diag_descs, naocc, d_r1_a2_descs.get(), d_diag_lmos.get(), d_T_n.get(), d_delta_Fkj.get());
             CHECK_CUDA(cudaGetLastError());
         }
-        t_fock_r1_s += secs_since(tfr0);
+        ev_timer.mark(2, stream_handle);
 
         // Stage 6: beta + K+A (on GPU, zero D2H!)
-        auto tq1 = clock::now();
         args.state.compute_beta_device(d_T2, p_vv_off, d_beta_ptr);
         args.state.compute_K_and_A_device(d_T_n.get(), pair_tn_off, d_T2, p_vv_off, d_KA_ptr);
-        t_q_s += secs_since(tq1);
+        ev_timer.mark(3, stream_handle);
 
         // Stage 7 & 8: gamma & delta
-        auto tgd0 = clock::now();
         if (tot_vv > 0) {
             CHECK_CUDA(cudaMemsetAsync(d_gamma.get(), 0, tot_vv * sizeof(double), stream_handle));
             CHECK_CUDA(cudaMemsetAsync(d_delta.get(), 0, tot_vv * sizeof(double), stream_handle));
@@ -2552,10 +3003,9 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             ch.s3.launch();
             ch.s4.launch();
         }
-        t_gd_s += secs_since(tgd0);
+        ev_timer.mark(4, stream_handle);
 
         // Stage 9: Compute R2
-        auto tr20 = clock::now();
         if (tot_vv > 0) {
             CHECK_CUDA(cudaMemsetAsync(d_R2, 0, tot_vv * sizeof(double), stream_handle));
             CHECK_CUDA(cudaMemsetAsync(d_Rn2.get(), 0, tot_vv * sizeof(double), stream_handle));
@@ -2569,23 +3019,68 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             CHECK_CUDA(cudaGetLastError());
         }
 
-        // B_ij & F_bc''
+        // B_ij & F_bc'' (Phase 5A Tensor-Core cuBLAS engine across 4 concurrent streams)
+        ev_timer.mark(5, stream_handle);
         if (tot_fab_s > 0) {
             CHECK_CUDA(cudaMemcpyAsync(d_Fbc_dt.get(), d_Fab.get(), tot_fab_s * sizeof(double),
                                        cudaMemcpyDeviceToDevice, stream_handle));
             CHECK_CUDA(cudaMemsetAsync(d_B_or_E.get(), 0, tot_fab_s * sizeof(double), stream_handle));
         }
-        for (const auto& ch : bf_chunks) {
-            ch.b_s1.launch();
-            ch.b_s2.launch();
-            ch.f_s1.launch();
-            ch.f_s2.launch();
+        if (n_bf_mkl_descs > 0) {
+            lccsd_pack_bf_mkl_kernel<<<static_cast<unsigned int>(n_bf_mkl_descs), 128, 0, stream_handle>>>(
+                n_bf_mkl_descs, d_bf_mkl_descs.get());
+            CHECK_CUDA(cudaGetLastError());
+        }
+        {
+            const double one = 1.0, zero = 0.0;
+            for (const auto& ch : bf_chunks) {
+                // Step 1a: Gather S(u_kl, ij) into per-u_kl slabs S_by_u [n_kl, N_u]
+                lccsd_bf_gather_su_kernel<<<static_cast<unsigned int>(ch.n_edges), 128, 0, stream_handle>>>(
+                    ch.n_edges, ch.d_edges.get());
+                CHECK_CUDA(cudaGetLastError());
+
+                // Step 1b: W_u [2*n_kl, N_u] = M_u [2*n_kl, n_kl] * S_u [n_kl, N_u] via 4-stream cublasDgemm
+                bf_streams.fork_from(stream_handle);
+                for (size_t lu = 0; lu < ch.u_slabs.size(); ++lu) {
+                    const auto& us = ch.u_slabs[lu];
+                    cublasHandle_t h = bf_streams.handles[lu % LccsdBfStreams::kN];
+                    CHECK_CUBLAS(cublasDgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                                             us.N_u, 2 * us.n_kl, us.n_kl,
+                                             &one, us.S_u_ptr, us.N_u, us.M_ptr, us.n_kl,
+                                             &zero, us.W_u_ptr, us.N_u));
+                }
+                bf_streams.join_to(stream_handle);
+
+                // Step 2: Repack S_by_s [K_s, np] (from d_S_pno) & W3_by_s [K_s, 3*np] (fusing beta1/beta2)
+                lccsd_bf_repack_s_w3_kernel<<<static_cast<unsigned int>(ch.n_edges), 128, 0, stream_handle>>>(
+                    ch.n_edges, ch.d_edges.get());
+                CHECK_CUDA(cudaGetLastError());
+
+                // Step 3: C3 [np, 3*np] += S_by_s^T [np, K_s] * W3_by_s [K_s, 3*np] via 4-stream cublasDgemm
+                bf_streams.fork_from(stream_handle);
+                for (size_t ls = 0; ls < ch.s_slabs.size(); ++ls) {
+                    const auto& ss = ch.s_slabs[ls];
+                    cublasHandle_t h = bf_streams.handles[ls % LccsdBfStreams::kN];
+                    const double beta_c = ss.beta_c;
+                    CHECK_CUBLAS(cublasDgemm(h, CUBLAS_OP_N, CUBLAS_OP_T,
+                                             3 * ss.np, ss.np, ss.K_s,
+                                             &one, ss.W3_s_ptr, 3 * ss.np, ss.S_s_ptr, ss.np,
+                                             &beta_c, ss.C3_ptr, 3 * ss.np));
+                }
+                bf_streams.join_to(stream_handle);
+            }
+            if (n_bf_unpack > 0) {
+                lccsd_bf_unpack_kernel<<<static_cast<unsigned int>(n_bf_unpack), 128, 0, stream_handle>>>(
+                    n_bf_unpack, d_bf_unpack_descs.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
         }
         if (n_sym_descs > 0) {
             lccsd_sym_add_strong_kernel<<<static_cast<unsigned int>(n_sym_descs), 128, 0, stream_handle>>>(
                 n_sym_descs, d_sym_be_descs.get());
             CHECK_CUDA(cudaGetLastError());
         }
+        ev_timer.mark(6, stream_handle);
 
         // E_ij (reuses d_B_or_E)
         plan_E_ij_1.launch();
@@ -2599,7 +3094,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         // C_ij
         for (const auto& ch : c_chunks) {
             if (ch.copy_elems > 0) {
-                CHECK_CUDA(cudaMemcpyAsync(d_scr2.get(), d_J_ikac.get() + ch.copy_src_off,
+                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_J_ikac.get() + ch.copy_src_off,
                                            ch.copy_elems * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
             }
             ch.s1.launch();
@@ -2616,7 +3111,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         // D_ij
         for (const auto& ch : d_chunks) {
             if (ch.copy_elems > 0) {
-                CHECK_CUDA(cudaMemcpyAsync(d_scr2.get(), d_2K_m_J.get() + ch.copy_src_off,
+                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_2K_m_J.get() + ch.copy_src_off,
                                            ch.copy_elems * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
             }
             ch.s1.launch();
@@ -2637,10 +3132,9 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                 n_r2_fin, d_r2_fin_descs.get());
             CHECK_CUDA(cudaGetLastError());
         }
-        t_r2_s += secs_since(tr20);
+        ev_timer.mark(7, stream_handle);
 
         // Stage 10: RMS + Jacobi + GPU Pulay DIIS + U2 + T_n + Energy!
-        auto tu0 = clock::now();
         lccsd_rms_kernel<<<static_cast<unsigned int>(naocc + n_lmo_pairs), 128, 0, stream_handle>>>(
             naocc + n_lmo_pairs, d_rms_descs.get(), d_rms_out.get());
         CHECK_CUDA(cudaGetLastError());
@@ -2711,7 +3205,15 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         CHECK_CUDA(cudaMemcpyAsync(h_epair.data(), d_e_pair.get(),
                                    static_cast<size_t>(n_lmo_pairs) * sizeof(double),
                                    cudaMemcpyDeviceToHost, stream_handle));
+        ev_timer.mark(8, stream_handle);
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+        t_q_s += ev_timer.secs(0, 1) + ev_timer.secs(2, 3);
+        t_fock_r1_s += ev_timer.secs(1, 2);
+        t_gd_s += ev_timer.secs(3, 4);
+        t_bf_s += ev_timer.secs(5, 6);
+        t_cdeg_s += ev_timer.secs(4, 5) + ev_timer.secs(6, 7);
+        t_upd_s += ev_timer.secs(7, 8);
 
         e_prev = e_curr;
         e_curr = 0.0;
@@ -2726,7 +3228,6 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         e_converged = (std::fabs(e_curr - e_prev) < e_conv);
 
         std::time_t time_stop = std::time(nullptr);
-        t_upd_s += secs_since(tu0);
         (void)it0;
 
         outfile->Printf("  @LCCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8d\n",
@@ -2780,13 +3281,14 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     args.de_weak = e_weak;
 
     outfile->Printf(
-        "\n    cuEST GPU-Resident LCCSD summary (%d iters, S_pno=%.1f MiB, fixed=%.1f MiB, edge_scr=%.1f MiB):\n"
-        "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, R2_proj=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
+        "\n    cuEST GPU-Resident LCCSD summary (%d iters, S_pno=%.1f MiB, fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
+        "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         static_cast<double>(solver_fixed_bytes) / (1024.0 * 1024.0),
         static_cast<double>(edge_scratch_budget) / (1024.0 * 1024.0),
-        t_setup_s, t_q_s, t_fock_r1_s, t_gd_s, t_r2_s, t_upd_s, t_d2h_s);
+        bf_chunks.size(),
+        t_setup_s, t_q_s, t_fock_r1_s, t_gd_s, t_bf_s, t_cdeg_s, t_upd_s, t_d2h_s);
 
     return true;
 }
