@@ -199,7 +199,8 @@ def test_fsapt_exch_df_matches_per_orbital_exchange():
         "dft_radial_points": 99, "dft_spherical_points": 590,
     })
     _, grid = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
-    psi4.set_options({"fisapt_fsapt_exch_df": True, "cuest_df_pair_dots_mb": 1})
+    # cuEST DFMO scratch alone is ~6 MB here, so 16 MB is a small but valid cap.
+    psi4.set_options({"fisapt_fsapt_exch_df": True, "cuest_df_pair_dots_mb": 16})
     _, fitted = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
     exch = fitted.variable("FSAPT_EXCH_AB").np
     assert exch.sum() == pytest.approx(fitted.variable("SAPT EXCH ENERGY"), abs=1.e-10, rel=0)
