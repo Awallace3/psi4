@@ -869,6 +869,59 @@ __global__ void lccsd_bf_gather_su_kernel(
     }
 }
 
+struct LccsdBfScatterSDesc {
+    const double* x_src;  // X_pno[s] [npao_s, np_s] row-major
+    const int* pao_idx;   // lmopair_to_paos[s] [npao_s]
+    int npao_s;
+    int np_s;
+    int s_col_off;        // column offset in [nbf, S_cols]
+};
+
+__global__ void lccsd_bf_scatter_x_rowmajor_kernel(
+    int n_active_s,
+    int S_cols,
+    const LccsdBfScatterSDesc* __restrict__ descs,
+    double* __restrict__ d_X_chunk) {
+    const int ls = blockIdx.x;
+    if (ls >= n_active_s) return;
+    const LccsdBfScatterSDesc d = descs[ls];
+    const int total = d.npao_s * d.np_s;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int a = t / d.np_s;
+        const int c = t - a * d.np_s;
+        const int g_pao = d.pao_idx[a];
+        d_X_chunk[static_cast<size_t>(g_pao) * S_cols + static_cast<size_t>(d.s_col_off + c)] = d.x_src[t];
+    }
+}
+
+struct LccsdBfGatherWgDesc {
+    const int* pao_idx_u;  // lmopair_to_paos[u_kl] [npao_u]
+    double* wg_u_base;     // W_gathered_u [npao_u, N_u] row-major
+    int npao_u;
+    int np_s;
+    int s_col_off;         // column offset in W_chunk [nbf, S_cols]
+    int N_u;
+    int u_col_off;         // column offset in W_gathered_u [npao_u, N_u]
+};
+
+__global__ void lccsd_bf_gather_wg_kernel(
+    int n_edges,
+    int S_cols,
+    const double* __restrict__ d_W_chunk,
+    const LccsdBfGatherWgDesc* __restrict__ descs) {
+    const int ei = blockIdx.x;
+    if (ei >= n_edges) return;
+    const LccsdBfGatherWgDesc d = descs[ei];
+    const int total = d.npao_u * d.np_s;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int a = t / d.np_s;
+        const int c = t - a * d.np_s;
+        const int g_pao = d.pao_idx_u[a];
+        const double v = d_W_chunk[static_cast<size_t>(g_pao) * S_cols + static_cast<size_t>(d.s_col_off + c)];
+        d.wg_u_base[static_cast<size_t>(a) * d.N_u + static_cast<size_t>(d.u_col_off + c)] = v;
+    }
+}
+
 __global__ void lccsd_bf_repack_s_w3_kernel(
     int n_edges,
     const LccsdBfEdge* __restrict__ edges) {
@@ -1465,7 +1518,15 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     const int naocc = args.naocc;
     const int n_lmo_pairs = static_cast<int>(args.ij_to_i_j.size());
     if (n_lmo_pairs == 0 || naocc == 0) return false;
-    if (args.low_memory_overlap || !args.state.q_resident() || !args.state.has_attached_overlaps()) {
+    if (!args.state.has_attached_overlaps()) {
+        return false;
+    }
+    const bool semi_direct_bf = args.low_memory_overlap;
+    const bool q_resident = args.state.q_resident();
+    if (!q_resident && (!args.host_q.Qma_ij || !args.host_q.Qab_ij || !args.host_q.i_Qk_ij || !args.host_q.i_Qa_ij)) {
+        return false;
+    }
+    if (semi_direct_bf && !args.S_pao) {
         return false;
     }
 
@@ -1613,7 +1674,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
     const size_t diis_bytes = static_cast<size_t>(max_diis) * 2 * n_diis * sizeof(double);
 
-    // Estimate static + dynamic + DIIS + BF Tensor-Core buffers + edge scratch footprint.
+    // Estimate static + dynamic + DIIS + BF Tensor-Core buffers + optional semi-direct S_pao/X_pno + Q-state scratch.
     std::vector<size_t> u_mkl_off(n_upairs, 0);
     size_t tot_mkl = 0;
     for (int u = 0; u < n_upairs; ++u) {
@@ -1621,6 +1682,31 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         u_mkl_off[u] = tot_mkl;
         tot_mkl += 2 * n * n;
     }
+
+    int nbf = 0;
+    std::vector<size_t> u_x_off;
+    std::vector<int> u_pao_off, u_npao;
+    size_t total_x_elems = 0;
+    size_t total_pao_idx = 0;
+    size_t semi_direct_static_bytes = 0;
+    if (semi_direct_bf) {
+        nbf = args.S_pao->nrow();
+        u_x_off.assign(n_upairs, 0);
+        u_pao_off.assign(n_upairs, 0);
+        u_npao.assign(n_upairs, 0);
+        for (int u = 0; u < n_upairs; ++u) {
+            const int ij = unique_pairs[u];
+            u_x_off[u] = total_x_elems;
+            u_pao_off[u] = static_cast<int>(total_pao_idx);
+            u_npao[u] = static_cast<int>(args.lmopair_to_paos[ij].size());
+            total_x_elems += static_cast<size_t>(u_npao[u]) * static_cast<size_t>(args.n_pno[ij]);
+            total_pao_idx += static_cast<size_t>(u_npao[u]);
+        }
+        semi_direct_static_bytes =
+            (static_cast<size_t>(nbf) * static_cast<size_t>(nbf) + total_x_elems) * sizeof(double) +
+            total_pao_idx * sizeof(int);
+    }
+
     const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
     const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN) * bf_ws_each;
 
@@ -1631,7 +1717,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
          2 * n_diis + 5 * tot_vv + tot_mkl + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 5 * tot_fab_s + tot_t1 +
          5 * static_cast<size_t>(naocc) * naocc) *
             sizeof(double) +
-        diis_bytes + bf_ws_total;
+        diis_bytes + bf_ws_total + semi_direct_static_bytes + args.state.q_work_bytes();
     const size_t min_edge_scratch = 64ULL << 20;
     if (solver_fixed_bytes + min_edge_scratch > (avail_budget * 4) / 5) {
         return false;
@@ -1667,6 +1753,42 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdGpuBuf<double> d_2K_m_J(std::max<size_t>(1, tot_nonproj), "LCCSD 2K-J");
     LccsdGpuBuf<double> d_e_pno_all(std::max<size_t>(1, tot_v1), "LCCSD e_pno_all");
     LccsdGpuBuf<double> d_F_lmo(static_cast<size_t>(naocc) * naocc, "LCCSD F_lmo");
+
+    LccsdGpuBuf<double> d_S_pao, d_X_pno_all;
+    LccsdGpuBuf<int> d_pao_idx_all;
+    if (semi_direct_bf) {
+        const size_t s_pao_elems = static_cast<size_t>(nbf) * static_cast<size_t>(nbf);
+        d_S_pao.ensure(std::max<size_t>(1, s_pao_elems), "LCCSD semi-direct S_pao");
+        d_X_pno_all.ensure(std::max<size_t>(1, total_x_elems), "LCCSD semi-direct X_pno");
+        d_pao_idx_all.ensure(std::max<size_t>(1, total_pao_idx), "LCCSD semi-direct pao_idx");
+
+        std::vector<double> h_X_pno(total_x_elems);
+        std::vector<int> h_pao_idx(total_pao_idx);
+        for (int u = 0; u < n_upairs; ++u) {
+            const int ij = unique_pairs[u];
+            const size_t el = static_cast<size_t>(u_npao[u]) * static_cast<size_t>(args.n_pno[ij]);
+            if (el > 0) {
+                std::memcpy(h_X_pno.data() + u_x_off[u], args.X_pno[ij]->pointer()[0], el * sizeof(double));
+            }
+            if (u_npao[u] > 0) {
+                std::memcpy(h_pao_idx.data() + u_pao_off[u], args.lmopair_to_paos[ij].data(),
+                            static_cast<size_t>(u_npao[u]) * sizeof(int));
+            }
+        }
+        if (s_pao_elems > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(d_S_pao.get(), args.S_pao->pointer()[0], s_pao_elems * sizeof(double),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
+        if (total_x_elems > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(d_X_pno_all.get(), h_X_pno.data(), total_x_elems * sizeof(double),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
+        if (total_pao_idx > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(d_pao_idx_all.get(), h_pao_idx.data(), total_pao_idx * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    }
 
     if (!use_dev_ovl) {
         const auto& ovl_mats = *ovl_mats_ptr;
@@ -1844,8 +1966,11 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     // Unified scratch pool bounded strictly by edge_scratch_budget.
     // Aliased cleanly across sequential stages:
     //   - Fkj'' / gamma / delta / C / D / G: d_scr1 (42%), d_scr2 (42%), d_scr3 (16%)
-    //   - B_ij + F_bc'' Tensor-Core engine: d_bf_S (1/6), d_bf_Wu (2/6), d_bf_W3s (3/6)
-    const size_t edge_pool_doubles = std::max<size_t>(6ULL << 20, edge_scratch_budget / sizeof(double));
+    //   - B_ij + F_bc'' full-memory mode: d_bf_Su==d_bf_Ss (1/6), d_bf_Wu (2/6), d_bf_W3s (3/6)
+    //   - B_ij + F_bc'' semi-direct mode:
+    //       Phase A: d_bf_Su (1/7), d_bf_Wchunk (1/7), d_bf_Xchunk (1/7) -> then d_bf_Wg (5/7)
+    //       Phase B: d_bf_Su (1/7), d_bf_Ss (1/7), d_bf_Wu (2/7), d_bf_W3s (3/7)
+    const size_t edge_pool_doubles = std::max<size_t>(7ULL << 20, edge_scratch_budget / sizeof(double));
     LccsdGpuBuf<double> d_edge_pool(edge_pool_doubles, "LCCSD edge pool");
     const size_t scratch_half_doubles = (edge_pool_doubles * 42) / 100;
     const size_t scr_third_doubles = edge_pool_doubles - 2 * scratch_half_doubles;
@@ -1853,10 +1978,15 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     double* d_scr2 = d_scr1 + scratch_half_doubles;
     double* d_scr3 = d_scr2 + scratch_half_doubles;
 
-    const size_t bf_tot_s_cap = edge_pool_doubles / 6;
-    double* d_bf_S = d_edge_pool.get();
-    double* d_bf_Wu = d_bf_S + bf_tot_s_cap;
+    const size_t bf_tot_s_cap = semi_direct_bf ? (edge_pool_doubles / 7) : (edge_pool_doubles / 6);
+    const size_t bf_wg_cap = semi_direct_bf ? (5 * bf_tot_s_cap) : 0;
+    double* d_bf_Su = d_edge_pool.get();
+    double* d_bf_Ss = semi_direct_bf ? (d_bf_Su + bf_tot_s_cap) : d_bf_Su;
+    double* d_bf_Wu = d_bf_Ss + bf_tot_s_cap;
     double* d_bf_W3s = d_bf_Wu + 2 * bf_tot_s_cap;
+    double* d_bf_Wchunk = semi_direct_bf ? (d_bf_Su + bf_tot_s_cap) : nullptr;
+    double* d_bf_Xchunk = semi_direct_bf ? (d_bf_Wchunk + bf_tot_s_cap) : nullptr;
+    double* d_bf_Wg = semi_direct_bf ? (d_bf_Wchunk + bf_tot_s_cap) : nullptr;
 
     LccsdGpuBuf<double> d_M_ukl(std::max<size_t>(1, tot_mkl), "LCCSD BF M_ukl");
     LccsdGpuBuf<double> d_bf_C3(std::max<size_t>(1, 3 * tot_fab_s), "LCCSD BF C3");
@@ -2417,7 +2547,10 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         int u_kl;
         int n_kl;
         int N_u;
+        int npao_u;
         const double* M_ptr;
+        const double* X_u_ptr;
+        double* Wg_u_ptr;
         double* S_u_ptr;
         double* W_u_ptr;
     };
@@ -2432,7 +2565,11 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     };
     struct BfTensorChunk {
         LccsdGpuBuf<LccsdBfEdge> d_edges;
+        LccsdGpuBuf<LccsdBfScatterSDesc> d_scatter_s;
+        LccsdGpuBuf<LccsdBfGatherWgDesc> d_gather_wg;
         int n_edges = 0;
+        int n_active_s = 0;
+        int S_cols = 0;
         std::vector<BfUSlab> u_slabs;
         std::vector<BfSSlab> s_slabs;
     };
@@ -2470,7 +2607,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     if (static_cast<size_t>(n_kl) * static_cast<size_t>(np) > bf_tot_s_cap) {
                         return false;
                     }
-                    auto ov = get_ovl(p_lo, sp.ij, false);
+                    OvlRef ov = semi_direct_bf ? OvlRef{nullptr, 1, 0} : get_ovl(p_lo, sp.ij, false);
                     const double* b1 = nullptr;
                     const double* b2 = nullptr;
                     if (k_ij == l_ij) {
@@ -2492,16 +2629,38 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         std::vector<char> s_seen(n_strong_u, 0);
         std::vector<int> u_to_local(n_upairs, -1);
         std::vector<int> s_to_local(n_strong_u, -1);
+        std::vector<char> s_in_chunk(n_strong_u, 0);
         size_t e0 = 0;
         while (e0 < raw_edges.size()) {
             size_t e1 = e0;
             size_t s_elems = 0;
+            size_t wg_elems = 0;
+            size_t s_cols_cur = 0;
+            std::vector<int> touched_s;
             while (e1 < raw_edges.size()) {
-                const size_t el = static_cast<size_t>(raw_edges[e1].n_kl) * static_cast<size_t>(raw_edges[e1].np);
-                if (e1 > e0 && s_elems + el > bf_tot_s_cap) break;
+                const auto& re = raw_edges[e1];
+                const size_t el = static_cast<size_t>(re.n_kl) * static_cast<size_t>(re.np);
+                const size_t add_wg = semi_direct_bf ? (static_cast<size_t>(u_npao[re.u_kl]) * static_cast<size_t>(re.np)) : 0;
+                const size_t add_scols = (semi_direct_bf && !s_in_chunk[re.s]) ? static_cast<size_t>(re.np) : 0;
+                if (e1 > e0 && (s_elems + el > bf_tot_s_cap ||
+                                (semi_direct_bf && (wg_elems + add_wg > bf_wg_cap ||
+                                                    (s_cols_cur + add_scols) * static_cast<size_t>(nbf) > bf_tot_s_cap)))) {
+                    break;
+                }
+                if (el > bf_tot_s_cap ||
+                    (semi_direct_bf && (add_wg > bf_wg_cap || add_scols * static_cast<size_t>(nbf) > bf_tot_s_cap))) {
+                    return false;
+                }
                 s_elems += el;
+                wg_elems += add_wg;
+                if (add_scols > 0) {
+                    s_in_chunk[re.s] = 1;
+                    touched_s.push_back(re.s);
+                    s_cols_cur += add_scols;
+                }
                 ++e1;
             }
+            for (int s_id : touched_s) s_in_chunk[s_id] = 0;
 
             BfTensorChunk ch;
             const size_t n_e = e1 - e0;
@@ -2523,23 +2682,33 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                 s_K[s_to_local[re.s]] += re.n_kl;
             }
 
-            // Assign contiguous slab offsets in d_bf_S / d_bf_Wu (for u_slabs) and d_bf_S / d_bf_W3s (for s_slabs).
-            size_t su_off = 0, wu_off = 0;
+            // Assign contiguous slab offsets in d_bf_Su / d_bf_Wu / d_bf_Wg (for u_slabs) and d_bf_Ss / d_bf_W3s (for s_slabs).
+            size_t su_off = 0, wu_off = 0, wg_off = 0;
             ch.u_slabs.resize(active_u.size());
             std::vector<int> u_col_cur(active_u.size(), 0);
             for (size_t lu = 0; lu < active_u.size(); ++lu) {
                 const int u_kl = active_u[lu];
                 const int n_kl = args.n_pno[unique_pairs[u_kl]];
                 const int N_u = u_N[lu];
-                ch.u_slabs[lu] = {u_kl, n_kl, N_u, d_M_ukl.get() + u_mkl_off[u_kl],
-                                  d_bf_S + su_off, d_bf_Wu + wu_off};
+                const int npao_u = semi_direct_bf ? u_npao[u_kl] : 0;
+                const double* x_u_ptr = semi_direct_bf ? (d_X_pno_all.get() + u_x_off[u_kl]) : nullptr;
+                double* wg_u_ptr = semi_direct_bf ? (d_bf_Wg + wg_off) : nullptr;
+                ch.u_slabs[lu] = {u_kl, n_kl, N_u, npao_u, d_M_ukl.get() + u_mkl_off[u_kl],
+                                  x_u_ptr, wg_u_ptr, d_bf_Su + su_off, d_bf_Wu + wu_off};
                 su_off += static_cast<size_t>(n_kl) * static_cast<size_t>(N_u);
                 wu_off += static_cast<size_t>(2 * n_kl) * static_cast<size_t>(N_u);
+                if (semi_direct_bf) {
+                    wg_off += static_cast<size_t>(npao_u) * static_cast<size_t>(N_u);
+                }
             }
 
             size_t ss_off = 0, w3_off = 0;
+            int s_cols_acc = 0;
             ch.s_slabs.resize(active_s.size());
             std::vector<int> s_row_cur(active_s.size(), 0);
+            std::vector<int> s_col_off(active_s.size(), 0);
+            std::vector<LccsdBfScatterSDesc> h_scatter_s;
+            if (semi_direct_bf) h_scatter_s.resize(active_s.size());
             for (size_t ls = 0; ls < active_s.size(); ++ls) {
                 const int s = active_s[ls];
                 const auto& sp = strong_refs[s];
@@ -2547,25 +2716,51 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                 const int K_s = s_K[ls];
                 const double beta_c = s_seen[s] ? 1.0 : 0.0;
                 s_seen[s] = 1;
-                ch.s_slabs[ls] = {s, np, K_s, beta_c, d_bf_S + ss_off, d_bf_W3s + w3_off,
+                ch.s_slabs[ls] = {s, np, K_s, beta_c, d_bf_Ss + ss_off, d_bf_W3s + w3_off,
                                   d_bf_C3.get() + 3 * sp.fab_off};
                 ss_off += static_cast<size_t>(K_s) * static_cast<size_t>(np);
                 w3_off += static_cast<size_t>(K_s) * static_cast<size_t>(3 * np);
+                if (semi_direct_bf) {
+                    const int u_s = pair_to_upair[sp.ij];
+                    s_col_off[ls] = s_cols_acc;
+                    h_scatter_s[ls] = {d_X_pno_all.get() + u_x_off[u_s],
+                                       d_pao_idx_all.get() + u_pao_off[u_s],
+                                       u_npao[u_s], np, s_cols_acc};
+                    s_cols_acc += np;
+                }
             }
+            ch.n_active_s = static_cast<int>(active_s.size());
+            ch.S_cols = s_cols_acc;
 
             std::vector<LccsdBfEdge> h_edges(n_e);
+            std::vector<LccsdBfGatherWgDesc> h_gather_wg;
+            if (semi_direct_bf) h_gather_wg.resize(n_e);
             for (size_t ei = e0; ei < e1; ++ei) {
                 const auto& re = raw_edges[ei];
                 const int lu = u_to_local[re.u_kl];
                 const int ls = s_to_local[re.s];
                 const auto& us = ch.u_slabs[lu];
                 const auto& ss = ch.s_slabs[ls];
+                const double* edge_s_ptr = semi_direct_bf ? (us.S_u_ptr + u_col_cur[lu]) : re.ov.ptr;
+                const int edge_s_ld = semi_direct_bf ? us.N_u : re.ov.ld;
+                const int edge_s_trans = semi_direct_bf ? 0 : re.ov.trans;
                 h_edges[ei - e0] = {
-                    re.ov.ptr, re.beta1_ptr, re.beta2_ptr,
+                    edge_s_ptr, re.beta1_ptr, re.beta2_ptr,
                     us.S_u_ptr, us.W_u_ptr, ss.S_s_ptr, ss.W3_s_ptr,
-                    re.n_kl, re.np, re.ov.ld, re.ov.trans,
+                    re.n_kl, re.np, edge_s_ld, edge_s_trans,
                     us.N_u, u_col_cur[lu], s_row_cur[ls]
                 };
+                if (semi_direct_bf) {
+                    h_gather_wg[ei - e0] = {
+                        d_pao_idx_all.get() + u_pao_off[re.u_kl],
+                        us.Wg_u_ptr,
+                        us.npao_u,
+                        re.np,
+                        s_col_off[ls],
+                        us.N_u,
+                        u_col_cur[lu]
+                    };
+                }
                 u_col_cur[lu] += re.np;
                 s_row_cur[ls] += re.n_kl;
             }
@@ -2588,6 +2783,14 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             ch.d_edges.ensure(h_edges.size(), "LCCSD BF edges");
             CHECK_CUDA(cudaMemcpyAsync(ch.d_edges.get(), h_edges.data(),
                                        h_edges.size() * sizeof(LccsdBfEdge), cudaMemcpyHostToDevice, stream_handle));
+            if (semi_direct_bf) {
+                ch.d_scatter_s.ensure(h_scatter_s.size(), "LCCSD BF scatter_s");
+                ch.d_gather_wg.ensure(h_gather_wg.size(), "LCCSD BF gather_wg");
+                CHECK_CUDA(cudaMemcpyAsync(ch.d_scatter_s.get(), h_scatter_s.data(),
+                                           h_scatter_s.size() * sizeof(LccsdBfScatterSDesc), cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(ch.d_gather_wg.get(), h_gather_wg.data(),
+                                           h_gather_wg.size() * sizeof(LccsdBfGatherWgDesc), cudaMemcpyHostToDevice, stream_handle));
+            }
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
             bf_chunks.push_back(std::move(ch));
             e0 = e1;
@@ -2912,14 +3115,16 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     double t_q_s = 0.0, t_fock_r1_s = 0.0, t_gd_s = 0.0, t_bf_s = 0.0, t_cdeg_s = 0.0, t_upd_s = 0.0;
     LccsdEventTimer ev_timer;
 
+    const DlpnoGpuQHostRefs* host_q_ptr = q_resident ? nullptr : &args.host_q;
+
     while (!(e_converged && r_converged)) {
         std::time_t time_start = std::time(nullptr);
         auto it0 = clock::now();
 
         // Stage 2: T1-dressed Q-integrals (on GPU, using current d_T_n; iter 1 already has d_T_n == 0).
         ev_timer.mark(0, stream_handle);
-        args.state.t1_ints_device(d_T_n.get(), pair_tn_off);
-        args.state.t1_fock_q_terms_device(d_T_n.get(), pair_tn_off, d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr);
+        args.state.t1_ints_device(d_T_n.get(), pair_tn_off, host_q_ptr);
+        args.state.t1_fock_q_terms_device(d_T_n.get(), pair_tn_off, d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, host_q_ptr);
         ev_timer.mark(1, stream_handle);
 
         // Stage 3: T1-Fock (Fij_bar, Fkj, Fkc, Fab, Fai) + Stage 4 (Fkj'') + Stage 5 (R1)
@@ -2995,8 +3200,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         ev_timer.mark(2, stream_handle);
 
         // Stage 6: beta + K+A (on GPU, zero D2H!)
-        args.state.compute_beta_device(d_T2, p_vv_off, d_beta_ptr);
-        args.state.compute_K_and_A_device(d_T_n.get(), pair_tn_off, d_T2, p_vv_off, d_KA_ptr);
+        args.state.compute_beta_device(d_T2, p_vv_off, d_beta_ptr, host_q_ptr);
+        args.state.compute_K_and_A_device(d_T_n.get(), pair_tn_off, d_T2, p_vv_off, d_KA_ptr, host_q_ptr);
         ev_timer.mark(3, stream_handle);
 
         // Stage 7 & 8: gamma & delta
@@ -3072,10 +3277,45 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         {
             const double one = 1.0, zero = 0.0;
             for (const auto& ch : bf_chunks) {
-                // Step 1a: Gather S(u_kl, ij) into per-u_kl slabs S_by_u [n_kl, N_u]
-                lccsd_bf_gather_su_kernel<<<static_cast<unsigned int>(ch.n_edges), 128, 0, stream_handle>>>(
-                    ch.n_edges, ch.d_edges.get());
-                CHECK_CUDA(cudaGetLastError());
+                if (semi_direct_bf) {
+                    // Step 1a (semi-direct GPU): compute S_u [n_kl, N_u] on the fly via W = S_pao * X_s, S_u = X_u^T * W_u
+                    if (ch.S_cols > 0 && nbf > 0) {
+                        CHECK_CUDA(cudaMemsetAsync(d_bf_Xchunk, 0,
+                                                   static_cast<size_t>(nbf) * static_cast<size_t>(ch.S_cols) * sizeof(double),
+                                                   stream_handle));
+                        lccsd_bf_scatter_x_rowmajor_kernel<<<static_cast<unsigned int>(ch.n_active_s), 128, 0, stream_handle>>>(
+                            ch.n_active_s, ch.S_cols, ch.d_scatter_s.get(), d_bf_Xchunk);
+                        CHECK_CUDA(cudaGetLastError());
+
+                        CHECK_CUBLAS(cublasDgemm(
+                            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                            ch.S_cols, nbf, nbf,
+                            &one, d_bf_Xchunk, ch.S_cols, d_S_pao.get(), nbf,
+                            &zero, d_bf_Wchunk, ch.S_cols));
+
+                        lccsd_bf_gather_wg_kernel<<<static_cast<unsigned int>(ch.n_edges), 128, 0, stream_handle>>>(
+                            ch.n_edges, ch.S_cols, d_bf_Wchunk, ch.d_gather_wg.get());
+                        CHECK_CUDA(cudaGetLastError());
+
+                        bf_streams.fork_from(stream_handle);
+                        for (size_t lu = 0; lu < ch.u_slabs.size(); ++lu) {
+                            const auto& us = ch.u_slabs[lu];
+                            if (us.npao_u == 0) continue;
+                            cublasHandle_t h = bf_streams.handles[lu % LccsdBfStreams::kN];
+                            CHECK_CUBLAS(cublasDgemm(
+                                h, CUBLAS_OP_N, CUBLAS_OP_T,
+                                us.N_u, us.n_kl, us.npao_u,
+                                &one, us.Wg_u_ptr, us.N_u, us.X_u_ptr, us.n_kl,
+                                &zero, us.S_u_ptr, us.N_u));
+                        }
+                        bf_streams.join_to(stream_handle);
+                    }
+                } else {
+                    // Step 1a (full-memory): Gather S(u_kl, ij) from d_S_pno into per-u_kl slabs S_by_u [n_kl, N_u]
+                    lccsd_bf_gather_su_kernel<<<static_cast<unsigned int>(ch.n_edges), 128, 0, stream_handle>>>(
+                        ch.n_edges, ch.d_edges.get());
+                    CHECK_CUDA(cudaGetLastError());
+                }
 
                 // Step 1b: W_u [2*n_kl, N_u] = M_u [2*n_kl, n_kl] * S_u [n_kl, N_u] via 4-stream cublasDgemm
                 bf_streams.fork_from(stream_handle);
@@ -3323,11 +3563,13 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
 
     outfile->Printf(
-        "\n    cuEST GPU-Resident LCCSD summary (%d iters, S_pno=%.1f MiB (%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
+        "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
+        q_resident ? "GPU-resident" : "host/disk-streamed",
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         use_dev_ovl ? "zero-copy" : "uploaded",
+        semi_direct_bf ? ", semi-direct BF" : "",
         static_cast<double>(solver_fixed_bytes) / (1024.0 * 1024.0),
         static_cast<double>(edge_scratch_budget) / (1024.0 * 1024.0),
         bf_chunks.size(),

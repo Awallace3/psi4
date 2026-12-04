@@ -180,18 +180,34 @@ def test_cuest_dlpno_ccsd_stage_toggles():
 
 
 @uusing("cuest")
-def test_cuest_dlpno_ccsd_pentane_disk_q_streaming():
+def test_cuest_dlpno_ccsd_pentane_disk_q_streaming(tmp_path):
     _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
     ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False)
+
+    out_disk = tmp_path / "pentane_disk_q.out"
+    psi4.core.set_output_file(str(out_disk), False)
     disk_gpu = _run_dlpno_cc(
         scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
         extra_opts={"write_qia_pno": True, "write_qab_pno": True},
     )
     compare_values(ref["ccsd"], disk_gpu["ccsd"], 7, "pentane disk Q-streaming CCSD total")
+    txt_disk = out_disk.read_text(errors="replace")
+    assert "cuEST GPU-Resident LCCSD summary" in txt_disk and "Q=host/disk-streamed" in txt_disk
+
+    out_both = tmp_path / "pentane_disk_q_low_ovl.out"
+    psi4.core.set_output_file(str(out_both), False)
+    both_gpu = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"write_qia_pno": True, "write_qab_pno": True, "low_memory_overlap": True},
+    )
+    compare_values(ref["ccsd"], both_gpu["ccsd"], 7, "pentane disk Q + low_memory_overlap GPU CCSD total")
+    txt_both = out_both.read_text(errors="replace")
+    assert "cuEST GPU-Resident LCCSD summary" in txt_both
+    assert "Q=host/disk-streamed" in txt_both and "semi-direct BF" in txt_both
 
 
 @uusing("cuest")
-def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl():
+def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl(tmp_path):
     _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
     ref_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=False)
     gpu_t = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0)
@@ -205,11 +221,15 @@ def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl():
         compare_values(ref_t["t0"], res["t0"], 8, f"pentane (T) {label} (T0) energy")
         compare_values(ref_t["total"], res["total"], 7, f"pentane (T) {label} CCSD(T) total")
 
+    out_low = tmp_path / "pentane_low_ovl.out"
+    psi4.core.set_output_file(str(out_low), False)
     low_ovl = _run_dlpno_cc(
         scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
         extra_opts={"low_memory_overlap": True},
     )
     compare_values(ref_t["ccsd"], low_ovl["ccsd"], 7, "pentane low_memory_overlap CCSD total")
+    txt_low = out_low.read_text(errors="replace")
+    assert "cuEST GPU-Resident LCCSD summary" in txt_low and "semi-direct BF" in txt_low
 
 
 @uusing("cuest")

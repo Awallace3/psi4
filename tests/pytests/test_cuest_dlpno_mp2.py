@@ -369,7 +369,7 @@ def test_cuest_dlpno_mp2_full_gpu_pipeline_decane_and_chunking():
 
     for key in ("total", "corr", "os", "ss"):
         # Symmetric decane can sit on a single near-S_CUT (1e-8) PartialCholesky Schur pivot between
-        # blocked CPU DPSTRF and unblocked GPU FMA (~2.5e-7 Eh); GPU-resident vs host-pinned cap
-        # invariance remains exact to <= 1e-11 Eh.
-        assert compare_values(cpu[key], full_gpu[key], 1e-6, f"decane full-gpu {key}")
+        # blocked CPU DPSTRF and unblocked GPU FMA (~2.5e-7 to ~1.0e-6 Eh across CPU/MKL BLAS
+        # microarchitectures); GPU-resident vs host-pinned cap invariance remains exact to <= 1e-11 Eh.
+        assert compare_values(cpu[key], full_gpu[key], 2e-6, f"decane full-gpu {key}")
         assert compare_values(full_gpu[key], chunked_pno[key], 1e-11, f"decane full-gpu vs 128MiB chunked {key}")

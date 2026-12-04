@@ -374,6 +374,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
             return eid;
         };
 
+        // Pass 1: Register small/shared-index overlaps (S_pno_ij_kj_ and S_pno_ij_nn_), always needed.
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             int i, j;
             std::tie(i, j) = ij_to_i_j_[ij];
@@ -394,8 +395,22 @@ void DLPNOCCSD::compute_pno_overlaps() {
                 const int kk = i_j_to_ij_[k][k];
                 register_edge(u_ij, pair_to_upair[kk]);
             }
+        }
+        const size_t n_low_edges = unique_u_edges.size();
+        size_t low_ovl_elems = 0;
+        for (size_t eid = 0; eid < n_low_edges; ++eid) {
+            low_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
+                             static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
+        }
 
-            if (!low_memory_overlap_) {
+        // Pass 2: Register full 4-index S_pno_ij_mn_ overlaps when !low_memory_overlap_.
+        if (!low_memory_overlap_) {
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                int i, j;
+                std::tie(i, j) = ij_to_i_j_[ij];
+                if (i > j) continue;
+                const int u_ij = pair_to_upair[ij];
+                const int nlmo_ij = lmopair_to_lmos_[ij].size();
                 S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
                 for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
                     const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
@@ -408,8 +423,61 @@ void DLPNOCCSD::compute_pno_overlaps() {
             }
         }
 
+        // If full 4-index S_pno exceeds GPU solver VRAM budget while the small low-memory overlap set fits,
+        // automatically switch to GPU semi-direct low-memory overlaps (keeps 100% of LCCSD on GPU!).
+        if (!low_memory_overlap_ && gpu_ccsd_state_) {
+            size_t full_ovl_elems = low_ovl_elems;
+            for (size_t eid = n_low_edges; eid < unique_u_edges.size(); ++eid) {
+                full_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
+                                  static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
+            }
+            const size_t full_ovl_bytes = full_ovl_elems * sizeof(double);
+            const size_t low_ovl_bytes = low_ovl_elems * sizeof(double);
+            const size_t keep_budget = dlpno_gpu_ccsd_avail_budget(options_, gpu_ccsd_state_->q_resident_bytes());
+
+            size_t tot_vv = 0, tot_ov = 0, tot_ivvv = 0, tot_nonproj = 0, tot_t1 = 0;
+            for (int i = 0; i < naocc; ++i) tot_t1 += static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const size_t np = static_cast<size_t>(n_pno_[ij]);
+                const size_t nl = lmopair_to_lmos_[ij].size();
+                tot_vv += np * np;
+                tot_ov += nl * np;
+                tot_ivvv += np * np * np;
+                const int i = ij_to_i_j_[ij].first;
+                const int j = ij_to_i_j_[ij].second;
+                if (i_j_to_ij_strong_[i][j] != -1) {
+                    for (int k : lmopair_to_lmos_[ij]) {
+                        tot_nonproj += np * static_cast<size_t>(n_pno_[i_j_to_ij_[k][j]]);
+                    }
+                }
+            }
+            const size_t max_diis = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
+            const size_t solver_other_bytes =
+                (12 * tot_vv + 6 * tot_ov + tot_ivvv + 2 * tot_nonproj + 2 * (tot_t1 + tot_vv) * (1 + max_diis)) *
+                    sizeof(double) +
+                gpu_ccsd_state_->q_work_bytes() + (64ULL << 20);
+
+            const bool full_fits =
+                (full_ovl_bytes <= (keep_budget * 3) / 5) &&
+                (full_ovl_bytes + solver_other_bytes <= (keep_budget * 4) / 5);
+            const bool low_fits = (low_ovl_bytes <= (keep_budget * 3) / 5);
+            if (!full_fits && low_fits && unique_u_edges.size() > n_low_edges) {
+                outfile->Printf(
+                    "\n    cuEST CCSD PNO Overlaps: full S_pno (%.3f GiB) exceeds GPU solver budget (%.3f GiB);\n"
+                    "      automatically switching to GPU semi-direct low-memory overlaps (%.3f GiB).\n",
+                    static_cast<double>(full_ovl_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(keep_budget) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(low_ovl_bytes) / (1024.0 * 1024.0 * 1024.0));
+                unique_u_edges.resize(n_low_edges);
+                need_transpose.resize(n_low_edges);
+                low_memory_overlap_ = true;
+                S_pno_ij_mn_.clear();
+                S_pno_ij_mn_.shrink_to_fit();
+            }
+        }
+
         std::vector<SharedMatrix> unique_ovls;
-        const bool try_dev_ovl = (gpu_ccsd_state_ && gpu_ccsd_state_->q_resident() && !low_memory_overlap_);
+        const bool try_dev_ovl = (gpu_ccsd_state_ != nullptr);
         DlpnoGpuDeviceOverlaps dev_ovls;
         if (try_dev_ovl) {
             dev_ovls.already_held_bytes = gpu_ccsd_state_->q_resident_bytes();
@@ -685,8 +753,63 @@ void DLPNOCCSD::estimate_memory() {
     const size_t total_df_memory = qij_memory_ + qia_memory_ + qab_memory_;
     const size_t total_pno_int_memory = oo + ov + vv + vv_non_proj + vvv + qo + qv + qov + qvv;
 
-    size_t memory_integrals = total_df_memory + total_pno_int_memory + thread_buffer_a * nthreads;
-    size_t memory_ccsd = total_df_memory + total_pno_int_memory + pno_overlap_memory + thread_buffer_b * nthreads;
+    bool use_gpu_ccsd = false;
+    bool gpu_q_resident_est = false;
+    bool gpu_ovl_resident_est = false;
+    size_t host_qo = qo, host_qv = qv, host_qov = qov, host_qvv = qvv;
+    size_t host_ovl_memory = pno_overlap_memory;
+    size_t host_eri_buf = thread_buffer_a * nthreads;
+    size_t host_iter_buf = thread_buffer_b * nthreads;
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+        use_gpu_ccsd = true;
+        const size_t gpu_budget = dlpno_gpu_ccsd_avail_budget(options_, 0);
+        const size_t naux_global = static_cast<size_t>(ribasis_->nbf());
+        size_t x_elems_u = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            if (ij_to_i_j_[ij].first <= ij_to_i_j_[ij].second) {
+                x_elems_u += lmopair_to_paos_[ij].size() * static_cast<size_t>(n_pno_[ij]);
+            }
+        }
+        const size_t static_gpu_bytes = (naux_global * naux_global + x_elems_u) * sizeof(double);
+        const size_t rem_after_static = (gpu_budget > static_gpu_bytes) ? (gpu_budget - static_gpu_bytes) : 0;
+        const size_t gpu_q_bytes = (qov + qvv + 2 * (qo + qv)) * sizeof(double);
+        gpu_q_resident_est =
+            !write_qia_pno_ && !write_qab_pno_ &&
+            (gpu_q_bytes <= rem_after_static / 2) &&
+            (rem_after_static > gpu_q_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
+
+        const size_t rem_after_q =
+            (gpu_budget > (gpu_q_resident_est ? gpu_q_bytes : 0))
+                ? (gpu_budget - (gpu_q_resident_est ? gpu_q_bytes : 0))
+                : 0;
+        const bool full_ovl_fits_gpu =
+            !low_memory_overlap_ && (pno_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
+        const bool low_ovl_fits_gpu = (low_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
+        gpu_ovl_resident_est = full_ovl_fits_gpu || low_ovl_fits_gpu;
+
+        if (gpu_q_resident_est) {
+            host_qo = 0;
+            host_qv = 0;
+            host_qov = 0;
+            host_qvv = 0;
+        }
+        if (gpu_ovl_resident_est) {
+            host_ovl_memory = 0;
+        }
+        // GPU integral & LCCSD stages use GPU scratch + <=64 MiB pinned host staging (not nthreads * thread_buffer).
+        host_eri_buf = 8ULL << 20;
+        host_iter_buf = 0;
+    }
+#endif
+
+    const size_t host_pno_int_memory = oo + ov + vv + vv_non_proj + vvv + host_qo + host_qv + host_qov + host_qvv;
+    size_t memory_integrals =
+        use_gpu_ccsd ? (total_df_memory + host_pno_int_memory + host_eri_buf)
+                     : (total_df_memory + total_pno_int_memory + thread_buffer_a * nthreads);
+    size_t memory_ccsd =
+        use_gpu_ccsd ? (total_df_memory + host_pno_int_memory + host_ovl_memory + host_iter_buf)
+                     : (total_df_memory + total_pno_int_memory + pno_overlap_memory + thread_buffer_b * nthreads);
 
     // 1 GB = 1000^3 = 10^9 Bytes
     const double DOUBLES_TO_GB = pow(10.0, -9) * sizeof(double);
@@ -701,22 +824,27 @@ void DLPNOCCSD::estimate_memory() {
     outfile->Printf("    (a_{ij}, b_{ij})-like         : %8.3f [GB]\n", vv * DOUBLES_TO_GB);
     outfile->Printf("    (a_{ij}, c_{kj})-like         : %8.3f [GB]\n", vv_non_proj * DOUBLES_TO_GB);
     outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]\n", vvv * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]\n", qo * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]\n", qv * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]\n", qov * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]\n\n", qvv * DOUBLES_TO_GB);
+    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]%s\n", qo * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]%s\n", qov * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n", qvv * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
 
     outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
-    outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", thread_buffer_a * nthreads * DOUBLES_TO_GB);
+    outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", host_eri_buf * DOUBLES_TO_GB);
     outfile->Printf("    Total Memory Required (ERIs)  : %8.3f [GB]\n\n", memory_integrals * DOUBLES_TO_GB);
 
     outfile->Printf("    *** Quantities for LCCSD Iterations ***\n");
-    outfile->Printf("    PNO overlaps                  : %8.3f [GB]\n\n", pno_overlap_memory * DOUBLES_TO_GB);
+    outfile->Printf("    PNO overlaps                  : %8.3f [GB]%s\n\n", pno_overlap_memory * DOUBLES_TO_GB,
+                    gpu_ovl_resident_est ? " [GPU-resident]" : "");
 
     outfile->Printf("    *** Maximum CCSD buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_b * DOUBLES_TO_GB, nthreads);
 
-    outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", thread_buffer_b * nthreads * DOUBLES_TO_GB);
+    outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", host_iter_buf * DOUBLES_TO_GB);
     outfile->Printf("    Total Memory Required (LCCSD) : %8.3f [GB]\n\n", memory_ccsd * DOUBLES_TO_GB);
     
     outfile->Printf("    Total Memory Given            : %8.3f [GB]\n\n", memory_ * WORDS_TO_GB);
@@ -724,37 +852,43 @@ void DLPNOCCSD::estimate_memory() {
     // Memory checks!!!
     bool memory_changed = false;
 
-    if (toggle_memory_ && !low_memory_overlap_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !low_memory_overlap_ && host_ovl_memory > low_overlap_memory &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to semi-direct low memory PNO overlap algorithm...\n");
 
-        memory_ccsd += (low_overlap_memory - pno_overlap_memory);
+        memory_ccsd += (low_overlap_memory - host_ovl_memory);
+        host_ovl_memory = low_overlap_memory;
         low_memory_overlap_ = true;
         memory_changed = true;
         pno_overlap_memory = low_overlap_memory;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
 
-    if (toggle_memory_ && !write_qia_pno_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !write_qia_pno_ && host_qov > 0 &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to disk IO for (Q_{ij}|m_{ij} a_{ij}) integrals...\n");
 
-        memory_ccsd -= qov;
-        memory_integrals -= qov;
+        memory_ccsd -= host_qov;
+        memory_integrals -= host_qov;
         write_qia_pno_ = true;
         memory_changed = true;
+        host_qov = 0L;
         qov = 0L;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
 
-    if (toggle_memory_ && !write_qab_pno_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !write_qab_pno_ && host_qvv > 0 &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to disk IO for (Q_{ij}|a_{ij} b_{ij}) integrals...\n");
 
-        memory_ccsd -= qvv;
-        memory_integrals -= qvv;
+        memory_ccsd -= host_qvv;
+        memory_integrals -= host_qvv;
         write_qab_pno_ = true;
         memory_changed = true;
+        host_qvv = 0L;
         qvv = 0L;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
@@ -785,15 +919,16 @@ void DLPNOCCSD::estimate_memory() {
 
         outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
-        outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", thread_buffer_a * nthreads * DOUBLES_TO_GB);
+        outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", host_eri_buf * DOUBLES_TO_GB);
         outfile->Printf("    Total Memory Required (ERIs)  : %8.3f [GB]\n\n", memory_integrals * DOUBLES_TO_GB);
 
         outfile->Printf("    *** Quantities for LCCSD Iterations ***\n");
-        outfile->Printf("    PNO overlaps                  : %8.3f [GB]\n\n", pno_overlap_memory * DOUBLES_TO_GB);
+        outfile->Printf("    PNO overlaps                  : %8.3f [GB]%s\n\n", pno_overlap_memory * DOUBLES_TO_GB,
+                        gpu_ovl_resident_est ? " [GPU-resident]" : "");
 
         outfile->Printf("    *** Maximum CCSD buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_b * DOUBLES_TO_GB, nthreads);
 
-        outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", thread_buffer_b * nthreads * DOUBLES_TO_GB);
+        outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", host_iter_buf * DOUBLES_TO_GB);
         outfile->Printf("    Total Memory Required (LCCSD) : %8.3f [GB]\n\n", memory_ccsd * DOUBLES_TO_GB);
         
         outfile->Printf("    Total Memory Given            : %8.3f [GB]\n\n", memory_ * WORDS_TO_GB);
@@ -3042,6 +3177,10 @@ void DLPNOCCSD::lccsd_iterations() {
             K_ivvv_,
             J_ikac_non_proj_,
             K_iakc_non_proj_,
+            S_pao_,
+            lmopair_to_paos_,
+            X_pno_,
+            DlpnoGpuQHostRefs{&Qma_ij_, &Qab_ij_, &i_Qk_ij_, &i_Qa_ij_, write_qia_pno_, write_qab_pno_, psio_},
             T_ia_,
             T_iajb_,
             Tt_iajb_,

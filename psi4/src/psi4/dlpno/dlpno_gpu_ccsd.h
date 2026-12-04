@@ -96,6 +96,20 @@ struct DlpnoGpuCcsdIntArgs {
     std::vector<SharedMatrix>& i_Qa_ij;
 };
 
+struct DlpnoGpuQHostRefs {
+    const std::vector<std::vector<SharedMatrix>>* Qma_ij = nullptr;
+    const std::vector<std::vector<SharedMatrix>>* Qab_ij = nullptr;
+    const std::vector<SharedMatrix>* i_Qk_ij = nullptr;
+    const std::vector<SharedMatrix>* i_Qa_ij = nullptr;
+    bool write_qia_pno = false;
+    bool write_qab_pno = false;
+    std::shared_ptr<PSIO> psio;
+};
+
+// Returns effective available GPU VRAM budget (in bytes) respecting DLPNO_GPU_MEMORY_MB
+// and any VRAM already held by persistent state (0 if GPU memory query fails).
+size_t dlpno_gpu_ccsd_avail_budget(Options& options, size_t already_held_bytes = 0);
+
 struct DlpnoGpuStrongPairRef {
     int ij;
     int ji;
@@ -130,6 +144,7 @@ class DlpnoGpuCcsdState {
 
     bool q_resident() const noexcept;
     size_t q_resident_bytes() const noexcept;
+    size_t q_work_bytes() const noexcept;
     void release() noexcept;
 
     // Attach unique PNO overlap blocks computed by compute_pno_overlaps() for full GPU LCCSD.
@@ -168,7 +183,8 @@ class DlpnoGpuCcsdState {
         std::vector<int>& out_pair_to_upair);
     void clear_attached_overlaps() noexcept;
 
-    // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver (requires q_resident()).
+    // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver.
+    // Supports BOTH q_resident() == true (pure VRAM) and q_resident() == false (host/disk-streamed via host_q).
     void ensure_device_outputs(
         double*& out_d_Fkc_all,
         double*& out_d_Fab_all,
@@ -182,23 +198,29 @@ class DlpnoGpuCcsdState {
         size_t& tot_fai,
         size_t& tot_beta,
         size_t& tot_ka) const;
-    void t1_ints_device(const double* d_T_n_all, const std::vector<size_t>& pair_tn_off);
+    void t1_ints_device(
+        const double* d_T_n_all,
+        const std::vector<size_t>& pair_tn_off,
+        const DlpnoGpuQHostRefs* host_q = nullptr);
     void t1_fock_q_terms_device(
         const double* d_T_n_all,
         const std::vector<size_t>& pair_tn_off,
         double*& out_d_Fkc_all,
         double*& out_d_Fab_all,
-        double*& out_d_Fai_all);
+        double*& out_d_Fai_all,
+        const DlpnoGpuQHostRefs* host_q = nullptr);
     void compute_beta_device(
         const double* d_T2_all,
         const std::vector<size_t>& pair_t2_off,
-        double*& out_d_beta_all);
+        double*& out_d_beta_all,
+        const DlpnoGpuQHostRefs* host_q = nullptr);
     void compute_K_and_A_device(
         const double* d_T_n_all,
         const std::vector<size_t>& pair_tn_off,
         const double* d_T2_all,
         const std::vector<size_t>& pair_t2_off,
-        double*& out_d_KA_all);
+        double*& out_d_KA_all,
+        const DlpnoGpuQHostRefs* host_q = nullptr);
 
     void t1_ints_gpu(
         const std::vector<SharedMatrix>& T_n_ij,
@@ -295,6 +317,13 @@ struct DlpnoGpuLccsdArgs {
     const std::vector<std::vector<SharedMatrix>>& J_ikac_non_proj;
     const std::vector<std::vector<SharedMatrix>>& K_iakc_non_proj;
 
+    // Semi-direct GPU overlap inputs (used when low_memory_overlap == true)
+    const SharedMatrix& S_pao;
+    const std::vector<std::vector<int>>& lmopair_to_paos;
+    const std::vector<SharedMatrix>& X_pno;
+    // Host/disk Q-tensor refs (used when !state.q_resident())
+    DlpnoGpuQHostRefs host_q;
+
     // Input/Output amplitudes and final energies
     std::vector<SharedMatrix>& T_ia;
     std::vector<SharedMatrix>& T_iajb;
@@ -311,8 +340,9 @@ struct DlpnoGpuLccsdArgs {
  * custom {16, 24, 32} register-tiled GEMM/Accum engine and Q-tensor contractions via
  * zero-D2H device calls on DlpnoGpuCcsdState.
  *
- * Returns true if solved on GPU; returns false cleanly if memory budget, disk-streaming,
- * or low_memory_overlap requires falling back to the Phase 3A hybrid solver.
+ * Returns true if solved on GPU (covering Tier 1 full GPU-resident, Tier 2 semi-direct
+ * GPU BF overlaps, and Tier 3 host/disk-streamed Q-tensors); returns false cleanly only if
+ * the fixed GPU workspace itself exceeds the configured memory cap.
  */
 bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args);
 
