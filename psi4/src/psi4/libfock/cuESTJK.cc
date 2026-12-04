@@ -999,8 +999,13 @@ SharedMatrix cuESTJK::df_pair_dots(const SharedMatrix& left1, const SharedMatrix
     size_t pairs = std::max<size_t>(1, std::min(na * nb, cap / (2 * nq * sizeof(double))));
     size_t ablock = 0, bblock = 0;
     for (;; pairs /= 2) {
-        if (!pairs)
-            throw PSIEXCEPTION("CUEST_DF_PAIR_DOTS_MB is too small for one DF orbital-pair tile; raise it.");
+        if (!pairs) {
+            const size_t need = tile_bytes(1, 1) + scratch_bytes(1, 1).deviceBufferSizeInBytes;
+            throw PSIEXCEPTION("CUEST_DF_PAIR_DOTS_MB = " + std::to_string(cap_mb) +
+                               " is too small for one DF orbital-pair tile: a 1 x 1 tile needs " +
+                               std::to_string(need / 1000000 + 1) + " MB (" + std::to_string(cap / 1000000) +
+                               " MB usable). Raise CUEST_DF_PAIR_DOTS_MB.");
+        }
         bblock = std::min(nb, pairs);
         ablock = std::min(na, std::max<size_t>(1, pairs / bblock));
         if (tile_bytes(ablock, bblock) > cap) continue;

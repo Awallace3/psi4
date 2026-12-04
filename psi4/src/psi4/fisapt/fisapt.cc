@@ -5444,7 +5444,8 @@ bool use_orbital_jk(Options& options, size_t nao, size_t na, size_t nb, size_t n
 }
 
 std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, const std::shared_ptr<BasisSet>& auxiliary,
-                                    Options& options, size_t memory, bool exchange, double inherited = -1.0) {
+                                    Options& options, size_t memory, bool exchange, double inherited = -1.0,
+                                    bool integral_direct = false) {
     auto jk = JK::build_JK(primary, auxiliary, options, std::string("DISK_DF"));
     jk->set_memory(memory);
 #ifdef USING_cuEST
@@ -5476,7 +5477,9 @@ std::shared_ptr<JK> orbital_jk_plan(const std::shared_ptr<BasisSet>& primary, co
                             from_scf ? "SCF INTS_TOLERANCE" : "FISAPT INTS_TOLERANCE");
         }
     }
-    if (options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT") {
+    // Switch before initialize(): enabling it afterwards first builds the cached
+    // plan (19 GiB of AO three-index integrals on protein83/aug-cc-pVDZ).
+    if (integral_direct || options.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT") {
         auto gpu = std::dynamic_pointer_cast<cuESTJK>(jk);
         if (!gpu) throw PSIEXCEPTION("F-SAPT integral-direct DFMO requires cuEST JK.");
         gpu->enable_integral_direct();
@@ -5997,9 +6000,9 @@ void FISAPT::fexch() {
         const bool owned = !gpu;
         ScopedDFBuild df_scope(options_, exch_df);
         if (!gpu) gpu = std::dynamic_pointer_cast<cuESTJK>(
-            orbital_jk_plan(primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_, false));
+            orbital_jk_plan(primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_, false, -1.0,
+                            exch_df));
         if (!gpu) throw PSIEXCEPTION("F-SAPT DFMO exchange requires a cuEST JK object.");
-        if (exch_df) gpu->enable_integral_direct();
         E_exch3 = gpu->df_pair_dots(LoccA, b_proj, a_proj, LoccB);
         E_exch3->scale(-2.0);
         E_exch3p = E_exch3->pointer();
