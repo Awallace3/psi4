@@ -110,17 +110,26 @@ def native_plain_df_operators(auxiliary, main, coefficients, energies, *,
     metric = np.asarray(provider.metric())
     if not np.isfinite(metric).all():
         raise ValueError("nonfinite Coulomb metric")
+    from .isapol_bounded_response import _has_mkl, _mkl_dgemm, _mkl_lu_solve
     with warnings.catch_warnings():
         warnings.simplefilter("error", LinAlgWarning)
         lu, pivots = lu_factor(metric, overwrite_a=False, check_finite=False)
     if not np.isfinite(lu).all():
         raise ValueError("nonfinite Coulomb metric factorization")
     metric_norm = np.linalg.norm(metric, ord=np.inf)
+    use_mkl = _has_mkl()
+    mkl_factors = (lu, (pivots + 1).astype(np.int32)) if use_mkl else (lu, pivots)
 
-    def solve(rhs):
+    def solve(rhs, *, serial=False):
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            solution = lu_solve((lu, pivots), rhs, check_finite=False)
-            residual = np.linalg.norm(metric @ solution-rhs, ord=np.inf)
+            if use_mkl and not serial:
+                solution = _mkl_lu_solve(mkl_factors, rhs, check_finite=False)
+                diff = _mkl_dgemm(metric, solution)
+                diff -= rhs
+                residual = np.linalg.norm(diff, ord=np.inf)
+            else:
+                solution = lu_solve((lu, pivots), rhs, check_finite=False)
+                residual = np.linalg.norm(metric @ solution-rhs, ord=np.inf)
             scale = metric_norm*np.linalg.norm(solution, ord=np.inf) + np.linalg.norm(rhs, ord=np.inf)
         if (not np.isfinite(solution).all() or not np.isfinite(residual)
                 or not np.isfinite(scale) or residual > 1.e-10*scale):
@@ -137,7 +146,7 @@ def native_plain_df_operators(auxiliary, main, coefficients, energies, *,
         dual_ov.append(solve(ov_flat[:, start:start+tile_columns]))
     # Linearity avoids a complete additional solved OO tensor. Temporary
     # trace/RHS/solution vectors are covered by the tile workspace allowance.
-    density = solve((2*np.trace(oo, axis1=1, axis2=2))[:, None]).reshape(naux)
+    density = solve((2*np.trace(oo, axis1=1, axis2=2))[:, None], serial=True).reshape(naux)
     del ov_flat, metric, lu, pivots, provider
     frozen_oo = _freeze(oo)
     del oo
@@ -214,23 +223,30 @@ def native_constrained_ov(operators, *, charge_penalty, offsite_metric_damping,
             metric[p] += (charge_penalty*charges[p])*charges
     if not np.isfinite(metric).all():
         raise ValueError("nonfinite constrained metric")
+    from .isapol_bounded_response import _has_mkl, _mkl_dgemm, _mkl_lu_solve
     with warnings.catch_warnings():
         warnings.simplefilter("error", LinAlgWarning)
         lu, pivots = lu_factor(metric, overwrite_a=False, check_finite=False)
     if not np.isfinite(lu).all():
         raise ValueError("nonfinite constrained metric factorization")
     metric_norm = np.linalg.norm(metric, ord=np.inf)
+    use_mkl = _has_mkl()
+    mkl_factors = (lu, (pivots + 1).astype(np.int32)) if use_mkl else (lu, pivots)
+    ov_t = operators._ov.transpose(0, 2, 1).reshape(naux, nov)
     coefficients = np.empty((nov, naux))
     worst = 0.
     for begin in range(0, nov, tile_columns):
         end = min(nov, begin+tile_columns)
-        rhs = np.empty((naux, end-begin))
-        for col, transition in enumerate(range(begin, end)):
-            a, i = divmod(transition, no)
-            rhs[:, col] = operators._ov[:, i, a]
+        rhs = np.asfortranarray(ov_t[:, begin:end])
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            solution = lu_solve((lu, pivots), rhs, check_finite=False)
-            residual = np.linalg.norm(metric @ solution-rhs, ord=np.inf)
+            if use_mkl:
+                solution = _mkl_lu_solve(mkl_factors, rhs, check_finite=False)
+                diff = _mkl_dgemm(metric, solution)
+                diff -= rhs
+                residual = np.linalg.norm(diff, ord=np.inf)
+            else:
+                solution = lu_solve((lu, pivots), rhs, check_finite=False)
+                residual = np.linalg.norm(metric @ solution-rhs, ord=np.inf)
             scale = metric_norm*np.linalg.norm(solution, ord=np.inf) + np.linalg.norm(rhs, ord=np.inf)
         if (not np.isfinite(solution).all() or not np.isfinite(residual)
                 or not np.isfinite(scale) or residual > 1.e-10*scale):

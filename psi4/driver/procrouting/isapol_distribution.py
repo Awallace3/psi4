@@ -225,12 +225,12 @@ def _stockholder_q(auxiliary, sites, rank, points, weights, sampled, provenance,
     is at most ``cutoff``. The charge-row error compares the site-summed charge
     rows with the analytic AUX charges; it measures Q quadrature, not the model.
     """
-    total = np.sum(sampled, axis=0).tolist()
+    total = np.ascontiguousarray(np.sum(sampled, axis=0), dtype=np.float64)
     qsites = []
     for site, shape in zip(sites, sampled):
         samples = core.IsaMultipoleSamples()
         samples.points, samples.weights = points, weights
-        samples.shape, samples.shape_sum = shape.tolist(), total
+        samples.shape, samples.shape_sum = np.ascontiguousarray(shape, dtype=np.float64), total
         samples.auxiliary_sites = list(range(len(sites)))
         item = core.IsaMultipoleSite()
         item.label, item.origin, item.rank, item.samples = site.label, site.origin, rank, samples
@@ -272,7 +272,8 @@ def isa_moments(wfn, recipe, auxiliary, sites, rank, *, caller_converged, integr
     result = isa.native_partition(wfn, recipe, caller_converged=True, build_multipoles=False)
     if not result.converged:
         raise RuntimeError(f'ISA-A did not converge: {result.trajectory.termination}; Q unavailable')
-    points, weights = integration_grid[:, :3].tolist(), integration_grid[:, 3].tolist()
+    points = np.ascontiguousarray(integration_grid[:, :3], dtype=np.float64)
+    weights = np.ascontiguousarray(integration_grid[:, 3], dtype=np.float64)
     shapes = [s.shape.build('Shape') for s in recipe.sites]
     sampled = isa.final_shape_samples(shapes, result.trajectory.state, recipe.sites, points,
                                   tails=result.trajectory.final_tails)
@@ -493,7 +494,8 @@ def mbis_moments(wfn, auxiliary, sites, rank, *, caller_converged, integration_g
     snapshot = run_native_mbis(wfn)
     if _context(wfn) != state_id:
         raise RuntimeError('native MBIS changed the wavefunction state')
-    points, weights = integration_grid[:, :3].tolist(), integration_grid[:, 3].tolist()
+    points = np.ascontiguousarray(integration_grid[:, :3], dtype=np.float64)
+    weights = np.ascontiguousarray(integration_grid[:, 3], dtype=np.float64)
     log_proatoms = mbis_log_proatoms(snapshot, [s.origin for s in sites], integration_grid[:, :3])
     sampled = np.exp(log_proatoms-log_proatoms.max(axis=0))
     del log_proatoms

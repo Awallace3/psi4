@@ -37,6 +37,10 @@ class IsaGaussianShape {
     friend class IsaASweep;
     std::vector<double> sample_counted(const std::vector<std::array<double,3>>& points,
                                      const IsaExponentialTail& tail, bool apply_tail, int* clipped) const;
+    /// Evaluate a block of m <= 256 points given precomputed finite r2 values.
+    void sample_block_r2(const double* r2, int m, const IsaExponentialTail& tail,
+                         bool apply_tail, double* out, int& clipped_out) const;
+    const std::array<double, 3>& centre() const { return centre_; }
     double value_squared(double r2) const;
     IsaExplicitBasis basis_;
     std::vector<double> coefficients_;

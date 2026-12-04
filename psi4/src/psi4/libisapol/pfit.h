@@ -86,6 +86,10 @@ struct IsaPfitRowSource {
     std::function<void(size_t)> begin_pass;
     std::function<IsaPfitRowBlockInfo(size_t, size_t, double*, double*)> next;
     std::function<std::array<unsigned char, 32>()> finish_pass;
+    /// Optional zero-copy pass driver: calls consume(packed_start, rows, design, targets)
+    /// while holding contiguous float64 block buffers alive across the callback.
+    std::function<void(size_t, size_t, const std::function<void(size_t, size_t, const double*, const double*)>&)>
+        stream_pass;
 };
 namespace detail { struct IsaPfitSolverImpl; }
 enum class IsaPfitSolver { NormalEquationsDSYSV, StreamingQR };

@@ -56,10 +56,12 @@ def mo_three_center_shell(coulomb, main, coefficients, shell_index, *,
         raise ValueError("coefficients must be finite")
     ao = np.asarray(coulomb.three_center_shell_block(
         main, shell_index, 1, 15*nao**2*8)).reshape(-1, nao, nao)
+    from .isapol_bounded_response import _mkl_dgemm
     result = np.empty((len(ao), nmo, nmo))
     with np.errstate(over="raise", invalid="raise"):
+        tmp = _mkl_dgemm(ao.reshape(-1, nao), coefficients).reshape(len(ao), nao, nmo)
         for row in range(len(ao)):
-            result[row] = (coefficients.T @ ao[row]) @ coefficients
+            _mkl_dgemm(coefficients.T, tmp[row], out=result[row])
     if not np.isfinite(result).all():
         raise ValueError("nonfinite MO shell integrals")
     return result

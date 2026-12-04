@@ -40,12 +40,25 @@ class IsaASweep {
                                        const std::vector<bool>& apply_tail, const IsaAFitOptions& options) const;
    private:
     friend class IsaAController;
+    struct SweepPlan {
+        std::vector<size_t> representative;
+        bool all_same_points = false;
+        bool all_same_shape_sites = false;
+        bool all_same_weights = false;
+        mutable bool static_validated = false;
+        std::vector<std::shared_ptr<Matrix>> overlap_unweighted;
+        mutable double cached_w_eps = -1.0;
+        mutable bool cached_s_block_only = true;
+        mutable std::vector<std::shared_ptr<Matrix>> overlap_weighted;
+    };
+    SweepPlan build_plan(const std::vector<IsaNoTailGrid>& grids) const;
     // Controller-only immutable preparation. Never exposed through expert data
     // getters; an empty vector selects bounded, uncached evaluation.
     std::vector<IsaAFitData> prepare(const std::vector<IsaNoTailGrid>& grids, size_t max_bytes) const;
     IsaNoTailSweepResult run_prepared(const IsaSweepState& old, const std::vector<IsaNoTailGrid>& grids,
         const std::vector<IsaExponentialTail>& tails, const std::vector<bool>& apply_tail,
-        const IsaAFitOptions& options, const std::vector<IsaAFitData>& prepared) const;
+        const IsaAFitOptions& options, const std::vector<IsaAFitData>& prepared,
+        const SweepPlan* plan = nullptr) const;
     std::vector<IsaExplicitBasis> shapes_;
     std::vector<IsaAFitProvider> providers_;
     std::vector<IsaShapeMap> maps_;

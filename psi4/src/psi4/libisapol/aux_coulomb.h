@@ -5,12 +5,16 @@
 #define PSI4_LIBISAPOL_AUX_COULOMB_H
 #include "explicit_basis.h"
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 namespace psi {
 class BasisSet;
+class IntegralFactory;
+class OneBodyAOInt;
+class Libint2ERI;
 namespace isapol {
 struct IsaDrhoCResult {
     std::shared_ptr<Matrix> coulomb_metric, metric;
@@ -54,6 +58,22 @@ IsaRefinedSolve isa_refined_lu_solve(const double* a_rowmajor, const double* b, 
 class IsaAuxCoulomb {
    public:
     explicit IsaAuxCoulomb(const IsaExplicitBasis& auxiliary);
+    IsaAuxCoulomb(const IsaAuxCoulomb& other) : basis_(other.basis_) {}
+    IsaAuxCoulomb& operator=(const IsaAuxCoulomb& other) {
+        if (this != &other) {
+            basis_ = other.basis_;
+            cached_aux_ = {};
+            cached_orbital_id_ = 0;
+            cached_orbital_ = {};
+            cached_aux_factory_.reset();
+            cached_potentials_.clear();
+            cached_orb_factory_.reset();
+            cached_orb_eris_.clear();
+        }
+        return *this;
+    }
+    IsaAuxCoulomb(IsaAuxCoulomb&&) noexcept = default;
+    IsaAuxCoulomb& operator=(IsaAuxCoulomb&&) noexcept = default;
     /// Analytic integrals of AUX functions, including all even Cartesian powers.
     std::vector<double> charges() const;
     /// Fresh Coulomb metric from raw Cartesian Libint2 shells and true unit shells,
@@ -114,7 +134,24 @@ class IsaAuxCoulomb {
         std::vector<int> shells;
     };
     static NativeBasis native_basis(const IsaExplicitBasis& explicit_basis);
+    const NativeBasis& aux_native() const;
+    const NativeBasis& orbital_native(const IsaExplicitBasis& orbital) const;
+    IntegralFactory& aux_factory() const;
+    const std::vector<std::shared_ptr<OneBodyAOInt>>& aux_potentials(int threads) const;
+    const std::vector<std::shared_ptr<Libint2ERI>>& orbital_eris(const IsaExplicitBasis& orbital, int threads) const;
+    std::shared_ptr<Matrix> three_center_range(const IsaExplicitBasis& orbital,
+                                               std::size_t first_shell, std::size_t shell_count) const;
+    void closed_shell_rhs_impl(const IsaExplicitBasis& orbital, const Matrix& occupied,
+                               std::vector<double>& raw_rhs, std::vector<double>* constrained_rhs,
+                               double penalty, const std::vector<double>* charges) const;
     IsaExplicitBasis basis_;
+    mutable NativeBasis cached_aux_;
+    mutable std::uint64_t cached_orbital_id_ = 0;
+    mutable NativeBasis cached_orbital_;
+    mutable std::shared_ptr<IntegralFactory> cached_aux_factory_;
+    mutable std::vector<std::shared_ptr<OneBodyAOInt>> cached_potentials_;
+    mutable std::shared_ptr<IntegralFactory> cached_orb_factory_;
+    mutable std::vector<std::shared_ptr<Libint2ERI>> cached_orb_eris_;
 };
 } }
 #endif

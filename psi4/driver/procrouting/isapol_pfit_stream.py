@@ -142,17 +142,18 @@ class PackedDesignRows:
     def passes_used(self):
         return self._passes_used
 
-    def blocks(self):
+    def blocks(self, *, copy=True):
         """Start one charged pass; yield bounded (global_start, design) blocks."""
         if self._passes_used >= self._max_passes:
             raise RuntimeError("packed design replay pass budget exhausted")
         self._passes_used += 1
-        return self._iterate(self._products[self._passes_used-1])
+        return self._iterate(self._products[self._passes_used-1], copy=copy)
 
-    def _iterate(self, products):
+    def _iterate(self, products, *, copy=True):
         # Point i owns the contiguous packed run j = 0..i; a block may split a
         # run or span several. Each block is filled before it is yielded, so
         # interleaved passes can share the block buffer.
+        from .isapol_bounded_response import _mkl_dgemm
         fields, contraction, buffer = self._fields, self._contraction, self._block
         npoint, nparam = len(fields), self.parameter_count
         i = j = 0
@@ -166,18 +167,21 @@ class PackedDesignRows:
                     width = (last-first)*nparam
                     product = products[:last*width].reshape(last, width)
                     with np.errstate(over="raise", invalid="raise"):
-                        np.matmul(fields[:last], contraction[:, first:last].reshape(-1, width),
-                                  out=product)
+                        _mkl_dgemm(fields[:last], contraction[:, first:last].reshape(-1, width),
+                                   out=product)
                 n = min(i+1-j, count-k)
                 column = (i-first)*nparam
                 buffer[k:k+n] = product[j:j+n, column:column+nparam]
                 k, j = k+n, j+n
                 if j > i:
                     i, j = i+1, 0
-            result = buffer[:count].copy()
-            if not np.isfinite(result).all():
-                raise FloatingPointError("overflow in packed design row")
-            yield start, result
+            if copy:
+                result = buffer[:count].copy()
+                if not np.isfinite(result).all():
+                    raise FloatingPointError("overflow in packed design row")
+                yield start, result
+            else:
+                yield start, buffer[:count]
 
 
 def _aligned(shape):
@@ -232,9 +236,11 @@ def fitted_point_targets(auxiliary, points_bohr, coefficient_responses, *,
     for start in range(0, npoint, block):
         potentials[:, start:start+block] = provider.point_potentials(
             core.Matrix.from_array(points[start:start+block])).np
+    from .isapol_bounded_response import _mkl_dgemm
     packed = np.empty((row_count, nt))
     for t, response in enumerate(responses):
-        target = -(potentials.T @ response) @ potentials
+        tmp = _mkl_dgemm(potentials.T, response)
+        target = _mkl_dgemm(tmp, potentials, alpha=-1.0)
         start = 0
         for i in range(npoint):
             packed[start:start+i+1, t] = target[i, :i+1]
@@ -362,9 +368,10 @@ def refine_streamed(models, points_bohr, packed_targets, *, target_origin=None, 
         problem.penalty = _refine.matrix_penalty(m)
         problems.append(problem)
 
+    c_targets = targets if targets.flags.c_contiguous else np.ascontiguousarray(targets)
     def blocks():
-        for start, design in rows.blocks():
-            yield start, design, np.array(targets[start:start+len(design)], order='C')
+        for start, design in rows.blocks(copy=False):
+            yield start, design, c_targets[start:start+len(design)]
 
     results = core.isa_pfit_solve_rows_multi(problems, blocks, options)
     for m, result in zip(models, results):

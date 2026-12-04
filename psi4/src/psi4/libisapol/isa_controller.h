@@ -90,6 +90,7 @@ class IsaAController {
     std::vector<std::shared_ptr<Matrix>> overlaps_;
     std::vector<IsaNoTailGrid> grids_;
     IsaAControllerOptions options_;
+    IsaASweep::SweepPlan plan_;
     std::vector<IsaAFitData> prepared_;
 };
 } }

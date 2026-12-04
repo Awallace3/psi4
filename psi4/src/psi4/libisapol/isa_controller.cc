@@ -48,6 +48,7 @@ IsaAController::IsaAController(const std::vector<IsaExplicitBasis>& atomic,
         atomic_sizes_.push_back(atomic[a].nfunction());
         overlaps_.push_back(shape[a].overlap());
     }
+    plan_ = sweep_.build_plan(grids_);
     prepared_ = sweep_.prepare(grids_,options_.cache_max_bytes);
 }
 std::shared_ptr<IsaAController> IsaAController::without_prepared_cache() const {
@@ -93,7 +94,7 @@ IsaAControllerStep IsaAController::step(const IsaAControllerState& old) const {
     std::vector<bool> apply(shapes_.size(),false);
     for (size_t a = 0; a < shapes_.size(); ++a) apply[a] = old.apply_tails && options_.tail_allowed[a];
     IsaAControllerStep result;
-    result.raw_sweep = sweep_.run_prepared(old.coefficients,grids_,old.tails,apply,active,prepared_);
+    result.raw_sweep = sweep_.run_prepared(old.coefficients,grids_,old.tails,apply,active,prepared_,&plan_);
     result.next = old;
     result.next.iteration = old.iteration+1;
     result.next.coefficients = result.raw_sweep.next;

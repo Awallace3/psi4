@@ -3,6 +3,8 @@
  */
 #include "aux_coulomb.h"
 #include "harmonic_transform.h"
+#include "parallel_work.h"
+#include <exception>
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/eri.h"
 #include "psi4/libmints/gshell.h"
@@ -102,57 +104,135 @@ std::vector<double> IsaAuxCoulomb::charges() const {
     }
     return q;
 }
+const IsaAuxCoulomb::NativeBasis& IsaAuxCoulomb::aux_native() const {
+    if (!cached_aux_.basis) cached_aux_ = native_basis(basis_);
+    return cached_aux_;
+}
+const IsaAuxCoulomb::NativeBasis& IsaAuxCoulomb::orbital_native(const IsaExplicitBasis& orbital) const {
+    if (!cached_orbital_.basis || cached_orbital_id_ != orbital.id()) {
+        cached_orbital_ = native_basis(orbital);
+        cached_orbital_id_ = orbital.id();
+        cached_orb_factory_.reset();
+        cached_orb_eris_.clear();
+    }
+    return cached_orbital_;
+}
+IntegralFactory& IsaAuxCoulomb::aux_factory() const {
+    if (!cached_aux_factory_) {
+        const auto& aux = aux_native();
+        const auto zero = BasisSet::zero_ao_basis_set();
+        cached_aux_factory_ = std::make_shared<IntegralFactory>(aux.basis, zero, aux.basis, zero);
+    }
+    return *cached_aux_factory_;
+}
+const std::vector<std::shared_ptr<OneBodyAOInt>>& IsaAuxCoulomb::aux_potentials(int threads) const {
+    auto& factory = aux_factory();
+    while (static_cast<int>(cached_potentials_.size()) < threads) {
+        cached_potentials_.push_back(factory.ao_potential());
+    }
+    return cached_potentials_;
+}
+const std::vector<std::shared_ptr<Libint2ERI>>& IsaAuxCoulomb::orbital_eris(const IsaExplicitBasis& orbital,
+                                                                            int threads) const {
+    const auto& aux = aux_native();
+    const auto& main = orbital_native(orbital);
+    if (!cached_orb_factory_) {
+        cached_orb_factory_ = std::make_shared<IntegralFactory>(aux.basis, BasisSet::zero_ao_basis_set(),
+                                                                main.basis, main.basis);
+    }
+    while (static_cast<int>(cached_orb_eris_.size()) < threads) {
+        cached_orb_eris_.push_back(std::make_shared<Libint2ERI>(cached_orb_factory_.get(), 0., 0, false, false, false));
+    }
+    return cached_orb_eris_;
+}
 std::shared_ptr<Matrix> IsaAuxCoulomb::metric() const {
     const bool pure=basis_.representation_==IsaBasisRepresentation::Spherical;
     std::vector<int> offsets;
-    std::vector<IsaHarmonicTransform> transforms;
+    std::array<IsaHarmonicTransform, 5> l_transforms;
+    std::array<std::vector<std::pair<int,double>>, 5> l_cart;
+    for (int l=0;l<=4;++l) {
+        if (pure) l_transforms[l] = isa_dalton_transform(l);
+        else {
+            const auto& p = IsaExplicitBasis::cartesian_powers(l);
+            for (const auto& pw : p)
+                l_cart[l].emplace_back(libint2::INT_CARTINDEX(l,pw[0],pw[1]), aux_factor(l,pw));
+        }
+    }
     int offset=0;
     for (const auto& s:basis_.shells_) {
         offsets.push_back(offset);
         offset+=IsaExplicitBasis::shell_size(s.l,basis_.representation_);
-        transforms.push_back(pure ? isa_dalton_transform(s.l) : IsaHarmonicTransform{});
     }
     // Direct unscreened Libint2ERI, independent of INTEGRAL_PACKAGE and SCREENING:
     // compute_shell runs the zero-precision engine with no precomputed shell pairs
     // and no sieve. Standard Cartesian components.
-    const auto aux=native_basis(basis_);
-    const auto zero=BasisSet::zero_ao_basis_set();
-    IntegralFactory factory(aux.basis,zero,aux.basis,zero);
-    Libint2ERI eri(&factory,0.,0,false,false,false);
+    const auto& aux=aux_native();
+    auto& factory=aux_factory();
+    const size_t ns=basis_.shells_.size();
+    std::vector<std::pair<size_t,size_t>> pairs;
+    pairs.reserve(ns*(ns+1)/2);
+    for (size_t a=0;a<ns;++a) for (size_t b=0;b<=a;++b) pairs.emplace_back(a,b);
     auto result=std::make_shared<Matrix>("Native explicit AUX Coulomb metric",offset,offset);
-    for (size_t a=0;a<basis_.shells_.size();++a) for (size_t b=0;b<=a;++b) {
-        if (!eri.compute_shell(aux.shells[a],0,aux.shells[b],0)) continue;
-        const double* block=eri.buffer();
-        const int la=basis_.shells_[a].l,lb=basis_.shells_[b].l;
-        const auto& pa=IsaExplicitBasis::cartesian_powers(la);
-        const auto& pb=IsaExplicitBasis::cartesian_powers(lb);
-        if (pure) {
-            // Both indices carry raw monomials into their own harmonic rows; the
-            // GAMINT factor is a Cartesian function's own normalization and has no
-            // place here. Pair blocks are small, so contract them directly.
-            for (size_t i=0;i<transforms[a].size();++i) for (size_t j=0;j<transforms[b].size();++j) {
-                if (a==b && j>i) continue;
-                double value=0.;
-                for (const auto& x:transforms[a][i]) for (const auto& y:transforms[b][j])
-                    value+=x.second*y.second*block[x.first*pb.size()+y.first];
-                aux_int_require(std::isfinite(value),"Nonfinite AUX Coulomb integral");
-                result->set(offsets[a]+i,offsets[b]+j,value);
-                result->set(offsets[b]+j,offsets[a]+i,value);
+    double** out=result->pointer();
+    int threads=1;
+#ifdef _OPENMP
+    if (pairs.size()>=16 && !omp_in_parallel())
+        threads=static_cast<int>(std::min(pairs.size(),static_cast<size_t>(std::max(1, Process::environment.get_n_threads()))));
+#endif
+    std::vector<std::unique_ptr<Libint2ERI>> eris;
+    eris.reserve(threads);
+    for (int t=0;t<threads;++t) eris.push_back(std::make_unique<Libint2ERI>(&factory,0.,0,false,false,false));
+    std::vector<std::exception_ptr> errors(threads);
+    std::vector<size_t> failed(threads, pairs.size());
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads) if (threads > 1)
+#endif
+    {
+        int tid=0;
+#ifdef _OPENMP
+        tid=omp_get_thread_num();
+#endif
+        Libint2ERI& eri=*eris[tid];
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (size_t idx=0;idx<pairs.size();++idx) {
+            try {
+                const size_t a=pairs[idx].first, b=pairs[idx].second;
+                if (!eri.compute_shell(aux.shells[a],0,aux.shells[b],0)) continue;
+                const double* block=eri.buffer();
+                const int la=basis_.shells_[a].l, lb=basis_.shells_[b].l;
+                const size_t nb_cart=(lb+1)*(lb+2)/2;
+                if (pure) {
+                    const auto& ta=l_transforms[la];
+                    const auto& tb=l_transforms[lb];
+                    for (size_t i=0;i<ta.size();++i) for (size_t j=0;j<tb.size();++j) {
+                        if (a==b && j>i) continue;
+                        double value=0.;
+                        for (const auto& x:ta[i]) for (const auto& y:tb[j])
+                            value+=x.second*y.second*block[x.first*nb_cart+y.first];
+                        aux_int_require(std::isfinite(value),"Nonfinite AUX Coulomb integral");
+                        out[offsets[a]+i][offsets[b]+j]=value;
+                        out[offsets[b]+j][offsets[a]+i]=value;
+                    }
+                } else {
+                    const auto& ca=l_cart[la];
+                    const auto& cb=l_cart[lb];
+                    for (size_t i=0;i<ca.size();++i) for (size_t j=0;j<cb.size();++j) {
+                        if (a==b && j>i) continue;
+                        const double value=block[ca[i].first*nb_cart+cb[j].first]*ca[i].second*cb[j].second;
+                        aux_int_require(std::isfinite(value),"Nonfinite AUX Coulomb integral");
+                        out[offsets[a]+i][offsets[b]+j]=value;
+                        out[offsets[b]+j][offsets[a]+i]=value;
+                    }
+                }
+            } catch (...) {
+                if (idx < failed[tid]) { failed[tid]=idx; errors[tid]=std::current_exception(); }
             }
-            continue;
-        }
-        for (size_t i=0;i<pa.size();++i) for (size_t j=0;j<pb.size();++j) {
-            if (a==b && j>i) continue;
-            const int ii=libint2::INT_CARTINDEX(la,pa[i][0],pa[i][1]);
-            const int jj=libint2::INT_CARTINDEX(lb,pb[j][0],pb[j][1]);
-            // Standard engine components are raw monomials. Apply the GAMINT
-            // mixed-component factor exactly once, with configured indexing.
-            const double value=block[ii*pb.size()+jj]*aux_factor(la,pa[i])*aux_factor(lb,pb[j]);
-            aux_int_require(std::isfinite(value),"Nonfinite AUX Coulomb integral");
-            result->set(offsets[a]+i,offsets[b]+j,value);
-            result->set(offsets[b]+j,offsets[a]+i,value);
         }
     }
+    const auto first=std::min_element(failed.begin(),failed.end());
+    if (*first != pairs.size()) std::rethrow_exception(errors[first-failed.begin()]);
     return result;
 }
 std::shared_ptr<Matrix> IsaAuxCoulomb::point_potentials(const Matrix& points, size_t max_bytes) const {
@@ -169,43 +249,85 @@ std::shared_ptr<Matrix> IsaAuxCoulomb::point_potentials(const Matrix& points, si
     // AUX potential. The nuclear operator includes a minus sign: use a negative
     // unit source to obtain the declared positive Coulomb kernel. Libint2 one-body
     // integrals ignore engine precision, so the native default adds no screening.
-    const auto aux=native_basis(basis_);
-    const auto zero=BasisSet::zero_ao_basis_set();
-    IntegralFactory factory(aux.basis,zero,aux.basis,zero);
-    auto integral=factory.ao_potential();
-    auto* potential=dynamic_cast<PotentialInt*>(integral.get());
-    aux_int_require(potential!=nullptr,"Native AUX point potential requires PotentialInt");
-    auto result=std::make_shared<Matrix>("Explicit AUX positive point potentials",naux,npoint);
-    for (int p=0;p<npoint;++p) {
-        potential->set_charge_field({{-1.,{points.get(p,0),points.get(p,1),points.get(p,2)}}});
-        int offset=0;
-        for (size_t s=0;s<basis_.shells_.size();++s) {
-            potential->compute_shell(aux.shells[s],0);
-            const auto* block=potential->buffers()[0];
-            const int l=basis_.shells_[s].l;
-            if (block) {
-                if (pure) {
-                    const auto transform=isa_dalton_transform(l);
-                    for (size_t i=0;i<transform.size();++i) {
-                        double value=0.;
-                        for (const auto& term:transform[i]) value+=term.second*block[term.first];
-                        aux_int_require(std::isfinite(value),"Nonfinite AUX point potential integral");
-                        result->set(offset+i,p,value);
-                    }
-                } else {
-                    const auto& powers=IsaExplicitBasis::cartesian_powers(l);
-                    for (size_t i=0;i<powers.size();++i) {
-                        const auto& power=powers[i];
-                        const double value=block[libint2::INT_CARTINDEX(l,power[0],power[1])]*
-                                           aux_factor(l,power);
-                        aux_int_require(std::isfinite(value),"Nonfinite AUX point potential integral");
-                        result->set(offset+i,p,value);
-                    }
-                }
-            }
-            offset+=IsaExplicitBasis::shell_size(l,basis_.representation_);
+    const auto& aux=aux_native();
+    std::array<IsaHarmonicTransform, 5> l_transforms;
+    std::array<std::vector<std::pair<int,double>>, 5> l_cart;
+    for (int l=0;l<=4;++l) {
+        if (pure) l_transforms[l] = isa_dalton_transform(l);
+        else {
+            const auto& pw = IsaExplicitBasis::cartesian_powers(l);
+            for (const auto& power : pw)
+                l_cart[l].emplace_back(libint2::INT_CARTINDEX(l,power[0],power[1]), aux_factor(l,power));
         }
     }
+    std::vector<int> offsets;
+    offsets.reserve(basis_.shells_.size());
+    int off=0;
+    for (const auto& s : basis_.shells_) {
+        offsets.push_back(off);
+        off+=IsaExplicitBasis::shell_size(s.l,basis_.representation_);
+    }
+    int threads=1;
+#ifdef _OPENMP
+    if (npoint>=2 && !omp_in_parallel())
+        threads=static_cast<int>(std::min(static_cast<size_t>(npoint),static_cast<size_t>(std::max(1, Process::environment.get_n_threads()))));
+#endif
+    const auto& integrals=aux_potentials(threads);
+    std::vector<PotentialInt*> potentials(threads);
+    for (int t=0;t<threads;++t) {
+        potentials[t]=dynamic_cast<PotentialInt*>(integrals[t].get());
+        aux_int_require(potentials[t]!=nullptr,"Native AUX point potential requires PotentialInt");
+    }
+    auto result=std::make_shared<Matrix>("Explicit AUX positive point potentials",naux,npoint);
+    double** out=result->pointer();
+    std::vector<std::exception_ptr> errors(threads);
+    std::vector<int> failed(threads, npoint);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads) if (threads > 1)
+#endif
+    {
+        int tid=0;
+#ifdef _OPENMP
+        tid=omp_get_thread_num();
+#endif
+        PotentialInt* potential=potentials[tid];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int p=0;p<npoint;++p) {
+            try {
+                potential->set_charge_field({{-1.,{points.get(p,0),points.get(p,1),points.get(p,2)}}});
+                for (size_t s=0;s<basis_.shells_.size();++s) {
+                    potential->compute_shell(aux.shells[s],0);
+                    const auto* block=potential->buffers()[0];
+                    const int l=basis_.shells_[s].l;
+                    const int offset=offsets[s];
+                    if (block) {
+                        if (pure) {
+                            const auto& transform=l_transforms[l];
+                            for (size_t i=0;i<transform.size();++i) {
+                                double value=0.;
+                                for (const auto& term:transform[i]) value+=term.second*block[term.first];
+                                aux_int_require(std::isfinite(value),"Nonfinite AUX point potential integral");
+                                out[offset+i][p]=value;
+                            }
+                        } else {
+                            const auto& cart=l_cart[l];
+                            for (size_t i=0;i<cart.size();++i) {
+                                const double value=block[cart[i].first]*cart[i].second;
+                                aux_int_require(std::isfinite(value),"Nonfinite AUX point potential integral");
+                                out[offset+i][p]=value;
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+                if (p < failed[tid]) { failed[tid]=p; errors[tid]=std::current_exception(); }
+            }
+        }
+    }
+    const auto first=std::min_element(failed.begin(),failed.end());
+    if (*first != npoint) std::rethrow_exception(errors[first-failed.begin()]);
     return result;
 }
 std::pair<std::shared_ptr<BasisSet>, std::shared_ptr<Matrix>> IsaAuxCoulomb::native_auxiliary() const {

@@ -7,7 +7,11 @@
 #include "psi4/libmints/matrix.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#ifdef USING_LAPACK_MKL
+#include <mkl_vml.h>
+#endif
 namespace psi { namespace isapol {
 namespace {
 void shape_require(bool ok, const char* message) {
@@ -119,30 +123,113 @@ std::vector<double> IsaGaussianShape::sample(const std::vector<std::array<double
                                             const IsaExponentialTail& tail, bool apply_tail) const {
     return sample_counted(points,tail,apply_tail,nullptr);
 }
+void IsaGaussianShape::sample_block_r2(const double* r2, int m, const IsaExponentialTail& tail,
+                                       bool apply_tail, double* out, int& clipped_out) const {
+    const bool active = apply_tail && tail.defined;
+    constexpr int kBlock = 256;
+    double r_arr[kBlock];
+    bool use_tail[kBlock];
+    int n_tail = 0, n_gauss = 0;
+    int tail_idx[kBlock], gauss_idx[kBlock];
+    double gauss_r2[kBlock], tail_arg[kBlock], tail_val[kBlock];
+    for (int p = 0; p < m; ++p) {
+        if (active) {
+            const double r = std::sqrt(r2[p]);
+            r_arr[p] = r;
+            if (r > tail.cutoff) {
+                use_tail[p] = true;
+                tail_idx[n_tail] = p;
+                tail_arg[n_tail] = -tail.exponent * r;
+                ++n_tail;
+                continue;
+            }
+        }
+        use_tail[p] = false;
+        gauss_idx[n_gauss] = p;
+        gauss_r2[n_gauss] = r2[p];
+        ++n_gauss;
+    }
+    if (n_tail > 0) {
+#ifdef USING_LAPACK_MKL
+        vmdExp(n_tail, tail_arg, tail_val, VML_HA | VML_FTZDAZ_OFF | VML_ERRMODE_IGNORE);
+#else
+        for (int t = 0; t < n_tail; ++t) tail_val[t] = std::exp(tail_arg[t]);
+#endif
+        for (int t = 0; t < n_tail; ++t) {
+            const double w = tail.amplitude * tail_val[t];
+            shape_require(std::isfinite(w), "Nonfinite shape sample");
+            out[tail_idx[t]] = w;
+        }
+    }
+    if (n_gauss > 0) {
+        double gval[kBlock];
+        double exp_buf[kBlock], contracted[kBlock];
+        std::fill_n(gval, n_gauss, 0.0);
+        for (size_t s = 0; s < basis_.shells_.size(); ++s) {
+            const auto& shell = basis_.shells_[s];
+            const double cs = coefficients_[s];
+            if (shell.exponents.size() == 1) {
+                IsaExplicitBasis::eval_gaussian_exp(n_gauss, shell.exponents[0], gauss_r2, exp_buf);
+                const double c0 = shell.coefficients[0];
+                for (int t = 0; t < n_gauss; ++t) gval[t] += cs * (c0 * exp_buf[t]);
+            } else {
+                std::fill_n(contracted, n_gauss, 0.0);
+                for (size_t pr = 0; pr < shell.exponents.size(); ++pr) {
+                    IsaExplicitBasis::eval_gaussian_exp(n_gauss, shell.exponents[pr], gauss_r2, exp_buf);
+                    const double cp = shell.coefficients[pr];
+                    for (int t = 0; t < n_gauss; ++t) contracted[t] += cp * exp_buf[t];
+                }
+                for (int t = 0; t < n_gauss; ++t) gval[t] += cs * contracted[t];
+            }
+        }
+        int neg = 0;
+        for (int t = 0; t < n_gauss; ++t) {
+            double w = gval[t];
+            shape_require(std::isfinite(w), "Nonfinite Gaussian shape value");
+            if (!active) {
+                if (w < 0.0) { ++neg; w = 0.0; }
+            }
+            shape_require(std::isfinite(w), "Nonfinite shape sample");
+            out[gauss_idx[t]] = w;
+        }
+        clipped_out = neg;
+    } else {
+        clipped_out = 0;
+    }
+}
 std::vector<double> IsaGaussianShape::sample_counted(const std::vector<std::array<double,3>>& points,
         const IsaExponentialTail& tail, bool apply_tail, int* clipped) const {
     shape_tail_valid(tail);
     const bool active = apply_tail && tail.defined;
-    std::vector<double> samples(points.size());
-    std::vector<unsigned char> negative(clipped && !active ? points.size() : 0);
-    detail::parallel_work(points.size(),256,[&](size_t i) {
-        const auto& p = points[i];
-        double r2 = 0.0;
-        for (int axis = 0; axis < 3; ++axis) {
-            shape_require(std::isfinite(p[axis]), "Shape sample points must be finite");
-            const double d = p[axis]-centre_[axis]; r2 += d*d;
+    const size_t np = points.size();
+    std::vector<double> samples(np);
+    constexpr size_t kBlock = 256;
+    const size_t nblocks = (np + kBlock - 1) / kBlock;
+    std::vector<int> block_clipped(nblocks, 0);
+    detail::parallel_work(nblocks, 2, [&](size_t blk) {
+        const size_t begin = blk * kBlock;
+        const int m = static_cast<int>(std::min(kBlock, np - begin));
+        double r2[kBlock];
+        for (int p = 0; p < m; ++p) {
+            const auto& pt = points[begin + p];
+            double rr = 0.0;
+            for (int axis = 0; axis < 3; ++axis) {
+                shape_require(std::isfinite(pt[axis]), "Shape sample points must be finite");
+                const double d = pt[axis] - centre_[axis];
+                rr += d * d;
+            }
+            shape_require(std::isfinite(rr), "Nonfinite shape sample distance");
+            r2[p] = rr;
         }
-        shape_require(std::isfinite(r2), "Nonfinite shape sample distance");
-        const double r = std::sqrt(r2);
-        double w = active && r > tail.cutoff ? tail.amplitude*std::exp(-tail.exponent*r) : value_squared(r2);
-        if (!active) {
-            if (clipped) negative[i] = w < 0.0;
-            w = std::max(w,0.0);
-        }
-        shape_require(std::isfinite(w), "Nonfinite shape sample");
-        samples[i] = w;
+        int neg = 0;
+        sample_block_r2(r2, m, tail, apply_tail, samples.data() + begin, neg);
+        if (clipped && !active) block_clipped[blk] = neg;
     });
-    if (clipped) *clipped = static_cast<int>(std::count(negative.begin(),negative.end(),1));
+    if (clipped) {
+        int total = 0;
+        for (int c : block_clipped) total += c;
+        *clipped = total;
+    }
     return samples;
 }
 } }

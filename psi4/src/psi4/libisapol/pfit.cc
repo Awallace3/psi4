@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  */
 #include "pfit.h"
+#include "parallel_work.h"
 #include "psi4/libqt/qt.h"
 #include <algorithm>
 #include <cmath>
@@ -32,7 +33,23 @@ size_t add(size_t a, size_t b) {
 size_t mul(size_t a, size_t b) {
     require(!a || b <= std::numeric_limits<size_t>::max()/a, "size multiplication overflow"); return a*b;
 }
-void values(const std::vector<double>& v) { for (double x : v) finite(x); }
+void check_finite_buffer(const double* x, size_t n) {
+    if (n == 0) return;
+    constexpr size_t kChunk = size_t(1) << 18;
+    const size_t chunks = (n + kChunk - 1) / kChunk;
+    std::vector<unsigned char> ok(chunks, 1);
+    detail::parallel_work(chunks, 2, [&](size_t c) {
+        const size_t begin = c * kChunk;
+        const size_t len = std::min(kChunk, n - begin);
+        const double* p = x + begin;
+        unsigned bad = 0;
+        for (size_t i = 0; i < len; ++i) bad |= !(std::abs(p[i]) <= std::numeric_limits<double>::max());
+        ok[c] = (bad == 0);
+    });
+    for (unsigned char f : ok)
+        if (!f) fail("nonfinite input or numerical intermediate (overflow)");
+}
+void values(const std::vector<double>& v) { check_finite_buffer(v.data(), v.size()); }
 void vector_shape(const std::vector<double>& v, size_t n) {
     require(v.size()==n, "vector dimension mismatch"); values(v);
 }
@@ -259,10 +276,16 @@ struct IsaPfitSolverImpl {
     // use exactly these rows, and the reported effective matrix is their Gram.
     auto& root=roots[t]; root.resize(mul(np,np));
     for(size_t k=0;k<np;++k) for(size_t j=0;j<np;++j) root[k*np+j]=finite(std::sqrt(eigval[k])*eigvec[j+k*np]);
-    for(size_t i=0;i<np;++i) for(size_t j=0;j<np;++j) {
-        double x=0; for(size_t k=0;k<np;++k) x=finite(x+finite(root[k*np+i]*root[k*np+j]));
-        out.penalty_.values[i*np+j]=x;
-        d.penalty_correction_max=std::max(d.penalty_correction_max,std::abs(finite(x-p.penalty.matrix.values[i*np+j])));
+    if (np > 0) {
+        const int npi = static_cast<int>(np);
+        C_DSYRK('L', 'T', npi, npi, 1., root.data(), npi, 0., out.penalty_.values.data(), npi);
+        for (size_t i = 0; i < np; ++i)
+            for (size_t j = 0; j < i; ++j)
+                out.penalty_.values[j * np + i] = out.penalty_.values[i * np + j];
+        values(out.penalty_.values);
+        for (size_t idx = 0; idx < np * np; ++idx)
+            d.penalty_correction_max =
+                std::max(d.penalty_correction_max, std::abs(finite(out.penalty_.values[idx] - p.penalty.matrix.values[idx])));
     }
     for(size_t i=0;i<np;++i) for(size_t j=0;j<np;++j)
         out.matrix_rhs_[i]=finite(out.matrix_rhs_[i]+finite(out.penalty_.values[i*np+j]*p.penalty.anchor[j]));
@@ -282,28 +305,69 @@ struct IsaPfitSolverImpl {
     // enforces the same finiteness policy as checking every operation.
     std::vector<double> free_rows(mul(block_rows,nf)), y(mul(block_rows,nt));
     // DSYRK fills only the lower triangle; it is mirrored once all rows are in.
-    auto accumulate=[&](std::vector<double>& normal,double* rhs,size_t width,size_t count) {
+    auto accumulate_ptr=[&](std::vector<double>& normal,double* rhs,size_t width,size_t count,
+                            const double* fptr,const double* yptr) {
         int n=static_cast<int>(nf), m=static_cast<int>(count), w=static_cast<int>(width);
-        C_DSYRK('L','T',n,m,1.,free_rows.data(),n,1.,normal.data(),n);
-        if(width==1) C_DGEMV('T',m,n,1.,free_rows.data(),n,y.data(),1,1.,rhs,1);
-        else C_DGEMM('T','N',n,w,m,1.,free_rows.data(),n,y.data(),w,1.,rhs,w);
+        C_DSYRK('L','T',n,m,1.,const_cast<double*>(fptr),n,1.,normal.data(),n);
+        if(width==1) C_DGEMV('T',m,n,1.,const_cast<double*>(fptr),n,const_cast<double*>(yptr),1,1.,rhs,1);
+        else C_DGEMM('T','N',n,w,m,1.,const_cast<double*>(fptr),n,const_cast<double*>(yptr),w,1.,rhs,w);
         values(normal); for(size_t i=0;i<mul(nf,width);++i) finite(rhs[i]);
+    };
+    auto accumulate=[&](std::vector<double>& normal,double* rhs,size_t width,size_t count) {
+        accumulate_ptr(normal,rhs,width,count,free_rows.data(),y.data());
+    };
+    std::vector<size_t> nonzero_fixed;
+    for(size_t k:fixed_indices) if(model.fixed_values[k]!=0.) nonzero_fixed.push_back(k);
+    const bool all_fixed_zero = nonzero_fixed.empty();
+    auto gather_free=[&](const double* design,size_t count) {
+        require(count<=block_rows,"row block exceeds declared capacity");
+        if(!nf) return;
+        constexpr size_t kChunk = 512;
+        const size_t nchunks = (count + kChunk - 1) / kChunk;
+        detail::parallel_work(nchunks, 2, [&](size_t ch) {
+            const size_t r0 = ch * kChunk, r1 = std::min(count, r0 + kChunk);
+            for(size_t r=r0;r<r1;++r) {
+                const double* row=design+r*np; double* f=free_rows.data()+r*nf;
+                if(nf==np) std::copy(row,row+np,f);
+                else for(size_t i=0;i<nf;++i) f[i]=row[free_indices[i]];
+            }
+        });
     };
     auto gather=[&](const double* design,const double* targets,size_t count,size_t width) {
         require(count<=block_rows,"row block exceeds declared capacity");
-        for(size_t r=0;r<count;++r) {
-            const double* row=design+r*np; double* f=free_rows.data()+r*nf;
-            // Only fixed parameters shift the targets, in ascending order as before.
-            for(size_t t=0;t<width;++t) {
-                double& v=y[r*width+t]; v=targets[r*width+t];
-                for(size_t k:fixed_indices) v=finite(v-finite(row[k]*model.fixed_values[k]));
+        constexpr size_t kChunk = 512;
+        const size_t nchunks = (count + kChunk - 1) / kChunk;
+        detail::parallel_work(nchunks, 2, [&](size_t ch) {
+            const size_t r0 = ch * kChunk, r1 = std::min(count, r0 + kChunk);
+            for(size_t r=r0;r<r1;++r) {
+                const double* row=design+r*np; double* f=free_rows.data()+r*nf;
+                // Only nonzero fixed parameters shift targets (ascending order preserved).
+                for(size_t t=0;t<width;++t) {
+                    double v=targets[r*width+t];
+                    for(size_t k:nonzero_fixed) v=finite(v-finite(row[k]*model.fixed_values[k]));
+                    y[r*width+t]=v;
+                }
+                if(nf==np) std::copy(row,row+np,f);
+                else for(size_t i=0;i<nf;++i) f[i]=row[free_indices[i]];
             }
-            if(nf==np) std::copy(row,row+np,f);
-            else for(size_t i=0;i<nf;++i) f[i]=row[free_indices[i]];
-        }
+        });
     };
     std::vector<double> normal(mul(nf,nf),0.), rhs(mul(nf,nt),0.);
     replay(0,[&](size_t,size_t,size_t count,const double* design,const double* targets) {
+        if(nf==np) {
+            require(count<=block_rows,"row block exceeds declared capacity");
+            if(!nf) return;
+            accumulate_ptr(normal,rhs.data(),nt,count,design,targets);
+            if(streaming) for(size_t r=0;r<count;++r) qr.push(design+r*nf,targets+r*nt);
+            return;
+        }
+        if(all_fixed_zero) {
+            gather_free(design,count);
+            if(!nf) return;
+            accumulate_ptr(normal,rhs.data(),nt,count,free_rows.data(),targets);
+            if(streaming) for(size_t r=0;r<count;++r) qr.push(free_rows.data()+r*nf,targets+r*nt);
+            return;
+        }
         gather(design,targets,count,nt);
         if(!nf) return;
         accumulate(normal,rhs.data(),nt,count);
@@ -398,12 +462,38 @@ struct IsaPfitSolverImpl {
         int m=static_cast<int>(count), n=static_cast<int>(np), w=static_cast<int>(na);
         if(na==1) C_DGEMV('N',m,n,1.,const_cast<double*>(design),n,parameters.data(),1,0.,y.data(),1);
         else C_DGEMM('N','N',m,w,n,1.,const_cast<double*>(design),n,parameters.data(),w,0.,y.data(),w);
-        for(size_t c=0;c<na;++c) {
-            auto& out=outs[active[c]]; auto& bd=out.diagnostics_.batches[b];
-            for(size_t r=0;r<count;++r) {
-                double pred=finite(y[r*na+c]), residual=finite(pred-targets[r*nt+active[c]]);
-                bd.sse=finite(bd.sse+finite(residual*residual)); bd.max_residual=std::max(bd.max_residual,std::abs(residual));
-                if(o.retain_pair_predictions) out.predictions_[b][start+r]=pred;
+        constexpr size_t kResChunk = 512;
+        const size_t nchunks = (count + kResChunk - 1) / kResChunk;
+        std::vector<double> csse(nchunks * na, 0.), cmax(nchunks * na, 0.);
+        const bool identity_active = (na == nt);
+        detail::parallel_work(nchunks, 2, [&](size_t ch) {
+            const size_t r0 = ch * kResChunk, r1 = std::min(count, r0 + kResChunk);
+            double* lsse = csse.data() + ch * na;
+            double* lmax = cmax.data() + ch * na;
+            for (size_t r = r0; r < r1; ++r) {
+                const double* yr = y.data() + r * na;
+                const double* tr = targets + r * nt;
+                for (size_t c = 0; c < na; ++c) {
+                    const double pred = yr[c];
+                    const double res = pred - (identity_active ? tr[c] : tr[active[c]]);
+                    const double sq = res * res;
+                    const double ares = std::abs(res);
+                    if (!(std::abs(pred) <= std::numeric_limits<double>::max()) ||
+                        !(sq <= std::numeric_limits<double>::max()))
+                        fail("nonfinite input or numerical intermediate (overflow)");
+                    lsse[c] += sq;
+                    if (ares > lmax[c]) lmax[c] = ares;
+                    if (o.retain_pair_predictions) outs[active[c]].predictions_[b][start + r] = pred;
+                }
+            }
+        });
+        for (size_t ch = 0; ch < nchunks; ++ch) {
+            const double* lsse = csse.data() + ch * na;
+            const double* lmax = cmax.data() + ch * na;
+            for (size_t c = 0; c < na; ++c) {
+                auto& bd = outs[active[c]].diagnostics_.batches[b];
+                bd.sse = finite(bd.sse + lsse[c]);
+                bd.max_residual = std::max(bd.max_residual, lmax[c]);
             }
         }
     });
@@ -465,27 +555,39 @@ std::vector<IsaPfitResult> isa_pfit_solve_rows_multi(const std::vector<IsaPfitRo
     require(rows==p.cloud.full_row_count,"wrong complete-cloud packed row count");
     const size_t capacity=p.cloud.maximum_block_rows, np=p.model.parameter_labels.size();
     require(capacity>0,"row block capacity must be positive");
-    require(source.begin_pass && source.next,"incomplete row source");
+    require(source.stream_pass || (source.begin_pass && source.next),"incomplete row source");
     size_t payload=mul(capacity,add(np,nt));
     size_t bytes=mul(add(payload,np),sizeof(double));
     std::array<unsigned char,32> first_digest{};
     auto replay=[&](size_t pass,const detail::IsaPfitSolverImpl::Consumer& consume) {
-        // The common solver admits this workspace before invoking the source.
-        std::vector<double> design(mul(capacity,np)), targets(mul(capacity,nt));
-        source.begin_pass(pass);
         size_t expected=0;
-        while(true) {
-            auto block=source.next(capacity,np,design.data(),targets.data());
-            require(block.packed_start==expected,"row source gap, duplicate or reordered start");
-            if(!block.rows) {
-                require(expected==rows,"row source ended before complete cloud");
-                break;
+        if(source.stream_pass) {
+            source.stream_pass(pass,np,[&](size_t packed_start,size_t count,const double* design,const double* targets) {
+                require(packed_start==expected,"row source gap, duplicate or reordered start");
+                require(count>0 && count<=capacity && count<=rows-expected,"excess/oversized row block");
+                check_finite_buffer(design,mul(count,np));
+                check_finite_buffer(targets,mul(count,nt));
+                consume(0,expected,count,design,targets);
+                expected=add(expected,count);
+            });
+            require(expected==rows,"row source ended before complete cloud");
+        } else {
+            // The common solver admits this workspace before invoking the source.
+            std::vector<double> design(mul(capacity,np)), targets(mul(capacity,nt));
+            source.begin_pass(pass);
+            while(true) {
+                auto block=source.next(capacity,np,design.data(),targets.data());
+                require(block.packed_start==expected,"row source gap, duplicate or reordered start");
+                if(!block.rows) {
+                    require(expected==rows,"row source ended before complete cloud");
+                    break;
+                }
+                require(block.rows<=capacity && block.rows<=rows-expected,"excess/oversized row block");
+                check_finite_buffer(design.data(),mul(block.rows,np));
+                check_finite_buffer(targets.data(),mul(block.rows,nt));
+                consume(0,expected,block.rows,design.data(),targets.data());
+                expected=add(expected,block.rows);
             }
-            require(block.rows<=capacity && block.rows<=rows-expected,"excess/oversized row block");
-            for(size_t i=0;i<mul(block.rows,np);++i) finite(design[i]);
-            for(size_t i=0;i<mul(block.rows,nt);++i) finite(targets[i]);
-            consume(0,expected,block.rows,design.data(),targets.data());
-            expected=add(expected,block.rows);
         }
         if(source.finish_pass) {
             auto digest=source.finish_pass();

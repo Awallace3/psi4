@@ -107,11 +107,45 @@ class IsaAFitProvider {
     // Internal immutable sweep preparation; never a caller-supplied density API.
     IsaAFitData assemble_impl(const IsaAFitSamples& samples, const IsaAFitOptions& options,
                              const std::vector<double>* fixed_density) const;
+    /// Fused block accumulation (m <= 256) directly into rhs_block[nf] without allocating phi.
+    /// Produces bit-identical block sums to isa_a_fit_step.
+    void accumulate_rhs_block(int m, const double* dx, const double* dy, const double* dz,
+                              const double* r2, const double* weights, const double* density,
+                              const double* shape, const double* shape_sum,
+                              const IsaAFitOptions& options, double* rhs_block,
+                              double& pop_block, int& excl_block) const;
+    /// Solve the ISA-A linear system from pre-accumulated RHS, population, and excluded count.
+    IsaAFitResult solve_from_rhs(const std::vector<double>& rhs, double population, int excluded,
+                                 const std::vector<double>& previous,
+                                 const std::shared_ptr<Matrix>& overlap,
+                                 const IsaAFitOptions& options) const;
+    /// Fused full fit without materializing basis_values.
+    IsaAFitResult fit_fused(const std::vector<std::array<double, 3>>& points,
+                            const std::vector<double>& weights,
+                            const std::vector<double>& density,
+                            const std::vector<double>& shape,
+                            const std::vector<double>& shape_sum,
+                            const std::vector<double>& previous,
+                            const std::shared_ptr<Matrix>& cached_overlap,
+                            const IsaAFitOptions& options,
+                            bool skip_static_checks) const;
+    const std::array<double, 3>& centre() const { return centre_; }
+    struct ShellGroup {
+        int col = 0;
+        int l = 0;
+        int nf = 0;
+        size_t shell_idx = 0;
+        double min_alpha = 0.0;
+    };
     IsaExplicitBasis atomic_;
     IsaFixedDensity density_;
     std::array<double, 3> centre_;
     std::vector<int> angular_;
     std::vector<double> exponents_;
+    std::vector<ShellGroup> shell_groups_;
+    bool has_l_[5] = {};
+    double min_alpha_l_[5] = {};
+    double max_abs_coeff_ = 0.0;
 };
 
 /// CamCASP W/RHO overlap-angle diagnostic. The metric must be UNWEIGHTED.

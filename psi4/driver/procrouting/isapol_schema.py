@@ -109,12 +109,23 @@ class NativeMonomerRequest:
         return result
 
 
+_FILE_DIGEST_CACHE = {}
+
+
 def _file_digest(path):
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    cached = _FILE_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
-    with path.open('rb') as stream:
+    with resolved.open('rb') as stream:
         for block in iter(lambda: stream.read(4*1024**2), b''):
             digest.update(block)
-    return digest.hexdigest()
+    value = digest.hexdigest()
+    _FILE_DIGEST_CACHE[key] = value
+    return value
 
 
 def implementation_identity():

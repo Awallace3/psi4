@@ -20,6 +20,9 @@
 
 #include "psi4/libmints/matrix.h"
 #include "psi4/libqt/qt.h"
+#ifdef USING_LAPACK_MKL
+#include <mkl_vml.h>
+#endif
 
 namespace psi {
 namespace isapol {
@@ -145,12 +148,20 @@ std::vector<double> IsaFixedDensity::evaluate(const std::vector<std::array<doubl
 IsaAFitProvider::IsaAFitProvider(const IsaExplicitBasis& atomic, const IsaFixedDensity& density)
     : atomic_(atomic), density_(density), centre_(atomic.centres_[atomic.shells_[0].centre]) {
     input_require(atomic.role_ == IsaBasisRole::AtomAux, "Fit provider requires AtomAux");
-    for (const auto& shell : atomic.shells_) {
+    for (int l = 0; l <= 4; ++l) { has_l_[l] = false; min_alpha_l_[l] = std::numeric_limits<double>::infinity(); }
+    int col = 0;
+    for (size_t idx = 0; idx < atomic.shells_.size(); ++idx) {
+        const auto& shell = atomic.shells_[idx];
         input_require(atomic.centres_[shell.centre] == centre_, "Fit provider requires co-centred AtomAux");
         input_require(shell.exponents.size() == 1, "Fit provider requires primitive (uncontracted) AtomAux shells");
         const int n = IsaExplicitBasis::shell_size(shell.l,atomic.representation_);
         angular_.insert(angular_.end(),n,shell.l);
         exponents_.insert(exponents_.end(),n,shell.exponents[0]);
+        shell_groups_.push_back(ShellGroup{col, shell.l, n, idx, shell.exponents[0]});
+        has_l_[shell.l] = true;
+        if (shell.exponents[0] < min_alpha_l_[shell.l]) min_alpha_l_[shell.l] = shell.exponents[0];
+        if (std::abs(shell.coefficients[0]) > max_abs_coeff_) max_abs_coeff_ = std::abs(shell.coefficients[0]);
+        col += n;
     }
 }
 IsaAFitData IsaAFitProvider::assemble(const IsaAFitSamples& samples, const IsaAFitOptions& options) const {
@@ -189,80 +200,34 @@ IsaAFitData IsaAFitProvider::assemble_impl(const IsaAFitSamples& samples, const 
     data.basis_values = atomic_.evaluate(samples.points);
     return data;
 }
-IsaAFitResult IsaAFitProvider::fit(const IsaAFitSamples& samples, const IsaAFitOptions& options) const {
-    return isa_a_fit_step(assemble(samples,options),options);
-}
-
-IsaAFitResult isa_a_fit_step(const IsaAFitData& d, const IsaAFitOptions& o) {
-    const size_t np = d.weights.size(), nf = d.previous.size();
-    require(np > 0 && nf > 0 && np <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
-                nf <= static_cast<size_t>(std::numeric_limits<int>::max()), "invalid point/function count");
+namespace {
+IsaAFitResult finish_isa_fit_solve(const std::vector<double>& rhs_vec, double population, int excluded,
+                                   const std::vector<double>& previous,
+                                   const std::vector<int>& angular_momenta,
+                                   const std::vector<double>& exponents,
+                                   const std::shared_ptr<Matrix>& overlap,
+                                   const IsaAFitOptions& o) {
+    const size_t nf = previous.size();
     const int n = static_cast<int>(nf);
-    finite_vector(d.weights, np, "weights");
-    finite_vector(d.density, np, "density");
-    finite_vector(d.shape, np, "shape");
-    finite_vector(d.shape_sum, np, "shape_sum");
-    finite_vector(d.radius_squared, np, "radius_squared");
-    finite_vector(d.previous, nf, "previous");
-    finite_vector(d.exponents, nf, "exponents");
-    require(d.angular_momenta.size() == nf, "angular_momenta has the wrong size");
-    for (size_t k = 0; k < nf; ++k) {
-        require(d.angular_momenta[k] >= 0, "angular momenta must be nonnegative");
-        require(d.exponents[k] > 0.0, "primitive exponents must be positive");
-    }
-    for (double r2 : d.radius_squared) require(r2 >= 0.0, "radius_squared must be nonnegative");
-    for (double x : {o.w_eps, o.damping, o.positive_lambda, o.positive_max_alpha, o.density_cutoff})
-        require(std::isfinite(x) && x >= 0.0, "options must be finite and nonnegative");
-    finite_matrix(d.basis_values, static_cast<int>(np), n, "basis_values");
-    symmetric_metric(d.overlap, n);
-
     IsaAFitResult out;
-    out.metric = d.overlap->clone();
+    out.population = population;
+    out.excluded_points = excluded;
+    out.metric = overlap->clone();
     out.rhs = std::make_shared<Matrix>("ISA-A RHS", n, 1);
-    // The weighted overlap is supplied by the integral provider. Do not weight it
-    // a second time here. CamCASP modifies only its s/s block and diffuse s diagonal.
     for (int k = 0; k < n; ++k) {
-        if (d.angular_momenta[k] != 0) continue;
+        if (angular_momenta[k] != 0) continue;
         for (int l = 0; l < n; ++l)
-            if (d.angular_momenta[l] == 0)
-                out.metric->set(k, l, d.overlap->get(k, l) * (1.0 + o.damping));
-        if (d.exponents[k] <= o.positive_max_alpha && (!o.positive_auto || d.previous[k] < 0.0))
+            if (angular_momenta[l] == 0)
+                out.metric->set(k, l, overlap->get(k, l) * (1.0 + o.damping));
+        if (exponents[k] <= o.positive_max_alpha && (!o.positive_auto || previous[k] < 0.0))
             out.metric->add(k, k, o.positive_lambda);
     }
-
-    auto phi = d.basis_values->pointer();
     auto rhs = out.rhs->pointer();
-    std::vector<double> partition_density(np), tail_weights(np);
-    for (size_t p = 0; p < np; ++p) {
-        double rho_a = 0.0;
-        if (std::abs(d.shape_sum[p]) > o.density_cutoff) {
-            rho_a = d.density[p] * (d.shape[p] / d.shape_sum[p]);
-            out.population += rho_a * d.weights[p];
-        } else {
-            ++out.excluded_points;
-        }
-        partition_density[p] = rho_a;
-        tail_weights[p] = o.w_eps > 0.0 ? std::exp(std::min(o.w_eps * d.radius_squared[p], 230.0)) : 1.0;
-    }
-    // RHS_k = sum_p phi[p][k] f(p), where f depends only on whether k is an s function:
-    //   s:      w (rho_a + damping shape) tail   (damping survives the denominator cutoff)
-    //   non-s:  w rho_a [tail unless s_block_only]
-    // One DGEMM phi^T [f_s f_other]; blocked summation, so last-bit differences only.
-    std::vector<double> factors(2 * np);
-    for (size_t p = 0; p < np; ++p) {
-        const double w = d.weights[p], rho_a = partition_density[p], tail_weight = tail_weights[p];
-        factors[2 * p] = w * (rho_a + o.damping * d.shape[p]) * tail_weight;
-        factors[2 * p + 1] = o.s_block_only ? w * rho_a : w * rho_a * tail_weight;
-    }
-    std::vector<double> both(2 * nf, 0.0);
-    C_DGEMM('T', 'N', n, 2, static_cast<int>(np), 1.0, phi[0], n, factors.data(), 2, 0.0, both.data(), 2);
-    for (size_t k = 0; k < nf; ++k) rhs[k][0] = both[2 * k + (d.angular_momenta[k] == 0 ? 0 : 1)];
+    for (int k = 0; k < n; ++k) rhs[k][0] = rhs_vec[k];
     finite_matrix(out.metric, n, n, "modified metric");
     finite_matrix(out.rhs, n, 1, "accumulated RHS");
     require(std::isfinite(out.population), "population overflow");
 
-    // libqt DGESV is Fortran column-major. Explicit packing avoids relying on
-    // symmetry to disguise a transposition error and leaves diagnostics untouched.
     std::vector<double> a(nf * nf), b(nf);
     std::vector<int> pivots(nf);
     for (int k = 0; k < n; ++k) {
@@ -290,6 +255,346 @@ IsaAFitResult isa_a_fit_step(const IsaAFitData& d, const IsaAFitOptions& o) {
     require(std::isfinite(residual) && std::isfinite(denominator), "linear residual overflow");
     out.relative_residual = denominator > 0.0 ? residual / denominator : 0.0;
     return out;
+}
+}  // namespace
+
+void IsaAFitProvider::accumulate_rhs_block(int m, const double* dx, const double* dy, const double* dz,
+                                           const double* r2, const double* weights, const double* density,
+                                           const double* shape, const double* shape_sum,
+                                           const IsaAFitOptions& o, double* rhs_block,
+                                           double& pop_block, int& excl_block) const {
+    constexpr int kBlock = 256;
+    const int nf = atomic_.nfunction();
+    std::fill_n(rhs_block, nf, 0.0);
+    double fs[kBlock], fo[kBlock], tail_w[kBlock];
+    double pop = 0.0;
+    int excl = 0;
+    if (o.w_eps > 0.0) {
+        double arg[kBlock];
+        for (int p = 0; p < m; ++p) arg[p] = std::min(o.w_eps * r2[p], 230.0);
+#ifdef USING_LAPACK_MKL
+        vmdExp(m, arg, tail_w, VML_HA | VML_FTZDAZ_OFF);
+#else
+        for (int p = 0; p < m; ++p) tail_w[p] = std::exp(arg[p]);
+#endif
+    } else {
+        for (int p = 0; p < m; ++p) tail_w[p] = 1.0;
+    }
+    double max_r2 = 0.0;
+    bool any_s = false, any_o = false;
+    for (int p = 0; p < m; ++p) {
+        if (r2[p] > max_r2) max_r2 = r2[p];
+        double rho_a = 0.0;
+        if (std::abs(shape_sum[p]) > o.density_cutoff) {
+            rho_a = density[p] * (shape[p] / shape_sum[p]);
+            pop += rho_a * weights[p];
+        } else {
+            ++excl;
+        }
+        const double w = weights[p], tw = tail_w[p];
+        const double v_s = w * (rho_a + o.damping * shape[p]) * tw;
+        const double v_o = o.s_block_only ? w * rho_a : w * rho_a * tw;
+        fs[p] = v_s;
+        fo[p] = v_o;
+        if (v_s != 0.0) any_s = true;
+        if (v_o != 0.0) any_o = true;
+    }
+    pop_block = pop;
+    excl_block = excl;
+    const bool check_overflow = !(max_r2 < 1.0e70) || max_abs_coeff_ > 1.0e100;
+    if (!any_s && !any_o && !check_overflow) return;
+
+    // Precompute angular values per l only for active l with any surviving points.
+    double ang[5][15][kBlock];
+    bool ang_ready[5] = {};
+    if (any_o || check_overflow) {
+        for (int l = 1; l <= 4; ++l) {
+            if (!has_l_[l]) continue;
+            bool need = check_overflow;
+            if (!need) {
+                const double ma = min_alpha_l_[l];
+                for (int p = 0; p < m; ++p) {
+                    if (fo[p] != 0.0 && ma * r2[p] <= 750.0) { need = true; break; }
+                }
+            }
+            if (!need) continue;
+            const int nf_l = IsaExplicitBasis::shell_size(l, atomic_.representation_);
+            double tmp[15];
+            for (int p = 0; p < m; ++p) {
+                IsaExplicitBasis::angular_values(l, atomic_.representation_, dx[p], dy[p], dz[p], tmp);
+                for (int k = 0; k < nf_l; ++k) ang[l][k][p] = tmp[k];
+            }
+            ang_ready[l] = true;
+        }
+    }
+
+    double exp_buf[kBlock];
+    for (const auto& sg : shell_groups_) {
+        const auto& sh = atomic_.shells_[sg.shell_idx];
+        const double alpha = sh.exponents[0];
+        const double coeff = sh.coefficients[0];
+        if (sg.l == 0) {
+            if (!any_s && !check_overflow) continue;
+            // Pack active indices where alpha*r2 <= 750.0 and fs != 0 (unless checking overflow).
+            if (!check_overflow) {
+                int idx[kBlock];
+                double arg[kBlock], val[kBlock];
+                int na = 0;
+                for (int p = 0; p < m; ++p) {
+                    const double fp = fs[p];
+                    const double e = alpha * r2[p];
+                    if (fp != 0.0 && e <= 750.0) {
+                        idx[na] = p;
+                        arg[na] = -e;
+                        ++na;
+                    }
+                }
+                if (na == 0) continue;
+#ifdef USING_LAPACK_MKL
+                vmdExp(na, arg, val, VML_HA | VML_FTZDAZ_OFF);
+#else
+                for (int t = 0; t < na; ++t) val[t] = std::exp(arg[t]);
+#endif
+                double acc = 0.0;
+                for (int t = 0; t < na; ++t) acc += (coeff * val[t]) * fs[idx[t]];
+                rhs_block[sg.col] = acc;
+            } else {
+                IsaExplicitBasis::eval_gaussian_exp(m, alpha, r2, exp_buf);
+                double acc = 0.0;
+                for (int p = 0; p < m; ++p) {
+                    const double v = coeff * exp_buf[p];
+                    input_require(std::isfinite(v), "Nonfinite basis sample");
+                    acc += v * fs[p];
+                }
+                rhs_block[sg.col] = acc;
+            }
+        } else {
+            if (!ang_ready[sg.l]) continue;
+            if (!check_overflow) {
+                int idx[kBlock];
+                double arg[kBlock], val[kBlock];
+                int na = 0;
+                for (int p = 0; p < m; ++p) {
+                    const double fp = fo[p];
+                    const double e = alpha * r2[p];
+                    if (fp != 0.0 && e <= 750.0) {
+                        idx[na] = p;
+                        arg[na] = -e;
+                        ++na;
+                    }
+                }
+                if (na == 0) continue;
+#ifdef USING_LAPACK_MKL
+                vmdExp(na, arg, val, VML_HA | VML_FTZDAZ_OFF);
+#else
+                for (int t = 0; t < na; ++t) val[t] = std::exp(arg[t]);
+#endif
+                double rad_a[kBlock], fo_a[kBlock];
+                for (int t = 0; t < na; ++t) {
+                    rad_a[t] = coeff * val[t];
+                    fo_a[t] = fo[idx[t]];
+                }
+                for (int k = 0; k < sg.nf; ++k) {
+                    const double* ak = ang[sg.l][k];
+                    double acc = 0.0;
+                    for (int t = 0; t < na; ++t) acc += (rad_a[t] * ak[idx[t]]) * fo_a[t];
+                    rhs_block[sg.col + k] = acc;
+                }
+            } else {
+                IsaExplicitBasis::eval_gaussian_exp(m, alpha, r2, exp_buf);
+                for (int k = 0; k < sg.nf; ++k) {
+                    const double* ak = ang[sg.l][k];
+                    double acc = 0.0;
+                    for (int p = 0; p < m; ++p) {
+                        const double v = (coeff * exp_buf[p]) * ak[p];
+                        input_require(std::isfinite(v), "Nonfinite basis sample");
+                        acc += v * fo[p];
+                    }
+                    rhs_block[sg.col + k] = acc;
+                }
+            }
+        }
+    }
+}
+
+IsaAFitResult IsaAFitProvider::solve_from_rhs(const std::vector<double>& rhs, double population, int excluded,
+                                              const std::vector<double>& previous,
+                                              const std::shared_ptr<Matrix>& overlap,
+                                              const IsaAFitOptions& options) const {
+    const int n = atomic_.nfunction();
+    finite_vector(previous, n, "previous");
+    symmetric_metric(overlap, n);
+    return finish_isa_fit_solve(rhs, population, excluded, previous, angular_, exponents_, overlap, options);
+}
+
+IsaAFitResult IsaAFitProvider::fit_fused(const std::vector<std::array<double, 3>>& points,
+                                         const std::vector<double>& weights,
+                                         const std::vector<double>& density,
+                                         const std::vector<double>& shape,
+                                         const std::vector<double>& shape_sum,
+                                         const std::vector<double>& previous,
+                                         const std::shared_ptr<Matrix>& cached_overlap,
+                                         const IsaAFitOptions& options,
+                                         bool skip_static_checks) const {
+    const size_t np = points.size();
+    const size_t nf = static_cast<size_t>(atomic_.nfunction());
+    input_require(np > 0 && np <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                  "Fit samples require a nonempty bounded point set");
+    auto check = [](const std::vector<double>& v, size_t size) {
+        input_require(v.size() == size, "Fit sample/vector dimension mismatch");
+        input_require(all_finite(v.data(), size), "Fit sample/vector values must be finite");
+    };
+    if (!skip_static_checks) {
+        check(weights, np);
+        check(density, np);
+    } else {
+        input_require(weights.size() == np && density.size() == np, "Fit sample/vector dimension mismatch");
+    }
+    check(shape, np);
+    check(shape_sum, np);
+    check(previous, nf);
+    for (double v : {options.w_eps, options.damping, options.positive_lambda,
+                     options.positive_max_alpha, options.density_cutoff})
+        input_require(std::isfinite(v) && v >= 0.0, "Fit options must be finite and nonnegative");
+    auto overlap = cached_overlap ? cached_overlap : atomic_.overlap(options.w_eps, options.s_block_only);
+
+    constexpr size_t kBlock = 256;
+    constexpr size_t kChunkBlocks = 256;
+    const size_t nblocks = (np + kBlock - 1) / kBlock;
+    std::vector<double> rhs_total(nf, 0.0);
+    double pop_total = 0.0;
+    int excl_total = 0;
+    std::vector<double> chunk_rhs(std::min(nblocks, kChunkBlocks) * nf);
+    std::vector<double> chunk_pop(std::min(nblocks, kChunkBlocks));
+    std::vector<int> chunk_excl(std::min(nblocks, kChunkBlocks));
+
+    for (size_t b0 = 0; b0 < nblocks; b0 += kChunkBlocks) {
+        const size_t nb = std::min(kChunkBlocks, nblocks - b0);
+        detail::parallel_work(nb, 2, [&](size_t lb) {
+            const size_t blk = b0 + lb;
+            const size_t begin = blk * kBlock;
+            const int m = static_cast<int>(std::min(kBlock, np - begin));
+            double dx[kBlock], dy[kBlock], dz[kBlock], r2[kBlock];
+            for (int p = 0; p < m; ++p) {
+                const auto& pt = points[begin + p];
+                if (!skip_static_checks) {
+                    input_require(std::isfinite(pt[0]) && std::isfinite(pt[1]) && std::isfinite(pt[2]),
+                                  "Fit points must be finite");
+                }
+                const double x = pt[0] - centre_[0], y = pt[1] - centre_[1], z = pt[2] - centre_[2];
+                const double rr = x * x + y * y + z * z;
+                input_require(std::isfinite(rr), "Nonfinite fit squared distance");
+                dx[p] = x; dy[p] = y; dz[p] = z; r2[p] = rr;
+            }
+            accumulate_rhs_block(m, dx, dy, dz, r2, weights.data() + begin, density.data() + begin,
+                                 shape.data() + begin, shape_sum.data() + begin, options,
+                                 chunk_rhs.data() + lb * nf, chunk_pop[lb], chunk_excl[lb]);
+        });
+        for (size_t lb = 0; lb < nb; ++lb) {
+            pop_total += chunk_pop[lb];
+            excl_total += chunk_excl[lb];
+            const double* br = chunk_rhs.data() + lb * nf;
+            for (size_t k = 0; k < nf; ++k) rhs_total[k] += br[k];
+        }
+    }
+    return solve_from_rhs(rhs_total, pop_total, excl_total, previous, overlap, options);
+}
+
+IsaAFitResult IsaAFitProvider::fit(const IsaAFitSamples& samples, const IsaAFitOptions& options) const {
+    const size_t n = samples.points.size();
+    input_require(n > 0 && n <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                  "Fit samples require a nonempty bounded point set");
+    for (const auto& pt : samples.points)
+        for (int axis = 0; axis < 3; ++axis) input_require(std::isfinite(pt[axis]), "Fit points must be finite");
+    auto density = density_.evaluate(samples.points, samples.density_sites);
+    return fit_fused(samples.points, samples.weights, density, samples.shape, samples.shape_sum,
+                     samples.previous, nullptr, options, false);
+}
+
+IsaAFitResult isa_a_fit_step(const IsaAFitData& d, const IsaAFitOptions& o) {
+    const size_t np = d.weights.size(), nf = d.previous.size();
+    require(np > 0 && nf > 0 && np <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                nf <= static_cast<size_t>(std::numeric_limits<int>::max()), "invalid point/function count");
+    const int n = static_cast<int>(nf);
+    finite_vector(d.weights, np, "weights");
+    finite_vector(d.density, np, "density");
+    finite_vector(d.shape, np, "shape");
+    finite_vector(d.shape_sum, np, "shape_sum");
+    finite_vector(d.radius_squared, np, "radius_squared");
+    finite_vector(d.previous, nf, "previous");
+    finite_vector(d.exponents, nf, "exponents");
+    require(d.angular_momenta.size() == nf, "angular_momenta has the wrong size");
+    for (size_t k = 0; k < nf; ++k) {
+        require(d.angular_momenta[k] >= 0, "angular momenta must be nonnegative");
+        require(d.exponents[k] > 0.0, "primitive exponents must be positive");
+    }
+    for (double r2 : d.radius_squared) require(r2 >= 0.0, "radius_squared must be nonnegative");
+    for (double x : {o.w_eps, o.damping, o.positive_lambda, o.positive_max_alpha, o.density_cutoff})
+        require(std::isfinite(x) && x >= 0.0, "options must be finite and nonnegative");
+    finite_matrix(d.basis_values, static_cast<int>(np), n, "basis_values");
+    symmetric_metric(d.overlap, n);
+
+    auto phi = d.basis_values->pointer();
+    // Deterministic 256-point block reduction matching IsaAFitProvider::accumulate_rhs_block
+    // bit for bit across all thread counts and cache policies.
+    constexpr size_t kBlock = 256;
+    const size_t nblocks = (np + kBlock - 1) / kBlock;
+    std::vector<double> block_rhs(nblocks * nf, 0.0);
+    std::vector<double> block_pop(nblocks, 0.0);
+    std::vector<int> block_excl(nblocks, 0);
+    detail::parallel_work(nblocks, 2, [&](size_t blk) {
+        const size_t begin = blk * kBlock;
+        const int m = static_cast<int>(std::min(kBlock, np - begin));
+        double fs[kBlock], fo[kBlock], tw[kBlock];
+        if (o.w_eps > 0.0) {
+            double arg[kBlock];
+            for (int p = 0; p < m; ++p) arg[p] = std::min(o.w_eps * d.radius_squared[begin + p], 230.0);
+#ifdef USING_LAPACK_MKL
+            vmdExp(m, arg, tw, VML_HA | VML_FTZDAZ_OFF);
+#else
+            for (int p = 0; p < m; ++p) tw[p] = std::exp(arg[p]);
+#endif
+        } else {
+            for (int p = 0; p < m; ++p) tw[p] = 1.0;
+        }
+        double pop = 0.0;
+        int excl = 0;
+        for (int p = 0; p < m; ++p) {
+            const size_t idx = begin + p;
+            double rho_a = 0.0;
+            if (std::abs(d.shape_sum[idx]) > o.density_cutoff) {
+                rho_a = d.density[idx] * (d.shape[idx] / d.shape_sum[idx]);
+                pop += rho_a * d.weights[idx];
+            } else {
+                ++excl;
+            }
+            const double w = d.weights[idx];
+            fs[p] = w * (rho_a + o.damping * d.shape[idx]) * tw[p];
+            fo[p] = o.s_block_only ? w * rho_a : w * rho_a * tw[p];
+        }
+        block_pop[blk] = pop;
+        block_excl[blk] = excl;
+        double* br = block_rhs.data() + blk * nf;
+        for (int p = 0; p < m; ++p) {
+            const double* row = phi[begin + p];
+            const double v_s = fs[p], v_o = fo[p];
+            for (size_t k = 0; k < nf; ++k) {
+                const double f = d.angular_momenta[k] == 0 ? v_s : v_o;
+                if (f != 0.0 && row[k] != 0.0) br[k] += row[k] * f;
+            }
+        }
+    });
+    std::vector<double> rhs_total(nf, 0.0);
+    double pop_total = 0.0;
+    int excl_total = 0;
+    for (size_t blk = 0; blk < nblocks; ++blk) {
+        pop_total += block_pop[blk];
+        excl_total += block_excl[blk];
+        const double* br = block_rhs.data() + blk * nf;
+        for (size_t k = 0; k < nf; ++k) rhs_total[k] += br[k];
+    }
+    return finish_isa_fit_solve(rhs_total, pop_total, excl_total, d.previous, d.angular_momenta,
+                                d.exponents, d.overlap, o);
 }
 
 double isa_overlap_change(const std::vector<double>& current, const std::vector<double>& previous,

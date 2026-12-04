@@ -262,9 +262,57 @@ class _threaded_blas:
         return False
 
 
+def _has_mkl():
+    from psi4 import core
+    return bool(getattr(core, '_isa_has_mkl', False))
+
+
+def _mkl_dgemm(a, b, out=None, alpha=1.0, beta=0.0):
+    """Run C = alpha * A @ B + beta * C via Psi4's Intel MKL (zero OpenBLAS threads)."""
+    from psi4 import core
+    if getattr(core, '_isa_has_mkl', False):
+        return core._isa_mkl_dgemm(a, b, out, float(alpha), float(beta))
+    prod = alpha * (a @ b)
+    if out is None:
+        return prod
+    if beta == 0.0:
+        out[:] = prod
+    elif beta == 1.0:
+        out += prod
+    else:
+        out *= beta
+        out += prod
+    return out
+
+
+def _mkl_lu_factor(a, *, overwrite_a=False, check_finite=True, serial=False):
+    from psi4 import core
+    if check_finite and not np.isfinite(a).all():
+        raise ValueError('array must not contain infs or NaNs')
+    if getattr(core, '_isa_has_mkl', False):
+        lu, ipiv, info = core._isa_mkl_lu_factor(a, bool(overwrite_a), bool(serial))
+        if info > 0:
+            warnings.warn(f'Diagonal number {info} is exactly zero. Singular matrix.',
+                          LinAlgWarning, stacklevel=2)
+        elif info < 0:
+            raise ValueError(f'MKL dgetrf illegal argument {-info}')
+        return lu, ipiv
+    return lu_factor(a, overwrite_a=overwrite_a, check_finite=False)
+
+
+def _mkl_lu_solve(lu_and_piv, b, *, overwrite_b=False, check_finite=True, serial=False):
+    from psi4 import core
+    if check_finite and not np.isfinite(b).all():
+        raise ValueError('array must not contain infs or NaNs')
+    if getattr(core, '_isa_has_mkl', False):
+        return core._isa_mkl_lu_solve(lu_and_piv[0], lu_and_piv[1], b, bool(overwrite_b), bool(serial))
+    return lu_solve(lu_and_piv, b, overwrite_b=overwrite_b, check_finite=False)
+
+
 def _gram_terms(ov, dual):
     p, no, nv = ov.shape
-    v = ov.transpose(0, 2, 1).reshape(p, no*nv).T @ dual.transpose(0, 2, 1).reshape(p, no*nv)
+    v = _mkl_dgemm(ov.transpose(0, 2, 1).reshape(p, no*nv).T,
+                   dual.transpose(0, 2, 1).reshape(p, no*nv))
     # Exactly one owned n x n copy: a bare reshape can return a view of v
     # (no or nv equal to 1), and y must never alias v in the in-place combine.
     y = np.array(v.reshape(nv, no, nv, no).transpose(2, 1, 0, 3), order='C', copy=True).reshape(no*nv, no*nv)
@@ -274,15 +322,20 @@ def _gram_terms(ov, dual):
 def _exchange_x(oo, vv_tiles, nv):
     p, no, _ = oo.shape
     x = np.empty((no, nv, no, nv))
+    oo_t = oo.reshape(p, no*no).T
     start = 0
     for tile in vv_tiles:
         if tile.ndim != 2 or tile.shape[0] != p or start+tile.shape[1] > nv*nv:
             raise ValueError('invalid VV tile coverage')
-        block = (oo.reshape(p, no*no).T @ tile).reshape(no, no, -1)
-        for k in range(tile.shape[1]):
-            a, b = divmod(start+k, nv)
-            x[:, a, :, b] = block[:, :, k]
-        start += tile.shape[1]
+        w = tile.shape[1]
+        block = _mkl_dgemm(oo_t, tile).reshape(no, no, w)
+        pos = 0
+        while pos < w:
+            a, b = divmod(start+pos, nv)
+            take = min(nv-b, w-pos)
+            x[:, a, :, b:b+take] = block[:, :, pos:pos+take]
+            pos += take
+        start += w
     if start != nv*nv:
         raise ValueError('incomplete VV coverage')
     return x.transpose(1, 0, 3, 2).reshape(no*nv, no*nv).copy()
@@ -317,10 +370,10 @@ def _assemble(store, dimensions, tiles, exact_exchange, local_scale):
     h = v
     del y, v
     d, k = store.load('target'), store.load('kernel')
-    dk = d @ k
+    dk = _mkl_dgemm(d, k)
     del k
     for a in range(0, n, 512):
-        h[a:a+512] += (4*local_scale)*dk[a:a+512] @ d.T
+        _mkl_dgemm(dk[a:a+512], d.T, out=h[a:a+512], alpha=4*local_scale, beta=1.0)
     del d, dk
     gaps = store.load('gaps')
     h.flat[::n+1] += gaps
@@ -330,7 +383,7 @@ def _assemble(store, dimensions, tiles, exact_exchange, local_scale):
     store.save('h2', x)
 
 
-def _minimum_eigenvalue(a):
+def _minimum_eigenvalue(a, overwrite_a=False, check_finite=True):
     """Lowest eigenvalue of a symmetric matrix; nonpositive whenever it is not SPD.
 
     A successful Cholesky factorization is the positive-definiteness
@@ -338,15 +391,29 @@ def _minimum_eigenvalue(a):
     reported minimum to machine precision in a few O(n^2) solves, instead of
     a dense O(n^3) tridiagonal reduction.
     """
+    from psi4 import core
     n = len(a)
     if n <= 64:
         return float(eigvalsh(a, subset_by_index=[0, 0])[0])
-    try:
-        factor = cho_factor(a, lower=True, check_finite=True)
-    except LinAlgError:
-        return 0.
-    inverse = LinearOperator((n, n), dtype=float,
-                             matvec=lambda v: cho_solve(factor, v, check_finite=False))
+    if check_finite and not np.isfinite(a).all():
+        raise ValueError('array must not contain infs or NaNs')
+    # a is symmetric, so a.T is identical and Fortran-contiguous when a is C-contiguous,
+    # letting Cholesky factor in-place without an extra n x n copy when overwrite_a=True.
+    source = a if a.flags.f_contiguous else (a.T if a.flags.c_contiguous else a)
+    if getattr(core, '_isa_has_mkl', False):
+        c, info = core._isa_mkl_cho_factor(source, bool(overwrite_a and source.flags.f_contiguous))
+        if info != 0:
+            return 0.
+        matvec = lambda v: core._isa_mkl_cho_solve(c, v, False)
+    else:
+        try:
+            factor = cho_factor(source, lower=True,
+                                overwrite_a=bool(overwrite_a and source.flags.f_contiguous),
+                                check_finite=False)
+        except LinAlgError:
+            return 0.
+        matvec = lambda v: cho_solve(factor, v, check_finite=False)
+    inverse = LinearOperator((n, n), dtype=float, matvec=matvec)
     # A seeded generic start: a symmetric one (e.g. all ones) can be exactly
     # orthogonal to the lowest mode of a symmetric molecule.
     start = np.random.default_rng(0).standard_normal(n)
@@ -355,23 +422,42 @@ def _minimum_eigenvalue(a):
 
 
 def _stability(store, n):
+    if _has_mkl():
+        return _stability_body(store, n)
     with _threaded_blas():
         return _stability_body(store, n)
 
 
 def _stability_body(store, n):
+    from psi4 import core
     store.ledger.admit('operator stability', 32*n*n+1024**2, 4*n**3)
     result = {}
+    use_mkl = _has_mkl()
     for name in ('h1', 'h2'):
         h = store.load(name)
-        asym = max(float(np.max(np.abs(h[i]-h[:, i]))) for i in range(n))
-        scale = float(np.max(np.abs(h)))
-        diagnostic = (h+h.T)*.5
-        minimum = _minimum_eigenvalue(diagnostic)
+        if use_mkl and (h.flags.c_contiguous or h.flags.f_contiguous):
+            finite_ok, asym, scale = core._isa_mkl_check_symmetrize(h, True)
+            if not finite_ok:
+                raise ValueError('array must not contain infs or NaNs')
+            minimum = _minimum_eigenvalue(h, overwrite_a=True, check_finite=False)
+        else:
+            asym = max(float(np.max(np.abs(h[i:i+512]-h[:, i:i+512].T))) for i in range(0, n, 512))
+            scale = float(np.max(np.abs(h)))
+            # Symmetrize h in place by 512x512 blocks to avoid an extra n x n diagnostic copy.
+            for i in range(0, n, 512):
+                ie = min(i+512, n)
+                diag = h[i:ie, i:ie]
+                diag[:] = (diag+diag.T)*.5
+                for j in range(ie, n, 512):
+                    je = min(j+512, n)
+                    avg = (h[i:ie, j:je]+h[j:je, i:ie].T)*.5
+                    h[i:ie, j:je] = avg
+                    h[j:je, i:ie] = avg.T
+            minimum = _minimum_eigenvalue(h, overwrite_a=True)
         if asym > 1e-10*max(1., scale) or minimum <= 0 or not np.isfinite(minimum):
             raise ValueError(f'{name} reciprocity/stability gate')
         result[name] = dict(max_asymmetry=asym, minimum_symmetric_eigenvalue=minimum)
-        del h, diagnostic
+        del h
     return result
 
 
@@ -397,16 +483,48 @@ class _H2H1Response:
         self.retained, construction, self.node_bytes = self.plan_bytes(n, p, q)
         self.ledger.admit('H2H1 response operator', self.retained+construction,
                           int(2*n**3+2*n*n*(p+q)))
-        h1, h2 = store.load('h1'), store.load('h2')
-        with _threaded_blas():
-            self.matrix = h2 @ h1
-        del h1
+        from psi4 import core
         d, anchor = store.load('target'), store.load('anchor')
-        self.legs = np.column_stack((d, anchor))
+        legs = np.asfortranarray(np.column_stack((d, anchor)))
         del d, anchor
-        with _threaded_blas():
-            self.rhs = -4*(h2 @ self.legs)
-        del h2
+
+        self._spd = False
+        if _has_mkl() and n > 0:
+            h2 = store.load('h2')
+            ok2, asym2, scale2 = core._isa_mkl_check_symmetrize(h2, True)
+            if ok2 and asym2 <= 1e-10*max(1., scale2):
+                c2, info = core._isa_mkl_cho_factor(h2.T, True)
+                if info == 0:
+                    h1 = store.load('h1')
+                    ok1, asym1, scale1 = core._isa_mkl_check_symmetrize(h1, True)
+                    if ok1 and asym1 <= 1e-10*max(1., scale1):
+                        # Form W = C2^T L and M = C2^T H1 C2 in-place (strictly 2*n^2 peak).
+                        core._isa_mkl_dtrmm(False, True, 1.0, c2, legs)
+                        self.legs = legs
+                        self.rhs = None
+                        m_f = h1.T  # symmetric C-order transpose is F-contiguous, zero copy
+                        core._isa_mkl_dtrmm(True, False, 1.0, c2, m_f)
+                        core._isa_mkl_dtrmm(False, True, 1.0, c2, m_f)
+                        del c2, h2
+                        core._isa_mkl_check_symmetrize(m_f, True)
+                        self.matrix = m_f
+                        self._spd = True
+                    else:
+                        del c2, h1, h2
+                else:
+                    del c2, h2
+            else:
+                del h2
+        if not self._spd:
+            # Fallback: exact unsymmetrized LU path.
+            h1, h2 = store.load('h1'), store.load('h2')
+            self.matrix = np.empty((n, n), order='F')
+            _mkl_dgemm(h2, h1, out=self.matrix)
+            del h1
+            self.legs = legs
+            self.rhs = np.empty((n, p+q), order='F')
+            _mkl_dgemm(h2, self.legs, out=self.rhs, alpha=-4.0)
+            del h2
         self.ledger.reserved += self.retained
 
     def close(self):
@@ -414,31 +532,72 @@ class _H2H1Response:
         self.matrix = self.legs = self.rhs = None
 
     def solve(self, omega):
+        if _has_mkl():
+            return self._solve(omega)
         with _threaded_blas():
             return self._solve(omega)
 
     def _solve(self, omega):
+        from psi4 import core
         p, q, n, block = self.p, self.q, self.n, self.BLOCK
         self.ledger.admit('frequency response', self.node_bytes, int(2*n**3/3+6*n*n*(p+q)))
-        shifted = self.matrix.copy()
-        shifted.flat[::n+1] += omega*omega
+        w2 = float(omega*omega)
+        if not np.isfinite(w2):
+            raise ValueError('nonfinite frequency in H2H1 response')
+        if self._spd:
+            shifted = core._isa_mkl_copy_shift_diag(self.matrix, w2, True)
+            c, info = core._isa_mkl_cho_factor(shifted, True)
+            if info != 0:
+                raise ValueError('original H2H1 response SPD Cholesky failed')
+            solved = core._isa_mkl_cho_solve(c, self.legs, False)
+            del c, shifted
+            worst = 0.
+            res_buf = np.empty((n, min(block, max(1, p+q))), order='F')
+            for begin in range(0, p+q, block):
+                end = min(begin+block, p+q)
+                bw = end - begin
+                z, w = solved[:, begin:end], self.legs[:, begin:end]
+                res = res_buf[:, :bw]
+                np.multiply(z, w2, out=res)
+                res -= w
+                _mkl_dgemm(self.matrix, z, out=res, alpha=1.0, beta=1.0)
+                relative = np.linalg.norm(res, axis=0)/np.maximum(
+                    np.linalg.norm(w, axis=0), np.finfo(float).tiny)
+                worst = max(worst, float(np.max(relative)))
+            if not np.isfinite(solved).all() or worst > 1e-10:
+                raise ValueError('original H2H1 response residual gate')
+            legs = self.legs
+            return (_mkl_dgemm(legs[:, :p].T, solved[:, :p], alpha=-4.0),
+                    _mkl_dgemm(legs[:, p:].T, solved[:, p:], alpha=4.0), worst)
+        if _has_mkl() and self.matrix.flags.f_contiguous:
+            shifted = core._isa_mkl_copy_shift_diag(self.matrix, w2, False)
+        else:
+            shifted = self.matrix.copy(order='F')
+            shifted.ravel(order='K')[::n+1] += w2
         with warnings.catch_warnings():
             warnings.simplefilter('error', LinAlgWarning)
-            lu, piv = lu_factor(shifted, overwrite_a=True, check_finite=True)
+            lu, piv = _mkl_lu_factor(shifted, overwrite_a=True, check_finite=True)
         del shifted
-        solved = lu_solve((lu, piv), self.rhs)
+        solved = _mkl_lu_solve((lu, piv), self.rhs, check_finite=False)
         del lu, piv
         worst = 0.
+        res_buf = np.empty((n, min(block, max(1, p+q))), order='F')
         for begin in range(0, p+q, block):
-            x, rhs = solved[:, begin:begin+block], self.rhs[:, begin:begin+block]
-            residual = self.matrix @ x+omega*omega*x-rhs
-            relative = np.linalg.norm(residual, axis=0)/np.maximum(
+            end = min(begin+block, p+q)
+            bw = end - begin
+            x, rhs = solved[:, begin:end], self.rhs[:, begin:end]
+            res = res_buf[:, :bw]
+            np.multiply(x, w2, out=res)
+            res -= rhs
+            _mkl_dgemm(self.matrix, x, out=res, alpha=1.0, beta=1.0)
+            relative = np.linalg.norm(res, axis=0)/np.maximum(
                 np.linalg.norm(rhs, axis=0), np.finfo(float).tiny)
             worst = max(worst, float(np.max(relative)))
         if not np.isfinite(solved).all() or worst > 1e-10:
             raise ValueError('original H2H1 response residual gate')
         legs = self.legs
-        return legs[:, :p].T @ solved[:, :p], -legs[:, p:].T @ solved[:, p:], worst
+        return (_mkl_dgemm(legs[:, :p].T, solved[:, :p]),
+                _mkl_dgemm(legs[:, p:].T, solved[:, p:], alpha=-1.0), worst)
 
 
 def _kernel(auxiliary, density, grid, smoothing, cutoff, ledger):
@@ -464,14 +623,15 @@ def _kernel(auxiliary, density, grid, smoothing, cutoff, ledger):
     with np.errstate(over='raise', invalid='raise', divide='raise'):
         for begin in range(0, rows, block):
             part = grid[begin:begin+block]
-            chi = np.asarray(auxiliary.evaluate(part[:, :3].tolist()))
+            chi = np.asarray(auxiliary.evaluate(np.ascontiguousarray(part[:, :3], dtype=np.float64)))
             rho = chi @ density
             values = functional.compute_functional(
                 {'RHO_A': core.Vector.from_array(np.maximum(rho, smoothing.rho_epsilon))}, len(part), True)
             fxc = np.asarray(values['V_RHO_A_RHO_A'])[:len(part)]
             weighted = (part[:, 3]*smoothing.limit(fxc))[:, None]*chi
             for start, end in zip(edges[:-1], edges[1:]):
-                result[:end, start:end] += chi[:, :end].T @ weighted[:, start:end]
+                _mkl_dgemm(chi[:, :end].T, weighted[:, start:end],
+                           out=result[:end, start:end], beta=1.0)
     result = np.triu(result)
     result += np.triu(result, 1).T
     for i, (offset, count, _, _) in enumerate(layout):

@@ -3,6 +3,8 @@
  */
 #include "aux_coulomb.h"
 #include "harmonic_transform.h"
+#include "parallel_work.h"
+#include <exception>
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/eri.h"
 #include "psi4/libmints/integral.h"
@@ -240,6 +242,141 @@ IsaRefinedSolve isa_refined_lu_solve(const double* a,const double* b,std::size_t
     orbital_require(std::isfinite(solve.displacement),"Nonfinite Drho-C refinement displacement");
     return solve;
 }
+namespace {
+struct ThreeCenterTables {
+    std::array<IsaHarmonicTransform, 5> l_dalton;
+    std::array<std::vector<std::vector<std::pair<int,double>>>, 5> rows_of;
+    std::array<std::vector<std::pair<int,double>>, 5> cart_info;
+    template <class GetPowers>
+    explicit ThreeCenterTables(GetPowers get_powers) {
+        for (int l=0;l<=4;++l) {
+            l_dalton[l] = isa_dalton_transform(l);
+            const auto& powers = get_powers(l);
+            rows_of[l].assign(powers.size(), {});
+            for (size_t r=0;r<l_dalton[l].size();++r)
+                for (const auto& e : l_dalton[l][r]) rows_of[l][e.first].emplace_back(int(r), e.second);
+            for (const auto& p : powers) {
+                const int raw = libint2::INT_CARTINDEX(l, p[0], p[1]);
+                const double factor = std::sqrt(
+                    orbital_df(2*l-1)/(orbital_df(2*p[0]-1)*orbital_df(2*p[1]-1)*orbital_df(2*p[2]-1)));
+                cart_info[l].emplace_back(raw, factor);
+            }
+        }
+    }
+};
+template <class GetPowers>
+const ThreeCenterTables& three_center_tables(GetPowers get_powers) {
+    static const ThreeCenterTables tables(get_powers);
+    return tables;
+}
+}  // namespace
+std::shared_ptr<Matrix> IsaAuxCoulomb::three_center_range(const IsaExplicitBasis& orbital,
+        std::size_t first_shell, std::size_t shell_count) const {
+    orbital_require(orbital.role_==IsaBasisRole::Orbital && orbital.representation_==IsaBasisRepresentation::Spherical,
+                    "Three-centre MAIN requires DALTON spherical Orbital basis");
+    const int n=orbital.nfunction();
+    orbital_require(n<=std::numeric_limits<int>::max()/n,"MAIN pair dimension overflow");
+    const bool pure=basis_.representation_==IsaBasisRepresentation::Spherical;
+    const auto& tbl=three_center_tables([](int l) -> const auto& { return IsaExplicitBasis::cartesian_powers(l); });
+    std::vector<int> ao(shell_count), mo(orbital.shells_.size());
+    int total_rows=0;
+    for (size_t idx=0;idx<shell_count;++idx) {
+        ao[idx]=total_rows;
+        total_rows+=IsaExplicitBasis::shell_size(basis_.shells_[first_shell+idx].l,basis_.representation_);
+    }
+    int offset=0;
+    for (size_t b=0;b<orbital.shells_.size();++b) {
+        mo[b]=offset; offset+=2*orbital.shells_[b].l+1;
+    }
+    const auto& aux=aux_native();
+    const auto& main=orbital_native(orbital);
+    const size_t n_orb=orbital.shells_.size();
+    std::vector<std::pair<size_t,size_t>> bc_pairs;
+    bc_pairs.reserve(n_orb*(n_orb+1)/2);
+    for (size_t b=0;b<n_orb;++b) for (size_t c=0;c<=b;++c) bc_pairs.emplace_back(b,c);
+    const size_t n_bc=bc_pairs.size();
+    const size_t total_tasks=shell_count*n_bc;
+    auto result=std::make_shared<Matrix>("Native AUX MAIN MAIN Coulomb",total_rows,n*n);
+    double** out=result->pointer();
+    int threads=1;
+#ifdef _OPENMP
+    if (total_tasks>=16 && !omp_in_parallel())
+        threads=static_cast<int>(std::min(total_tasks,static_cast<size_t>(std::max(1, Process::environment.get_n_threads()))));
+#endif
+    const auto& eris=orbital_eris(orbital, threads);
+    std::vector<std::exception_ptr> errors(threads);
+    std::vector<size_t> failed(threads, total_tasks);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads) if (threads > 1)
+#endif
+    {
+        int tid=0;
+#ifdef _OPENMP
+        tid=omp_get_thread_num();
+#endif
+        Libint2ERI& eri=*eris[tid];
+        std::vector<double> acc;
+        if (pure) acc.reserve(9*9*9);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (size_t task=0;task<total_tasks;++task) {
+            try {
+                const size_t a_local=task/n_bc, bc_idx=task%n_bc;
+                const size_t a=first_shell+a_local;
+                const size_t b=bc_pairs[bc_idx].first, c=bc_pairs[bc_idx].second;
+                if (!eri.compute_shell(aux.shells[a],0,main.shells[b],main.shells[c])) continue;
+                const double* block=eri.buffer();
+                const int la=basis_.shells_[a].l;
+                const int lb=orbital.shells_[b].l, lc=orbital.shells_[c].l;
+                const int nb=(lb+1)*(lb+2)/2, nc=(lc+1)*(lc+2)/2;
+                const auto& tb=tbl.l_dalton[lb];
+                const auto& tc=tbl.l_dalton[lc];
+                const size_t ri=tb.size(), rj=tc.size();
+                const auto& cinfo=tbl.cart_info[la];
+                const size_t na_pure=tbl.l_dalton[la].size();
+                if (pure) acc.assign(na_pure*ri*rj, 0.);
+                const auto& rows_of=tbl.rows_of[la];
+                const int ao_base=ao[a_local], mob=mo[b], moc=mo[c];
+                for (size_t k=0;k<cinfo.size();++k) {
+                    const int raw=cinfo[k].first;
+                    const double factor=pure ? 1. : cinfo[k].second;
+                    const double* bslice=block + static_cast<size_t>(raw)*nb*nc;
+                    for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
+                        if (b==c && j>i) continue;
+                        double value=0.;
+                        for (const auto& x:tb[i]) for (const auto& y:tc[j])
+                            value+=x.second*y.second*bslice[x.first*nc+y.first];
+                        value*=factor;
+                        orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
+                        if (pure) {
+                            for (const auto& e:rows_of[raw]) acc[(e.first*ri+i)*rj+j]+=e.second*value;
+                            continue;
+                        }
+                        const int mu=mob+static_cast<int>(i), nu=moc+static_cast<int>(j);
+                        out[ao_base+k][mu*n+nu]=value;
+                        out[ao_base+k][nu*n+mu]=value;
+                    }
+                }
+                if (!pure) continue;
+                for (size_t r=0;r<na_pure;++r)
+                    for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
+                        if (b==c && j>i) continue;
+                        const double value=acc[(r*ri+i)*rj+j];
+                        orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
+                        const int mu=mob+static_cast<int>(i), nu=moc+static_cast<int>(j);
+                        out[ao_base+r][mu*n+nu]=value;
+                        out[ao_base+r][nu*n+mu]=value;
+                    }
+            } catch (...) {
+                if (task < failed[tid]) { failed[tid]=task; errors[tid]=std::current_exception(); }
+            }
+        }
+    }
+    const auto first=std::min_element(failed.begin(),failed.end());
+    if (*first != total_tasks) std::rethrow_exception(errors[first-failed.begin()]);
+    return result;
+}
 std::shared_ptr<Matrix> IsaAuxCoulomb::three_center_shell_block(const IsaExplicitBasis& orbital,
         std::size_t first_shell, std::size_t shell_count, std::size_t max_bytes) const {
     orbital_require(orbital.role_==IsaBasisRole::Orbital &&
@@ -258,114 +395,159 @@ std::shared_ptr<Matrix> IsaAuxCoulomb::three_center_shell_block(const IsaExplici
     orbital_require(max_bytes>0 &&
                     rows<=max_bytes/sizeof(double)/n/n,
                     "AUX shell block matrix byte resource limit");
-    // Reuse the exact integral/transform kernel with only selected AUX shells.
-    // This neither computes discarded AUX rows nor changes arithmetic within
-    // a retained shell triple; all MAIN functions and both pair orders remain.
-    std::vector<IsaGaussianShell> selected(basis_.shells_.begin()+first_shell,
-                                          basis_.shells_.begin()+first_shell+shell_count);
-    IsaExplicitBasis subset(IsaBasisRole::MolecularAux,basis_.representation_,basis_.centres_,selected);
-    return IsaAuxCoulomb(subset).three_center(orbital);
+    return three_center_range(orbital, first_shell, shell_count);
 }
 std::shared_ptr<Matrix> IsaAuxCoulomb::three_center(const IsaExplicitBasis& orbital) const {
+    return three_center_range(orbital, 0, basis_.shells_.size());
+}
+void IsaAuxCoulomb::closed_shell_rhs_impl(const IsaExplicitBasis& orbital, const Matrix& occupied,
+                                          std::vector<double>& raw_rhs, std::vector<double>* constrained_rhs,
+                                          double penalty, const std::vector<double>* charges) const {
     orbital_require(orbital.role_==IsaBasisRole::Orbital && orbital.representation_==IsaBasisRepresentation::Spherical,
                     "Three-centre MAIN requires DALTON spherical Orbital basis");
-    const int n=orbital.nfunction();
-    orbital_require(n<=std::numeric_limits<int>::max()/n,"MAIN pair dimension overflow");
-    std::vector<int> ao,mo;
-    std::vector<IsaHarmonicTransform> transforms;
-    // A spherical molecular AUX is a DIFFERENT declared basis from the Cartesian
-    // GAMINT one built from the same exponents, never a normalization variant of
-    // it: it spans 2l+1 rather than (l+1)(l+2)/2 functions per shell.
+    const int nm=orbital.nfunction(), nocc=occupied.ncol();
+    orbital_require(nm<=std::numeric_limits<int>::max()/nm,"MAIN pair dimension overflow");
+    orbital_require(occupied.nirrep()==1 && occupied.nrow()==nm && nocc>0 && nocc<=nm,
+                    "Invalid occupied coefficient dimensions");
+    std::vector<double> occ_t(static_cast<size_t>(nocc)*nm);
+    for (int mu=0;mu<nm;++mu) for (int i=0;i<nocc;++i) {
+        const double v=occupied.get(mu,i);
+        orbital_require(std::isfinite(v),"Nonfinite occupied coefficient");
+        occ_t[static_cast<size_t>(i)*nm+mu]=v;
+    }
     const bool pure=basis_.representation_==IsaBasisRepresentation::Spherical;
-    std::vector<IsaHarmonicTransform> aux_transforms;
-    int offset=0;
-    for (const auto& s:basis_.shells_) {
-        ao.push_back(offset); offset+=IsaExplicitBasis::shell_size(s.l,basis_.representation_);
-        aux_transforms.push_back(pure ? isa_dalton_transform(s.l) : IsaHarmonicTransform{});
+    const auto& tbl=three_center_tables([](int l) -> const auto& { return IsaExplicitBasis::cartesian_powers(l); });
+    const size_t n_aux_shells=basis_.shells_.size(), n_orb=orbital.shells_.size();
+    std::vector<int> ao(n_aux_shells), mo(n_orb);
+    int offset=0, max_fa=1;
+    for (size_t a=0;a<n_aux_shells;++a) {
+        ao[a]=offset;
+        const int fa=IsaExplicitBasis::shell_size(basis_.shells_[a].l,basis_.representation_);
+        offset+=fa;
+        if (fa>max_fa) max_fa=fa;
     }
     offset=0;
-    for (const auto& s:orbital.shells_) {
-        mo.push_back(offset); offset+=2*s.l+1;
-        transforms.push_back(isa_dalton_transform(s.l));
+    for (size_t b=0;b<n_orb;++b) { mo[b]=offset; offset+=2*orbital.shells_[b].l+1; }
+    raw_rhs.assign(basis_.nfunction(), 0.);
+    if (constrained_rhs) constrained_rhs->assign(basis_.nfunction(), 0.);
+    const auto& aux=aux_native();
+    const auto& main=orbital_native(orbital);
+    const size_t per_thread_bytes=static_cast<size_t>(max_fa)*nm*nm*sizeof(double);
+    int threads=1;
+#ifdef _OPENMP
+    if (n_aux_shells>=2 && !omp_in_parallel()) {
+        int max_t=std::max(1, Process::environment.get_n_threads());
+        constexpr size_t cap_bytes=512UL*1024*1024;
+        if (per_thread_bytes>0) max_t=std::min(max_t, std::max(1, static_cast<int>(cap_bytes/per_thread_bytes)));
+        threads=static_cast<int>(std::min(n_aux_shells, static_cast<size_t>(max_t)));
     }
-    // Both bases enter as raw Cartesian native twins; the DALTON MAIN transforms
-    // act on raw monomials below. Zero-precision compute_shell, as in metric().
-    const auto aux=native_basis(basis_),main=native_basis(orbital);
-    IntegralFactory factory(aux.basis,BasisSet::zero_ao_basis_set(),main.basis,main.basis);
-    Libint2ERI eri(&factory,0.,0,false,false,false);
-    auto result=std::make_shared<Matrix>("Native AUX MAIN MAIN Coulomb",basis_.nfunction(),n*n);
-    for (size_t a=0;a<basis_.shells_.size();++a) for (size_t b=0;b<orbital.shells_.size();++b) for (size_t c=0;c<=b;++c) {
-        if (!eri.compute_shell(aux.shells[a],0,main.shells[b],main.shells[c])) continue;
-        const double* block=eri.buffer();
-        const int la=basis_.shells_[a].l;
-        const auto& powers=IsaExplicitBasis::cartesian_powers(la);
-        const int nb=(orbital.shells_[b].l+1)*(orbital.shells_[b].l+2)/2;
-        const int nc=(orbital.shells_[c].l+1)*(orbital.shells_[c].l+2)/2;
-        const size_t ri=transforms[b].size(),rj=transforms[c].size();
-        // Raw AUX monomial index -> (spherical row, coefficient). Built per shell
-        // triple so the Cartesian path allocates nothing and keeps its arithmetic.
-        std::vector<std::vector<std::pair<int,double>>> rows_of;
+#endif
+    const auto& eris=orbital_eris(orbital, threads);
+    std::vector<std::exception_ptr> errors(threads);
+    std::vector<size_t> failed(threads, n_aux_shells);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads) if (threads > 1)
+#endif
+    {
+        int tid=0;
+#ifdef _OPENMP
+        tid=omp_get_thread_num();
+#endif
+        Libint2ERI& eri=*eris[tid];
+        std::vector<double> b_shell(static_cast<size_t>(max_fa)*nm*nm);
         std::vector<double> acc;
-        if (pure) {
-            rows_of.assign(powers.size(),{});
-            for (size_t r=0;r<aux_transforms[a].size();++r)
-                for (const auto& e:aux_transforms[a][r]) rows_of[e.first].emplace_back(int(r),e.second);
-            acc.assign(aux_transforms[a].size()*ri*rj,0.);
-        }
-        for (size_t k=0;k<powers.size();++k) {
-            const auto& p=powers[k];
-            const int raw=libint2::INT_CARTINDEX(la,p[0],p[1]);
-            // The GAMINT mixed-component factor belongs to a Cartesian AUX function
-            // alone; a harmonic row is a combination of RAW monomials.
-            const double factor=pure ? 1. :
-                std::sqrt(orbital_df(2*la-1)/(orbital_df(2*p[0]-1)*orbital_df(2*p[1]-1)*orbital_df(2*p[2]-1)));
-            for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
-                if (b==c && j>i) continue;
-                double value=0.;
-                for (const auto& x:transforms[b][i]) for (const auto& y:transforms[c][j])
-                    value+=x.second*y.second*block[(raw*nb+x.first)*nc+y.first];
-                value*=factor;
-                orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
-                if (pure) {
-                    for (const auto& e:rows_of[raw]) acc[(e.first*ri+i)*rj+j]+=e.second*value;
-                    continue;
+        if (pure) acc.reserve(9*9*9);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (size_t a=0;a<n_aux_shells;++a) {
+            try {
+                const int la=basis_.shells_[a].l;
+                const int fa=IsaExplicitBasis::shell_size(la,basis_.representation_);
+                const size_t stride=static_cast<size_t>(nm)*nm;
+                std::fill_n(b_shell.data(), static_cast<size_t>(fa)*stride, 0.);
+                const auto& cinfo=tbl.cart_info[la];
+                const auto& rows_of=tbl.rows_of[la];
+                const size_t na_pure=tbl.l_dalton[la].size();
+                for (size_t b=0;b<n_orb;++b) for (size_t c=0;c<=b;++c) {
+                    if (!eri.compute_shell(aux.shells[a],0,main.shells[b],main.shells[c])) continue;
+                    const double* block=eri.buffer();
+                    const int lb=orbital.shells_[b].l, lc=orbital.shells_[c].l;
+                    const int nb=(lb+1)*(lb+2)/2, nc=(lc+1)*(lc+2)/2;
+                    const auto& tb=tbl.l_dalton[lb];
+                    const auto& tc=tbl.l_dalton[lc];
+                    const size_t ri=tb.size(), rj=tc.size();
+                    const int mob=mo[b], moc=mo[c];
+                    if (pure) acc.assign(na_pure*ri*rj, 0.);
+                    for (size_t k=0;k<cinfo.size();++k) {
+                        const int raw=cinfo[k].first;
+                        const double factor=pure ? 1. : cinfo[k].second;
+                        const double* bslice=block + static_cast<size_t>(raw)*nb*nc;
+                        for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
+                            if (b==c && j>i) continue;
+                            double value=0.;
+                            for (const auto& x:tb[i]) for (const auto& y:tc[j])
+                                value+=x.second*y.second*bslice[x.first*nc+y.first];
+                            value*=factor;
+                            orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
+                            if (pure) {
+                                for (const auto& e:rows_of[raw]) acc[(e.first*ri+i)*rj+j]+=e.second*value;
+                                continue;
+                            }
+                            const int mu=mob+static_cast<int>(i), nu=moc+static_cast<int>(j);
+                            double* dst=b_shell.data()+k*stride;
+                            dst[mu*nm+nu]=value;
+                            dst[nu*nm+mu]=value;
+                        }
+                    }
+                    if (!pure) continue;
+                    for (size_t r=0;r<na_pure;++r) {
+                        double* dst=b_shell.data()+r*stride;
+                        for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
+                            if (b==c && j>i) continue;
+                            const double value=acc[(r*ri+i)*rj+j];
+                            orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
+                            const int mu=mob+static_cast<int>(i), nu=moc+static_cast<int>(j);
+                            dst[mu*nm+nu]=value;
+                            dst[nu*nm+mu]=value;
+                        }
+                    }
                 }
-                const int mu=mo[b]+i,nu=mo[c]+j;
-                result->set(ao[a]+k,mu*n+nu,value);
-                result->set(ao[a]+k,nu*n+mu,value);
+                for (int r=0;r<fa;++r) {
+                    const int k=ao[a]+r;
+                    const double* brow=b_shell.data()+static_cast<size_t>(r)*stride;
+                    double raw_sum=0., con_sum=0.;
+                    const double pq=constrained_rhs ? penalty*(*charges)[k] : 0.;
+                    for (int i=0;i<nocc;++i) {
+                        const double* ci=occ_t.data()+static_cast<size_t>(i)*nm;
+                        double diagonal=0.;
+                        for (int mu=0;mu<nm;++mu) {
+                            const double* bmu=brow+static_cast<size_t>(mu)*nm;
+                            double value=0.;
+                            for (int nu=0;nu<nm;++nu) value+=bmu[nu]*ci[nu];
+                            diagonal+=ci[mu]*value;
+                        }
+                        raw_sum+=2.*diagonal;
+                        orbital_require(std::isfinite(raw_sum),"Nonfinite occupied-trace RHS");
+                        if (constrained_rhs) con_sum+=2.*(diagonal+pq);
+                    }
+                    raw_rhs[k]=raw_sum;
+                    if (constrained_rhs) {
+                        orbital_require(std::isfinite(con_sum),"Nonfinite constrained RHS");
+                        (*constrained_rhs)[k]=con_sum;
+                    }
+                }
+            } catch (...) {
+                if (a < failed[tid]) { failed[tid]=a; errors[tid]=std::current_exception(); }
             }
         }
-        if (!pure) continue;
-        for (size_t r=0;r<aux_transforms[a].size();++r)
-            for (size_t i=0;i<ri;++i) for (size_t j=0;j<rj;++j) {
-                if (b==c && j>i) continue;
-                const double value=acc[(r*ri+i)*rj+j];
-                orbital_require(std::isfinite(value),"Nonfinite native three-centre integral");
-                const int mu=mo[b]+i,nu=mo[c]+j;
-                result->set(ao[a]+r,mu*n+nu,value);
-                result->set(ao[a]+r,nu*n+mu,value);
-            }
     }
-    return result;
+    const auto first=std::min_element(failed.begin(),failed.end());
+    if (*first != n_aux_shells) std::rethrow_exception(errors[first-failed.begin()]);
 }
 std::vector<double> IsaAuxCoulomb::closed_shell_rhs(const IsaExplicitBasis& orbital,const Matrix& occupied) const {
-    const int n=orbital.nfunction();
-    orbital_require(occupied.nirrep()==1 && occupied.nrow()==n && occupied.ncol()>0 && occupied.ncol()<=n,
-                    "Invalid occupied coefficient dimensions");
-    for (int mu=0;mu<n;++mu) for (int i=0;i<occupied.ncol();++i)
-        orbital_require(std::isfinite(occupied.get(mu,i)),"Nonfinite occupied coefficient");
-    const auto b=three_center(orbital);
-    std::vector<double> rhs(basis_.nfunction(),0.);
-    for (int k=0;k<basis_.nfunction();++k) for (int i=0;i<occupied.ncol();++i) {
-        double diagonal=0.;
-        for (int mu=0;mu<n;++mu) {
-            double value=0.;
-            for (int nu=0;nu<n;++nu) value+=b->get(k,mu*n+nu)*occupied.get(nu,i);
-            diagonal+=occupied.get(mu,i)*value;
-        }
-        rhs[k]+=2*diagonal;
-        orbital_require(std::isfinite(rhs[k]),"Nonfinite occupied-trace RHS");
-    }
+    std::vector<double> rhs;
+    closed_shell_rhs_impl(orbital, occupied, rhs, nullptr, 0., nullptr);
     return rhs;
 }
 IsaDrhoCResult IsaAuxCoulomb::fit_drho_c(const IsaExplicitBasis& orbital,const Matrix& occupied,double penalty,
@@ -377,15 +559,11 @@ IsaDrhoCResult IsaAuxCoulomb::fit_drho_c(const IsaExplicitBasis& orbital,const M
                     "Drho-C refinement requires round-to-nearest with gradual underflow");
     IsaDrhoCResult result;
     result.charge_penalty=penalty;
-    result.raw_rhs=closed_shell_rhs(orbital,occupied);  // also validates inputs
     result.charges=charges();
+    closed_shell_rhs_impl(orbital, occupied, result.raw_rhs, &result.rhs, penalty, &result.charges);
     result.coulomb_metric=metric();
-    const int n=basis_.nfunction(),nm=orbital.nfunction();
+    const int n=basis_.nfunction();
     result.metric=std::make_shared<Matrix>("Native Drho-C constrained metric",n,n);
-    result.rhs.assign(n,0.);
-    // Retain explicit pair-diagonal penalty ordering from the reference.
-    // Recompute fresh B rather than retaining mutable integral views in provider.
-    const auto b=three_center(orbital);
     for (int k=0;k<n;++k) {
         const double penalty_q=penalty*result.charges[k];
         for (int j=0;j<n;++j) {
@@ -393,16 +571,6 @@ IsaDrhoCResult IsaAuxCoulomb::fit_drho_c(const IsaExplicitBasis& orbital,const M
             orbital_require(std::isfinite(value),"Nonfinite constrained metric");
             result.metric->set(k,j,value); // no silent symmetrization
         }
-        for (int i=0;i<occupied.ncol();++i) {
-            double diagonal=0.;
-            for (int mu=0;mu<nm;++mu) {
-                double value=0.;
-                for (int nu=0;nu<nm;++nu) value+=b->get(k,mu*nm+nu)*occupied.get(nu,i);
-                diagonal+=occupied.get(mu,i)*value;
-            }
-            result.rhs[k]+=2*(diagonal+penalty_q);
-        }
-        orbital_require(std::isfinite(result.rhs[k]),"Nonfinite constrained RHS");
     }
     // Plain DGESV for K = 0 (the default); otherwise refined on the same factors.
     // The metric's storage is one contiguous row-major n x n block.

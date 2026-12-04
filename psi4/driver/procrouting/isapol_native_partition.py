@@ -331,22 +331,24 @@ def native_partition(wfn, recipe, *, caller_converged, build_multipoles=True):
     grid = core.IsaGrid(mol.clone(), go)
     if any(not np.isfinite(grid.alpha(i)) or grid.alpha(i) <= 0 for i in range(mol.natom())):
         raise ValueError('Native tabulated Slater radius unavailable')
-    pts = np.column_stack((grid.x(), grid.y(), grid.z()))
-    weights = np.asarray(grid.w())
+    pts = np.ascontiguousarray(np.column_stack((grid.x(), grid.y(), grid.z())), dtype=np.float64)
+    weights = np.ascontiguousarray(grid.w(), dtype=np.float64)
+    all_aux = list(range(len(recipe.auxiliary.centres)))
+    all_sites = list(range(len(recipe.sites)))
     grids = []
     # Each site integrates over the entire Becke-weighted molecular grid,
     # NOT merely its generating atom's radial/angular subgrid.
     for site in recipe.sites:
         g = core.IsaNoTailGrid()
-        g.points, g.weights = pts.tolist(), weights.tolist()
-        g.density_sites = list(range(len(recipe.auxiliary.centres)))
-        g.shape_sites = list(range(len(recipe.sites)))
+        g.points, g.weights = pts, weights
+        g.density_sites = all_aux
+        g.shape_sites = all_sites
         grids.append(g)
     coulomb = core.IsaAuxCoulomb(auxiliary)
     drho = coulomb.fit_drho_c(main.basis, core.Matrix.from_array(main.occupied), 1000.,
                               max_refinement_iterations=DRHO_REFINEMENT_ITERATIONS)
     density = core.IsaFixedDensity(auxiliary, drho.coefficients)
-    samples = density.evaluate(pts.tolist(), list(range(len(geometry))))
+    samples = density.evaluate(pts, list(range(len(geometry))))
     controller = core.IsaAController(atomic, shapes, [s.shell_map for s in recipe.sites], density, grids, options)
     declared = (drho_partitioned_initialization(recipe.sites, recipe.auxiliary, drho.coefficients)
                if recipe.atomic_initialization == 'drho_partitioned_atomic_D0'
@@ -366,14 +368,14 @@ def native_partition(wfn, recipe, *, caller_converged, build_multipoles=True):
                   'no reference orbitals or density')
     sampled_shapes, q = (), None
     if build_multipoles and trajectory.state.converged:
-        sampled_shapes = final_shape_samples(shapes, trajectory.state, recipe.sites, pts.tolist(),
+        sampled_shapes = final_shape_samples(shapes, trajectory.state, recipe.sites, pts,
                                              tails=trajectory.final_tails)
-        total = np.sum(sampled_shapes, axis=0)
+        total = np.ascontiguousarray(np.sum(sampled_shapes, axis=0), dtype=np.float64)
         qsites = []
         for i, site in enumerate(recipe.sites):
             s = core.IsaMultipoleSamples()
-            s.points, s.weights = pts.tolist(), weights.tolist()
-            s.shape, s.shape_sum = sampled_shapes[i].tolist(), total.tolist()
+            s.points, s.weights = pts, weights
+            s.shape, s.shape_sum = np.ascontiguousarray(sampled_shapes[i], dtype=np.float64), total
             s.auxiliary_sites = list(range(len(geometry)))
             qs = core.IsaMultipoleSite()
             qs.label, qs.origin, qs.rank, qs.samples = site.label, site.origin, site.rank, s
