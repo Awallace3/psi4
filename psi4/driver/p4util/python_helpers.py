@@ -488,25 +488,19 @@ def _core_jk_build(
 
     """
 
-    optstash = optproc.OptionsState(["SCF_TYPE"])
-
-    if jk_type is not None:
-        core.set_global_option("SCF_TYPE", jk_type)
-
-    if aux is None:
-        if core.get_global_option("SCF_TYPE") == "DF":
-            aux = core.BasisSet.build(orbital_basis.molecule(), "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"),
-                                      "JKFIT", orbital_basis.name(), orbital_basis.has_puream())
-        else:
-            aux = core.BasisSet.zero_ao_basis_set()
-
-    if (do_wK is None) or (memory is None):
-        jk = core.JK.build_JK(orbital_basis, aux)
-    else:
-        jk = core.JK.build_JK(orbital_basis, aux, bool(do_wK), int(memory))
-
-    optstash.restore()
-    return jk
+    with optproc.OptionsStateCM(["SCF_TYPE"]):
+        if jk_type is not None:
+            core.set_global_option("SCF_TYPE", jk_type)
+        if aux is None:
+            scf_type = core.get_global_option("SCF_TYPE")
+            if scf_type == "DF" or (scf_type == "DFJ+GRIDK" and core.get_option("SCF", "USE_CUEST")):
+                aux = core.BasisSet.build(orbital_basis.molecule(), "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"),
+                                          "JKFIT", orbital_basis.name(), orbital_basis.has_puream())
+            else:
+                aux = core.BasisSet.zero_ao_basis_set()
+        if (do_wK is None) or (memory is None):
+            return core.JK.build_JK(orbital_basis, aux)
+        return core.JK.build_JK(orbital_basis, aux, bool(do_wK), int(memory))
 
 
 core.JK.build = _core_jk_build

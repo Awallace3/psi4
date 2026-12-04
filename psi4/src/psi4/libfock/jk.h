@@ -1254,6 +1254,8 @@ class PSI_API MemDFJK : public JK {
  */
 class PSI_API CompositeJK : public JK {
    protected:
+    bool cuest_components_ = false;
+    bool requested_k_ = true;  // full-range request, distinct from combined K storage
 
     /// The number of threads to be used for integral computation
     int nthreads_;
@@ -1307,7 +1309,7 @@ class PSI_API CompositeJK : public JK {
     void incfock_postiter();
 
     /// Common initialization
-    void common_init();
+    void common_init(const std::string& jk_type);
 
     /**
     * Return number of ERI shell quartets computed during the JK build process.
@@ -1325,8 +1327,19 @@ class PSI_API CompositeJK : public JK {
      *        structure as this molecule
      */
     CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
+    CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                const std::string& type);
     /// Destructor
     ~CompositeJK() override;
+
+    static bool is_cuest_type(const std::string& type) {
+        return type == "DFJ+GRIDK" || type == "DIRECTJ+GRIDK";
+    }
+    bool exchange_is_prescaled() const override { return cuest_components_; }
+    void set_do_wK(bool value) override {
+        JK::set_do_wK(value);
+        if (cuest_components_) do_K_ = requested_k_ || value;
+    }
 
     bool do_incfock_iter() { return do_incfock_iter_; }
 
@@ -1368,4 +1381,3 @@ class PSI_API CompositeJK : public JK {
 }
 
 #endif
-
