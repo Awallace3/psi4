@@ -68,6 +68,21 @@ class cuESTMOIntsParamGuard {
     HandleT get() const { return handle_; }
 };
 
+bool cuest_moints_plan_fits(size_t already_held, size_t persistent_bytes, size_t temporary_bytes,
+                            size_t max_device_bytes, bool require_headroom) {
+    const size_t peak = already_held + persistent_bytes + temporary_bytes;
+    if (max_device_bytes > 0) {
+        if (peak > max_device_bytes) return false;
+        if (require_headroom && (already_held + persistent_bytes) > (max_device_bytes * 3) / 4) return false;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
+        if ((persistent_bytes + temporary_bytes) > free_bytes) return false;
+        if (require_headroom && persistent_bytes > (free_bytes * 3) / 4) return false;
+    }
+    return true;
+}
+
 void cuest_moints_check_plan_budget(const char* step, size_t already_held, size_t persistent_bytes,
                                     size_t temporary_bytes, size_t max_device_bytes) {
     const size_t peak = already_held + persistent_bytes + temporary_bytes;
@@ -235,6 +250,37 @@ void cuESTMOInts::common_init() {
 
     cuest_common::print_memory_row("DF plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
                                    temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
+    if (!integral_direct_ &&
+        !cuest_moints_plan_fits(persistent_device_bytes_, persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
+                                temporaryWorkspaceDescriptor.deviceBufferSizeInBytes, max_device_bytes_, true)) {
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        outfile->Printf(
+            "    cuESTMOInts (DF plan): stored 3-center plan (persistent=%.3f GiB, temp=%.3f GiB) exceeds GPU budget;\n"
+            "      automatically switching to integral-direct mode.\n",
+            static_cast<double>(persistentWorkspaceDescriptor.deviceBufferSizeInBytes) / gib,
+            static_cast<double>(temporaryWorkspaceDescriptor.deviceBufferSizeInBytes) / gib);
+        integral_direct_ = 1;
+        integral_direct = 1;
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS,
+            dfint_params.get(),
+            CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT,
+            &integral_direct,
+            sizeof(int32_t)));
+        persistentWorkspaceDescriptor = {};
+        temporaryWorkspaceDescriptor = {};
+        CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(
+            cuest_handle,
+            cuest_primary_basis_,
+            cuest_auxiliary_basis_,
+            cuest_pair_list_,
+            dfint_params.get(),
+            &persistentWorkspaceDescriptor,
+            &temporaryWorkspaceDescriptor,
+            nullptr));
+        cuest_common::print_memory_row("DF plan (direct)", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
+                                       temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
+    }
     cuest_moints_check_plan_budget("DF plan", persistent_device_bytes_,
                                    persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
                                    temporaryWorkspaceDescriptor.deviceBufferSizeInBytes, max_device_bytes_);
