@@ -35,8 +35,11 @@ MAX_TENSOR_BYTES = 16*1024**2
 MAX_ENVELOPE_BYTES = 8*1024**2
 SCHEMA_KEYWORDS = frozenset((
     'function_kwargs', 'reference', 'puream', 'scf_type', 'guess',
-    'e_convergence', 'd_convergence', 'maxiter', 'print',
+    'e_convergence', 'd_convergence', 'maxiter', 'print', 'df_scf_guess',
 ))
+# PK stores the full ERI supermatrix (~66 GB at 506 functions); DF is the default
+# production choice, DIRECT (optionally DF-guessed) the exact-integral fallback.
+NATIVE_SCF_TYPES = frozenset(('pk', 'df', 'direct'))
 
 
 @dataclass(frozen=True)
@@ -187,9 +190,12 @@ def admit_native_schema(specification, molecule_schema):
     if (any(type(keywords.get(key)) is not str for key in ('reference', 'scf_type', 'guess'))
             or keywords['reference'].lower() != 'rhf'
             or keywords.get('puream') is not True
-            or keywords['scf_type'].lower() != 'pk'
-            or keywords['guess'].lower() != 'sad'):
-        raise ValueError('native schema requires explicit spherical RHF/PK and fresh SAD')
+            or keywords['scf_type'].lower() not in NATIVE_SCF_TYPES
+            or keywords['guess'].lower() != 'sad'
+            or type(keywords.get('df_scf_guess', False)) is not bool
+            or keywords.get('df_scf_guess', False) and keywords['scf_type'].lower() != 'direct'):
+        raise ValueError('native schema requires explicit spherical RHF, SCF_TYPE PK/DF/DIRECT '
+                         '(DF_SCF_GUESS only with DIRECT) and fresh SAD')
     for name in ('e_convergence', 'd_convergence'):
         value = keywords.get(name)
         if type(value) not in (int, float) or not np.isfinite(value) or not 0 < value <= 1e-10:
