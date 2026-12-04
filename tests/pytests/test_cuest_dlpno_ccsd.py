@@ -98,16 +98,18 @@ def _run_dlpno_cc(scf_wfn, method, basis, use_cuest,
         opts.update(extra_opts)
     psi4.set_options(opts)
     e_tot = psi4.energy(method, ref_wfn=scf_wfn)
-    return {
+    out = {
         "total": e_tot,
         "mp2": psi4.variable("MP2 TOTAL ENERGY"),
         "ccsd": psi4.variable("CCSD TOTAL ENERGY"),
         "weak": psi4.variable("DLPNO LMP2 WEAK PAIR ENERGY"),
         "sc": psi4.variable("DLPNO SC-LMP2 PAIR ENERGY"),
         "pno": psi4.variable("DLPNO PNO TRUNCATION ERROR"),
-        "t0": psi4.variable("DLPNO SEMICANONICAL (T0) ENERGY"),
-        "t_corr": psi4.variable("(T) CORRECTION ENERGY"),
     }
+    if "(t" in method.lower():
+        out["t0"] = psi4.variable("DLPNO SEMICANONICAL (T0) ENERGY")
+        out["t_corr"] = psi4.variable("(T) CORRECTION ENERGY")
+    return out
 
 
 @uusing("cuest")
