@@ -132,7 +132,15 @@ def test_cuest_dlpno_ccsdt_water_parity():
 
     for label, res in [("gpu", gpu), ("cap64", cap)]:
         compare_values(ref["ccsd"], res["ccsd"], 8, f"water (T) {label} CCSD total")
-        compare_values(ref["total"], res["total"], 8, f"water (T) {label} CCSD(T) total")
+        compare_values(ref["t0"], res["t0"], 10, f"water (T) {label} (T0) energy")
+        # Default E_CONVERGENCE=1e-6 stops CPU async Gauss-Seidel vs GPU deterministic block-Jacobi
+        # within ~4e-8 Eh of each other; tight-convergence fixed-point parity is checked below.
+        compare_values(ref["total"], res["total"], 7, f"water (T) {label} CCSD(T) total")
+
+    tight_opts = {"e_convergence": 1e-10, "r_convergence": 1e-10, "t_cut_iter": 0.0}
+    ref_tight = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=False, extra_opts=tight_opts)
+    gpu_tight = _run_dlpno_cc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, extra_opts=tight_opts)
+    compare_values(ref_tight["total"], gpu_tight["total"], 10, "water (T) tight fixed-point CCSD(T) total")
 
 
 @uusing("cuest")
@@ -212,7 +220,8 @@ def test_cuest_dlpno_ccsdt_t0_and_stage_toggle():
         df_ints=False, pno=False, lmp2=False, ccsd=False, triples=True,
     )
     compare_values(ref_w["total"], ccsd_only_t["total"], 8, "water (T) triples=False CCSD(T) total")
-    compare_values(ref_w["total"], triples_only["total"], 8, "water (T) triples_only CCSD(T) total")
+    compare_values(ref_w["t0"], triples_only["t0"], 10, "water (T) triples_only (T0) energy")
+    compare_values(ref_w["total"], triples_only["total"], 7, "water (T) triples_only CCSD(T) total")
 
     _, scf_p = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
     ref_t0 = _run_dlpno_cc(scf_p, "dlpno-ccsd(t0)", "def2-svp", use_cuest=False)
