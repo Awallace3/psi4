@@ -5986,8 +5986,8 @@ void FISAPT::fexch() {
 #ifdef USING_cuEST
     // FISAPT_FSAPT_EXCH_DF: under Direct-J / Grid-K, take this term from an
     // integral-direct DF plan (na*nb*naux tiles, no AO three-index tensor) instead
-    // of min(na, nb) Grid-K builds. Fragment exchange then differs from the scalar
-    // Grid-K exchange by the DF error.
+    // of min(na, nb) Grid-K builds. Only the fragment partition carries the DF
+    // error; FISAPT_FSAPT_EXCH_SCALE still rescales it to the scalar exchange.
     const bool exch_df = fsapt_non_df_jk(options_) && options_.get_bool("FISAPT_FSAPT_EXCH_DF");
     if (!dfh_->is_initialized() &&
         (exch_df || (options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK" && !fsapt_non_df_jk(options_)))) {

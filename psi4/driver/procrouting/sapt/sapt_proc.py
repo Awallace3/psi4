@@ -444,6 +444,19 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             "(like SAPT(DFT)-D4(I)) or with SAPT_DFT_FUNCTIONAL=HF."
         )
 
+    # FISAPT_FSAPT_EXCH_DF fits E_exch3 with a cuEST DF plan. cuEST rejects
+    # Cartesian auxiliary sets, and a Cartesian orbital basis makes the
+    # auxiliary Cartesian, so fail here instead of after the SAPT terms.
+    non_df_jk = (core.get_global_option("CUEST_J_BUILD") != "DF"
+                 or core.get_global_option("CUEST_K_BUILD") != "DF")
+    if (do_fsapt and core.get_global_option("USE_CUEST") and non_df_jk
+            and core.get_option("FISAPT", "FISAPT_FSAPT_EXCH_DF")
+            and not core.BasisSet.build(sapt_dimer, "ORBITAL", core.get_global_option("BASIS")).has_puream()):
+        raise ValidationError(
+            "FISAPT_FSAPT_EXCH_DF needs a spherical-harmonic basis: cuEST DF rejects the Cartesian "
+            f"auxiliary basis that BASIS={core.get_global_option('BASIS')} implies. "
+            "Use a spherical basis or unset FISAPT_FSAPT_EXCH_DF.")
+
     raw_external_potentials = kwargs.pop("external_potentials", None)
     do_ext_potential = raw_external_potentials is not None
     external_potentials = (

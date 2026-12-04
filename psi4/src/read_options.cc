@@ -264,6 +264,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     F-SAPT per-orbital exchange). Must be positive. Each extra density holds two
     more nbf x nbf device matrices; the result does not change. !expert -*/
     options.add_int("CUEST_GRIDK_DENSITY_BATCH", 1);
+    /*- Device memory cap, in decimal MB, for the cuEST DF orbital-pair dot step
+    (F-SAPT exchange with |fisapt__fisapt_fsapt_exch_df| or DFMO exchange): the pair
+    tiles, the coefficient blocks and the cuEST DFMO scratch together stay under it.
+    Must be positive. Smaller values make more, smaller tiles and may run slower;
+    they do not change the result. !expert -*/
+    options.add_int("CUEST_DF_PAIR_DOTS_MB", 1024);
     /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
     (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;
     changing this cutoff affects only the exchange fit, not the SCF orbital
@@ -1532,8 +1538,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- With non-DF cuEST J/K (|globals__cuest_j_build| DIRECT or |globals__cuest_k_build|
         GRID*), evaluate the (a b'|a' b) F-SAPT exchange term from integral-direct cuEST DF
         pair dots in |scf__df_basis_scf| instead of one Grid-K build per localized orbital.
-        Much faster for large systems, but the fragment exchange then no longer sums
-        exactly to the scalar Grid-K exchange (it differs by the DF-vs-Grid-K error). !expert -*/
+        Much faster for large systems. Only the fragment partition carries the DF error:
+        with |fisapt__fisapt_fsapt_exch_scale| (default) the fragment exchange still sums
+        to the scalar exchange. Needs a spherical-harmonic orbital basis, because cuEST DF
+        rejects the Cartesian auxiliary basis a Cartesian one implies. Device memory for
+        this step is capped by |globals__cuest_df_pair_dots_mb|. !expert -*/
         options.add_bool("FISAPT_FSAPT_EXCH_DF", false);
         /*- Do F-SAPT induction scaling? (ratio of HF induction to F-SAPT induction) -*/
         options.add_bool("FISAPT_FSAPT_IND_SCALE", true);

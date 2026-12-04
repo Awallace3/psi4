@@ -182,6 +182,50 @@ def test_fsapt_non_df_jk_inherits_screening():
         np.testing.assert_allclose(screened[term], unscreened.variable("FSAPT_" + term).np, atol=1.e-8, rtol=0)
 
 
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("dftd4")
+@uusing("cuest")
+def test_fsapt_exch_df_matches_per_orbital_exchange():
+    """FISAPT_FSAPT_EXCH_DF takes E_exch3 from DF pair dots instead of per-orbital Grid-K
+    builds: the fragment exchange still sums to the scalar, and the partition moves only by
+    the DF error. The scalar SAPT terms are untouched."""
+    mol = psi4.geometry(_WATER_DIMER)
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True, "use_cuest": True,
+        "cuest_j_build": "DIRECT", "cuest_k_build": "GRID", "fisapt_fsapt_integral_algorithm": "AUTO",
+        "sapt_dft_functional": "HF", "sapt_dft_do_dhf": True, "sapt_dft_grac_compute": "NONE",
+        "sapt_dft_do_fsapt": "FISAPT", "sapt_dft_use_einsums": False, "fisapt_fsapt_filepath": "none",
+        "dft_radial_points": 99, "dft_spherical_points": 590,
+    })
+    _, grid = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
+    psi4.set_options({"fisapt_fsapt_exch_df": True, "cuest_df_pair_dots_mb": 1})
+    _, fitted = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True)
+    exch = fitted.variable("FSAPT_EXCH_AB").np
+    assert exch.sum() == pytest.approx(fitted.variable("SAPT EXCH ENERGY"), abs=1.e-10, rel=0)
+    assert fitted.variable("SAPT EXCH ENERGY") == pytest.approx(grid.variable("SAPT EXCH ENERGY"), abs=1.e-10)
+    np.testing.assert_allclose(exch, grid.variable("FSAPT_EXCH_AB").np, atol=2.e-5, rtol=0)
+    for term in ("ELST_AB", "INDAB_AB", "INDBA_AB"):
+        np.testing.assert_allclose(fitted.variable("FSAPT_" + term).np, grid.variable("FSAPT_" + term).np,
+                                   atol=1.e-10, rtol=0)
+
+
+@uusing("cuest")
+@uusing("dftd4")
+def test_fsapt_exch_df_rejects_cartesian_basis():
+    """cuEST DF rejects the Cartesian auxiliary basis a Cartesian orbital basis implies;
+    the driver refuses before any SCF instead of failing in F-SAPT exchange."""
+    mol = psi4.geometry(_WATER_DIMER)
+    psi4.set_options({
+        "basis": "6-31g*", "scf_type": "df", "use_cuest": True, "cuest_j_build": "DIRECT",
+        "cuest_k_build": "GRID", "fisapt_fsapt_exch_df": True, "sapt_dft_functional": "HF",
+        "sapt_dft_do_dhf": True, "sapt_dft_grac_compute": "NONE", "sapt_dft_do_fsapt": "FISAPT",
+        "fisapt_fsapt_filepath": "none",
+    })
+    with pytest.raises(psi4.ValidationError, match="spherical-harmonic"):
+        psi4.energy("sapt(dft)-d4(i)", molecule=mol)
+
+
 @uusing("cuest")
 @uusing("dftd4")
 def test_fsapt_non_df_jk_rejects_dfmo():

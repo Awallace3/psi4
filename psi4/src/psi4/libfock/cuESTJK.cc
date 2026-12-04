@@ -969,18 +969,55 @@ SharedMatrix cuESTJK::df_pair_dots(const SharedMatrix& left1, const SharedMatrix
     configure_math_mode();
     size_t free = 0, total = 0;
     if (!cuest_common::device_memory(&free, &total)) throw PSIEXCEPTION("Cannot size the DFMO exchange tile.");
-    const size_t budget = std::min({size_t(1) << 30, free / 8, memory_ * sizeof(double) / 4});
-    const size_t pairs = std::max<size_t>(1, budget / (2 * nq * sizeof(double)));
-    const size_t bblock = std::min(nb, pairs);
-    const size_t ablock = std::min(na, pairs / bblock);
-    cuestWorkspaceDescriptor_t buffers{}, variable{};
-    buffers.deviceBufferSizeInBytes = sizeof(double) * (2 * (ablock + bblock) * nao + (2 * nq + 1) * ablock * bblock);
+    const int cap_mb = options_.get_int("CUEST_DF_PAIR_DOTS_MB");
+    if (cap_mb <= 0) throw PSIEXCEPTION("CUEST_DF_PAIR_DOTS_MB must be positive.");
+    // Everything this step allocates (coefficient blocks, pair factors, dots and
+    // the cuEST DFMO scratch) stays under the cap, so the step does not raise the
+    // run's device peak. The SDK's internal variable buffer is a quarter of it.
+    const size_t cap = std::min(size_t(cap_mb) * 1000000, free - free / 8);
+    PlanParameters<cuestDFMOIntegralsComputeParameters_t> params(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t buffers{}, variable{}, temp{};
+    variable.deviceBufferSizeInBytes = std::min(size_t(2) << 30, cap / 4);
+    auto tile_bytes = [&](size_t a, size_t b) {
+        return sizeof(double) * (2 * (a + b) * nao + (2 * nq + 1) * a * b);
+    };
+    auto scratch_bytes = [&](size_t a, size_t b) {
+        // The edge tiles are smaller; take the largest scratch over all four shapes.
+        cuestWorkspaceDescriptor_t most{};
+        for (size_t l : {a, na % a ? na % a : a})
+            for (size_t r : {b, nb % b ? nb % b : b}) {
+                const uint64_t nl[2] = {l, l}, nr[2] = {r, r};
+                cuestWorkspaceDescriptor_t desc{};
+                CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params.get(),
+                                                                    &variable, &desc, 2, nl, nr, nullptr, nullptr,
+                                                                    nullptr));
+                most.deviceBufferSizeInBytes = std::max(most.deviceBufferSizeInBytes, desc.deviceBufferSizeInBytes);
+                most.hostBufferSizeInBytes = std::max(most.hostBufferSizeInBytes, desc.hostBufferSizeInBytes);
+            }
+        return most;
+    };
+    size_t pairs = std::max<size_t>(1, std::min(na * nb, cap / (2 * nq * sizeof(double))));
+    size_t ablock = 0, bblock = 0;
+    for (;; pairs /= 2) {
+        if (!pairs)
+            throw PSIEXCEPTION("CUEST_DF_PAIR_DOTS_MB is too small for one DF orbital-pair tile; raise it.");
+        bblock = std::min(nb, pairs);
+        ablock = std::min(na, std::max<size_t>(1, pairs / bblock));
+        if (tile_bytes(ablock, bblock) > cap) continue;
+        temp = scratch_bytes(ablock, bblock);
+        if (tile_bytes(ablock, bblock) + temp.deviceBufferSizeInBytes <= cap) break;
+    }
+    const size_t ntiles = ((na + ablock - 1) / ablock) * ((nb + bblock - 1) / bblock);
+    outfile->Printf("    cuEST DF pair dots: %zu x %zu orbital tiles (%zu calls), %.0f MB tiles + %.0f MB scratch, cap %d MB\n",
+                    ablock, bblock, ntiles, tile_bytes(ablock, bblock) / 1e6, temp.deviceBufferSizeInBytes / 1e6,
+                    cap_mb);
+    buffers.deviceBufferSizeInBytes = tile_bytes(ablock, bblock);
     auto storage = plan_workspace(buffers);
+    auto scratch = plan_workspace(temp);
     auto dl = reinterpret_cast<double*>(storage->deviceBuffer);
     auto dr = dl + 2 * ablock * nao;
     auto factors = dr + 2 * bblock * nao;
     auto dots = factors + 2 * nq * ablock * bblock;
-    variable.deviceBufferSizeInBytes = std::min(size_t(2) << 30, free / 4);
 
     auto check = [](cudaError_t status) {
         if (status != cudaSuccess) throw PSIEXCEPTION(std::string("DFMO exchange: ") + cudaGetErrorString(status));
@@ -994,7 +1031,6 @@ SharedMatrix cuESTJK::df_pair_dots(const SharedMatrix& left1, const SharedMatrix
         check(cudaMemcpy(target, packed.data(), row * nao * sizeof(double), cudaMemcpyHostToDevice));
     };
 
-    PlanParameters<cuestDFMOIntegralsComputeParameters_t> params(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS);
     const double one = 1.0, zero = 0.0;
     for (size_t a = 0; a < na; a += ablock) {
         const uint64_t nl[2] = {std::min(ablock, na - a), std::min(ablock, na - a)};
@@ -1002,10 +1038,6 @@ SharedMatrix cuESTJK::df_pair_dots(const SharedMatrix& left1, const SharedMatrix
         for (size_t b = 0; b < nb; b += bblock) {
             const uint64_t nr[2] = {std::min(bblock, nb - b), std::min(bblock, nb - b)};
             upload(right1, right2, b, nr[0], dr);
-            cuestWorkspaceDescriptor_t temp{};
-            CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params.get(), &variable,
-                                                                &temp, 2, nl, nr, dl, dr, factors));
-            auto scratch = plan_workspace(temp);
             CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params.get(), &variable,
                                                   scratch.get(), 2, nl, nr, dl, dr, factors));
             check(cudaDeviceSynchronize());
