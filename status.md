@@ -17,7 +17,7 @@ House rules from the user:
 
 Phoenix, with `A=/storage/project/r-cs207-0/awallace43`:
 
-- **Worktree:** `$A/gits/psi4.ccasp-prod-perf`, branch `ccasp-prod-perf`, based on the production commit `9ec6bd6f9a84748b8dbf2c57d14d9414bcc55941`. All changes are uncommitted (`git diff`).
+- **Worktree:** `$A/gits/psi4.ccasp-prod-perf`, branch `ccasp-prod-perf` (pushed to `origin` = Awallace3/psi4), based on the production commit `9ec6bd6f9a84748b8dbf2c57d14d9414bcc55941`. Six logical commits follow it (`git log 9ec6bd6f..`). patch006 = the source of the commit "Integrate Q on the SCF DFT grid". A build of the branch head includes the updated tests; the code is unchanged. Do not reuse these build dirs for new work: make `patch007` and later.
 - **Builds:** `$A/runs/ccasp-prod-perf-<name>/`, each with `build.sbatch` and `logs/`; patch builds also record `source.diff`. All builds use the production configure with `RelWithDebInfo -O3 -DNDEBUG -g` (debug symbols, no pybind strip). A build takes about 7 minutes. To make a new one, copy a previous `build.sbatch` and sed the directory name.
   - `symbols001`: unmodified base.
   - `patch001`…`patch006`: cumulative patches (see the table below).
