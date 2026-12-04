@@ -322,16 +322,10 @@ void export_isapol(py::module& m) {
     auto solve_rows=[](std::vector<IsaPfitRowProblem> ps, py::function factory, IsaPfitOptions options, bool matrix) {
         if(ps.empty()) throw py::value_error("PFIT requires at least one row problem");
         const auto& p=ps.front(); const size_t nt=ps.size();
-        py::object iterator, design_hash, target_hash;
-        py::object sha256=py::module_::import("hashlib").attr("sha256");
+        py::object iterator;
         size_t expected=0;
         IsaPfitRowSource source;
         source.begin_pass=[&](size_t) {
-            auto dimensions=std::to_string(p.cloud.points)+":"+
-                            std::to_string(p.model.parameter_labels.size());
-            if(matrix) dimensions+=":"+std::to_string(nt);
-            design_hash=sha256(py::bytes("design:"+dimensions));
-            target_hash=sha256(py::bytes("targets:"+dimensions));
             expected=0;
             iterator=py::iter(factory());
         };
@@ -366,30 +360,15 @@ void export_isapol(py::module& m) {
             const size_t design_bytes=count*np*sizeof(double), target_bytes=count*nt*sizeof(double);
             std::memcpy(design,a.data(),design_bytes);
             std::memcpy(targets,b.data(),target_bytes);
-            // Digest the copied bytes actually consumed by C++; separate
-            // streams make identity independent of computational partition.
-            design_hash.attr("update")(py::memoryview::from_memory(
-                reinterpret_cast<const char*>(design),static_cast<py::ssize_t>(design_bytes)));
-            target_hash.attr("update")(py::memoryview::from_memory(
-                reinterpret_cast<const char*>(targets),static_cast<py::ssize_t>(target_bytes)));
             expected+=count;
             return IsaPfitRowBlockInfo{start,count};
-        };
-        source.finish_pass=[&]() {
-            std::string joined=py::cast<std::string>(design_hash.attr("digest")())+
-                               py::cast<std::string>(target_hash.attr("digest")());
-            std::string digest=py::cast<std::string>(sha256(py::bytes(joined)).attr("digest")());
-            std::array<unsigned char,32> result{};
-            if(digest.size()!=result.size()) throw py::value_error("PFIT invalid replay digest");
-            std::memcpy(result.data(),digest.data(),result.size());
-            return result;
         };
         return isa_pfit_solve_rows_multi(ps,source,options);
     };
     m.def("isa_pfit_solve_rows", [solve_rows](IsaPfitRowProblem p, py::function factory, IsaPfitOptions options) {
         return solve_rows({p},factory,options,false).front();
     }, "problem"_a, "block_factory"_a, "options"_a=IsaPfitOptions(),
-       "One complete supplied cloud; bounded float64 blocks and content-verified replay. "
+       "One complete supplied cloud; bounded float64 blocks, replayed without content hashing. "
        "Problem/options are snapshotted; producer memory is external to the kernel budget.");
     m.def("isa_pfit_solve_rows_multi", [solve_rows](std::vector<IsaPfitRowProblem> ps, py::function factory,
                                                     IsaPfitOptions options) {

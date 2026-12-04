@@ -66,29 +66,18 @@ def test_global_row_solver_matches_independent_penalized_equation(solver):
                                np.sum((design @ expected-targets)**2), rtol=1e-12)
 
 
-@pytest.mark.parametrize("change", ["design", "target", "partition"])
-def test_global_row_solver_checks_replay_content_not_block_partition(change):
+def test_global_row_solver_is_independent_of_block_partition():
     from psi4 import core
     problem, design, targets = row_fixture()
     passes = []
 
     def blocks():
-        replay = bool(passes)
+        step = 1 if passes else 2
         passes.append(1)
-        a, b = design.copy(), targets.copy()
-        if replay and change == "design":
-            a[0, 0] += .1
-        if replay and change == "target":
-            b[-1] += .1
-        step = 1 if replay else 2
         for start in range(0, 6, step):
-            yield start, a[start:start+step], b[start:start+step]
+            yield start, design[start:start+step].copy(), targets[start:start+step].copy()
 
-    if change == "partition":
-        assert core.isa_pfit_solve_rows(problem, blocks).diagnostics.data_rows == 6
-    else:
-        with pytest.raises(Exception, match="replay content changed"):
-            core.isa_pfit_solve_rows(problem, blocks)
+    assert core.isa_pfit_solve_rows(problem, blocks).diagnostics.data_rows == 6
 
 
 @pytest.mark.parametrize("kind", ["gap", "early", "extra", "oversized",

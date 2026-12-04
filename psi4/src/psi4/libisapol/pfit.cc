@@ -465,7 +465,7 @@ std::vector<IsaPfitResult> isa_pfit_solve_rows_multi(const std::vector<IsaPfitRo
     require(rows==p.cloud.full_row_count,"wrong complete-cloud packed row count");
     const size_t capacity=p.cloud.maximum_block_rows, np=p.model.parameter_labels.size();
     require(capacity>0,"row block capacity must be positive");
-    require(source.begin_pass && source.next && source.finish_pass,"incomplete row source");
+    require(source.begin_pass && source.next,"incomplete row source");
     size_t payload=mul(capacity,add(np,nt));
     size_t bytes=mul(add(payload,np),sizeof(double));
     std::array<unsigned char,32> first_digest{};
@@ -487,9 +487,11 @@ std::vector<IsaPfitResult> isa_pfit_solve_rows_multi(const std::vector<IsaPfitRo
             consume(0,expected,block.rows,design.data(),targets.data());
             expected=add(expected,block.rows);
         }
-        auto digest=source.finish_pass();
-        if(!pass) first_digest=digest;
-        else require(digest==first_digest,"row source replay content changed");
+        if(source.finish_pass) {
+            auto digest=source.finish_pass();
+            if(!pass) first_digest=digest;
+            else require(digest==first_digest,"row source replay content changed");
+        }
     };
     std::vector<const IsaPfitRowProblem*> pointers;
     for(const auto& q:ps) pointers.push_back(&q);

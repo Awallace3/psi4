@@ -78,9 +78,10 @@ struct IsaPfitRowProblem {
 struct IsaPfitRowBlockInfo { size_t packed_start = 0, rows = 0; };
 /// Native callbacks are trusted bounded-buffer producers. Destinations are
 /// borrowed only during next(), never retained or overrun. rows=0 denotes EOF.
-/// finish_pass must digest actual row/target content, independently of block
-/// partition. Successful fits require identical assembly/residual digests.
-/// The Python adapter computes digests itself and checks arrays before copying.
+/// finish_pass is optional. When set, it must digest actual row/target content,
+/// independently of block partition, and successful fits require identical
+/// assembly/residual digests. The Python adapter leaves it unset: hashing every
+/// streamed row cost more than the SCF for no scientific check.
 struct IsaPfitRowSource {
     std::function<void(size_t)> begin_pass;
     std::function<IsaPfitRowBlockInfo(size_t, size_t, double*, double*)> next;
