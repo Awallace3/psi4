@@ -46,6 +46,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -973,18 +974,120 @@ __global__ void lccsd_bf_unpack_kernel(
     }
 }
 
+inline bool lccsd_cuda_graph_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* env = std::getenv("PSI4_DLPNO_NO_CUDA_GRAPH");
+        return !(env && env[0] == '1');
+    }();
+    return enabled;
+}
+
+struct LccsdGraphCache {
+    cudaGraphExec_t exec = nullptr;
+    bool warmed = false;
+    bool disabled = false;
+
+    void reset() noexcept {
+        if (exec) {
+            cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+        warmed = false;
+        disabled = false;
+    }
+
+    template <typename Fn>
+    void run(cudaStream_t stream, bool allow_graph, Fn&& body) {
+        if (!allow_graph || disabled || !lccsd_cuda_graph_enabled()) {
+            body();
+            return;
+        }
+        if (!warmed) {
+            body();
+            warmed = true;
+            return;
+        }
+        if (exec != nullptr) {
+            CHECK_CUDA(cudaGraphLaunch(exec, stream));
+            return;
+        }
+        // One-time capture on call 1 (all cuBLAS handles & workspaces already warmed on call 0).
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        cudaError_t cap_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (cap_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            disabled = true;
+            body();
+            return;
+        }
+        bool capture_active = true;
+        cudaGraph_t graph = nullptr;
+        try {
+            body();
+            cap_err = cudaStreamEndCapture(stream, &graph);
+            capture_active = false;
+        } catch (...) {
+            if (capture_active) {
+                cudaGraph_t tmp = nullptr;
+                (void)cudaStreamEndCapture(stream, &tmp);
+                if (tmp) cudaGraphDestroy(tmp);
+            }
+            (void)cudaGetLastError();
+            disabled = true;
+            body();
+            return;
+        }
+        if (cap_err == cudaSuccess && graph != nullptr) {
+#if CUDART_VERSION >= 12000
+            cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+#else
+            cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+            cudaGraphDestroy(graph);
+            if (inst_err == cudaSuccess && exec != nullptr) {
+                CHECK_CUDA(cudaGraphLaunch(exec, stream));
+                return;
+            }
+            if (exec) {
+                cudaGraphExecDestroy(exec);
+                exec = nullptr;
+            }
+        } else if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        (void)cudaGetLastError();
+        disabled = true;
+        body();
+    }
+
+    ~LccsdGraphCache() noexcept { reset(); }
+    LccsdGraphCache() = default;
+    LccsdGraphCache(const LccsdGraphCache&) = delete;
+    LccsdGraphCache& operator=(const LccsdGraphCache&) = delete;
+};
+
 struct LccsdBfStreams {
-    static constexpr int kN = 4;
+    static constexpr int kN = 8;
     cudaStream_t streams[kN] = {};
     cublasHandle_t handles[kN] = {};
     LccsdGpuBuf<uint8_t> ws[kN];
+    cublasHandle_t main_handle = nullptr;
+    LccsdGpuBuf<uint8_t> main_ws;
     cudaEvent_t ev_fork = nullptr;
     cudaEvent_t ev_join[kN] = {};
     size_t ws_bytes_each = 0;
 
-    void init(size_t ws_per_stream) {
+    void init(size_t ws_per_stream, cudaStream_t main_stream) {
         ws_bytes_each = ws_per_stream;
         CHECK_CUDA(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        CHECK_CUBLAS(cublasCreate(&main_handle));
+        CHECK_CUBLAS(cublasSetStream(main_handle, main_stream));
+        CHECK_CUBLAS(cublasSetMathMode(main_handle, CUBLAS_DEFAULT_MATH));
+        CHECK_CUBLAS(cublasSetPointerMode(main_handle, CUBLAS_POINTER_MODE_HOST));
+        if (ws_per_stream > 0) {
+            main_ws.ensure(ws_per_stream, "LCCSD BF main cublas ws");
+            CHECK_CUBLAS(cublasSetWorkspace(main_handle, main_ws.get(), ws_per_stream));
+        }
         for (int k = 0; k < kN; ++k) {
             CHECK_CUDA(cudaStreamCreateWithFlags(&streams[k], cudaStreamNonBlocking));
             CHECK_CUBLAS(cublasCreate(&handles[k]));
@@ -1020,6 +1123,8 @@ struct LccsdBfStreams {
             if (streams[k]) cudaStreamDestroy(streams[k]);
             ws[k].reset();
         }
+        if (main_handle) cublasDestroy(main_handle);
+        main_ws.reset();
         if (ev_fork) cudaEventDestroy(ev_fork);
     }
 
@@ -1721,8 +1826,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             total_pao_idx * sizeof(int);
     }
 
-    const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
-    const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN) * bf_ws_each;
+    const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (4ULL << 20) : (2ULL << 20);
+    const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN + 1) * bf_ws_each;
 
     // When use_dev_ovl / use_dev_ints == true, those tensors are ALREADY allocated on the GPU
     // (reflected in free_bytes & already_held).
@@ -1738,9 +1843,14 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     if (solver_fixed_bytes + min_edge_scratch > (avail_budget * 4) / 5) {
         return false;
     }
-    const size_t max_edge_cap = (total_bytes > (36ULL << 30)) ? (3072ULL << 20) : (1024ULL << 20);
+    const size_t max_edge_cap =
+        (total_bytes > (64ULL << 30))
+            ? (24576ULL << 20)
+            : ((total_bytes > (36ULL << 30))
+                   ? (12288ULL << 20)
+                   : ((total_bytes > (18ULL << 30)) ? (2048ULL << 20) : (1024ULL << 20)));
     const size_t edge_scratch_budget =
-        std::max<size_t>(min_edge_scratch, std::min<size_t>(max_edge_cap, (avail_budget - solver_fixed_bytes) / 3));
+        std::max<size_t>(min_edge_scratch, std::min<size_t>(max_edge_cap, (avail_budget - solver_fixed_bytes) / 2));
 
     // Helper to look up S_PNO(p, q) (or its transpose if want_trans == true).
     struct OvlRef {
@@ -2003,14 +2113,54 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     double* d_KA_ptr = nullptr;
     args.state.ensure_device_outputs(d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, d_beta_ptr, d_KA_ptr);
 
-    // Unified scratch pool bounded strictly by edge_scratch_budget.
+    // Unified scratch pool bounded strictly by edge_scratch_budget, smart-sized to actual BF + stage need
+    // so large GPUs fit BF in minimal chunks without over-allocating multi-GiB pools on small molecules!
+    size_t bf_total_s_elems = 0;
+    size_t bf_total_wg_elems = 0;
+    size_t bf_all_s_cols = 0;
+    for (int s = 0; s < n_strong_u; ++s) {
+        const auto& sp = strong_refs[s];
+        const int np = sp.npno;
+        if (np == 0) continue;
+        bf_all_s_cols += static_cast<size_t>(np);
+        const auto& lmos = args.lmopair_to_lmos[sp.ij];
+        const int nl = sp.nlmo;
+        for (int k_ij = 0; k_ij < nl; ++k_ij) {
+            const int k = lmos[k_ij];
+            for (int l_ij = k_ij; l_ij < nl; ++l_ij) {
+                const int kl = args.i_j_to_ij[k][lmos[l_ij]];
+                if (kl == -1 || args.n_pno[kl] == 0) continue;
+                const int u_kl = pair_to_upair[kl];
+                const int n_kl = args.n_pno[unique_pairs[u_kl]];
+                bf_total_s_elems += static_cast<size_t>(n_kl) * static_cast<size_t>(np);
+                if (semi_direct_bf) {
+                    bf_total_wg_elems += static_cast<size_t>(u_npao[u_kl]) * static_cast<size_t>(np);
+                }
+            }
+        }
+    }
+    const size_t bf_one_chunk_doubles =
+        semi_direct_bf
+            ? std::max(7 * bf_total_s_elems,
+                       std::max((7 * bf_total_wg_elems + 4) / 5, 7 * static_cast<size_t>(nbf) * bf_all_s_cols))
+            : (6 * bf_total_s_elems);
+    const size_t non_bf_cap = (total_bytes > (36ULL << 30)) ? (1024ULL << 20) : (256ULL << 20);
+    const size_t non_bf_need_bytes =
+        std::max<size_t>(min_edge_scratch, std::min<size_t>(non_bf_cap, 8 * tot_vv * sizeof(double) + (64ULL << 20)));
+    const size_t bf_need_bytes =
+        (bf_one_chunk_doubles > (edge_scratch_budget / sizeof(double)))
+            ? edge_scratch_budget
+            : (bf_one_chunk_doubles * sizeof(double) + (16ULL << 20));
+    const size_t actual_edge_bytes =
+        std::max<size_t>(min_edge_scratch, std::min<size_t>(edge_scratch_budget, std::max(non_bf_need_bytes, bf_need_bytes)));
+
     // Aliased cleanly across sequential stages:
     //   - Fkj'' / gamma / delta / C / D / G: d_scr1 (42%), d_scr2 (42%), d_scr3 (16%)
     //   - B_ij + F_bc'' full-memory mode: d_bf_Su==d_bf_Ss (1/6), d_bf_Wu (2/6), d_bf_W3s (3/6)
     //   - B_ij + F_bc'' semi-direct mode:
     //       Phase A: d_bf_Su (1/7), d_bf_Wchunk (1/7), d_bf_Xchunk (1/7) -> then d_bf_Wg (5/7)
     //       Phase B: d_bf_Su (1/7), d_bf_Ss (1/7), d_bf_Wu (2/7), d_bf_W3s (3/7)
-    const size_t edge_pool_doubles = std::max<size_t>(7ULL << 20, edge_scratch_budget / sizeof(double));
+    const size_t edge_pool_doubles = std::max<size_t>(7ULL << 20, actual_edge_bytes / sizeof(double));
     LccsdGpuBuf<double> d_edge_pool(edge_pool_doubles, "LCCSD edge pool");
     const size_t scratch_half_doubles = (edge_pool_doubles * 42) / 100;
     const size_t scr_third_doubles = edge_pool_doubles - 2 * scratch_half_doubles;
@@ -2031,7 +2181,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdGpuBuf<double> d_M_ukl(std::max<size_t>(1, tot_mkl), "LCCSD BF M_ukl");
     LccsdGpuBuf<double> d_bf_C3(std::max<size_t>(1, 3 * tot_fab_s), "LCCSD BF C3");
     LccsdBfStreams bf_streams;
-    bf_streams.init(bf_ws_each);
+    bf_streams.init(bf_ws_each, stream_handle);
+    LccsdGraphCache bf_graph;
 
     // 4. Pre-build ALL static GPU execution plans ONCE!
 
@@ -3317,19 +3468,19 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             CHECK_CUDA(cudaGetLastError());
         }
 
-        // B_ij & F_bc'' (Phase 5A Tensor-Core cuBLAS engine across 4 concurrent streams)
+        // B_ij & F_bc'' (Phase 7B: 8-stream cuBLAS Tensor-Core engine + CUDA Graph capture!)
         ev_timer.mark(5, stream_handle);
-        if (tot_fab_s > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_Fbc_dt.get(), d_Fab.get(), tot_fab_s * sizeof(double),
-                                       cudaMemcpyDeviceToDevice, stream_handle));
-            CHECK_CUDA(cudaMemsetAsync(d_B_or_E.get(), 0, tot_fab_s * sizeof(double), stream_handle));
-        }
-        if (n_bf_mkl_descs > 0) {
-            lccsd_pack_bf_mkl_kernel<<<static_cast<unsigned int>(n_bf_mkl_descs), 128, 0, stream_handle>>>(
-                n_bf_mkl_descs, d_bf_mkl_descs.get());
-            CHECK_CUDA(cudaGetLastError());
-        }
-        {
+        bf_graph.run(stream_handle, !bf_chunks.empty(), [&]() {
+            if (tot_fab_s > 0) {
+                CHECK_CUDA(cudaMemcpyAsync(d_Fbc_dt.get(), d_Fab.get(), tot_fab_s * sizeof(double),
+                                           cudaMemcpyDeviceToDevice, stream_handle));
+                CHECK_CUDA(cudaMemsetAsync(d_B_or_E.get(), 0, tot_fab_s * sizeof(double), stream_handle));
+            }
+            if (n_bf_mkl_descs > 0) {
+                lccsd_pack_bf_mkl_kernel<<<static_cast<unsigned int>(n_bf_mkl_descs), 128, 0, stream_handle>>>(
+                    n_bf_mkl_descs, d_bf_mkl_descs.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
             const double one = 1.0, zero = 0.0;
             for (const auto& ch : bf_chunks) {
                 if (semi_direct_bf) {
@@ -3343,7 +3494,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                         CHECK_CUDA(cudaGetLastError());
 
                         CHECK_CUBLAS(cublasDgemm(
-                            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                            bf_streams.main_handle, CUBLAS_OP_N, CUBLAS_OP_N,
                             ch.S_cols, nbf, nbf,
                             &one, d_bf_Xchunk, ch.S_cols, d_S_pao.get(), nbf,
                             &zero, d_bf_Wchunk, ch.S_cols));
@@ -3372,7 +3523,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     CHECK_CUDA(cudaGetLastError());
                 }
 
-                // Step 1b: W_u [2*n_kl, N_u] = M_u [2*n_kl, n_kl] * S_u [n_kl, N_u] via 4-stream cublasDgemm
+                // Step 1b: W_u [2*n_kl, N_u] = M_u [2*n_kl, n_kl] * S_u [n_kl, N_u] via 8-stream cublasDgemm
                 bf_streams.fork_from(stream_handle);
                 for (size_t lu = 0; lu < ch.u_slabs.size(); ++lu) {
                     const auto& us = ch.u_slabs[lu];
@@ -3389,7 +3540,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     ch.n_edges, ch.d_edges.get());
                 CHECK_CUDA(cudaGetLastError());
 
-                // Step 3: C3 [np, 3*np] += S_by_s^T [np, K_s] * W3_by_s [K_s, 3*np] via 4-stream cublasDgemm
+                // Step 3: C3 [np, 3*np] += S_by_s^T [np, K_s] * W3_by_s [K_s, 3*np] via 8-stream cublasDgemm
                 bf_streams.fork_from(stream_handle);
                 for (size_t ls = 0; ls < ch.s_slabs.size(); ++ls) {
                     const auto& ss = ch.s_slabs[ls];
@@ -3407,12 +3558,12 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     n_bf_unpack, d_bf_unpack_descs.get());
                 CHECK_CUDA(cudaGetLastError());
             }
-        }
-        if (n_sym_descs > 0) {
-            lccsd_sym_add_strong_kernel<<<static_cast<unsigned int>(n_sym_descs), 128, 0, stream_handle>>>(
-                n_sym_descs, d_sym_be_descs.get());
-            CHECK_CUDA(cudaGetLastError());
-        }
+            if (n_sym_descs > 0) {
+                lccsd_sym_add_strong_kernel<<<static_cast<unsigned int>(n_sym_descs), 128, 0, stream_handle>>>(
+                    n_sym_descs, d_sym_be_descs.get());
+                CHECK_CUDA(cudaGetLastError());
+            }
+        });
         ev_timer.mark(6, stream_handle);
 
         // E_ij (reuses d_B_or_E)
@@ -3621,7 +3772,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
 
     outfile->Printf(
-        "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
+        "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu, bf_graph=%s):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
         q_resident ? "GPU-resident" : "host/disk-streamed",
@@ -3630,8 +3781,9 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         use_dev_ovl ? "zero-copy" : "uploaded",
         semi_direct_bf ? ", semi-direct BF" : "",
         static_cast<double>(solver_fixed_bytes) / (1024.0 * 1024.0),
-        static_cast<double>(edge_scratch_budget) / (1024.0 * 1024.0),
+        static_cast<double>(edge_pool_doubles * sizeof(double)) / (1024.0 * 1024.0),
         bf_chunks.size(),
+        bf_graph.exec ? "on" : "off",
         t_setup_s, t_q_s, t_fock_r1_s, t_gd_s, t_bf_s, t_cdeg_s, t_upd_s, t_d2h_s);
 
     return true;

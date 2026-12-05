@@ -48,6 +48,7 @@ namespace psi {
 namespace dlpno {
 
 #ifdef USING_cuEST
+struct CuestDfPlanCache;
 class DlpnoGpuCcsdState;
 class DlpnoGpuLmp2;
 class DlpnoGpuQia;
@@ -138,6 +139,8 @@ class DLPNO : public Wavefunction {
 #ifdef USING_cuEST
     /// Optional device-resident dense (Q|iu) handoff for GPU DF Ints -> GPU PNO Transform
     std::unique_ptr<DlpnoGpuQia> gpu_qia_;
+    /// Optional cached cuESTMOInts plan + J^{+1/2} reused across compute_qia_cuest() -> compute_qij_qab_cuest()
+    std::unique_ptr<CuestDfPlanCache> cuest_df_cache_;
 #endif
     /// PAO/PAO three-index integrals
     std::vector<SharedMatrix> qab_;
