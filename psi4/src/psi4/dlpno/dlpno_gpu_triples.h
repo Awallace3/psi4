@@ -106,8 +106,8 @@ struct DlpnoGpuT0Args {
     const std::vector<std::vector<int>>& lmotriplet_to_ribfs;
     const std::vector<std::vector<int>>& lmotriplet_to_lmos;
     const std::vector<std::vector<int>>& lmotriplet_to_paos;
-    const std::vector<SharedMatrix>& X_tno;
-    const std::vector<SharedVector>& e_tno;
+    std::vector<SharedMatrix>& X_tno;
+    std::vector<SharedVector>& e_tno;
     const std::vector<int>& n_tno;
 
     // Host fallback DF inputs (used if df_on_gpu == false under tight DLPNO_GPU_MEMORY_MB)

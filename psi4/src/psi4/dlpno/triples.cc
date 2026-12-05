@@ -224,34 +224,46 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
 
     double t_cut_mkn_triples = (prescreening) ? options_.get_double("T_CUT_MKN_TRIPLES_PRE") : options_.get_double("T_CUT_MKN_TRIPLES");
 
-    for (size_t i = 0; i < naocc; ++i) {
+    std::vector<int> bf_to_center(nbf);
+    for (int u = 0; u < nbf; ++u) {
+        bf_to_center[u] = basisset_->function_to_center(u);
+    }
+    const double* const* S_ptr = reference_wavefunction_->S()->pointer();
+    const double* const* C_lmo_ptr = C_lmo_->pointer();
+
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < naocc; ++i) {
         // atomic mulliken populations for this orbital
         std::vector<double> mkn_pop(natom, 0.0);
+        std::vector<double> c_col(nbf);
+        std::vector<double> p_diag(nbf);
 
-        auto P_i = reference_wavefunction_->S()->clone();
-
-        for (size_t u = 0; u < nbf; u++) {
-            P_i->scale_row(0, u, C_lmo_->get(u, i));
-            P_i->scale_column(0, u, C_lmo_->get(u, i));
+        for (int u = 0; u < nbf; ++u) {
+            const double c_u = C_lmo_ptr[u][i];
+            c_col[u] = c_u;
+            p_diag[u] = (S_ptr[u][u] * c_u) * c_u;
         }
 
-        for (size_t u = 0; u < nbf; u++) {
-            int centerU = basisset_->function_to_center(u);
-            double p_uu = P_i->get(u, u);
+        for (int u = 0; u < nbf; ++u) {
+            const int centerU = bf_to_center[u];
+            const double c_u = c_col[u];
+            const double p_uu = p_diag[u];
+            const double* S_u = S_ptr[u];
 
-            for (size_t v = 0; v < nbf; v++) {
-                int centerV = basisset_->function_to_center(v);
-                double p_vv = P_i->get(v, v);
+            for (int v = 0; v < nbf; ++v) {
+                const int centerV = bf_to_center[v];
+                const double p_vv = p_diag[v];
 
                 // off-diag pops (p_uv) split between u and v prop to diag pops
-                double p_uv = P_i->get(u, v);
-                mkn_pop[centerU] += p_uv * ((p_uu) / (p_uu + p_vv));
-                mkn_pop[centerV] += p_uv * ((p_vv) / (p_uu + p_vv));
+                const double p_uv = (S_u[v] * c_u) * c_col[v];
+                const double denom = p_uu + p_vv;
+                mkn_pop[centerU] += p_uv * (p_uu / denom);
+                mkn_pop[centerV] += p_uv * (p_vv / denom);
             }
         }
 
         // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
-        for (size_t a = 0; a < natom; a++) {
+        for (int a = 0; a < natom; ++a) {
             if (fabs(mkn_pop[a]) > t_cut_mkn_triples) {
                 lmo_to_riatoms[i].push_back(a);
 
