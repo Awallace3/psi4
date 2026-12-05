@@ -4007,13 +4007,35 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
         CHECK_CUDA(cudaMemcpyAsync(d_pref.get(), h_pref.data(), n_triplets * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
     }
 
-    // Order triplets by ntno descending so chunks group like-sized tensors tightly.
+    // Order triplets by ntno descending, then greedy-color the triplet coupling graph so each color is an
+    // independent set: updating each color in parallel on GPU is 100% exact Gauss-Seidel (zero Jacobi slowdown!).
     std::vector<int> triplets_by_ntno(n_triplets);
     for (int ijk = 0; ijk < n_triplets; ++ijk) triplets_by_ntno[ijk] = ijk;
     std::sort(triplets_by_ntno.begin(), triplets_by_ntno.end(), [&](int a, int b) {
         if (args.n_tno[a] != args.n_tno[b]) return args.n_tno[a] > args.n_tno[b];
         return a < b;
     });
+    std::vector<int> triplet_color(n_triplets, -1);
+    std::vector<int> used_stamp;
+    int n_colors = 0;
+    for (int u : triplets_by_ntno) {
+        if (args.n_tno[u] <= 0) continue;
+        for (const auto& tm : nbr_terms[u]) {
+            const int c = triplet_color[tm.nbr];
+            if (c >= 0) {
+                if (c >= static_cast<int>(used_stamp.size())) used_stamp.resize(c + 1, -1);
+                used_stamp[c] = u;
+            }
+        }
+        int chosen = 0;
+        while (chosen < static_cast<int>(used_stamp.size()) && used_stamp[chosen] == u) ++chosen;
+        triplet_color[u] = chosen;
+        if (chosen >= n_colors) n_colors = chosen + 1;
+    }
+    std::vector<std::vector<int>> color_triplets(n_colors);
+    for (int u : triplets_by_ntno) {
+        if (triplet_color[u] >= 0) color_triplets[triplet_color[u]].push_back(u);
+    }
 
     const size_t rem_chunk_budget =
         (rem_iter_budget > (s_edges_cached ? s_edges_bytes : 0) + (32ULL << 20))
@@ -4071,248 +4093,249 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
             CHECK_CUDA(cudaMemsetAsync(d_rms.get(), 0, static_cast<size_t>(n_triplets) * sizeof(double), stream_handle));
         }
 
-        active.clear();
-        for (int ijk : triplets_by_ntno) {
-            if (args.n_tno[ijk] <= 0) continue;
-            if (std::fabs(args.e_ijk[ijk] - e_ijk_old[ijk]) < std::fabs(e_ijk_old[ijk] * T_CUT_ITER)) continue;
-            active.push_back(ijk);
-        }
-
-        const int n_act = static_cast<int>(active.size());
-        int pos = 0;
-        while (pos < n_act) {
-            const int n_first = args.n_tno[active[pos]];
-            size_t r_elems = static_cast<size_t>(n_first) * n_first * n_first;
-            int end_pos = pos + 1;
-            while (end_pos < n_act) {
-                const int B_try = end_pos - pos + 1;
-                const int n_cur = args.n_tno[active[end_pos]];
-                const size_t add_r = static_cast<size_t>(n_cur) * n_cur * n_cur;
-                if (B_try > 512) break;
-                if (B_try > 16 && n_cur * 2 < n_first) break;
-                if ((r_elems + add_r) * sizeof(double) > r_chunk_budget) break;
-                r_elems += add_r;
-                ++end_pos;
-            }
-            const int B = end_pos - pos;
-
-            h_tr.resize(B);
-            chunk_tstart.resize(B);
-            chunk_tend.resize(B);
-            chunk_tasks.clear();
-            size_t r_cur = 0;
-            size_t max_chunk_n3 = 1;
-            for (int b = 0; b < B; ++b) {
-                const int ijk = active[pos + b];
-                int i, j, k;
-                std::tie(i, j, k) = args.ijk_to_i_j_k[ijk];
-                const int n = args.n_tno[ijk];
-                const size_t n3 = static_cast<size_t>(n) * n * n;
-                max_chunk_n3 = std::max(max_chunk_n3, n3);
-                h_tr[b] = {
-                    ijk, n,
-                    st.f_lmo_diag[i] + st.f_lmo_diag[j] + st.f_lmo_diag[k],
-                    st.iter_t_n3_off[ijk], st.iter_t_e_off[ijk], r_cur,
-                    0, 0
-                };
-                r_cur += n3;
-                chunk_tstart[b] = static_cast<int>(chunk_tasks.size());
-                for (const auto& tm : nbr_terms[ijk]) {
-                    chunk_tasks.push_back({b, ijk, n, tm.nbr, args.n_tno[tm.nbr], tm.perm_idx, tm.coeff, tm.edge_id, tm.transS});
-                }
-                chunk_tend[b] = static_cast<int>(chunk_tasks.size());
+        for (int col = 0; col < n_colors; ++col) {
+            active.clear();
+            for (int ijk : color_triplets[col]) {
+                if (std::fabs(args.e_ijk[ijk] - e_ijk_old[ijk]) < std::fabs(e_ijk_old[ijk] * T_CUT_ITER)) continue;
+                active.push_back(ijk);
             }
 
-            // Initialize R_chunk[b] = W_ijk + T_ijk * (e_a + e_b + e_c - f_ijk)
-            d_tr.ensure(B, "Iter d_tr");
-            d_R_chunk.ensure(std::max<size_t>(1, r_cur), "Iter d_R_chunk");
-            CHECK_CUDA(cudaMemcpyAsync(d_tr.get(), h_tr.data(), B * sizeof(TriplesIterChunkTriplet), cudaMemcpyHostToDevice, stream_handle));
-            const unsigned int bpt_r = static_cast<unsigned int>(std::min<size_t>(16, std::max<size_t>(1, (max_chunk_n3 + 255) / 256)));
-            triples_iter_init_r_chunk_kernel<<<dim3(bpt_r, static_cast<unsigned int>(B)), 256, 0, stream_handle>>>(
-                B, d_tr.get(), st.d_iter_W.get(), st.d_iter_T.get(), st.d_iter_e_tno.get(), d_R_chunk.get());
-            CHECK_CUDA(cudaGetLastError());
-
-            // If S edges are not cached globally, compute unique S_e for this chunk on-the-fly.
-            if (!s_edges_cached && !chunk_tasks.empty()) {
-                chunk_eids.clear();
-                chunk_s_offs.clear();
-                size_t cs_tot = 0;
-                for (const auto& ct : chunk_tasks) {
-                    if (edge_to_chunk_slot[ct.edge_id] == -1) {
-                        edge_to_chunk_slot[ct.edge_id] = static_cast<int>(chunk_eids.size());
-                        chunk_eids.push_back(ct.edge_id);
-                        chunk_s_offs.push_back(cs_tot);
-                        cs_tot += static_cast<size_t>(args.n_tno[edge_a[ct.edge_id]]) *
-                                  static_cast<size_t>(args.n_tno[edge_b[ct.edge_id]]);
-                    }
+            const int n_act = static_cast<int>(active.size());
+            int pos = 0;
+            while (pos < n_act) {
+                const int n_first = args.n_tno[active[pos]];
+                size_t r_elems = static_cast<size_t>(n_first) * n_first * n_first;
+                int end_pos = pos + 1;
+                while (end_pos < n_act) {
+                    const int B_try = end_pos - pos + 1;
+                    const int n_cur = args.n_tno[active[end_pos]];
+                    const size_t add_r = static_cast<size_t>(n_cur) * n_cur * n_cur;
+                    if (B_try > 512) break;
+                    if (B_try > 16 && n_cur * 2 < n_first) break;
+                    if ((r_elems + add_r) * sizeof(double) > r_chunk_budget) break;
+                    r_elems += add_r;
+                    ++end_pos;
                 }
-                d_S_chunk.ensure(std::max<size_t>(1, cs_tot), "Iter S_chunk");
-                compute_s_edges(chunk_eids, chunk_s_offs, d_S_chunk.get());
-            }
+                const int B = end_pos - pos;
 
-            // Sub-batch chunk_tasks so d_bufA + d_bufB stays strictly within task_buf_budget (and <= 32768 tasks).
-            const int n_ctasks = static_cast<int>(chunk_tasks.size());
-            int ts = 0;
-            while (ts < n_ctasks) {
-                size_t sum_p0 = 0, sum_m1 = 0, sum_m2 = 0, sum_at = 0, sum_m3 = 0;
-                int te = ts;
-                while (te < n_ctasks && (te - ts) < 32768) {
-                    const auto& ct = chunk_tasks[te];
-                    const size_t no = static_cast<size_t>(ct.n_old);
-                    const size_t nn = static_cast<size_t>(ct.n_new);
-                    const size_t add_p0 = (ct.perm_idx != 0) ? (no * no * no) : 0;
-                    const size_t add_m1 = nn * no * no;
-                    const size_t add_m2 = nn * nn * no;
-                    const size_t add_at = nn * nn * no;
-                    const size_t add_m3 = nn * nn * nn;
-                    const size_t try_A = std::max({sum_p0 + add_p0, sum_m2 + add_m2, sum_m3 + add_m3});
-                    const size_t try_B = std::max(sum_m1 + add_m1, sum_at + add_at);
-                    if (te > ts && (try_A + try_B) * sizeof(double) > task_buf_budget) break;
-                    sum_p0 += add_p0;
-                    sum_m1 += add_m1;
-                    sum_m2 += add_m2;
-                    sum_at += add_at;
-                    sum_m3 += add_m3;
-                    ++te;
-                }
-                const int nt_sub = te - ts;
-                const size_t need_A = std::max({size_t(1), sum_p0, sum_m2, sum_m3});
-                const size_t need_B = std::max({size_t(1), sum_m1, sum_at});
-                d_bufA.ensure(need_A, "Iter bufA");
-                d_bufB.ensure(need_B, "Iter bufB");
-
-                h_perm.clear();
-                h_g0.resize(nt_sub);
-                h_g2.resize(nt_sub);
-                h_tr_acb.resize(nt_sub);
-                h_g1.resize(nt_sub);
-                h_accum.resize(nt_sub);
-
-                size_t off_p0 = 0, off_m1 = 0, off_m2 = 0, off_at = 0, off_m3 = 0;
-                size_t max_perm_n3 = 1, max_tr_tot = 1;
-                for (int ti = 0; ti < nt_sub; ++ti) {
-                    const auto& ct = chunk_tasks[ts + ti];
-                    const int nn = ct.n_new;
-                    const int no = ct.n_old;
-                    const size_t no_sz = static_cast<size_t>(no);
-                    const size_t nn_sz = static_cast<size_t>(nn);
-
-                    const double* S_ptr = s_edges_cached
-                                              ? (d_S_edges.get() + edge_s_off[ct.edge_id])
-                                              : (d_S_chunk.get() + chunk_s_offs[edge_to_chunk_slot[ct.edge_id]]);
-                    const int ldS = (ct.transS == 0) ? no : nn;
-
-                    const double* P0_ptr = nullptr;
-                    if (ct.perm_idx == 0) {
-                        P0_ptr = st.d_iter_T.get() + st.iter_t_n3_off[ct.nbr];
-                    } else {
-                        double* dst_p0 = d_bufA.get() + off_p0;
-                        h_perm.push_back({st.d_iter_T.get() + st.iter_t_n3_off[ct.nbr], dst_p0, no, ct.perm_idx});
-                        P0_ptr = dst_p0;
-                        off_p0 += no_sz * no_sz * no_sz;
-                        max_perm_n3 = std::max(max_perm_n3, no_sz * no_sz * no_sz);
-                    }
-                    double* M1_ptr = d_bufB.get() + off_m1;
-                    off_m1 += nn_sz * no_sz * no_sz;
-                    double* M2_ptr = d_bufA.get() + off_m2;
-                    off_m2 += nn_sz * nn_sz * no_sz;
-                    double* AT_ptr = d_bufB.get() + off_at;
-                    off_at += nn_sz * nn_sz * no_sz;
-                    double* M3_ptr = d_bufA.get() + off_m3;
-                    off_m3 += nn_sz * nn_sz * nn_sz;
-                    max_tr_tot = std::max(max_tr_tot, nn_sz * nn_sz * no_sz);
-
-                    // Mode 0: row-major M1[nn, no^2] = op_S(S)[nn, no] * P0[no, no^2]
-                    //         col-major M1^T[no^2, nn] = P0^T[no^2, no] * opB(S_cm)[no, nn]
-                    h_g0[ti] = {
-                        CUBLAS_OP_N, ct.transS ? CUBLAS_OP_T : CUBLAS_OP_N,
-                        no * no, nn, no,
-                        no * no, ldS, no * no,
-                        1.0, 0.0,
-                        P0_ptr, S_ptr, M1_ptr,
-                    };
-
-                    // Mode 2: row-major M2[nn * no, nn] = M1[nn * no, no] * op_ST(S)[no, nn]
-                    //         col-major M2^T[nn, nn * no] = opA(S_cm)[nn, no] * M1^T[no, nn * no]
-                    h_g2[ti] = {
-                        (ct.transS == 0) ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
-                        nn, nn * no, no,
-                        ldS, no, nn,
-                        1.0, 0.0,
-                        S_ptr, M1_ptr, M2_ptr,
-                    };
-
-                    // Transpose (a, c_old, b_new) -> (a, b_new, c_old)
-                    h_tr_acb[ti] = {M2_ptr, AT_ptr, nn, no};
-
-                    // Mode 1: row-major M3[nn^2, nn] = AT[nn^2, no] * op_ST(S)[no, nn]
-                    //         col-major M3^T[nn, nn^2] = opA(S_cm)[nn, no] * AT^T[no, nn^2]
-                    h_g1[ti] = {
-                        (ct.transS == 0) ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
-                        nn, nn * nn, no,
-                        ldS, no, nn,
-                        1.0, 0.0,
-                        S_ptr, AT_ptr, M3_ptr,
-                    };
-
-                    h_accum[ti] = {M3_ptr, ct.coeff};
-                }
-
+                h_tr.resize(B);
+                chunk_tstart.resize(B);
+                chunk_tend.resize(B);
+                chunk_tasks.clear();
+                size_t r_cur = 0;
+                size_t max_chunk_n3 = 1;
                 for (int b = 0; b < B; ++b) {
-                    const int s = std::max(chunk_tstart[b], ts);
-                    const int e = std::min(chunk_tend[b], te);
-                    if (s < e) {
-                        h_tr[b].task_start = s - ts;
-                        h_tr[b].task_end = e - ts;
-                    } else {
-                        h_tr[b].task_start = 0;
-                        h_tr[b].task_end = 0;
+                    const int ijk = active[pos + b];
+                    int i, j, k;
+                    std::tie(i, j, k) = args.ijk_to_i_j_k[ijk];
+                    const int n = args.n_tno[ijk];
+                    const size_t n3 = static_cast<size_t>(n) * n * n;
+                    max_chunk_n3 = std::max(max_chunk_n3, n3);
+                    h_tr[b] = {
+                        ijk, n,
+                        st.f_lmo_diag[i] + st.f_lmo_diag[j] + st.f_lmo_diag[k],
+                        st.iter_t_n3_off[ijk], st.iter_t_e_off[ijk], r_cur,
+                        0, 0
+                    };
+                    r_cur += n3;
+                    chunk_tstart[b] = static_cast<int>(chunk_tasks.size());
+                    for (const auto& tm : nbr_terms[ijk]) {
+                        chunk_tasks.push_back({b, ijk, n, tm.nbr, args.n_tno[tm.nbr], tm.perm_idx, tm.coeff, tm.edge_id, tm.transS});
                     }
+                    chunk_tend[b] = static_cast<int>(chunk_tasks.size());
                 }
 
-                d_tr_tasks.ensure(nt_sub, "Iter tr_tasks");
-                d_accum_tasks.ensure(nt_sub, "Iter accum_tasks");
+                // Initialize R_chunk[b] = W_ijk + T_ijk * (e_a + e_b + e_c - f_ijk)
+                d_tr.ensure(B, "Iter d_tr");
+                d_R_chunk.ensure(std::max<size_t>(1, r_cur), "Iter d_R_chunk");
                 CHECK_CUDA(cudaMemcpyAsync(d_tr.get(), h_tr.data(), B * sizeof(TriplesIterChunkTriplet), cudaMemcpyHostToDevice, stream_handle));
-                CHECK_CUDA(cudaMemcpyAsync(d_tr_tasks.get(), h_tr_acb.data(), nt_sub * sizeof(TriplesIterTrTask), cudaMemcpyHostToDevice, stream_handle));
-                CHECK_CUDA(cudaMemcpyAsync(d_accum_tasks.get(), h_accum.data(), nt_sub * sizeof(TriplesIterAccumTask), cudaMemcpyHostToDevice, stream_handle));
+                const unsigned int bpt_r = static_cast<unsigned int>(std::min<size_t>(16, std::max<size_t>(1, (max_chunk_n3 + 255) / 256)));
+                triples_iter_init_r_chunk_kernel<<<dim3(bpt_r, static_cast<unsigned int>(B)), 256, 0, stream_handle>>>(
+                    B, d_tr.get(), st.d_iter_W.get(), st.d_iter_T.get(), st.d_iter_e_tno.get(), d_R_chunk.get());
+                CHECK_CUDA(cudaGetLastError());
 
-                if (!h_perm.empty()) {
-                    const int n_perm = static_cast<int>(h_perm.size());
-                    d_perm_tasks.ensure(n_perm, "Iter perm_tasks");
-                    CHECK_CUDA(cudaMemcpyAsync(d_perm_tasks.get(), h_perm.data(), n_perm * sizeof(TriplesIterPermTask), cudaMemcpyHostToDevice, stream_handle));
-                    const unsigned int bpt_p = static_cast<unsigned int>(std::min<size_t>(8, std::max<size_t>(1, (max_perm_n3 + 255) / 256)));
-                    triples_iter_perm_batch_kernel<<<dim3(bpt_p, static_cast<unsigned int>(n_perm)), 256, 0, stream_handle>>>(
-                        n_perm, d_perm_tasks.get());
-                    CHECK_CUDA(cudaGetLastError());
+                // If S edges are not cached globally, compute unique S_e for this chunk on-the-fly.
+                if (!s_edges_cached && !chunk_tasks.empty()) {
+                    chunk_eids.clear();
+                    chunk_s_offs.clear();
+                    size_t cs_tot = 0;
+                    for (const auto& ct : chunk_tasks) {
+                        if (edge_to_chunk_slot[ct.edge_id] == -1) {
+                            edge_to_chunk_slot[ct.edge_id] = static_cast<int>(chunk_eids.size());
+                            chunk_eids.push_back(ct.edge_id);
+                            chunk_s_offs.push_back(cs_tot);
+                            cs_tot += static_cast<size_t>(args.n_tno[edge_a[ct.edge_id]]) *
+                                      static_cast<size_t>(args.n_tno[edge_b[ct.edge_id]]);
+                        }
+                    }
+                    d_S_chunk.ensure(std::max<size_t>(1, cs_tot), "Iter S_chunk");
+                    compute_s_edges(chunk_eids, chunk_s_offs, d_S_chunk.get());
                 }
 
-                grp_g0.run(h_g0, stream_handle);
-                grp_g2.run(h_g2, stream_handle);
+                // Sub-batch chunk_tasks so d_bufA + d_bufB stays strictly within task_buf_budget (and <= 32768 tasks).
+                const int n_ctasks = static_cast<int>(chunk_tasks.size());
+                int ts = 0;
+                while (ts < n_ctasks) {
+                    size_t sum_p0 = 0, sum_m1 = 0, sum_m2 = 0, sum_at = 0, sum_m3 = 0;
+                    int te = ts;
+                    while (te < n_ctasks && (te - ts) < 32768) {
+                        const auto& ct = chunk_tasks[te];
+                        const size_t no = static_cast<size_t>(ct.n_old);
+                        const size_t nn = static_cast<size_t>(ct.n_new);
+                        const size_t add_p0 = (ct.perm_idx != 0) ? (no * no * no) : 0;
+                        const size_t add_m1 = nn * no * no;
+                        const size_t add_m2 = nn * nn * no;
+                        const size_t add_at = nn * nn * no;
+                        const size_t add_m3 = nn * nn * nn;
+                        const size_t try_A = std::max({sum_p0 + add_p0, sum_m2 + add_m2, sum_m3 + add_m3});
+                        const size_t try_B = std::max(sum_m1 + add_m1, sum_at + add_at);
+                        if (te > ts && (try_A + try_B) * sizeof(double) > task_buf_budget) break;
+                        sum_p0 += add_p0;
+                        sum_m1 += add_m1;
+                        sum_m2 += add_m2;
+                        sum_at += add_at;
+                        sum_m3 += add_m3;
+                        ++te;
+                    }
+                    const int nt_sub = te - ts;
+                    const size_t need_A = std::max({size_t(1), sum_p0, sum_m2, sum_m3});
+                    const size_t need_B = std::max({size_t(1), sum_m1, sum_at});
+                    d_bufA.ensure(need_A, "Iter bufA");
+                    d_bufB.ensure(need_B, "Iter bufB");
 
-                const unsigned int bpt_tr = static_cast<unsigned int>(std::min<size_t>(8, std::max<size_t>(1, (max_tr_tot + 255) / 256)));
-                triples_iter_tr_acb_batch_kernel<<<dim3(bpt_tr, static_cast<unsigned int>(nt_sub)), 256, 0, stream_handle>>>(
-                    nt_sub, d_tr_tasks.get());
+                    h_perm.clear();
+                    h_g0.resize(nt_sub);
+                    h_g2.resize(nt_sub);
+                    h_tr_acb.resize(nt_sub);
+                    h_g1.resize(nt_sub);
+                    h_accum.resize(nt_sub);
+
+                    size_t off_p0 = 0, off_m1 = 0, off_m2 = 0, off_at = 0, off_m3 = 0;
+                    size_t max_perm_n3 = 1, max_tr_tot = 1;
+                    for (int ti = 0; ti < nt_sub; ++ti) {
+                        const auto& ct = chunk_tasks[ts + ti];
+                        const int nn = ct.n_new;
+                        const int no = ct.n_old;
+                        const size_t no_sz = static_cast<size_t>(no);
+                        const size_t nn_sz = static_cast<size_t>(nn);
+
+                        const double* S_ptr = s_edges_cached
+                                                  ? (d_S_edges.get() + edge_s_off[ct.edge_id])
+                                                  : (d_S_chunk.get() + chunk_s_offs[edge_to_chunk_slot[ct.edge_id]]);
+                        const int ldS = (ct.transS == 0) ? no : nn;
+
+                        const double* P0_ptr = nullptr;
+                        if (ct.perm_idx == 0) {
+                            P0_ptr = st.d_iter_T.get() + st.iter_t_n3_off[ct.nbr];
+                        } else {
+                            double* dst_p0 = d_bufA.get() + off_p0;
+                            h_perm.push_back({st.d_iter_T.get() + st.iter_t_n3_off[ct.nbr], dst_p0, no, ct.perm_idx});
+                            P0_ptr = dst_p0;
+                            off_p0 += no_sz * no_sz * no_sz;
+                            max_perm_n3 = std::max(max_perm_n3, no_sz * no_sz * no_sz);
+                        }
+                        double* M1_ptr = d_bufB.get() + off_m1;
+                        off_m1 += nn_sz * no_sz * no_sz;
+                        double* M2_ptr = d_bufA.get() + off_m2;
+                        off_m2 += nn_sz * nn_sz * no_sz;
+                        double* AT_ptr = d_bufB.get() + off_at;
+                        off_at += nn_sz * nn_sz * no_sz;
+                        double* M3_ptr = d_bufA.get() + off_m3;
+                        off_m3 += nn_sz * nn_sz * nn_sz;
+                        max_tr_tot = std::max(max_tr_tot, nn_sz * nn_sz * no_sz);
+
+                        // Mode 0: row-major M1[nn, no^2] = op_S(S)[nn, no] * P0[no, no^2]
+                        //         col-major M1^T[no^2, nn] = P0^T[no^2, no] * opB(S_cm)[no, nn]
+                        h_g0[ti] = {
+                            CUBLAS_OP_N, ct.transS ? CUBLAS_OP_T : CUBLAS_OP_N,
+                            no * no, nn, no,
+                            no * no, ldS, no * no,
+                            1.0, 0.0,
+                            P0_ptr, S_ptr, M1_ptr,
+                        };
+
+                        // Mode 2: row-major M2[nn * no, nn] = M1[nn * no, no] * op_ST(S)[no, nn]
+                        //         col-major M2^T[nn, nn * no] = opA(S_cm)[nn, no] * M1^T[no, nn * no]
+                        h_g2[ti] = {
+                            (ct.transS == 0) ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+                            nn, nn * no, no,
+                            ldS, no, nn,
+                            1.0, 0.0,
+                            S_ptr, M1_ptr, M2_ptr,
+                        };
+
+                        // Transpose (a, c_old, b_new) -> (a, b_new, c_old)
+                        h_tr_acb[ti] = {M2_ptr, AT_ptr, nn, no};
+
+                        // Mode 1: row-major M3[nn^2, nn] = AT[nn^2, no] * op_ST(S)[no, nn]
+                        //         col-major M3^T[nn, nn^2] = opA(S_cm)[nn, no] * AT^T[no, nn^2]
+                        h_g1[ti] = {
+                            (ct.transS == 0) ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+                            nn, nn * nn, no,
+                            ldS, no, nn,
+                            1.0, 0.0,
+                            S_ptr, AT_ptr, M3_ptr,
+                        };
+
+                        h_accum[ti] = {M3_ptr, ct.coeff};
+                    }
+
+                    for (int b = 0; b < B; ++b) {
+                        const int s = std::max(chunk_tstart[b], ts);
+                        const int e = std::min(chunk_tend[b], te);
+                        if (s < e) {
+                            h_tr[b].task_start = s - ts;
+                            h_tr[b].task_end = e - ts;
+                        } else {
+                            h_tr[b].task_start = 0;
+                            h_tr[b].task_end = 0;
+                        }
+                    }
+
+                    d_tr_tasks.ensure(nt_sub, "Iter tr_tasks");
+                    d_accum_tasks.ensure(nt_sub, "Iter accum_tasks");
+                    CHECK_CUDA(cudaMemcpyAsync(d_tr.get(), h_tr.data(), B * sizeof(TriplesIterChunkTriplet), cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_tr_tasks.get(), h_tr_acb.data(), nt_sub * sizeof(TriplesIterTrTask), cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_accum_tasks.get(), h_accum.data(), nt_sub * sizeof(TriplesIterAccumTask), cudaMemcpyHostToDevice, stream_handle));
+
+                    if (!h_perm.empty()) {
+                        const int n_perm = static_cast<int>(h_perm.size());
+                        d_perm_tasks.ensure(n_perm, "Iter perm_tasks");
+                        CHECK_CUDA(cudaMemcpyAsync(d_perm_tasks.get(), h_perm.data(), n_perm * sizeof(TriplesIterPermTask), cudaMemcpyHostToDevice, stream_handle));
+                        const unsigned int bpt_p = static_cast<unsigned int>(std::min<size_t>(8, std::max<size_t>(1, (max_perm_n3 + 255) / 256)));
+                        triples_iter_perm_batch_kernel<<<dim3(bpt_p, static_cast<unsigned int>(n_perm)), 256, 0, stream_handle>>>(
+                            n_perm, d_perm_tasks.get());
+                        CHECK_CUDA(cudaGetLastError());
+                    }
+
+                    grp_g0.run(h_g0, stream_handle);
+                    grp_g2.run(h_g2, stream_handle);
+
+                    const unsigned int bpt_tr = static_cast<unsigned int>(std::min<size_t>(8, std::max<size_t>(1, (max_tr_tot + 255) / 256)));
+                    triples_iter_tr_acb_batch_kernel<<<dim3(bpt_tr, static_cast<unsigned int>(nt_sub)), 256, 0, stream_handle>>>(
+                        nt_sub, d_tr_tasks.get());
+                    CHECK_CUDA(cudaGetLastError());
+
+                    grp_g1.run(h_g1, stream_handle);
+
+                    triples_iter_accum_r_batch_kernel<<<dim3(bpt_r, static_cast<unsigned int>(B)), 256, 0, stream_handle>>>(
+                        B, d_tr.get(), d_accum_tasks.get(), d_R_chunk.get());
+                    CHECK_CUDA(cudaGetLastError());
+
+                    ts = te;
+                }
+
+                if (!s_edges_cached) {
+                    for (int eid : chunk_eids) edge_to_chunk_slot[eid] = -1;
+                }
+
+                // Update T_ijk -= R_ijk / denom and compute exact per-triplet RMS
+                triples_iter_update_rms_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                    B, d_tr.get(), d_R_chunk.get(), st.d_iter_e_tno.get(), st.d_iter_T.get(), d_rms.get());
                 CHECK_CUDA(cudaGetLastError());
 
-                grp_g1.run(h_g1, stream_handle);
-
-                triples_iter_accum_r_batch_kernel<<<dim3(bpt_r, static_cast<unsigned int>(B)), 256, 0, stream_handle>>>(
-                    B, d_tr.get(), d_accum_tasks.get(), d_R_chunk.get());
-                CHECK_CUDA(cudaGetLastError());
-
-                ts = te;
+                pos = end_pos;
             }
-
-            if (!s_edges_cached) {
-                for (int eid : chunk_eids) edge_to_chunk_slot[eid] = -1;
-            }
-
-            // Update T_ijk -= R_ijk / denom and compute exact per-triplet RMS
-            triples_iter_update_rms_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, d_tr.get(), d_R_chunk.get(), st.d_iter_e_tno.get(), st.d_iter_T.get(), d_rms.get());
-            CHECK_CUDA(cudaGetLastError());
-
-            pos = end_pos;
         }
 
         // Evaluate exact (T) energy across all triplets in one batched launch
@@ -4353,9 +4376,9 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
     const double t_iter_s = secs_since(t_iter_all0);
     const double t_total_s = secs_since(t_all0);
     outfile->Printf(
-        "    cuEST GPU LCCSD(T) iterations complete: %d iters in %.3fs (S_precomp=%.3fs, iters=%.3fs, S_edges=%s, n_edges=%d)\n",
+        "    cuEST GPU LCCSD(T) iterations complete: %d iters in %.3fs (S_precomp=%.3fs, iters=%.3fs, S_edges=%s, n_edges=%d, gs_colors=%d)\n",
         iteration - 1, t_total_s, t_s_precomp_s, t_iter_s,
-        s_edges_cached ? "GPU-cached" : "on-the-fly", n_edges_total);
+        s_edges_cached ? "GPU-cached" : "on-the-fly", n_edges_total, n_colors);
 
     st.clear_iter_state();
     return e_curr;
