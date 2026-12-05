@@ -36,11 +36,7 @@ class CPUJK:
 def core_double(ao,*,gpu=False):
     created=[]
     def build(*args,**kwargs):
-        if (set(kwargs)!={"jk_type","do_wK","memory"}
-                or kwargs["jk_type"]!="DF" or kwargs["do_wK"] is not False
-                or type(kwargs["memory"]) is not int or kwargs["memory"]<1):
-            raise AssertionError(
-                "CPU DF JK must pass do_wK=False and positive memory so MemDFJK is selected in-core")
+        if kwargs!={"jk_type":"DF"}:raise AssertionError("Explicit CPU DF JK required")
         value=CPUJK(ao);created.append(value);return value
     return SimpleNamespace(Matrix=Matrix,JK=SimpleNamespace(build=build),
                            get_global_option=lambda name:gpu),created
