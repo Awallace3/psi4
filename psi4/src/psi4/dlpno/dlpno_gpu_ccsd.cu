@@ -168,6 +168,20 @@ class CcsdPinnedBuf {
     size_t capacity() const { return cap_; }
 };
 
+class CcsdCudaEvent {
+    cudaEvent_t ev_ = nullptr;
+
+   public:
+    CcsdCudaEvent() { CHECK_CUDA(cudaEventCreate(&ev_)); }
+    ~CcsdCudaEvent() noexcept {
+        if (ev_) cudaEventDestroy(ev_);
+    }
+    CcsdCudaEvent(const CcsdCudaEvent&) = delete;
+    CcsdCudaEvent& operator=(const CcsdCudaEvent&) = delete;
+    cudaEvent_t get() const { return ev_; }
+    void record(cudaStream_t stream) const { CHECK_CUDA(cudaEventRecord(ev_, stream)); }
+};
+
 class CcsdCublasGuard {
     cublasMath_t prev_math_ = CUBLAS_DEFAULT_MATH;
     cublasPointerMode_t prev_ptr_mode_ = CUBLAS_POINTER_MODE_HOST;
@@ -628,6 +642,37 @@ struct DlpnoGpuCcsdState::Impl {
     std::vector<int> ovl_dev_nrow;
     std::vector<int> ovl_dev_ncol;
 
+    // Phase 6C: Zero-copy GPU-resident CCSD PNO integrals (K_mibj, J_ijmb, M_iklc, K_ivvv, J_ikac, K_iakc/2K-J)
+    bool ints_resident = false;
+    size_t tot_ov_ints = 0;
+    size_t tot_ivvv_ints = 0;
+    size_t tot_nonproj_ints = 0;
+    std::vector<size_t> p_ov_off;
+    std::vector<size_t> p_ivvv_off;
+    std::vector<std::vector<size_t>> np_edge_off;
+    CcsdGpuBuf<double> d_K_mibj;
+    CcsdGpuBuf<double> d_J_ijmb;
+    CcsdGpuBuf<double> d_M_iklc;
+    CcsdGpuBuf<double> d_K_ivvv;
+    CcsdGpuBuf<double> d_J_ikac;
+    CcsdGpuBuf<double> d_2K_m_J;
+
+    void clear_device_integrals() noexcept {
+        d_K_mibj.reset();
+        d_J_ijmb.reset();
+        d_M_iklc.reset();
+        d_K_ivvv.reset();
+        d_J_ikac.reset();
+        d_2K_m_J.reset();
+        p_ov_off.clear();
+        p_ivvv_off.clear();
+        np_edge_off.clear();
+        tot_ov_ints = 0;
+        tot_ivvv_ints = 0;
+        tot_nonproj_ints = 0;
+        ints_resident = false;
+    }
+
     // Cumulative telemetry across LCCSD iterations
     size_t n_t1_ints_calls = 0;
     size_t n_t1_fock_calls = 0;
@@ -853,6 +898,7 @@ struct DlpnoGpuCcsdState::Impl {
         ovl_dev_off.clear();
         ovl_dev_nrow.clear();
         ovl_dev_ncol.clear();
+        clear_device_integrals();
         q_resident = false;
         lccsd_static_uploaded = false;
     }
@@ -1032,6 +1078,175 @@ void DlpnoGpuCcsdState::clear_attached_overlaps() noexcept {
     impl_->ovl_dev_off.clear();
     impl_->ovl_dev_nrow.clear();
     impl_->ovl_dev_ncol.clear();
+}
+
+bool DlpnoGpuCcsdState::has_device_integrals() const noexcept {
+    return impl_ && impl_->ints_resident;
+}
+
+size_t DlpnoGpuCcsdState::device_integrals_bytes() const noexcept {
+    if (!has_device_integrals()) return 0;
+    return (3 * impl_->tot_ov_ints + impl_->tot_ivvv_ints + 2 * impl_->tot_nonproj_ints) * sizeof(double);
+}
+
+void DlpnoGpuCcsdState::get_device_integrals(
+    double*& d_K_mibj_out,
+    double*& d_J_ijmb_out,
+    double*& d_M_iklc_out,
+    double*& d_K_ivvv_out,
+    double*& d_J_ikac_out,
+    double*& d_2K_m_J_out,
+    const std::vector<size_t>*& p_ov_off_out,
+    const std::vector<size_t>*& p_ivvv_off_out,
+    const std::vector<std::vector<size_t>>*& np_edge_off_out) {
+    if (!has_device_integrals()) {
+        d_K_mibj_out = d_J_ijmb_out = d_M_iklc_out = d_K_ivvv_out = d_J_ikac_out = d_2K_m_J_out = nullptr;
+        p_ov_off_out = p_ivvv_off_out = nullptr;
+        np_edge_off_out = nullptr;
+        return;
+    }
+    d_K_mibj_out = impl_->d_K_mibj.get();
+    d_J_ijmb_out = impl_->d_J_ijmb.get();
+    d_M_iklc_out = impl_->d_M_iklc.get();
+    d_K_ivvv_out = impl_->d_K_ivvv.get();
+    d_J_ikac_out = impl_->d_J_ikac.get();
+    d_2K_m_J_out = impl_->d_2K_m_J.get();
+    p_ov_off_out = &impl_->p_ov_off;
+    p_ivvv_off_out = &impl_->p_ivvv_off;
+    np_edge_off_out = &impl_->np_edge_off;
+}
+
+void DlpnoGpuCcsdState::clear_device_integrals() noexcept {
+    if (impl_) impl_->clear_device_integrals();
+}
+
+void DlpnoGpuCcsdState::materialize_device_integrals_to_host(
+    const std::vector<std::pair<int, int>>& ij_to_i_j,
+    const std::vector<int>& ij_to_ji,
+    const std::vector<std::vector<int>>& i_j_to_ij,
+    const std::vector<std::vector<int>>& i_j_to_ij_strong,
+    const std::vector<std::vector<int>>& lmopair_to_lmos,
+    const std::vector<int>& n_pno,
+    std::vector<SharedMatrix>& out_K_mibj,
+    std::vector<SharedMatrix>& out_J_ijmb,
+    std::vector<SharedMatrix>& out_L_mibj,
+    std::vector<SharedMatrix>& out_K_ivvv,
+    std::vector<std::vector<SharedMatrix>>& out_J_ikac_non_proj,
+    std::vector<std::vector<SharedMatrix>>& out_K_iakc_non_proj) {
+    if (!has_device_integrals()) return;
+    auto& st = *impl_;
+    const int n_lmo_pairs = static_cast<int>(ij_to_i_j.size());
+
+    std::vector<double> h_Km(st.tot_ov_ints), h_Jm(st.tot_ov_ints), h_Kv(st.tot_ivvv_ints);
+    std::vector<double> h_Jnp(st.tot_nonproj_ints), h_Knp(st.tot_nonproj_ints);
+    if (st.tot_ov_ints > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(h_Km.data(), st.d_K_mibj.get(), st.tot_ov_ints * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(h_Jm.data(), st.d_J_ijmb.get(), st.tot_ov_ints * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+    }
+    if (st.tot_ivvv_ints > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(h_Kv.data(), st.d_K_ivvv.get(), st.tot_ivvv_ints * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+    }
+    if (st.tot_nonproj_ints > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(h_Jnp.data(), st.d_J_ikac.get(), st.tot_nonproj_ints * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(h_Knp.data(), st.d_2K_m_J.get(), st.tot_nonproj_ints * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    out_K_mibj.resize(n_lmo_pairs);
+    out_J_ijmb.resize(n_lmo_pairs);
+    out_L_mibj.resize(n_lmo_pairs);
+    out_K_ivvv.resize(n_lmo_pairs);
+    out_J_ikac_non_proj.resize(n_lmo_pairs);
+    out_K_iakc_non_proj.resize(n_lmo_pairs);
+
+    std::vector<int> unique_pairs;
+    unique_pairs.reserve(n_lmo_pairs);
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        if (ij_to_i_j[ij].first <= ij_to_i_j[ij].second) unique_pairs.push_back(ij);
+    }
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t ui = 0; ui < unique_pairs.size(); ++ui) {
+        const int ij = unique_pairs[ui];
+        const int i = ij_to_i_j[ij].first;
+        const int j = ij_to_i_j[ij].second;
+        const int ji = ij_to_ji[ij];
+        const bool off_diag = (i != j);
+        const int nl = static_cast<int>(lmopair_to_lmos[ij].size());
+        const int np = n_pno[ij];
+        const size_t ov_el = static_cast<size_t>(nl) * static_cast<size_t>(np);
+        const size_t vvv_el = static_cast<size_t>(np) * static_cast<size_t>(np) * static_cast<size_t>(np);
+
+        out_K_mibj[ij] = std::make_shared<Matrix>(nl, np);
+        out_J_ijmb[ij] = std::make_shared<Matrix>(nl, np);
+        out_K_ivvv[ij] = std::make_shared<Matrix>(np, np * np);
+        if (ov_el > 0) {
+            std::memcpy(out_K_mibj[ij]->pointer()[0], h_Km.data() + st.p_ov_off[ij], ov_el * sizeof(double));
+            std::memcpy(out_J_ijmb[ij]->pointer()[0], h_Jm.data() + st.p_ov_off[ij], ov_el * sizeof(double));
+        }
+        if (vvv_el > 0) {
+            std::memcpy(out_K_ivvv[ij]->pointer()[0], h_Kv.data() + st.p_ivvv_off[ij], vvv_el * sizeof(double));
+        }
+        out_L_mibj[ij] = out_K_mibj[ij]->clone();
+
+        if (off_diag) {
+            out_K_mibj[ji] = std::make_shared<Matrix>(nl, np);
+            out_J_ijmb[ji] = out_J_ijmb[ij];
+            out_K_ivvv[ji] = std::make_shared<Matrix>(np, np * np);
+            if (ov_el > 0) {
+                std::memcpy(out_K_mibj[ji]->pointer()[0], h_Km.data() + st.p_ov_off[ji], ov_el * sizeof(double));
+            }
+            if (vvv_el > 0) {
+                std::memcpy(out_K_ivvv[ji]->pointer()[0], h_Kv.data() + st.p_ivvv_off[ji], vvv_el * sizeof(double));
+            }
+            out_L_mibj[ij]->scale(2.0);
+            out_L_mibj[ij]->subtract(out_K_mibj[ji]);
+            out_L_mibj[ji] = out_K_mibj[ji]->clone();
+            out_L_mibj[ji]->scale(2.0);
+            out_L_mibj[ji]->subtract(out_L_mibj[ij]);
+        }
+
+        if (i_j_to_ij_strong[i][j] != -1) {
+            out_J_ikac_non_proj[ij].resize(nl);
+            out_K_iakc_non_proj[ij].resize(nl);
+            if (off_diag) {
+                out_J_ikac_non_proj[ji].resize(nl);
+                out_K_iakc_non_proj[ji].resize(nl);
+            }
+            for (int k_ij = 0; k_ij < nl; ++k_ij) {
+                const int k = lmopair_to_lmos[ij][k_ij];
+                const int kj = i_j_to_ij[k][j];
+                const int np_kj = n_pno[kj];
+                auto j_mat = std::make_shared<Matrix>(np, np_kj);
+                auto k_mat = std::make_shared<Matrix>(np, np_kj);
+                const size_t el = static_cast<size_t>(np) * static_cast<size_t>(np_kj);
+                if (el > 0) {
+                    const size_t off = st.np_edge_off[ij][k_ij];
+                    std::memcpy(j_mat->pointer()[0], h_Jnp.data() + off, el * sizeof(double));
+                    std::memcpy(k_mat->pointer()[0], h_Knp.data() + off, el * sizeof(double));
+                }
+                out_J_ikac_non_proj[ij][k_ij] = std::move(j_mat);
+                out_K_iakc_non_proj[ij][k_ij] = std::move(k_mat);
+
+                if (off_diag) {
+                    const int ki = i_j_to_ij[k][i];
+                    const int np_ki = n_pno[ki];
+                    auto j_mat2 = std::make_shared<Matrix>(np, np_ki);
+                    auto k_mat2 = std::make_shared<Matrix>(np, np_ki);
+                    const size_t el2 = static_cast<size_t>(np) * static_cast<size_t>(np_ki);
+                    if (el2 > 0) {
+                        const size_t off2 = st.np_edge_off[ji][k_ij];
+                        std::memcpy(j_mat2->pointer()[0], h_Jnp.data() + off2, el2 * sizeof(double));
+                        std::memcpy(k_mat2->pointer()[0], h_Knp.data() + off2, el2 * sizeof(double));
+                    }
+                    out_J_ikac_non_proj[ji][k_ij] = std::move(j_mat2);
+                    out_K_iakc_non_proj[ji][k_ij] = std::move(k_mat2);
+                }
+            }
+        }
+    }
+
+    clear_device_integrals();
 }
 
 void DlpnoGpuCcsdState::ensure_device_outputs(
@@ -2349,6 +2564,33 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         st.pair_to_strong_idx[ij] = sidx;
     }
 
+    // Precompute flat layouts for zero-copy GPU-resident PNO integrals (matching solve_lccsd_gpu).
+    st.p_ov_off.assign(n_lmo_pairs, 0);
+    st.p_ivvv_off.assign(n_lmo_pairs, 0);
+    st.np_edge_off.assign(n_lmo_pairs, {});
+    st.tot_ov_ints = 0;
+    st.tot_ivvv_ints = 0;
+    st.tot_nonproj_ints = 0;
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const size_t np = static_cast<size_t>(args.n_pno[ij]);
+        const size_t nl = args.lmopair_to_lmos[ij].size();
+        st.p_ov_off[ij] = st.tot_ov_ints;
+        st.tot_ov_ints += nl * np;
+        st.p_ivvv_off[ij] = st.tot_ivvv_ints;
+        st.tot_ivvv_ints += np * np * np;
+        const int i = args.ij_to_i_j[ij].first;
+        const int j = args.ij_to_i_j[ij].second;
+        if (args.i_j_to_ij_strong[i][j] != -1) {
+            st.np_edge_off[ij].resize(nl, 0);
+            for (size_t k_ij = 0; k_ij < nl; ++k_ij) {
+                const int k = args.lmopair_to_lmos[ij][k_ij];
+                const int kj = args.i_j_to_ij[k][j];
+                st.np_edge_off[ij][k_ij] = st.tot_nonproj_ints;
+                st.tot_nonproj_ints += np * static_cast<size_t>(args.n_pno[kj]);
+            }
+        }
+    }
+
     // Pack all unique X_pno[u] flat onto GPU.
     std::vector<size_t> u_x_off(n_upairs, 0);
     size_t total_x_elems = 0;
@@ -2390,9 +2632,12 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
     // 2. Budget partitioning:
     //    (a) Persistent strong-pair Q-tensors for LCCSD (Qma, Qab, i_Qk, i_Qa + i_Qk_t1, i_Qa_t1)
-    //    (b) Transient sparse DF inputs (qij, qia, qab + compact uv_map) during integral build
+    //    (b) Persistent zero-copy PNO integrals (K_mibj, J_ijmb, M_iklc, K_ivvv, J_ikac, K_iakc)
+    //    (c) Transient sparse DF inputs (qij, qia, qab + compact uv_map) during integral build
     const size_t q_store_bytes = (st.tot_qma + st.tot_qab + st.tot_qk + st.tot_qa) * sizeof(double);
     const size_t q_lccsd_total_bytes = (st.tot_qma + st.tot_qab + 2 * st.tot_qk + 2 * st.tot_qa) * sizeof(double);
+    const size_t ints_total_bytes =
+        (3 * st.tot_ov_ints + st.tot_ivvv_ints + 2 * st.tot_nonproj_ints) * sizeof(double);
     const size_t small_state_bytes =
         (st.tot_epno + st.tot_tn + st.tot_t2 + st.tot_fkc + st.tot_fab + st.tot_fai + st.tot_beta + st.tot_ka) *
         sizeof(double);
@@ -2417,10 +2662,37 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
     }
 
-    const size_t lccsd_avail =
-        (budget > (q_resident ? q_lccsd_total_bytes : 0) + small_state_bytes)
-            ? (budget - (q_resident ? q_lccsd_total_bytes : 0) - small_state_bytes)
-            : (16ULL << 20);
+    const size_t rem_after_q_raw = rem_after_static - (q_resident ? q_store_bytes : 0);
+    const bool ints_resident =
+        (st.tot_ov_ints + st.tot_ivvv_ints + st.tot_nonproj_ints > 0) &&
+        (ints_total_bytes <= rem_after_q_raw / 3) &&
+        (rem_after_q_raw > ints_total_bytes + std::min<size_t>(64ULL << 20, rem_after_q_raw / 4));
+    st.ints_resident = ints_resident;
+
+    if (ints_resident) {
+        st.d_K_mibj.ensure(std::max<size_t>(1, st.tot_ov_ints), "CCSD state d_K_mibj");
+        st.d_J_ijmb.ensure(std::max<size_t>(1, st.tot_ov_ints), "CCSD state d_J_ijmb");
+        st.d_M_iklc.ensure(std::max<size_t>(1, st.tot_ov_ints), "CCSD state d_M_iklc");
+        st.d_K_ivvv.ensure(std::max<size_t>(1, st.tot_ivvv_ints), "CCSD state d_K_ivvv");
+        st.d_J_ikac.ensure(std::max<size_t>(1, st.tot_nonproj_ints), "CCSD state d_J_ikac");
+        st.d_2K_m_J.ensure(std::max<size_t>(1, st.tot_nonproj_ints), "CCSD state d_2K_m_J");
+        if (st.tot_ov_ints > 0) {
+            CHECK_CUDA(cudaMemsetAsync(st.d_K_mibj.get(), 0, st.tot_ov_ints * sizeof(double), stream_handle));
+            CHECK_CUDA(cudaMemsetAsync(st.d_J_ijmb.get(), 0, st.tot_ov_ints * sizeof(double), stream_handle));
+            CHECK_CUDA(cudaMemsetAsync(st.d_M_iklc.get(), 0, st.tot_ov_ints * sizeof(double), stream_handle));
+        }
+        if (st.tot_ivvv_ints > 0) {
+            CHECK_CUDA(cudaMemsetAsync(st.d_K_ivvv.get(), 0, st.tot_ivvv_ints * sizeof(double), stream_handle));
+        }
+        if (st.tot_nonproj_ints > 0) {
+            CHECK_CUDA(cudaMemsetAsync(st.d_J_ikac.get(), 0, st.tot_nonproj_ints * sizeof(double), stream_handle));
+            CHECK_CUDA(cudaMemsetAsync(st.d_2K_m_J.get(), 0, st.tot_nonproj_ints * sizeof(double), stream_handle));
+        }
+    }
+
+    const size_t lccsd_held_est =
+        (q_resident ? q_lccsd_total_bytes : 0) + (ints_resident ? ints_total_bytes : 0) + small_state_bytes;
+    const size_t lccsd_avail = (budget > lccsd_held_est) ? (budget - lccsd_held_est) : (16ULL << 20);
     st.lccsd_scratch_budget = std::max<size_t>(8ULL << 20, std::min<size_t>(512ULL << 20, lccsd_avail / 2));
 
     size_t qij_elems = 0, qia_elems = 0, qab_elems = 0, uv_map_elems = 0;
@@ -2448,7 +2720,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             sizeof(int) +
         (3 * static_cast<size_t>(naux) + static_cast<size_t>(natom)) * sizeof(size_t);
 
-    const size_t rem_after_q = rem_after_static - (q_resident ? q_store_bytes : 0);
+    const size_t rem_after_q = rem_after_q_raw - (ints_resident ? ints_total_bytes : 0);
     const bool df_on_gpu = (df_resident_bytes <= rem_after_q / 2) &&
                            (rem_after_q - df_resident_bytes >= std::min<size_t>(64ULL << 20, rem_after_q / 2));
 
@@ -2459,7 +2731,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     if (df_on_gpu) {
         std::vector<int> h_atom_lmo_dense(static_cast<size_t>(natom) * naocc, -1);
         std::vector<int> h_atom_pao_dense(static_cast<size_t>(natom) * nbf, -1);
-        std::vector<int> h_atom_uv_map(uv_map_elems, -1);
+        std::unique_ptr<int[]> h_atom_uv_map(uv_map_elems > 0 ? new int[uv_map_elems] : nullptr);
+#pragma omp parallel for schedule(dynamic, 1)
         for (int a = 0; a < natom; ++a) {
             std::memcpy(h_atom_lmo_dense.data() + static_cast<size_t>(a) * naocc,
                         args.riatom_to_lmos_ext_dense[a].data(), static_cast<size_t>(naocc) * sizeof(int));
@@ -2467,7 +2740,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         args.riatom_to_paos_ext_dense[a].data(), static_cast<size_t>(nbf) * sizeof(int));
             const auto& paos_a = args.riatom_to_paos_ext[a];
             const int m = static_cast<int>(paos_a.size());
-            int* dst_uv = h_atom_uv_map.data() + h_atom_uv_off[a];
+            if (m == 0) continue;
+            int* dst_uv = h_atom_uv_map.get() + h_atom_uv_off[a];
             for (int ul = 0; ul < m; ++ul) {
                 const int u = paos_a[ul];
                 const auto& row_dense = args.riatom_to_pao_pairs_dense[a][u];
@@ -2477,30 +2751,19 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             }
         }
 
-        std::vector<double> h_qij_data(qij_elems), h_qia_data(qia_elems), h_qab_data(qab_elems);
-#pragma omp parallel for schedule(static)
-        for (int q = 0; q < naux; ++q) {
-            const size_t nij = static_cast<size_t>(args.qij[q]->nrow()) * static_cast<size_t>(args.qij[q]->ncol());
-            if (nij > 0) std::memcpy(h_qij_data.data() + h_qij_off[q], args.qij[q]->pointer()[0], nij * sizeof(double));
-            const size_t nia = static_cast<size_t>(args.qia[q]->nrow()) * static_cast<size_t>(args.qia[q]->ncol());
-            if (nia > 0) std::memcpy(h_qia_data.data() + h_qia_off[q], args.qia[q]->pointer()[0], nia * sizeof(double));
-            const size_t nab = static_cast<size_t>(args.qab[q]->nrow());
-            if (nab > 0) std::memcpy(h_qab_data.data() + h_qab_off[q], args.qab[q]->pointer()[0], nab * sizeof(double));
-        }
-
         d_q_to_center.ensure(naux, "CCSD q_to_center");
         d_atom_nlmo.ensure(natom, "CCSD atom_nlmo");
         d_atom_npao.ensure(natom, "CCSD atom_npao");
         d_atom_lmo_dense.ensure(h_atom_lmo_dense.size(), "CCSD atom_lmo_dense");
         d_atom_pao_dense.ensure(h_atom_pao_dense.size(), "CCSD atom_pao_dense");
         d_atom_uv_off.ensure(natom, "CCSD atom_uv_off");
-        d_atom_uv_map.ensure(uv_map_elems, "CCSD atom_uv_map");
+        d_atom_uv_map.ensure(std::max<size_t>(1, uv_map_elems), "CCSD atom_uv_map");
         d_qij_off.ensure(naux, "CCSD qij_off");
         d_qia_off.ensure(naux, "CCSD qia_off");
         d_qab_off.ensure(naux, "CCSD qab_off");
-        d_qij_data.ensure(qij_elems, "CCSD qij_data");
-        d_qia_data.ensure(qia_elems, "CCSD qia_data");
-        d_qab_data.ensure(qab_elems, "CCSD qab_data");
+        d_qij_data.ensure(std::max<size_t>(1, qij_elems), "CCSD qij_data");
+        d_qia_data.ensure(std::max<size_t>(1, qia_elems), "CCSD qia_data");
+        d_qab_data.ensure(std::max<size_t>(1, qab_elems), "CCSD qab_data");
 
         CHECK_CUDA(cudaMemcpyAsync(d_q_to_center.get(), q_to_center.data(), naux * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_nlmo.get(), h_atom_nlmo.data(), natom * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
@@ -2508,13 +2771,61 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         CHECK_CUDA(cudaMemcpyAsync(d_atom_lmo_dense.get(), h_atom_lmo_dense.data(), h_atom_lmo_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_pao_dense.get(), h_atom_pao_dense.data(), h_atom_pao_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_off.get(), h_atom_uv_off.data(), natom * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
-        if (uv_map_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_map.get(), h_atom_uv_map.data(), uv_map_elems * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+        if (uv_map_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_map.get(), h_atom_uv_map.get(), uv_map_elems * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_qij_off.get(), h_qij_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_qia_off.get(), h_qia_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_qab_off.get(), h_qab_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
-        if (qij_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_qij_data.get(), h_qij_data.data(), qij_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-        if (qia_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_qia_data.get(), h_qia_data.data(), qia_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-        if (qab_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_qab_data.get(), h_qab_data.data(), qab_elems * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+
+        // Double-buffered pinned streaming upload of sparse DF tensors (avoids GB serial zero-init + pageable H2D).
+        constexpr size_t DF_STAGE_ELEMS = 4ULL << 20;  // 32 MiB per staging slot
+        CcsdPinnedBuf<double> h_stage[2];
+        CcsdCudaEvent ev_stage[2];
+        bool ev_armed[2] = {false, false};
+        int slot = 0;
+        auto stream_upload_df = [&](const std::vector<SharedMatrix>& mats, const std::vector<size_t>& offs,
+                                    size_t total_el, double* d_dst, bool is_1d) {
+            if (total_el == 0) return;
+            int q0 = 0;
+            while (q0 < naux) {
+                int q1 = q0;
+                size_t chunk_el = 0;
+                while (q1 < naux) {
+                    const size_t el = is_1d
+                                          ? static_cast<size_t>(mats[q1]->nrow())
+                                          : (static_cast<size_t>(mats[q1]->nrow()) * static_cast<size_t>(mats[q1]->ncol()));
+                    if (q1 > q0 && chunk_el + el > DF_STAGE_ELEMS) break;
+                    chunk_el += el;
+                    ++q1;
+                }
+                if (chunk_el == 0) {
+                    q0 = q1;
+                    continue;
+                }
+                if (ev_armed[slot]) {
+                    CHECK_CUDA(cudaEventSynchronize(ev_stage[slot].get()));
+                }
+                h_stage[slot].ensure(chunk_el, "CCSD DF stage");
+                double* hp = h_stage[slot].get();
+                const size_t base_off = offs[q0];
+#pragma omp parallel for schedule(static) if (q1 - q0 >= 8)
+                for (int q = q0; q < q1; ++q) {
+                    const size_t el = is_1d
+                                          ? static_cast<size_t>(mats[q]->nrow())
+                                          : (static_cast<size_t>(mats[q]->nrow()) * static_cast<size_t>(mats[q]->ncol()));
+                    if (el > 0) {
+                        std::memcpy(hp + (offs[q] - base_off), mats[q]->pointer()[0], el * sizeof(double));
+                    }
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_dst + base_off, hp, chunk_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                ev_stage[slot].record(stream_handle);
+                ev_armed[slot] = true;
+                slot ^= 1;
+                q0 = q1;
+            }
+        };
+        stream_upload_df(args.qij, h_qij_off, qij_elems, d_qij_data.get(), false);
+        stream_upload_df(args.qia, h_qia_off, qia_elems, d_qia_data.get(), false);
+        stream_upload_df(args.qab, h_qab_off, qab_elems, d_qab_data.get(), true);
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
     const double t_upload_s = secs_since(t_upload0);
@@ -2729,12 +3040,14 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 d_np_B.ensure(max_np_tasks, "CCSD np B ptrs");
                 d_np_C.ensure(max_np_tasks, "CCSD np C ptrs");
             }
-            d_K_mibj_ij.ensure(max_ov_el, "CCSD K_mibj_ij");
-            d_J_ijmb.ensure(max_ov_el, "CCSD J_ijmb");
-            d_K_ivvv_ij.ensure(max_vvv_el, "CCSD K_ivvv_ij");
-            if (any_off_diag) {
-                d_K_mibj_ji.ensure(max_ov_el, "CCSD K_mibj_ji");
-                d_K_ivvv_ji.ensure(max_vvv_el, "CCSD K_ivvv_ji");
+            if (!ints_resident) {
+                d_K_mibj_ij.ensure(max_ov_el, "CCSD K_mibj_ij");
+                d_J_ijmb.ensure(max_ov_el, "CCSD J_ijmb");
+                d_K_ivvv_ij.ensure(max_vvv_el, "CCSD K_ivvv_ij");
+                if (any_off_diag) {
+                    d_K_mibj_ji.ensure(max_ov_el, "CCSD K_mibj_ji");
+                    d_K_ivvv_ji.ensure(max_vvv_el, "CCSD K_ivvv_ji");
+                }
             }
         }
     }
@@ -3442,7 +3755,9 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 }
 
                 d_nonproj_in.ensure(std::max<size_t>(1, np_in_total), "CCSD nonproj_in");
-                d_nonproj_out.ensure(std::max<size_t>(1, np_out_total), "CCSD nonproj_out");
+                if (!ints_resident) {
+                    d_nonproj_out.ensure(std::max<size_t>(1, np_out_total), "CCSD nonproj_out");
+                }
 
                 size_t in_cur = 0, out_cur = 0;
                 auto add_pair_tasks = [&](int target_pair, int k_ij, int other_pair,
@@ -3455,18 +3770,24 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                     h_np_idx.insert(h_np_idx.end(), idx_vec.begin(), idx_vec.end());
 
                     // J_ikac
+                    double* j_dst = ints_resident
+                                        ? (st.d_J_ikac.get() + st.np_edge_off[target_pair][k_ij])
+                                        : (d_nonproj_out.get() + out_cur);
                     h_np_descs.push_back({d_j_base + static_cast<size_t>(k_ij) * n_ext_j,
                                           d_nonproj_in.get() + in_cur, idx_off, npno_u, npao_k, npao_ext, 0});
-                    gtasks.push_back({npno_k, npao_k, x_ptr, d_nonproj_in.get() + in_cur, d_nonproj_out.get() + out_cur});
-                    np_unpack.push_back({target_pair, k_ij, 0, npno_k, out_cur});
+                    gtasks.push_back({npno_k, npao_k, x_ptr, d_nonproj_in.get() + in_cur, j_dst});
+                    if (!ints_resident) np_unpack.push_back({target_pair, k_ij, 0, npno_k, out_cur});
                     in_cur += static_cast<size_t>(npno_u) * npao_k;
                     out_cur += static_cast<size_t>(npno_u) * npno_k;
 
-                    // K_iakc
+                    // K_iakc (stored raw in st.d_2K_m_J when ints_resident; converted in-place to 2K-J in solve_lccsd_gpu)
+                    double* k_dst = ints_resident
+                                        ? (st.d_2K_m_J.get() + st.np_edge_off[target_pair][k_ij])
+                                        : (d_nonproj_out.get() + out_cur);
                     h_np_descs.push_back({d_k_base + static_cast<size_t>(k_ij) * n_ext_k,
                                           d_nonproj_in.get() + in_cur, idx_off, npno_u, npao_k, npao_ext, 1});
-                    gtasks.push_back({npno_k, npao_k, x_ptr, d_nonproj_in.get() + in_cur, d_nonproj_out.get() + out_cur});
-                    np_unpack.push_back({target_pair, k_ij, 1, npno_k, out_cur});
+                    gtasks.push_back({npno_k, npao_k, x_ptr, d_nonproj_in.get() + in_cur, k_dst});
+                    if (!ints_resident) np_unpack.push_back({target_pair, k_ij, 1, npno_k, out_cur});
                     in_cur += static_cast<size_t>(npno_u) * npao_k;
                     out_cur += static_cast<size_t>(npno_u) * npno_k;
                 };
@@ -3548,40 +3869,52 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             auto tcd0 = clock::now();
             const size_t ov_el = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npno_u);
             const size_t vvv_el = static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u);
-            d_K_mibj_ij.ensure(ov_el, "CCSD K_mibj_ij");
-            d_J_ijmb.ensure(ov_el, "CCSD J_ijmb");
-            d_K_ivvv_ij.ensure(vvv_el, "CCSD K_ivvv_ij");
-            if (off_diag) {
-                d_K_mibj_ji.ensure(ov_el, "CCSD K_mibj_ji");
-                d_K_ivvv_ji.ensure(vvv_el, "CCSD K_ivvv_ji");
+            if (!ints_resident) {
+                d_K_mibj_ij.ensure(ov_el, "CCSD K_mibj_ij");
+                d_J_ijmb.ensure(ov_el, "CCSD J_ijmb");
+                d_K_ivvv_ij.ensure(vvv_el, "CCSD K_ivvv_ij");
+                if (off_diag) {
+                    d_K_mibj_ji.ensure(ov_el, "CCSD K_mibj_ji");
+                    d_K_ivvv_ji.ensure(vvv_el, "CCSD K_ivvv_ji");
+                }
             }
+
+            double* p_km_ij = ints_resident ? (st.d_K_mibj.get() + st.p_ov_off[ij]) : d_K_mibj_ij.get();
+            double* p_jm_ij = ints_resident ? (st.d_J_ijmb.get() + st.p_ov_off[ij]) : d_J_ijmb.get();
+            double* p_kv_ij = ints_resident ? (st.d_K_ivvv.get() + st.p_ivvv_off[ij]) : d_K_ivvv_ij.get();
+            double* p_km_ji = off_diag ? (ints_resident ? (st.d_K_mibj.get() + st.p_ov_off[ji]) : d_K_mibj_ji.get()) : nullptr;
+            double* p_kv_ji = off_diag ? (ints_resident ? (st.d_K_ivvv.get() + st.p_ivvv_off[ji]) : d_K_ivvv_ji.get()) : nullptr;
 
             const double* d_B_jv_eff = off_diag ? d_B_jv.get() : d_B_iv.get();
 
             // K_mibj[ij] [nlmo_u, npno_u] = B_io^T * B_jv_eff
             CHECK_CUBLAS(cublasDgemm(
                 cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                npno_u, nlmo_u, naux_u, &one, d_B_jv_eff, npno_u, d_B_io.get(), nlmo_u, &zero, d_K_mibj_ij.get(), npno_u));
+                npno_u, nlmo_u, naux_u, &one, d_B_jv_eff, npno_u, d_B_io.get(), nlmo_u, &zero, p_km_ij, npno_u));
             // J_ijmb[ij] [1, ov_el] = B_pair^T * B_ov
             CHECK_CUBLAS(cublasDgemm(
                 cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
                 static_cast<int>(ov_el), 1, naux_u, &one, d_B_ov.get(), static_cast<int>(ov_el),
-                d_B_pair.get(), 1, &zero, d_J_ijmb.get(), static_cast<int>(ov_el)));
+                d_B_pair.get(), 1, &zero, p_jm_ij, static_cast<int>(ov_el)));
             // K_ivvv[ij] [npno_u, npno_u^2] = B_iv^T * B_vv
             CHECK_CUBLAS(cublasDgemm(
                 cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
                 static_cast<int>(vv_row_elems), npno_u, naux_u, &one, d_B_vv.get(), static_cast<int>(vv_row_elems),
-                d_B_iv.get(), npno_u, &zero, d_K_ivvv_ij.get(), static_cast<int>(vv_row_elems)));
+                d_B_iv.get(), npno_u, &zero, p_kv_ij, static_cast<int>(vv_row_elems)));
             if (off_diag) {
                 // K_mibj[ji] [nlmo_u, npno_u] = B_jo^T * B_iv
                 CHECK_CUBLAS(cublasDgemm(
                     cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                    npno_u, nlmo_u, naux_u, &one, d_B_iv.get(), npno_u, d_B_jo.get(), nlmo_u, &zero, d_K_mibj_ji.get(), npno_u));
+                    npno_u, nlmo_u, naux_u, &one, d_B_iv.get(), npno_u, d_B_jo.get(), nlmo_u, &zero, p_km_ji, npno_u));
+                if (ints_resident && ov_el > 0) {
+                    CHECK_CUDA(cudaMemcpyAsync(st.d_J_ijmb.get() + st.p_ov_off[ji], p_jm_ij,
+                                               ov_el * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+                }
                 // K_ivvv[ji] [npno_u, npno_u^2] = B_jv^T * B_vv
                 CHECK_CUBLAS(cublasDgemm(
                     cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     static_cast<int>(vv_row_elems), npno_u, naux_u, &one, d_B_vv.get(), static_cast<int>(vv_row_elems),
-                    d_B_jv.get(), npno_u, &zero, d_K_ivvv_ji.get(), static_cast<int>(vv_row_elems)));
+                    d_B_jv.get(), npno_u, &zero, p_kv_ji, static_cast<int>(vv_row_elems)));
             }
 
             const size_t total_ov_q = static_cast<size_t>(naux_u) * ov_row_elems;
@@ -3617,7 +3950,73 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 }
             }
 
-            if (batch_chunk_d2h) {
+            if (ints_resident) {
+                // Zero-copy GPU-resident PNO integrals: skip ALL K_mibj/J_ijmb/K_ivvv/nonproj D2H copies!
+                if (!batch_chunk_d2h) {
+                    if (is_strong && !q_resident) {
+                        h_i_Qk_ij.ensure(n_io, "CCSD h_i_Qk_ij");
+                        h_i_Qa_ij.ensure(n_iv, "CCSD h_i_Qa_ij");
+                        h_B_ov_out.ensure(total_ov_q, "CCSD h_B_ov_out");
+                        h_B_vv_out.ensure(total_vv_q, "CCSD h_B_vv_out");
+                        CHECK_CUDA(cudaMemcpyAsync(h_i_Qk_ij.get(), d_B_io.get(), n_io * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(h_i_Qa_ij.get(), d_B_iv.get(), n_iv * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(h_B_ov_out.get(), d_B_ov.get(), total_ov_q * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(h_B_vv_out.get(), d_B_vv.get(), total_vv_q * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        if (off_diag) {
+                            h_i_Qk_ji.ensure(n_io, "CCSD h_i_Qk_ji");
+                            h_i_Qa_ji.ensure(n_iv, "CCSD h_i_Qa_ji");
+                            CHECK_CUDA(cudaMemcpyAsync(h_i_Qk_ji.get(), d_B_jo.get(), n_io * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                            CHECK_CUDA(cudaMemcpyAsync(h_i_Qa_ji.get(), d_B_jv.get(), n_iv * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        }
+                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                        args.i_Qk_ij[ij] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                        args.i_Qa_ij[ij] = std::make_shared<Matrix>(naux_u, npno_u);
+                        std::memcpy(args.i_Qk_ij[ij]->pointer()[0], h_i_Qk_ij.get(), n_io * sizeof(double));
+                        std::memcpy(args.i_Qa_ij[ij]->pointer()[0], h_i_Qa_ij.get(), n_iv * sizeof(double));
+                        if (off_diag) {
+                            args.i_Qk_ij[ji] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                            args.i_Qa_ij[ji] = std::make_shared<Matrix>(naux_u, npno_u);
+                            std::memcpy(args.i_Qk_ij[ji]->pointer()[0], h_i_Qk_ji.get(), n_io * sizeof(double));
+                            std::memcpy(args.i_Qa_ij[ji]->pointer()[0], h_i_Qa_ji.get(), n_iv * sizeof(double));
+                        }
+                        if (!args.write_qia_pno) {
+                            args.Qma_ij[ij].resize(naux_u);
+#pragma omp parallel for schedule(static)
+                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                auto mat = std::make_shared<Matrix>(nlmo_u, npno_u);
+                                std::memcpy(mat->pointer()[0], h_B_ov_out.get() + static_cast<size_t>(q_ij) * ov_row_elems,
+                                            ov_row_elems * sizeof(double));
+                                args.Qma_ij[ij][q_ij] = std::move(mat);
+                            }
+                        } else {
+                            std::stringstream toc_entry;
+                            toc_entry << "QIA (PNO) " << ij;
+                            auto q_ov_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(ov_row_elems));
+                            std::memcpy(q_ov_mat->pointer()[0], h_B_ov_out.get(), total_ov_q * sizeof(double));
+                            q_ov_mat->save(args.psio, PSIF_DLPNO_QIA_PNO, psi::Matrix::SubBlocks);
+                        }
+                        if (!args.write_qab_pno) {
+                            args.Qab_ij[ij].resize(naux_u);
+#pragma omp parallel for schedule(static)
+                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                auto mat = std::make_shared<Matrix>(npno_u, npno_u);
+                                std::memcpy(mat->pointer()[0], h_B_vv_out.get() + static_cast<size_t>(q_ij) * vv_row_elems,
+                                            vv_row_elems * sizeof(double));
+                                args.Qab_ij[ij][q_ij] = std::move(mat);
+                            }
+                        } else {
+                            std::stringstream toc_entry;
+                            toc_entry << "QAB (PNO) " << ij;
+                            auto q_vv_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(vv_row_elems));
+                            std::memcpy(q_vv_mat->pointer()[0], h_B_vv_out.get(), total_vv_q * sizeof(double));
+                            q_vv_mat->save(args.psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
+                        }
+                    } else {
+                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    }
+                }
+            } else if (batch_chunk_d2h) {
                 const size_t pair_d2h_elems =
                     (off_diag ? 2 : 1) * ov_el + ov_el + (off_diag ? 2 : 1) * vvv_el + (is_strong ? np_out_total : 0);
                 if (!pending_out.empty() && chunk_d2h_cur + pair_d2h_elems > CHUNK_D2H_CAP_DOUBLES) {
@@ -3806,9 +4205,16 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         pos = end_pos;
     }
 
-    // Defensive fallback safety: if any pair had a non-SPD metric block and q_resident skipped host Q writes,
-    // materialize host Q-tensors for all GPU-completed strong pairs before handing off fallback pairs.
+    // Defensive fallback safety: if any pair had a non-SPD metric block and q_resident or ints_resident
+    // skipped host writes, materialize all GPU-completed tensors cleanly before handing off fallback pairs.
     if (!fallback_pairs.empty()) {
+        if (ints_resident) {
+            state->materialize_device_integrals_to_host(
+                args.ij_to_i_j, args.ij_to_ji, args.i_j_to_ij, args.i_j_to_ij_strong,
+                args.lmopair_to_lmos, args.n_pno,
+                args.K_mibj, args.J_ijmb, args.L_mibj, args.K_ivvv,
+                args.J_ikac_non_proj, args.K_iakc_non_proj);
+        }
         if (q_resident) {
             std::vector<char> is_fb(n_lmo_pairs, 0);
             for (int fb : fallback_pairs) is_fb[fb] = 1;
@@ -3871,11 +4277,14 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
     outfile->Printf(
         "\n    cuEST CCSD PNO Integrals summary: upload=%.3fs, chol+small=%.3fs, q_ov+K=%.3fs, q_vv+J=%.3fs, nonproj=%.3fs, contract+d2h=%.3fs\n"
-        "      unique_pairs=%d, chol_chunks=%zu, df=%s, q_state=%s (%.1f MiB), potrf_fallbacks=%zu\n\n",
+        "      unique_pairs=%d, chol_chunks=%zu, df=%s, q_state=%s (%.1f MiB), ints=%s (%.1f MiB), potrf_fallbacks=%zu\n\n",
         t_upload_s, t_chol_s, t_ov_s, t_vv_s, t_nonproj_s, t_contract_d2h_s,
         n_upairs, n_chunks, df_on_gpu ? "GPU-resident" : "host-streamed",
         q_resident ? "GPU-resident" : "host/disk-streamed",
-        static_cast<double>(q_lccsd_total_bytes) / (1024.0 * 1024.0), fallback_pairs.size());
+        static_cast<double>(q_lccsd_total_bytes) / (1024.0 * 1024.0),
+        ints_resident ? "GPU-resident" : "host",
+        static_cast<double>(ints_total_bytes) / (1024.0 * 1024.0),
+        fallback_pairs.size());
 
     return fallback_pairs;
 }

@@ -433,7 +433,8 @@ void DLPNOCCSD::compute_pno_overlaps() {
             }
             const size_t full_ovl_bytes = full_ovl_elems * sizeof(double);
             const size_t low_ovl_bytes = low_ovl_elems * sizeof(double);
-            const size_t keep_budget = dlpno_gpu_ccsd_avail_budget(options_, gpu_ccsd_state_->q_resident_bytes());
+            const size_t keep_budget = dlpno_gpu_ccsd_avail_budget(
+                options_, gpu_ccsd_state_->q_resident_bytes() + gpu_ccsd_state_->device_integrals_bytes());
 
             size_t tot_vv = 0, tot_ov = 0, tot_ivvv = 0, tot_nonproj = 0, tot_t1 = 0;
             for (int i = 0; i < naocc; ++i) tot_t1 += static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
@@ -452,8 +453,10 @@ void DLPNOCCSD::compute_pno_overlaps() {
                 }
             }
             const size_t max_diis = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
+            const size_t ints_extra =
+                gpu_ccsd_state_->has_device_integrals() ? 0 : (3 * tot_ov + tot_ivvv + 2 * tot_nonproj);
             const size_t solver_other_bytes =
-                (12 * tot_vv + 6 * tot_ov + tot_ivvv + 2 * tot_nonproj + 2 * (tot_t1 + tot_vv) * (1 + max_diis)) *
+                (12 * tot_vv + 3 * tot_ov + ints_extra + 2 * (tot_t1 + tot_vv) * (1 + max_diis)) *
                     sizeof(double) +
                 gpu_ccsd_state_->q_work_bytes() + (64ULL << 20);
 
@@ -480,7 +483,8 @@ void DLPNOCCSD::compute_pno_overlaps() {
         const bool try_dev_ovl = (gpu_ccsd_state_ != nullptr);
         DlpnoGpuDeviceOverlaps dev_ovls;
         if (try_dev_ovl) {
-            dev_ovls.already_held_bytes = gpu_ccsd_state_->q_resident_bytes();
+            dev_ovls.already_held_bytes =
+                gpu_ccsd_state_->q_resident_bytes() + gpu_ccsd_state_->device_integrals_bytes();
         }
         compute_pno_overlaps_batch_gpu(
             S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls,
@@ -755,7 +759,9 @@ void DLPNOCCSD::estimate_memory() {
 
     bool use_gpu_ccsd = false;
     bool gpu_q_resident_est = false;
+    bool gpu_ints_resident_est = false;
     bool gpu_ovl_resident_est = false;
+    size_t host_ov = ov, host_vv_non_proj = vv_non_proj, host_vvv = vvv;
     size_t host_qo = qo, host_qv = qv, host_qov = qov, host_qvv = qvv;
     size_t host_ovl_memory = pno_overlap_memory;
     size_t host_eri_buf = thread_buffer_a * nthreads;
@@ -779,10 +785,18 @@ void DLPNOCCSD::estimate_memory() {
             (gpu_q_bytes <= rem_after_static / 2) &&
             (rem_after_static > gpu_q_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
 
-        const size_t rem_after_q =
-            (gpu_budget > (gpu_q_resident_est ? gpu_q_bytes : 0))
-                ? (gpu_budget - (gpu_q_resident_est ? gpu_q_bytes : 0))
+        const size_t rem_after_q_raw =
+            (rem_after_static > (gpu_q_resident_est ? gpu_q_bytes : 0))
+                ? (rem_after_static - (gpu_q_resident_est ? gpu_q_bytes : 0))
                 : 0;
+        const size_t gpu_ints_bytes = (ov + vv_non_proj + vvv) * sizeof(double);
+        gpu_ints_resident_est =
+            (gpu_ints_bytes <= rem_after_q_raw / 3) &&
+            (rem_after_q_raw > gpu_ints_bytes + std::min<size_t>(64ULL << 20, rem_after_q_raw / 4));
+
+        const size_t gpu_held_est =
+            (gpu_q_resident_est ? gpu_q_bytes : 0) + (gpu_ints_resident_est ? gpu_ints_bytes : 0);
+        const size_t rem_after_q = (gpu_budget > gpu_held_est) ? (gpu_budget - gpu_held_est) : 0;
         const bool full_ovl_fits_gpu =
             !low_memory_overlap_ && (pno_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
         const bool low_ovl_fits_gpu = (low_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
@@ -794,6 +808,11 @@ void DLPNOCCSD::estimate_memory() {
             host_qov = 0;
             host_qvv = 0;
         }
+        if (gpu_ints_resident_est) {
+            host_ov = 0;
+            host_vv_non_proj = 0;
+            host_vvv = 0;
+        }
         if (gpu_ovl_resident_est) {
             host_ovl_memory = 0;
         }
@@ -803,7 +822,8 @@ void DLPNOCCSD::estimate_memory() {
     }
 #endif
 
-    const size_t host_pno_int_memory = oo + ov + vv + vv_non_proj + vvv + host_qo + host_qv + host_qov + host_qvv;
+    const size_t host_pno_int_memory =
+        oo + host_ov + vv + host_vv_non_proj + host_vvv + host_qo + host_qv + host_qov + host_qvv;
     size_t memory_integrals =
         use_gpu_ccsd ? (total_df_memory + host_pno_int_memory + host_eri_buf)
                      : (total_df_memory + total_pno_int_memory + thread_buffer_a * nthreads);
@@ -820,10 +840,13 @@ void DLPNOCCSD::estimate_memory() {
     outfile->Printf("    (q | i a) [AUX, LMO, PAO]     : %8.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (k_{ij}, l_{ij})-like         : %8.3f [GB]\n", oo * DOUBLES_TO_GB);
-    outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]\n", ov * DOUBLES_TO_GB);
+    outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]%s\n", ov * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (a_{ij}, b_{ij})-like         : %8.3f [GB]\n", vv * DOUBLES_TO_GB);
-    outfile->Printf("    (a_{ij}, c_{kj})-like         : %8.3f [GB]\n", vv_non_proj * DOUBLES_TO_GB);
-    outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]\n", vvv * DOUBLES_TO_GB);
+    outfile->Printf("    (a_{ij}, c_{kj})-like         : %8.3f [GB]%s\n", vv_non_proj * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]%s\n", vvv * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]%s\n", qo * DOUBLES_TO_GB,
                     gpu_q_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB,
@@ -3190,8 +3213,13 @@ void DLPNOCCSD::lccsd_iterations() {
         if (solve_lccsd_gpu(gpu_lccsd_args)) {
             return;
         }
-        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while S_pno stayed GPU-resident,
-        // materialize host S_pno_ij_* matrices cleanly before falling back to CPU LCCSD iterations.
+        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while PNO integrals or S_pno stayed GPU-resident,
+        // materialize them cleanly on host before falling back to CPU LCCSD iterations.
+        if (gpu_ccsd_state_->has_device_integrals()) {
+            gpu_ccsd_state_->materialize_device_integrals_to_host(
+                ij_to_i_j_, ij_to_ji_, i_j_to_ij_, i_j_to_ij_strong_, lmopair_to_lmos_, n_pno_,
+                K_mibj_, J_ijmb_, L_mibj_, K_ivvv_, J_ikac_non_proj_, K_iakc_non_proj_);
+        }
         if (gpu_ccsd_state_->has_device_overlaps()) {
             std::vector<std::pair<int, int>> u_edges;
             std::vector<SharedMatrix> unique_ovls;

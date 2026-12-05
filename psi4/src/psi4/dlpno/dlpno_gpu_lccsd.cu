@@ -1507,6 +1507,18 @@ bool lccsd_solve_pulay_diis(const std::vector<std::vector<double>>& B_mat, int m
     return true;
 }
 
+// Compute out[idx] = 2.0 * a[idx] - b[idx] (safe both out-of-place and in-place when out == a).
+__global__ void lccsd_form_2a_minus_b_kernel(
+    size_t n,
+    const double* a,
+    const double* b,
+    double* out) {
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+         idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        out[idx] = fma(2.0, a[idx], -b[idx]);
+    }
+}
+
 }  // namespace
 
 bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
@@ -1535,6 +1547,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
 
     // 1. Check GPU memory budget before allocating full-solver state.
     const bool use_dev_ovl = args.state.has_device_overlaps();
+    const bool use_dev_ints = args.state.has_device_integrals();
     const int cap_mb = args.options.get_int("DLPNO_GPU_MEMORY_MB");
     size_t free_bytes = 0, total_bytes = 0;
     if (!cuest_common::device_memory(&free_bytes, &total_bytes)) return false;
@@ -1543,7 +1556,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     size_t avail_budget = avail_free;
     if (cap_mb > 0) {
         const size_t cap_bytes = static_cast<size_t>(cap_mb) << 20;
-        const size_t already_held = args.state.q_resident_bytes() + args.state.device_overlaps_bytes();
+        const size_t already_held =
+            args.state.q_resident_bytes() + args.state.device_overlaps_bytes() + args.state.device_integrals_bytes();
         if (cap_bytes <= already_held + (64ULL << 20)) return false;
         avail_budget = std::min(avail_free, cap_bytes - already_held);
     }
@@ -1710,10 +1724,12 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     const size_t bf_ws_each = (avail_budget >= (512ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
     const size_t bf_ws_total = static_cast<size_t>(LccsdBfStreams::kN) * bf_ws_each;
 
-    // When use_dev_ovl == true, d_S_pno is ALREADY allocated on the GPU (reflected in free_bytes & already_held).
+    // When use_dev_ovl / use_dev_ints == true, those tensors are ALREADY allocated on the GPU
+    // (reflected in free_bytes & already_held).
     const size_t ovl_new_elems = use_dev_ovl ? 0 : tot_ovl;
+    const size_t ints_new_elems = use_dev_ints ? 0 : (3 * tot_ov + tot_ivvv + 2 * tot_nonproj);
     const size_t solver_fixed_bytes =
-        (ovl_new_elems + 2 * tot_vv + 3 * tot_ov + tot_ivvv + 2 * tot_nonproj + tot_v1 +
+        (ovl_new_elems + 2 * tot_vv + ints_new_elems + tot_v1 +
          2 * n_diis + 5 * tot_vv + tot_mkl + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 5 * tot_fab_s + tot_t1 +
          5 * static_cast<size_t>(naocc) * naocc) *
             sizeof(double) +
@@ -1745,12 +1761,30 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
     LccsdGpuBuf<double> d_K_iajb(std::max<size_t>(1, tot_vv), "LCCSD K_iajb");
     LccsdGpuBuf<double> d_L_iajb(std::max<size_t>(1, tot_vv), "LCCSD L_iajb");
-    LccsdGpuBuf<double> d_K_mibj(std::max<size_t>(1, tot_ov), "LCCSD K_mibj");
-    LccsdGpuBuf<double> d_J_ijmb(std::max<size_t>(1, tot_ov), "LCCSD J_ijmb");
-    LccsdGpuBuf<double> d_M_iklc(std::max<size_t>(1, tot_ov), "LCCSD M_iklc");
-    LccsdGpuBuf<double> d_K_ivvv(std::max<size_t>(1, tot_ivvv), "LCCSD K_ivvv");
-    LccsdGpuBuf<double> d_J_ikac(std::max<size_t>(1, tot_nonproj), "LCCSD J_ikac");
-    LccsdGpuBuf<double> d_2K_m_J(std::max<size_t>(1, tot_nonproj), "LCCSD 2K-J");
+    LccsdGpuBuf<double> d_K_mibj_owned, d_J_ijmb_owned, d_M_iklc_owned, d_K_ivvv_owned, d_J_ikac_owned, d_2K_m_J_owned;
+    double *d_K_mibj_ptr = nullptr, *d_J_ijmb_ptr = nullptr, *d_M_iklc_ptr = nullptr;
+    double *d_K_ivvv_ptr = nullptr, *d_J_ikac_ptr = nullptr, *d_2K_m_J_ptr = nullptr;
+    if (use_dev_ints) {
+        const std::vector<size_t>* dev_ov_off = nullptr;
+        const std::vector<size_t>* dev_ivvv_off = nullptr;
+        const std::vector<std::vector<size_t>>* dev_np_off = nullptr;
+        args.state.get_device_integrals(
+            d_K_mibj_ptr, d_J_ijmb_ptr, d_M_iklc_ptr, d_K_ivvv_ptr, d_J_ikac_ptr, d_2K_m_J_ptr,
+            dev_ov_off, dev_ivvv_off, dev_np_off);
+    } else {
+        d_K_mibj_owned.ensure(std::max<size_t>(1, tot_ov), "LCCSD K_mibj");
+        d_J_ijmb_owned.ensure(std::max<size_t>(1, tot_ov), "LCCSD J_ijmb");
+        d_M_iklc_owned.ensure(std::max<size_t>(1, tot_ov), "LCCSD M_iklc");
+        d_K_ivvv_owned.ensure(std::max<size_t>(1, tot_ivvv), "LCCSD K_ivvv");
+        d_J_ikac_owned.ensure(std::max<size_t>(1, tot_nonproj), "LCCSD J_ikac");
+        d_2K_m_J_owned.ensure(std::max<size_t>(1, tot_nonproj), "LCCSD 2K-J");
+        d_K_mibj_ptr = d_K_mibj_owned.get();
+        d_J_ijmb_ptr = d_J_ijmb_owned.get();
+        d_M_iklc_ptr = d_M_iklc_owned.get();
+        d_K_ivvv_ptr = d_K_ivvv_owned.get();
+        d_J_ikac_ptr = d_J_ikac_owned.get();
+        d_2K_m_J_ptr = d_2K_m_J_owned.get();
+    }
     LccsdGpuBuf<double> d_e_pno_all(std::max<size_t>(1, tot_v1), "LCCSD e_pno_all");
     LccsdGpuBuf<double> d_F_lmo(static_cast<size_t>(naocc) * naocc, "LCCSD F_lmo");
 
@@ -1823,7 +1857,13 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     };
 
     {
-        std::vector<double> h_K(tot_vv), h_L(tot_vv), h_Km(tot_ov), h_Jm(tot_ov), h_Mik(tot_ov), h_ep(tot_v1);
+        std::vector<double> h_K(tot_vv), h_L(tot_vv), h_ep(tot_v1);
+        std::vector<double> h_Km, h_Jm, h_Mik;
+        if (!use_dev_ints) {
+            h_Km.resize(tot_ov);
+            h_Jm.resize(tot_ov);
+            h_Mik.resize(tot_ov);
+        }
 #pragma omp parallel for schedule(static)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const size_t np = static_cast<size_t>(args.n_pno[ij]);
@@ -1834,7 +1874,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                 std::memcpy(h_K.data() + p_vv_off[ij], args.K_iajb[ij]->pointer()[0], vv * sizeof(double));
                 std::memcpy(h_L.data() + p_vv_off[ij], args.L_iajb[ij]->pointer()[0], vv * sizeof(double));
             }
-            if (ov > 0) {
+            if (!use_dev_ints && ov > 0) {
                 const double* km = args.K_mibj[ij]->pointer()[0];
                 const double* jm = args.J_ijmb[ij]->pointer()[0];
                 std::memcpy(h_Km.data() + p_ov_off[ij], km, ov * sizeof(double));
@@ -1850,10 +1890,10 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             CHECK_CUDA(cudaMemcpyAsync(d_K_iajb.get(), h_K.data(), tot_vv * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
             CHECK_CUDA(cudaMemcpyAsync(d_L_iajb.get(), h_L.data(), tot_vv * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
         }
-        if (tot_ov > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_K_mibj.get(), h_Km.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_J_ijmb.get(), h_Jm.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_M_iklc.get(), h_Mik.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+        if (!use_dev_ints && tot_ov > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(d_K_mibj_ptr, h_Km.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_J_ijmb_ptr, h_Jm.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_M_iklc_ptr, h_Mik.data(), tot_ov * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
         }
         if (tot_v1 > 0) {
             CHECK_CUDA(cudaMemcpyAsync(d_e_pno_all.get(), h_ep.data(), tot_v1 * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
@@ -1863,7 +1903,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
 
-    {
+    if (!use_dev_ints) {
         std::vector<double> h_ivvv(tot_ivvv);
 #pragma omp parallel for schedule(static)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -1872,7 +1912,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             if (el > 0) std::memcpy(h_ivvv.data() + p_ivvv_off[ij], args.K_ivvv[ij]->pointer()[0], el * sizeof(double));
         }
         if (tot_ivvv > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_K_ivvv.get(), h_ivvv.data(), tot_ivvv * sizeof(double),
+            CHECK_CUDA(cudaMemcpyAsync(d_K_ivvv_ptr, h_ivvv.data(), tot_ivvv * sizeof(double),
                                        cudaMemcpyHostToDevice, stream_handle));
         }
         std::vector<double> h_Jnp(tot_nonproj), h_2KmJ(tot_nonproj);
@@ -1895,8 +1935,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             }
         }
         if (tot_nonproj > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_J_ikac.get(), h_Jnp.data(), tot_nonproj * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaMemcpyAsync(d_2K_m_J.get(), h_2KmJ.data(), tot_nonproj * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_J_ikac_ptr, h_Jnp.data(), tot_nonproj * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_2K_m_J_ptr, h_2KmJ.data(), tot_nonproj * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
         }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
@@ -2232,7 +2272,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             const int p_rev = args.ij_to_ji[p];
             if (np == 0) continue;
             // v_ki[p] = K_ivvv[p]^T * U2[p] where K_ivvv[p] is [np^2, np]
-            m_vki.push_back({d_K_ivvv.get() + p_ivvv_off[p], d_U2.get() + p_vv_off[p],
+            m_vki.push_back({d_K_ivvv_ptr + p_ivvv_off[p], d_U2.get() + p_vv_off[p],
                              d_v_ki.get() + p_v1_off[p], np, np * np, np, 1.0, 0.0, 1});
             // tmp_c[p] = U2[p] * Fkc[p_rev]
             m_tmpc.push_back({d_U2.get() + p_vv_off[p], d_Fkc.get() + p_v1_off[p_rev],
@@ -2321,12 +2361,12 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
 
             // gamma (p = ki: k = i1, i = i2)
             if (nl > 0) {
-                m_g83a.push_back({d_T_n.get() + pair_tn_off[p], d_J_ijmb.get() + p_ov_off[p],
+                m_g83a.push_back({d_T_n.get() + pair_tn_off[p], d_J_ijmb_ptr + p_ov_off[p],
                                   d_gamma.get() + p_vv_off[p], np, np, nl, np, np, np, -1.0, 0.0, nullptr, 1});
                 m_g83c.push_back({d_T_n.get() + pair_tn_off[p], d_ov_tmp1.get() + p_ov_off[p],
                                   d_gamma.get() + p_vv_off[p], np, np, nl, np, np, np, -1.0, 1.0, nullptr, 1});
                 // delta (p = ik: i = i1, k = i2)
-                m_d84a.push_back({d_T_n.get() + pair_tn_off[p], d_M_iklc.get() + p_ov_off[p],
+                m_d84a.push_back({d_T_n.get() + pair_tn_off[p], d_M_iklc_ptr + p_ov_off[p],
                                   d_delta.get() + p_vv_off[p], np, np, nl, np, np, np, -1.0, 0.0, nullptr, 1});
                 m_d84c.push_back({d_T_n.get() + pair_tn_off[p], d_ov_tmp1.get() + p_ov_off[p],
                                   d_delta.get() + p_vv_off[p], np, np, nl, np, np, np, -1.0, 1.0, nullptr, 1});
@@ -2335,9 +2375,9 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
             const int i2_loc = args.lmopair_to_lmos_dense[p][i2];
             const int i1_loc = args.lmopair_to_lmos_dense[p][i1];
             h_g83b.push_back({np, d_T_n.get() + pair_tn_off[p] + static_cast<size_t>(i2_loc) * np,
-                              d_K_ivvv.get() + p_ivvv_off[p], d_gamma.get() + p_vv_off[p]});
+                              d_K_ivvv_ptr + p_ivvv_off[p], d_gamma.get() + p_vv_off[p]});
             h_d84b.push_back({np, d_T_n.get() + pair_tn_off[p] + static_cast<size_t>(i1_loc) * np,
-                              d_K_ivvv.get() + p_ivvv_off[p_rev], d_delta.get() + p_vv_off[p]});
+                              d_K_ivvv_ptr + p_ivvv_off[p_rev], d_delta.get() + p_vv_off[p]});
 
             for (int l_p = 0; l_p < nl; ++l_p) {
                 const int l = args.lmopair_to_lmos[p][l_p];
@@ -3080,6 +3120,21 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         CHECK_CUDA(cudaMemcpyAsync(d_jac_t2_descs.get(), h_jt2.data(), h_jt2.size() * sizeof(LccsdJacobiT2Desc), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_u2_descs.get(), h_u2.data(), h_u2.size() * sizeof(LccsdPairMatDesc), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_ene_descs.get(), h_ene.data(), h_ene.size() * sizeof(LccsdEnergyDesc), cudaMemcpyHostToDevice, stream_handle));
+        // Now committed to GPU solver (past all return-false guards): finalize zero-copy M_iklc and 2K-J on GPU.
+        if (use_dev_ints) {
+            if (tot_ov > 0) {
+                const unsigned int nb = static_cast<unsigned int>(std::min<size_t>(65535, (tot_ov + 255) / 256));
+                lccsd_form_2a_minus_b_kernel<<<nb, 256, 0, stream_handle>>>(
+                    tot_ov, d_K_mibj_ptr, d_J_ijmb_ptr, d_M_iklc_ptr);
+                CHECK_CUDA(cudaGetLastError());
+            }
+            if (tot_nonproj > 0) {
+                const unsigned int nb = static_cast<unsigned int>(std::min<size_t>(65535, (tot_nonproj + 255) / 256));
+                lccsd_form_2a_minus_b_kernel<<<nb, 256, 0, stream_handle>>>(
+                    tot_nonproj, d_2K_m_J_ptr, d_J_ikac_ptr, d_2K_m_J_ptr);
+                CHECK_CUDA(cudaGetLastError());
+            }
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
 
@@ -3131,7 +3186,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         CHECK_CUDA(cudaMemcpyAsync(d_Fij_bar.get(), d_F_lmo.get(),
                                    static_cast<size_t>(naocc) * naocc * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
         lccsd_fij_bar_kernel<<<static_cast<unsigned int>(n_lmo_pairs), 128, 0, stream_handle>>>(
-            n_lmo_pairs, d_fij_bar_descs.get(), d_T_n.get(), d_J_ijmb.get(), d_K_mibj.get(), d_Fij_bar.get());
+            n_lmo_pairs, d_fij_bar_descs.get(), d_T_n.get(), d_J_ijmb_ptr, d_K_mibj_ptr, d_Fij_bar.get());
         CHECK_CUDA(cudaGetLastError());
 
         CHECK_CUDA(cudaMemcpyAsync(d_Fkj.get(), d_Fij_bar.get(),
@@ -3186,7 +3241,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         plan_r1_vki.launch();
         plan_r1_tmpc.launch();
         if (tot_ov > 0) {
-            CHECK_CUDA(cudaMemcpyAsync(d_ov_tmp1.get(), d_K_mibj.get(), tot_ov * sizeof(double),
+            CHECK_CUDA(cudaMemcpyAsync(d_ov_tmp1.get(), d_K_mibj_ptr, tot_ov * sizeof(double),
                                        cudaMemcpyDeviceToDevice, stream_handle));
         }
         plan_r1_kkilc.launch();
@@ -3372,7 +3427,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         // C_ij
         for (const auto& ch : c_chunks) {
             if (ch.copy_elems > 0) {
-                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_J_ikac.get() + ch.copy_src_off,
+                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_J_ikac_ptr + ch.copy_src_off,
                                            ch.copy_elems * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
             }
             ch.s1.launch();
@@ -3389,7 +3444,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         // D_ij
         for (const auto& ch : d_chunks) {
             if (ch.copy_elems > 0) {
-                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_2K_m_J.get() + ch.copy_src_off,
+                CHECK_CUDA(cudaMemcpyAsync(d_scr2, d_2K_m_J_ptr + ch.copy_src_off,
                                            ch.copy_elems * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
             }
             ch.s1.launch();
@@ -3561,12 +3616,16 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     if (use_dev_ovl) {
         args.state.clear_attached_overlaps();
     }
+    if (use_dev_ints) {
+        args.state.clear_device_integrals();
+    }
 
     outfile->Printf(
-        "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
+        "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
         q_resident ? "GPU-resident" : "host/disk-streamed",
+        use_dev_ints ? "zero-copy" : "uploaded",
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         use_dev_ovl ? "zero-copy" : "uploaded",
         semi_direct_bf ? ", semi-direct BF" : "",

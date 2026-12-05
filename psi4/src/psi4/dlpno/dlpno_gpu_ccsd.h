@@ -183,6 +183,37 @@ class DlpnoGpuCcsdState {
         std::vector<int>& out_pair_to_upair);
     void clear_attached_overlaps() noexcept;
 
+    // Zero-copy device-resident CCSD PNO integrals handoff (Phase 6C):
+    // Keeps K_mibj, J_ijmb, M_iklc, K_ivvv, J_ikac_non_proj, and raw K_iakc_non_proj (converted in-place to 2K-J
+    // inside solve_lccsd_gpu) on GPU, avoiding D2H + host SharedMatrix scatter + H2D re-upload.
+    bool has_device_integrals() const noexcept;
+    size_t device_integrals_bytes() const noexcept;
+    void get_device_integrals(
+        double*& d_K_mibj_out,
+        double*& d_J_ijmb_out,
+        double*& d_M_iklc_out,
+        double*& d_K_ivvv_out,
+        double*& d_J_ikac_out,
+        double*& d_2K_m_J_out,
+        const std::vector<size_t>*& p_ov_off_out,
+        const std::vector<size_t>*& p_ivvv_off_out,
+        const std::vector<std::vector<size_t>>*& np_edge_off_out);
+    // Fallback materializer if GPU LCCSD declines due to VRAM cap: copies device integrals to host and frees them.
+    void materialize_device_integrals_to_host(
+        const std::vector<std::pair<int, int>>& ij_to_i_j,
+        const std::vector<int>& ij_to_ji,
+        const std::vector<std::vector<int>>& i_j_to_ij,
+        const std::vector<std::vector<int>>& i_j_to_ij_strong,
+        const std::vector<std::vector<int>>& lmopair_to_lmos,
+        const std::vector<int>& n_pno,
+        std::vector<SharedMatrix>& out_K_mibj,
+        std::vector<SharedMatrix>& out_J_ijmb,
+        std::vector<SharedMatrix>& out_L_mibj,
+        std::vector<SharedMatrix>& out_K_ivvv,
+        std::vector<std::vector<SharedMatrix>>& out_J_ikac_non_proj,
+        std::vector<std::vector<SharedMatrix>>& out_K_iakc_non_proj);
+    void clear_device_integrals() noexcept;
+
     // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver.
     // Supports BOTH q_resident() == true (pure VRAM) and q_resident() == false (host/disk-streamed via host_q).
     void ensure_device_outputs(
