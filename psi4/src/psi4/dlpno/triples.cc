@@ -759,43 +759,80 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
 
         const std::vector<int>& lmos_ijk = lmotriplet_to_lmos_[ijk];
         const std::vector<int>& paos_ijk = lmotriplet_to_paos_[ijk];
+        const std::vector<int>& ribfs_ijk = lmotriplet_to_ribfs_[ijk];
         double* X_tno = X_tno_[ijk]->pointer()[0];       // (u_{ijk}, a_{ijk}); non-const for C_DGEMM
         Matrix q_vv_pao(npao_ijk, npao_ijk);              // (Q_{ijk} | u_{ijk} v_{ijk}) for one Q
         std::vector<double> X_q(static_cast<size_t>(ntno_ijk) * npao_ijk);
+        std::vector<int> lmo_idx(nlmo_ijk);
+        std::vector<int> pao_idx(npao_ijk);
+        std::vector<std::pair<int, int>> qab_map;
+        int prev_center = -1;
+        int i_q = -1, j_q = -1, k_q = -1;
 
         for (int q_ijk = 0; q_ijk < naux_ijk; q_ijk++) {
-            const int q = lmotriplet_to_ribfs_[ijk][q_ijk];
+            const int q = ribfs_ijk[q_ijk];
             const int centerq = ribasis_->function_to_center(q);
-            const std::vector<int>& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
-            const std::vector<int>& pao_dense = riatom_to_paos_ext_dense_[centerq];
-            const std::vector<std::vector<int>>& pao_pair_dense = riatom_to_pao_pairs_dense_[centerq];
-            const int i_q = lmo_dense[i], j_q = lmo_dense[j], k_q = lmo_dense[k];
-
-            for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                const int l_q = lmo_dense[lmos_ijk[l_ijk]];
-                (*q_io)(q_ijk, l_ijk) = (*qij_[q])(i_q, l_q);
-                (*q_jo)(q_ijk, l_ijk) = (*qij_[q])(j_q, l_q);
-                (*q_ko)(q_ijk, l_ijk) = (*qij_[q])(k_q, l_q);
+            if (centerq != prev_center) {
+                prev_center = centerq;
+                const std::vector<int>& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+                const std::vector<int>& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                const std::vector<std::vector<int>>& pao_pair_dense = riatom_to_pao_pairs_dense_[centerq];
+                i_q = lmo_dense[i];
+                j_q = lmo_dense[j];
+                k_q = lmo_dense[k];
+                for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
+                    lmo_idx[l_ijk] = lmo_dense[lmos_ijk[l_ijk]];
+                }
+                for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
+                    pao_idx[u_ijk] = pao_dense[paos_ijk[u_ijk]];
+                }
+                qab_map.clear();
+                for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
+                    const std::vector<int>& pair_row = pao_pair_dense[paos_ijk[u_ijk]];
+                    const int row_off = u_ijk * npao_ijk;
+                    for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
+                        const int uv_idx = pair_row[paos_ijk[v_ijk]];
+                        if (uv_idx != -1) {
+                            qab_map.emplace_back(row_off + v_ijk, uv_idx);
+                        }
+                    }
+                }
             }
 
+            const double* qij_i = qij_[q]->pointer()[i_q];
+            const double* qij_j = qij_[q]->pointer()[j_q];
+            const double* qij_k = qij_[q]->pointer()[k_q];
+            double* dst_io = q_io->pointer()[q_ijk];
+            double* dst_jo = q_jo->pointer()[q_ijk];
+            double* dst_ko = q_ko->pointer()[q_ijk];
+            for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
+                const int l_q = lmo_idx[l_ijk];
+                dst_io[l_ijk] = qij_i[l_q];
+                dst_jo[l_ijk] = qij_j[l_q];
+                dst_ko[l_ijk] = qij_k[l_q];
+            }
+
+            const double* qia_i = qia_[q]->pointer()[i_q];
+            const double* qia_j = qia_[q]->pointer()[j_q];
+            const double* qia_k = qia_[q]->pointer()[k_q];
+            double* dst_iv = q_iv->pointer()[q_ijk];
+            double* dst_jv = q_jv->pointer()[q_ijk];
+            double* dst_kv = q_kv->pointer()[q_ijk];
             for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                const int u_q = pao_dense[paos_ijk[u_ijk]];
-                (*q_iv)(q_ijk, u_ijk) = (*qia_[q])(i_q, u_q);
-                (*q_jv)(q_ijk, u_ijk) = (*qia_[q])(j_q, u_q);
-                (*q_kv)(q_ijk, u_ijk) = (*qia_[q])(k_q, u_q);
+                const int u_q = pao_idx[u_ijk];
+                dst_iv[u_ijk] = qia_i[u_q];
+                dst_jv[u_ijk] = qia_j[u_q];
+                dst_kv[u_ijk] = qia_k[u_q];
             }
 
             q_vv_pao.zero();
             const double* qab_q = (qab_[q]->rowdim() > 0) ? qab_[q]->pointer()[0] : nullptr;
-            for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                const std::vector<int>& pair_row = pao_pair_dense[paos_ijk[u_ijk]];
-                double* q_vv_u = q_vv_pao.pointer()[u_ijk];
-                for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
-                    const int uv_idx = pair_row[paos_ijk[v_ijk]];
-                    if (uv_idx == -1) continue;
-                    q_vv_u[v_ijk] = qab_q[uv_idx];
-                } // end v_ijk
-            } // end u_ijk
+            if (qab_q) {
+                double* q_vv_dst = q_vv_pao.pointer()[0];
+                for (const auto& entry : qab_map) {
+                    q_vv_dst[entry.first] = qab_q[entry.second];
+                }
+            }
 
             // (Q | a b) = X^T (Q | u v) X, written straight into row Q of q_vv
             // naux_{ijk} * npao_{ijk}^{2} * ntno_{ijk} (this is the most expensive operation in this loop)
@@ -810,28 +847,23 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
         q_iv = linalg::doublet(q_iv, X_tno_[ijk]); // (Q_{ijk} | i u_{ijk}) -> (Q_{ijk} | i a_{ijk})
         q_jv = linalg::doublet(q_jv, X_tno_[ijk]); // (Q_{ijk} | j u_{ijk}) -> (Q_{ijk} | j a_{ijk})
         q_kv = linalg::doublet(q_kv, X_tno_[ijk]); // (Q_{ijk} | k u_{ijk}) -> (Q_{ijk} | k a_{ijk})
-        
+
+        // Factor local Coulomb metric A = L L^T once; apply L^{-1} to all six three-index tensors,
+        // then L^{-T} to the clones of q_iv/q_jv/q_kv to obtain A^{-1} Q for contracting with raw q_vv.
+        MetricFactor metric_factor(*full_metric_, ribfs_ijk);
+        metric_factor.apply_half(*q_iv);
+        metric_factor.apply_half(*q_jv);
+        metric_factor.apply_half(*q_kv);
+        metric_factor.apply_half(*q_io);
+        metric_factor.apply_half(*q_jo);
+        metric_factor.apply_half(*q_ko);
+
         auto q_iv_clone = q_iv->clone();
         auto q_jv_clone = q_jv->clone();
         auto q_kv_clone = q_kv->clone();
-
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmotriplet_to_ribfs_[ijk], lmotriplet_to_ribfs_[ijk]);
-
-        /* These are cloned and inverted by the full coulomb metric (not to the half power)
-            to make formation of (i a | b c)-type integrals more efficient later */
-
-        C_DGESV_wrapper(A_solve->clone(), q_iv_clone);
-        C_DGESV_wrapper(A_solve->clone(), q_jv_clone);
-        C_DGESV_wrapper(A_solve->clone(), q_kv_clone);
-        
-        A_solve->power(0.5, 1.0e-14);
-
-        C_DGESV_wrapper(A_solve->clone(), q_iv);
-        C_DGESV_wrapper(A_solve->clone(), q_jv);
-        C_DGESV_wrapper(A_solve->clone(), q_kv);
-        C_DGESV_wrapper(A_solve->clone(), q_io);
-        C_DGESV_wrapper(A_solve->clone(), q_jo);
-        C_DGESV_wrapper(A_solve->clone(), q_ko);
+        metric_factor.apply_half_transpose(*q_iv_clone);
+        metric_factor.apply_half_transpose(*q_jv_clone);
+        metric_factor.apply_half_transpose(*q_kv_clone);
 
         if (thread == 0) timer_off("LCCSD(T0): Setup Integrals");
 
@@ -1645,7 +1677,7 @@ double DLPNOCCSD_T::compute_energy() {
         e_lccsd_t_ += dE_T;
     }
 
-    double e_scf = reference_wavefunction_->energy();
+    double e_scf = variables_["SCF TOTAL ENERGY"];
     double e_ccsd_t_corr = e_lccsd_t_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     double e_ccsd_t_total = e_scf + e_ccsd_t_corr;
 

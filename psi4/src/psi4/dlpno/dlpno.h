@@ -34,6 +34,7 @@
 #include "psi4/libmints/wavefunction.h"
 #include "psi4/libmints/typedefs.h"
 #include "psi4/libmints/vector.h"
+#include "psi4/libfock/jk.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/libpsio/psio.h"
 #include "psi4/psifiles.h"
@@ -45,6 +46,7 @@
 #include <vector>
 
 namespace psi {
+class DFTGrid;
 namespace dlpno {
 
 #ifdef USING_cuEST
@@ -62,12 +64,36 @@ enum class DLPNOMethod { MP2, CCSD, CCSD_T };
 void accumulate_triplet(double alpha, const Matrix& A, bool transA, const Matrix& B, bool transB, const Matrix& C,
                         bool transC, Matrix& out, std::vector<double>& work);
 
+/// Reusable Cholesky factorization of a local SPD Coulomb metric submatrix A = L L^T (with eigendecomposition
+/// fallback if Cholesky fails). Replaces multiple O(n^3) DGESV + eigendecomp calls with one DPOTRF + in-place DTRSM.
+class MetricFactor {
+   public:
+    MetricFactor(const Matrix& full_metric, const std::vector<int>& ribfs);
+
+    /// In-place B <- L^{-1} B (or A^{-1/2} B on fallback)
+    void apply_half(Matrix& B) const;
+    /// In-place B <- L^{-T} B (or A^{-1/2} B on fallback); apply_half followed by apply_half_transpose yields A^{-1} B
+    void apply_half_transpose(Matrix& B) const;
+    /// In-place B <- A^{-1} B
+    void solve_full(Matrix& B) const;
+
+   private:
+    int n_ = 0;
+    bool use_cholesky_ = false;
+    std::vector<double> L_;
+    SharedMatrix A_mhalf_;
+};
+
 // Equations refer to Pinski et al. (JCP 143, 034108, 2015; DOI: 10.1063/1.4926879)
 
 class DLPNO : public Wavefunction {
    protected:
     /// what quantum chemistry module are we running
     DLPNOMethod algorithm_;
+    /// Using Brueckner orbitals?
+    bool brueckner_orbs_ = false;
+    /// Performing a Brueckner iteration?
+    bool brueckner_iter_ = false;
     
     /// threshold for PAO domain size
     double T_CUT_DO_;
@@ -108,6 +134,22 @@ class DLPNO : public Wavefunction {
     SharedMatrix full_metric_;
     std::vector<double> J_metric_shell_diag_; ///< used in AO ERI screening
 
+    /// JK object (used to form the Fock matrix if Brueckner orbitals are requested)
+    std::shared_ptr<JK> jk_;
+
+    /// Cached geometry-invariant quantities across Brueckner macro-iterations
+    std::shared_ptr<DFTGrid> doi_grid_;
+    std::vector<SharedMatrix> ao_dipole_;
+
+    /// Gauge-invariant Active+Virtual orthonormal basis & Projector DIIS state for Brueckner iterations
+    SharedMatrix brueckner_C_av_;
+    SharedMatrix brueckner_SC_av_;
+    std::vector<std::vector<double>> brueckner_diis_e_;
+    std::vector<std::vector<double>> brueckner_diis_p_;
+
+    /// AO Fock matrix (changes across Brueckner macro-iterations)
+    SharedMatrix F_ao_;
+
     /// localized molecular orbitals (LMOs)
     SharedMatrix C_lmo_;
     SharedMatrix F_lmo_;
@@ -115,6 +157,7 @@ class DLPNO : public Wavefunction {
     /// projected atomic orbitals (PAOs)
     SharedMatrix C_pao_;
     SharedMatrix F_pao_;
+    SharedMatrix F_lmo_pao_; ///< needed for non-canonical Brueckner orbitals
     SharedMatrix S_pao_;
 
     /// differential overlap integrals (EQ 4)
@@ -245,6 +288,12 @@ class DLPNO : public Wavefunction {
     SharedVector flatten_mats(const std::vector<SharedMatrix>& mat_list);
 
     void copy_flat_mats(SharedVector flat, std::vector<SharedMatrix>& mat_list);
+
+    /// Performs a Brueckner rotation using precomputed canonical PAO transform X_pao_canon
+    void brueckner_rotation(const SharedMatrix& kappa_ia, const SharedMatrix& X_pao_canon);
+
+    /// Symmetric Lowdin orthonormalization of LMOs after Brueckner rotation
+    void lmo_canonicalize();
 
     /// Form LMOs, PAOs, etc.
     void setup_orbitals();
@@ -403,6 +452,11 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<SharedMatrix> Fai_; // Jiang Eq. 96
     std::vector<SharedMatrix> Fab_; // Jiang Eq. 97
 
+    // Bare (non-canonical Brueckner) PNO-projected Fock blocks cached per macro-iteration
+    std::vector<SharedMatrix> Fkc_bar_bare_;
+    std::vector<SharedMatrix> Fai_bar_bare_;
+    std::vector<SharedMatrix> Fkc_bare_;
+
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
     double e_lccsd_; ///< raw (uncorrected) local CCSD correlation energy
 
@@ -424,6 +478,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<double> pno_lmp2_iterations();
     /// Recompute PNOs after DLPNO-MP2 converges
     void recompute_pnos();
+
+    /// Release large per-macro-iteration CCSD/DF/overlap/GPU intermediates before rotating Brueckner orbitals
+    void clear_brueckner_iteration_intermediates();
 
     /// compute PNO/PNO overlap matrices for DLPNO-CCSD
     void compute_pno_overlaps();
@@ -458,6 +515,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// iteratively solve local CCSD equations
     void lccsd_iterations();
+    /// computes a single DLPNO-CCSD energy (called per macro-iteration for Brueckner orbitals)
+    double compute_dlpno_ccsd_energy();
 
     void print_header();
     void print_results();

@@ -102,6 +102,61 @@ void accumulate_triplet(double alpha, const Matrix& A, bool transA, const Matrix
     }
 }
 
+MetricFactor::MetricFactor(const Matrix& full_metric, const std::vector<int>& ribfs)
+    : n_(static_cast<int>(ribfs.size())) {
+    if (n_ == 0) return;
+
+    L_.resize(static_cast<size_t>(n_) * n_);
+    double* const* fm = full_metric.pointer();
+    for (int r = 0; r < n_; ++r) {
+        const double* fm_r = fm[ribfs[r]];
+        double* dst = L_.data() + static_cast<size_t>(r) * n_;
+        for (int c = 0; c < n_; ++c) {
+            dst[c] = fm_r[ribfs[c]];
+        }
+    }
+
+    // Fortran DPOTRF('U') on symmetric row-major A writes upper-triangular U_F (A = U_F^T U_F),
+    // which in C row-major is lower-triangular L = U_F^T satisfying A = L L^T.
+    if (C_DPOTRF('U', n_, L_.data(), n_) == 0) {
+        use_cholesky_ = true;
+    } else {
+        L_.clear();
+        A_mhalf_ = submatrix_rows_and_cols(full_metric, ribfs, ribfs);
+        A_mhalf_->power(-0.5, 1.0e-14);
+        use_cholesky_ = false;
+    }
+}
+
+void MetricFactor::apply_half(Matrix& B) const {
+    const int m = B.ncol();
+    if (n_ == 0 || m == 0) return;
+    if (use_cholesky_) {
+        C_DTRSM('L', 'L', 'N', 'N', n_, m, 1.0, const_cast<double*>(L_.data()), n_, B.pointer()[0], m);
+    } else {
+        std::vector<double> tmp(static_cast<size_t>(n_) * m);
+        C_DGEMM('N', 'N', n_, m, n_, 1.0, A_mhalf_->pointer()[0], n_, B.pointer()[0], m, 0.0, tmp.data(), m);
+        std::copy_n(tmp.data(), tmp.size(), B.pointer()[0]);
+    }
+}
+
+void MetricFactor::apply_half_transpose(Matrix& B) const {
+    const int m = B.ncol();
+    if (n_ == 0 || m == 0) return;
+    if (use_cholesky_) {
+        C_DTRSM('L', 'L', 'T', 'N', n_, m, 1.0, const_cast<double*>(L_.data()), n_, B.pointer()[0], m);
+    } else {
+        std::vector<double> tmp(static_cast<size_t>(n_) * m);
+        C_DGEMM('N', 'N', n_, m, n_, 1.0, A_mhalf_->pointer()[0], n_, B.pointer()[0], m, 0.0, tmp.data(), m);
+        std::copy_n(tmp.data(), tmp.size(), B.pointer()[0]);
+    }
+}
+
+void MetricFactor::solve_full(Matrix& B) const {
+    apply_half(B);
+    apply_half_transpose(B);
+}
+
 #ifdef USING_cuEST
 struct CuestDfPlanCache {
     std::unique_ptr<cuESTMOInts> mo_ints;
@@ -137,6 +192,9 @@ DLPNO::~DLPNO() {}
 void DLPNO::common_init() {
     print_ = options_.get_int("PRINT");
     debug_ = options_.get_int("DEBUG");
+
+    // Using Brueckner orbitals?
+    brueckner_orbs_ = options_.get_bool("DLPNO_BRUECKNER_ORBS");
 
     // PNO Truncation Parameters
     T_CUT_PNO_ = options_.get_double("T_CUT_PNO");
@@ -407,8 +465,6 @@ void DLPNO::setup_orbitals() {
     int nshellri = ribasis_->nshell();
     int naocc = nalpha_ - nfrzc();
 
-    auto C_occ = reference_wavefunction_->Ca_subset("AO", "OCC");
-
     // Compute number of core orbitals
     if (options_.get_str("FREEZE_CORE") == "TRUE" || options_.get_str("FREEZE_CORE") == "1") {
         ncore_ = 0;
@@ -418,16 +474,35 @@ void DLPNO::setup_orbitals() {
         throw PSIEXCEPTION("DLPNO Methods do not yet support custom frozen core policies!");
     }
 
+    // Initialize JK object for Brueckner Fock rebuilds (once across macro-iterations; not needed for MP2).
+    // Automatically builds cuESTJK on GPU when USE_CUEST=True with DF SCF_TYPE.
+    if (brueckner_orbs_ && algorithm_ != DLPNOMethod::MP2 && !jk_) {
+        timer_on("Initialize Brueckner JK");
+        size_t effective_memory = static_cast<size_t>(memory_ * 0.8 / sizeof(double));
+        jk_ = JK::build_JK(basisset_, get_basisset("DF_BASIS_SCF"), options_, false, effective_memory);
+        jk_->set_memory(effective_memory);
+        jk_->set_do_J(true);
+        jk_->set_do_K(true);
+        jk_->initialize();
+        timer_off("Initialize Brueckner JK");
+    }
+
     timer_on("Local MOs");
+    // Initialize C_lmo_ and F_ao_ from reference on initial iteration
+    if (!brueckner_iter_) {
+        C_lmo_ = reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC");
+        F_ao_ = reference_wavefunction_->Fa();
+    }
+
     // Localize active occupied orbitals
     if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "BOYS") {
-        BoysLocalizer localizer = BoysLocalizer(basisset_, reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC"));
+        BoysLocalizer localizer = BoysLocalizer(basisset_, C_lmo_->clone());
         localizer.set_convergence(options_.get_double("LOCAL_CONVERGENCE"));
         localizer.set_maxiter(options_.get_int("LOCAL_MAXITER"));
         localizer.localize();
         C_lmo_ = localizer.L();
     } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY") {
-        PMLocalizer localizer = PMLocalizer(basisset_, reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC"));
+        PMLocalizer localizer = PMLocalizer(basisset_, C_lmo_->clone());
         localizer.set_convergence(options_.get_double("LOCAL_CONVERGENCE"));
         localizer.set_maxiter(options_.get_int("LOCAL_MAXITER"));
         localizer.localize();
@@ -437,14 +512,18 @@ void DLPNO::setup_orbitals() {
     }
     timer_off("Local MOs");
 
-    F_lmo_ = linalg::triplet(C_lmo_, reference_wavefunction_->Fa(), C_lmo_, true, false, false);
+    F_lmo_ = linalg::triplet(C_lmo_, F_ao_, C_lmo_, true, false, false);
 
     timer_on("Projected AOs");
 
     // Form projected atomic orbitals by removing occupied space from the basis
     C_pao_ = std::make_shared<Matrix>("Projected Atomic Orbitals", nbf, nbf);
     C_pao_->identity();
-    C_pao_->subtract(linalg::triplet(C_occ, C_occ, reference_wavefunction_->S(), false, true, false));
+    C_pao_->subtract(linalg::triplet(C_lmo_, C_lmo_, reference_wavefunction_->S(), false, true, false));
+    if (ncore_ == 0) {
+        auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+        C_pao_->subtract(linalg::triplet(C_core, C_core, reference_wavefunction_->S(), false, true, false));
+    }
     S_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->S(), C_pao_, true, false, false);
 
     // normalize PAOs
@@ -452,11 +531,20 @@ void DLPNO::setup_orbitals() {
         C_pao_->scale_column(0, i, pow(S_pao_->get(i, i), -0.5));
     }
     S_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->S(), C_pao_, true, false, false);
-    F_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->Fa(), C_pao_, true, false, false);
+    F_pao_ = linalg::triplet(C_pao_, F_ao_, C_pao_, true, false, false);
+    if (brueckner_iter_) {
+        F_lmo_pao_ = linalg::triplet(C_lmo_, F_ao_, C_pao_, true, false, false);
+    } else {
+        F_lmo_pao_.reset();
+    }
 
     timer_off("Projected AOs");
 
     // map from atomic center to orbital/aux basis function/shell index
+    atom_to_bf_.clear();
+    atom_to_ribf_.clear();
+    atom_to_shell_.clear();
+    atom_to_rishell_.clear();
 
     atom_to_bf_.resize(natom);
     atom_to_ribf_.resize(natom);
@@ -480,35 +568,350 @@ void DLPNO::setup_orbitals() {
     }
 }
 
+void DLPNO::brueckner_rotation(const SharedMatrix& kappa_ia, const SharedMatrix& X_pao_canon) {
+    const double alpha = options_.get_double("DLPNO_BRUECKNER_ALPHA");
+
+    int nbf = basisset_->nbf();
+    int naocc = nalpha_ - nfrzc();
+    int nvirt = X_pao_canon->colspi(0);
+
+    // Exact unitary orbital rotation exp([[0, K], [-K^T, 0]]) via thin SVD of K = alpha * kappa_ia (naocc x nvirt):
+    //   K = U * diag(S) * Vt  (r = min(naocc, nvirt))
+    //   U_oo = I_oo - U * diag(1 - cos(S)) * U^T   (symmetric, naocc x naocc)
+    //   U_ov = U * diag(sin(S)) * Vt               (naocc x nvirt)
+    //   C_lmo_rot = C_lmo * U_oo^T + C_pao * (X_pao_canon * U_ov^T)
+    timer_on("Brueckner: expm");
+    auto K = std::make_shared<Matrix>("K_scaled", naocc, nvirt);
+    for (int i = 0; i < naocc; ++i) {
+        const double* src = kappa_ia->pointer()[i];
+        double* dst = K->pointer()[i];
+        for (int a = 0; a < nvirt; ++a) {
+            dst[a] = alpha * src[a];
+        }
+    }
+
+    SharedMatrix U, Vt;
+    SharedVector S_svd;
+    std::tie(U, S_svd, Vt) = K->svd_temps();
+    K->svd(U, S_svd, Vt);
+
+    const int r = S_svd->dimpi()[0];
+    // Trust-radius safeguard when using the default step size: cap largest rotation angle at 0.25 rad
+    double step_scale = 1.0;
+    if (!options_["DLPNO_BRUECKNER_ALPHA"].has_changed() && r > 0 && S_svd->get(0) > 0.25) {
+        step_scale = 0.25 / S_svd->get(0);
+    }
+    auto U_cos_diff = U->clone();
+    auto U_sin = U->clone();
+    for (int p = 0; p < r; ++p) {
+        const double sp = step_scale * S_svd->get(p);
+        U_cos_diff->scale_column(0, p, 1.0 - std::cos(sp));
+        U_sin->scale_column(0, p, std::sin(sp));
+    }
+
+    auto kappa_oo = std::make_shared<Matrix>("kappa_oo", naocc, naocc);
+    kappa_oo->identity();
+    kappa_oo->subtract(linalg::doublet(U_cos_diff, U, false, true));
+
+    // Form C_pao_canon * U_ov^T without forming the dense (nbf x nvirt) C_pao_canon matrix:
+    //   (X_pao_canon * Vt^T) * U_sin^T -> (nbf x naocc), then C_pao_ * (...) -> (nbf x naocc)
+    auto XV = linalg::doublet(X_pao_canon, Vt, false, true);  // (nbf, r)
+    auto XVU = linalg::doublet(XV, U_sin, false, true);       // (nbf, naocc)
+    auto C_lmo_rot = linalg::doublet(C_pao_, XVU, false, false);
+    C_lmo_rot->add(linalg::doublet(C_lmo_, kappa_oo, false, true));
+
+    // Normalize rotated LMOs (guards against tiny numerical drift)
+    auto S_lmo_rot = linalg::triplet(C_lmo_rot, reference_wavefunction_->S(), C_lmo_rot, true, false, false);
+    for (size_t i = 0; i < C_lmo_rot->ncol(); ++i) {
+        C_lmo_rot->scale_column(0, i, pow(S_lmo_rot->get(i, i), -0.5));
+    }
+
+    // Gauge-invariant Active-Subspace Projector DIIS:
+    // In the fixed S-orthonormal active+virtual basis C_av = [C_act0, C_vir0],
+    //   P_rot = Q_rot Q_rot^T  and  E = Q dQ^T + dQ Q^T  (with ||E||_F = sqrt(2) ||kappa_ia||_F)
+    // are strictly invariant to Boys LMO gauge/permutations/sign flips and virtual canonicalization.
+    const bool step_capped = (step_scale < 1.0);
+    if (!brueckner_C_av_) {
+        SharedMatrix C_act0 = reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC");
+        SharedMatrix C_vir0 = reference_wavefunction_->Ca_subset("AO", "VIR");
+        const int nvir0 = C_vir0->colspi(0);
+        const int M = naocc + nvir0;
+        brueckner_C_av_ = std::make_shared<Matrix>("Brueckner C_av", nbf, M);
+        for (int mu = 0; mu < nbf; ++mu) {
+            double* dst = brueckner_C_av_->pointer()[mu];
+            std::copy_n(C_act0->pointer()[mu], naocc, dst);
+            if (nvir0 > 0) {
+                std::copy_n(C_vir0->pointer()[mu], nvir0, dst + naocc);
+            }
+        }
+        brueckner_SC_av_ = linalg::doublet(reference_wavefunction_->S(), brueckner_C_av_, false, false);
+    }
+
+    const int M = brueckner_C_av_->colspi(0);
+    const size_t npack = static_cast<size_t>(M) * (M + 1) / 2;
+    const int max_diis = std::min(6, std::max(2, options_.get_int("DIIS_MAX_VECS")));
+
+    if (step_capped || M <= naocc) {
+        brueckner_diis_e_.clear();
+        brueckner_diis_p_.clear();
+        C_lmo_ = C_lmo_rot;
+    } else {
+        SharedMatrix Delta_C;
+        if (std::fabs(alpha) > 1e-15) {
+            auto U_s = U->clone();
+            for (int p = 0; p < r; ++p) {
+                U_s->scale_column(0, p, S_svd->get(p) / alpha);
+            }
+            auto XK = linalg::doublet(XV, U_s, false, true);
+            Delta_C = linalg::doublet(C_pao_, XK, false, false);
+        } else {
+            auto XK = linalg::doublet(X_pao_canon, kappa_ia, false, true);
+            Delta_C = linalg::doublet(C_pao_, XK, false, false);
+        }
+
+        auto Q = linalg::doublet(brueckner_SC_av_, C_lmo_, true, false);        // (M, naocc)
+        auto dQ = linalg::doublet(brueckner_SC_av_, Delta_C, true, false);      // (M, naocc)
+        auto Q_rot = linalg::doublet(brueckner_SC_av_, C_lmo_rot, true, false); // (M, naocc)
+
+        auto E_mat = linalg::doublet(Q, dQ, false, true);       // Q dQ^T
+        auto P_rot = linalg::doublet(Q_rot, Q_rot, false, true); // Q_rot Q_rot^T
+
+        constexpr double SQRT2 = 1.4142135623730950488;
+        std::vector<double> e_vec(npack), p_vec(npack);
+        double* const* Ep = E_mat->pointer();
+        double* const* Pp = P_rot->pointer();
+        size_t idx = 0;
+        for (int p = 0; p < M; ++p) {
+            e_vec[idx] = 2.0 * Ep[p][p];
+            p_vec[idx] = Pp[p][p];
+            ++idx;
+            for (int q = p + 1; q < M; ++q) {
+                e_vec[idx] = SQRT2 * (Ep[p][q] + Ep[q][p]);
+                p_vec[idx] = Pp[p][q];
+                ++idx;
+            }
+        }
+
+        const double e_new_sq = C_DDOT(static_cast<size_t>(npack), e_vec.data(), 1, e_vec.data(), 1);
+        if (e_new_sq > 0.0) {
+            size_t write_idx = 0;
+            for (size_t k = 0; k < brueckner_diis_e_.size(); ++k) {
+                const double ek_sq = C_DDOT(static_cast<size_t>(npack), brueckner_diis_e_[k].data(), 1,
+                                            brueckner_diis_e_[k].data(), 1);
+                if (ek_sq <= 2500.0 * e_new_sq) {
+                    if (write_idx != k) {
+                        brueckner_diis_e_[write_idx] = std::move(brueckner_diis_e_[k]);
+                        brueckner_diis_p_[write_idx] = std::move(brueckner_diis_p_[k]);
+                    }
+                    ++write_idx;
+                }
+            }
+            brueckner_diis_e_.resize(write_idx);
+            brueckner_diis_p_.resize(write_idx);
+        }
+
+        brueckner_diis_e_.push_back(std::move(e_vec));
+        brueckner_diis_p_.push_back(std::move(p_vec));
+        while (static_cast<int>(brueckner_diis_e_.size()) > max_diis) {
+            brueckner_diis_e_.erase(brueckner_diis_e_.begin());
+            brueckner_diis_p_.erase(brueckner_diis_p_.begin());
+        }
+
+        bool diis_applied = false;
+        while (brueckner_diis_e_.size() >= 2) {
+            const int m = static_cast<int>(brueckner_diis_e_.size());
+            std::vector<double> B_raw(static_cast<size_t>(m) * m, 0.0);
+            double max_diag = 0.0;
+            for (int a = 0; a < m; ++a) {
+                for (int b = a; b < m; ++b) {
+                    double dot = C_DDOT(static_cast<size_t>(npack), brueckner_diis_e_[a].data(), 1,
+                                        brueckner_diis_e_[b].data(), 1);
+                    B_raw[a * m + b] = dot;
+                    B_raw[b * m + a] = dot;
+                }
+                max_diag = std::max(max_diag, B_raw[a * m + a]);
+            }
+            if (max_diag <= 1e-30) break;
+
+            const int dim = m + 1;
+            std::vector<double> B(static_cast<size_t>(dim) * dim, 0.0);
+            std::vector<double> rhs(dim, 0.0);
+            for (int a = 0; a < m; ++a) {
+                for (int b = 0; b < m; ++b) {
+                    B[a * dim + b] = B_raw[a * m + b] / max_diag;
+                }
+                B[a * dim + m] = -1.0;
+                B[m * dim + a] = -1.0;
+            }
+            rhs[m] = -1.0;
+
+            std::vector<int> ipiv(dim);
+            int info = C_DGESV(dim, 1, B.data(), dim, ipiv.data(), rhs.data(), dim);
+            double l1_c = 0.0;
+            bool finite_c = (info == 0);
+            for (int a = 0; a < m; ++a) {
+                if (!std::isfinite(rhs[a])) finite_c = false;
+                l1_c += std::fabs(rhs[a]);
+            }
+
+            if (!finite_c || l1_c > 10.0) {
+                brueckner_diis_e_.erase(brueckner_diis_e_.begin());
+                brueckner_diis_p_.erase(brueckner_diis_p_.begin());
+                continue;
+            }
+
+            auto P_diis = std::make_shared<Matrix>("P_diis", M, M);
+            double* const* Pdp = P_diis->pointer();
+            idx = 0;
+            for (int p = 0; p < M; ++p) {
+                double dval = 0.0;
+                for (int a = 0; a < m; ++a) dval += rhs[a] * brueckner_diis_p_[a][idx];
+                Pdp[p][p] = dval;
+                ++idx;
+                for (int q = p + 1; q < M; ++q) {
+                    double val = 0.0;
+                    for (int a = 0; a < m; ++a) val += rhs[a] * brueckner_diis_p_[a][idx];
+                    Pdp[p][q] = val;
+                    Pdp[q][p] = val;
+                    ++idx;
+                }
+            }
+
+            auto evecs = std::make_shared<Matrix>("P_diis evecs", M, M);
+            Vector evals("P_diis evals", M);
+            P_diis->diagonalize(*evecs, evals, descending);
+
+            const double occ_min = evals.get(naocc - 1);
+            const double vir_max = evals.get(naocc);
+            if (occ_min > 0.6 && vir_max < 0.4) {
+                auto Q_diis = std::make_shared<Matrix>("Q_diis", M, naocc);
+                for (int p = 0; p < M; ++p) {
+                    std::copy_n(evecs->pointer()[p], naocc, Q_diis->pointer()[p]);
+                }
+                auto M_align = linalg::doublet(Q_diis, Q_rot, true, false);  // (naocc, naocc)
+                SharedMatrix Up, Vtp;
+                SharedVector Sp;
+                std::tie(Up, Sp, Vtp) = M_align->svd_temps();
+                M_align->svd(Up, Sp, Vtp);
+                auto U_proc = linalg::doublet(Up, Vtp, false, false);        // (naocc, naocc)
+                auto Q_aligned = linalg::doublet(Q_diis, U_proc, false, false);
+                C_lmo_ = linalg::doublet(brueckner_C_av_, Q_aligned, false, false);
+                diis_applied = true;
+                outfile->Printf("    Brueckner Projector DIIS: subspace = %d, sum|c| = %.2f, gap = [%.4f, %.4f]\n",
+                                m, l1_c, occ_min, vir_max);
+                break;
+            } else {
+                brueckner_diis_e_.erase(brueckner_diis_e_.begin());
+                brueckner_diis_p_.erase(brueckner_diis_p_.begin());
+            }
+        }
+        if (!diis_applied) {
+            C_lmo_ = C_lmo_rot;
+        }
+    }
+    timer_off("Brueckner: expm");
+
+    // Normalize new LMOs after rotation (guards against tiny numerical drift)
+    auto S_lmo = linalg::triplet(C_lmo_, reference_wavefunction_->S(), C_lmo_, true, false, false);
+    for (size_t i = 0; i < C_lmo_->ncol(); ++i) {
+        C_lmo_->scale_column(0, i, pow(S_lmo->get(i, i), -0.5));
+    }
+
+    // Rebuild AO Fock Matrix with new LMOs
+    timer_on("Rebuilding Fock matrix");
+
+    std::vector<SharedMatrix>& Cl = jk_->C_left();
+    std::vector<SharedMatrix>& Cr = jk_->C_right();
+
+    Cl.clear();
+    Cr.clear();
+
+    SharedMatrix C_occ = reference_wavefunction_->Ca_subset("AO", "OCC");
+    SharedMatrix C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+    SharedMatrix C_occ_new = std::make_shared<Matrix>("C_occ_new", C_occ->rowspi(0), C_occ->colspi(0));
+
+    int nfrozen = C_core->colspi(0);
+
+#pragma omp parallel for
+    for (int u = 0; u < C_occ->rowspi(0); ++u) {
+        for (int i = 0; i < nfrozen; ++i) {
+            C_occ_new->set(u, i, C_core->get(u, i));
+        }
+        for (int i = 0; i < naocc; ++i) {
+            C_occ_new->set(u, i + nfrozen, C_lmo_->get(u, i));
+        }
+    }
+
+    Cl.push_back(C_occ_new);
+    Cr.push_back(C_occ_new);
+
+    jk_->set_do_J(true);
+    jk_->set_do_K(true);
+
+    jk_->compute();
+
+    // JK contributions to F_ao_
+    F_ao_ = (jk_->J()[0])->clone();
+    F_ao_->scale(2.0);
+    F_ao_->subtract(jk_->K()[0]);
+
+    // Add core hamiltonian
+    F_ao_->add(H_);
+
+    // Recompute SCF energy (including nuclear repulsion)
+    auto H_plus_F = F_ao_->clone();
+    H_plus_F->add(H_);
+    auto D_ao = linalg::doublet(C_occ_new, C_occ_new, false, true);
+
+    variables_["SCF TOTAL ENERGY"] = H_plus_F->vector_dot(D_ao)
+                + molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
+
+    outfile->Printf("\n  *** (Updated) SCF Energy with Rotated Orbitals: %16.12f \n", variables_["SCF TOTAL ENERGY"]);
+
+    timer_off("Rebuilding Fock matrix");
+}
+
+void DLPNO::lmo_canonicalize() {
+    // Symmetric Lowdin orthonormalization preserves orbital localization and ordering across
+    // Brueckner iterations (so Boys/PM localization starts near its fixed point).
+    auto S_lmo = linalg::triplet(C_lmo_, reference_wavefunction_->S(), C_lmo_, true, false, false);
+    S_lmo->power(-0.5, 1.0e-14);
+    C_lmo_ = linalg::doublet(C_lmo_, S_lmo, false, false);
+}
+
 void DLPNO::compute_overlap_ints() {
     int nbf = basisset_->nbf();
     int naocc = nalpha_ - nfrzc();
     int npao = C_pao_->ncol();  // same as nbf
 
-    timer_on("Construct Grid");
-    // Create a grid for the DOI integrals
-    std::map<std::string, std::string> grid_init_str_options = {
-        {"DFT_PRUNING_SCHEME", options_.get_str("DOI_PRUNING_SCHEME")},
-        {"DFT_RADIAL_SCHEME",  "TREUTLER"},
-        {"DFT_NUCLEAR_SCHEME", "TREUTLER"},
-        {"DFT_GRID_NAME",      ""},
-        {"DFT_BLOCK_SCHEME",   "OCTREE"},
-    };
-    std::map<std::string, int> grid_init_int_options = {
-        {"DFT_SPHERICAL_POINTS", options_.get_int("DOI_SPHERICAL_POINTS")}, 
-        {"DFT_RADIAL_POINTS",    options_.get_int("DOI_RADIAL_POINTS")},
-        {"DFT_BLOCK_MIN_POINTS", 100},
-        {"DFT_BLOCK_MAX_POINTS", 256},
-    };
-    std::map<std::string, double> grid_init_float_options = {
-        {"DFT_BASIS_TOLERANCE",   options_.get_double("DOI_BASIS_TOLERANCE")}, 
-        {"DFT_BS_RADIUS_ALPHA",   1.0},
-        {"DFT_PRUNING_ALPHA",     1.0},
-        {"DFT_BLOCK_MAX_RADIUS",  3.0},
-        {"DFT_WEIGHTS_TOLERANCE", 1e-15},
-    };
-    auto grid = DFTGrid(molecule_, basisset_, grid_init_int_options, grid_init_str_options, grid_init_float_options, options_);
-    timer_off("Construct Grid");
+    if (!doi_grid_) {
+        timer_on("Construct Grid");
+        // Create a grid for the DOI integrals (geometry/basis invariant across Brueckner iterations)
+        std::map<std::string, std::string> grid_init_str_options = {
+            {"DFT_PRUNING_SCHEME", options_.get_str("DOI_PRUNING_SCHEME")},
+            {"DFT_RADIAL_SCHEME",  "TREUTLER"},
+            {"DFT_NUCLEAR_SCHEME", "TREUTLER"},
+            {"DFT_GRID_NAME",      ""},
+            {"DFT_BLOCK_SCHEME",   "OCTREE"},
+        };
+        std::map<std::string, int> grid_init_int_options = {
+            {"DFT_SPHERICAL_POINTS", options_.get_int("DOI_SPHERICAL_POINTS")}, 
+            {"DFT_RADIAL_POINTS",    options_.get_int("DOI_RADIAL_POINTS")},
+            {"DFT_BLOCK_MIN_POINTS", 100},
+            {"DFT_BLOCK_MAX_POINTS", 256},
+        };
+        std::map<std::string, double> grid_init_float_options = {
+            {"DFT_BASIS_TOLERANCE",   options_.get_double("DOI_BASIS_TOLERANCE")}, 
+            {"DFT_BS_RADIUS_ALPHA",   1.0},
+            {"DFT_PRUNING_ALPHA",     1.0},
+            {"DFT_BLOCK_MAX_RADIUS",  3.0},
+            {"DFT_WEIGHTS_TOLERANCE", 1e-15},
+        };
+        doi_grid_ = std::make_shared<DFTGrid>(molecule_, basisset_, grid_init_int_options, grid_init_str_options,
+                                              grid_init_float_options, options_);
+        timer_off("Construct Grid");
+    }
+    const DFTGrid& grid = *doi_grid_;
 
     size_t nthread = 1;
 #ifdef _OPENMP
@@ -767,7 +1170,10 @@ void DLPNO::compute_dipole_ints() {
     int naocc = nalpha_ - nfrzc();
     int nbf = C_lmo_->nrow();
 
-    const auto ao_dipole = MintsHelper(basisset_, options_).ao_dipole();
+    if (ao_dipole_.empty()) {
+        ao_dipole_ = MintsHelper(basisset_, options_).ao_dipole();
+    }
+    const auto& ao_dipole = ao_dipole_;
 
     auto lmo_lmo_dipx = linalg::triplet(C_lmo_, ao_dipole[0], C_lmo_, true, false, false);
     auto lmo_lmo_dipy = linalg::triplet(C_lmo_, ao_dipole[1], C_lmo_, true, false, false);
@@ -964,6 +1370,9 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     // map from LMO to local virtual domain (PAOs)
     // locality determined via differential overlap integrals
 
+    lmo_to_paos_.clear();
+    lmo_to_paoatoms_.clear();
+
     lmo_to_paos_.resize(naocc);
     lmo_to_paoatoms_.resize(naocc);
     for (size_t i = 0; i < naocc; ++i) {
@@ -987,6 +1396,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     //   and also approximated pair energies from dipole integrals
     // This is only performed in the initial step to eliminate dipole pairs
     if (initial) {
+        i_j_to_ij_.clear();
+        ij_to_i_j_.clear();
+        ij_to_ji_.clear();
+
         i_j_to_ij_.resize(naocc);
         de_dipole_ = 0.0;
 
@@ -1026,6 +1439,11 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     int n_lmo_pairs = ij_to_i_j_.size();
 
+    lmopair_to_paos_.clear();
+    lmopair_to_paoatoms_.clear();
+    lmopair_to_ribfs_.clear();
+    lmopair_to_riatoms_.clear();
+
     lmopair_to_paos_.resize(n_lmo_pairs);
     lmopair_to_paoatoms_.resize(n_lmo_pairs);
     lmopair_to_ribfs_.resize(n_lmo_pairs);
@@ -1046,6 +1464,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     // Create a list of lmos that "interact" with a lmo_pair
     // This is defined by all LMOs m such that im and jm form valid pairs
     lmopair_to_lmos_.clear();
+    lmopair_to_lmos_dense_.clear();
     lmopair_to_lmos_.resize(n_lmo_pairs);
     lmopair_to_lmos_dense_.resize(n_lmo_pairs);
 
@@ -1074,6 +1493,8 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     if (initial) {
         // => Coefficient Sparsity <= //
+        lmo_to_bfs_.clear();
+        lmo_to_atoms_.clear();
 
         // which basis functions (on which atoms) contribute to each local MO?
         lmo_to_bfs_.resize(naocc);
@@ -1094,6 +1515,8 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         }
 
         // which basis functions (on which atoms) contribute to each projected AO?
+        pao_to_bfs_.clear();
+        pao_to_atoms_.clear();
         pao_to_bfs_.resize(nbf);
         pao_to_atoms_.resize(nbf);
 
@@ -1130,6 +1553,8 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
         // Need dense versions of previous maps for quick lookup
 
+        riatom_to_lmos_ext_dense_.clear();
+        riatom_to_paos_ext_dense_.clear();
         // riatom_to_lmos_ext_dense_[riatom][lmo] is the index of lmo in riatom_to_lmos_ext_[riatom]
         //   (if present), else -1
         riatom_to_lmos_ext_dense_.resize(natom);
@@ -1137,6 +1562,8 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         //   (if present), else -1
         riatom_to_paos_ext_dense_.resize(natom);
 
+        riatom_to_atoms1_dense_.clear();
+        riatom_to_atoms2_dense_.clear();
         // riatom_to_atoms1_dense_(1,2)[riatom][a] is true if the orbitals basis functions of atom A
         //   are needed for the (LMO,PAO) transform
         riatom_to_atoms1_dense_.resize(natom);
@@ -1191,6 +1618,7 @@ void DLPNO::compute_qij() {
 
     auto SC_lmo = linalg::doublet(reference_wavefunction_->S(), C_lmo_, false, false);
 
+    qij_.clear();
     qij_.resize(naux);
 
     // LMO-LMO DF ints
@@ -1325,6 +1753,7 @@ void DLPNO::compute_qia() {
     auto SC_lmo =
         linalg::doublet(reference_wavefunction_->S(), C_lmo_, false, false);  // intermediate for coefficient fitting
 
+    qia_.clear();
     qia_.resize(naux);
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -2169,8 +2598,13 @@ void DLPNO::compute_qij_qab_cuest() {
     qij_memory_ = qij_doubles;
     qab_memory_ = qab_doubles;
 
-    // Take ownership of any cached cuESTMOInts plan + J^{+1/2} so it is guaranteed freed on exit.
-    std::unique_ptr<CuestDfPlanCache> df_cache = std::move(cuest_df_cache_);
+    // Take ownership of any cached cuESTMOInts plan + J^{+1/2} for regular CCSD so it is freed on exit.
+    // For Brueckner orbitals, keep cuest_df_cache_ alive across macro-iterations (freed after Brueckner converges).
+    std::unique_ptr<CuestDfPlanCache> local_df_cache;
+    std::unique_ptr<CuestDfPlanCache>& df_cache_slot = brueckner_orbs_ ? cuest_df_cache_ : local_df_cache;
+    if (!brueckner_orbs_) {
+        local_df_cache = std::move(cuest_df_cache_);
+    }
 
     if (nbf == 0 || naux == 0) {
         return;
@@ -2217,22 +2651,22 @@ void DLPNO::compute_qij_qab_cuest() {
     int n_dropped_eigs = 0;
     bool reused_df_cache = false;
 
-    if (df_cache && df_cache->mo_ints && df_cache->d_Jhalf &&
-        df_cache->primary == basisset_.get() && df_cache->auxiliary == ribasis_.get() &&
-        df_cache->naux == naux && df_cache->pq_tol == pq_tol && df_cache->condition == df_cond) {
-        const size_t held = df_cache->mo_ints->persistent_device_bytes() + jhalf_bytes;
+    if (df_cache_slot && df_cache_slot->mo_ints && df_cache_slot->d_Jhalf &&
+        df_cache_slot->primary == basisset_.get() && df_cache_slot->auxiliary == ribasis_.get() &&
+        df_cache_slot->naux == naux && df_cache_slot->pq_tol == pq_tol && df_cache_slot->condition == df_cond) {
+        const size_t held = df_cache_slot->mo_ints->persistent_device_bytes() + jhalf_bytes;
         const size_t adj_budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free + held) : (avail_free + held);
         if (held <= adj_budget) {
             reused_df_cache = true;
             budget = adj_budget;
-            mo_ints_ptr = df_cache->mo_ints.get();
-            jhalf_ptr = df_cache->d_Jhalf;
-            n_dropped_eigs = df_cache->n_dropped_eigs;
+            mo_ints_ptr = df_cache_slot->mo_ints.get();
+            jhalf_ptr = df_cache_slot->d_Jhalf;
+            n_dropped_eigs = df_cache_slot->n_dropped_eigs;
         }
     }
     if (!reused_df_cache) {
-        if (df_cache) {
-            df_cache.reset();
+        if (df_cache_slot) {
+            df_cache_slot.reset();
             if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
                 avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
                 budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
@@ -2646,6 +3080,19 @@ void DLPNO::compute_qij_qab_cuest() {
         timer_off("(mn|K)->(ab|K)");
     }
 
+    if (brueckner_orbs_ && !reused_df_cache && (plan_persistent + jhalf_bytes) <= (budget / 8)) {
+        auto cache = std::make_unique<CuestDfPlanCache>();
+        cache->mo_ints = std::move(local_mo_ints);
+        cache->d_Jhalf = local_d_Jhalf.release();
+        cache->naux = naux;
+        cache->pq_tol = pq_tol;
+        cache->condition = df_cond;
+        cache->n_dropped_eigs = n_dropped_eigs;
+        cache->primary = basisset_.get();
+        cache->auxiliary = ribasis_.get();
+        cuest_df_cache_ = std::move(cache);
+    }
+
     outfile->Printf("    * PAO/PAO Integral Memory After Screening: %.3f [GiB]\n\n",
                     qab_doubles * std::pow(2.0, -30) * sizeof(double));
     outfile->Printf(
@@ -2674,6 +3121,9 @@ void DLPNO::compute_qab() {
     double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
 
     // Prepare Sparsity info for QAB intergrals
+    riatom_to_pao_pairs_.clear();
+    riatom_to_pao_pairs_dense_.clear();
+
     riatom_to_pao_pairs_.resize(natom);
     riatom_to_pao_pairs_dense_.resize(natom);
 
@@ -2721,6 +3171,7 @@ void DLPNO::compute_qab() {
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to PAO/PAO basis <==\n\n");
 
+    qab_.clear();
     qab_.resize(naux);
 
     size_t qab_doubles = 0L;
@@ -2824,6 +3275,8 @@ void DLPNO::compute_qab() {
 }
 
 void DLPNO::compute_metric() {
+    if (full_metric_ && !J_metric_shell_diag_.empty()) return;
+
     timer_on("(K|L)");
 
     // Compute the full metric, don't invert
@@ -2877,6 +3330,16 @@ void DLPNO::pno_transform() {
 
     outfile->Printf("\n  ==> Forming Pair Natural Orbitals <==\n");
 
+    K_iajb_.clear();     // exchange operators (i.e. (ia|jb) integrals)
+    T_iajb_.clear();     // amplitudes
+    Tt_iajb_.clear();    // antisymmetrized amplitudes
+    X_pno_.clear();      // global PAOs -> canonical PNOs
+    e_pno_.clear();      // PNO orbital energies
+    n_pno_.clear();      // number of pnos
+    de_pno_.clear();     // PNO truncation error
+    de_pno_os_.clear();  // opposite-spin contributions to de_pno_
+    de_pno_ss_.clear();  // same-spin contributions to de_pno_
+
     K_iajb_.resize(n_lmo_pairs);   // exchange operators (i.e. (ia|jb) integrals)
     T_iajb_.resize(n_lmo_pairs);   // amplitudes
     Tt_iajb_.resize(n_lmo_pairs);  // antisymmetrized amplitudes
@@ -2900,30 +3363,46 @@ void DLPNO::pno_transform() {
         // ==> Assemble (ia|jb) for pair ij in PAO basis <== //
         //                                                   //
 
+        const auto& paos_ij = lmopair_to_paos_[ij];
+        const auto& ribfs_ij = lmopair_to_ribfs_[ij];
+
         // number of PAOs in the pair domain (before removing linear dependencies)
-        int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
+        int npao_ij = paos_ij.size();  // X_pao_ij->rowspi(0);
 
         // number of auxiliary basis in the domain
-        int naux_ij = lmopair_to_ribfs_[ij].size();
+        int naux_ij = ribfs_ij.size();
 
         auto i_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
         auto j_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
 
+        std::vector<int> pao_idx(npao_ij);
+        int prev_center = -1;
+        int i_q = -1, j_q = -1;
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-            int q = lmopair_to_ribfs_[ij][q_ij];
-            int centerq = ribasis_->function_to_center(q);
+            const int q = ribfs_ij[q_ij];
+            const int centerq = ribasis_->function_to_center(q);
+            if (centerq != prev_center) {
+                prev_center = centerq;
+                i_q = riatom_to_lmos_ext_dense_[centerq][i];
+                j_q = riatom_to_lmos_ext_dense_[centerq][j];
+                const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
+                    pao_idx[a_ij] = pao_dense[paos_ij[a_ij]];
+                }
+            }
+            const double* qia_i = qia_[q]->pointer()[i_q];
+            const double* qia_j = qia_[q]->pointer()[j_q];
+            double* dst_i = i_qa->pointer()[q_ij];
+            double* dst_j = j_qa->pointer()[q_ij];
             for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
-                int a = lmopair_to_paos_[ij][a_ij];
-                // riatom_to_lmos_ext_dense_ and riatom_to_paos_ext_dense are guaranteed to not be -1, by construction
-                // since the auxiliary index q is derived from the lmo pair ij, and corresponding PAOs of pair ij are guaranteed
-                // to be in the local, extended domain of the riatom
-                i_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]));
-                j_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]));
+                const int a_q = pao_idx[a_ij];
+                dst_i[a_ij] = qia_i[a_q];
+                dst_j[a_ij] = qia_j[a_q];
             }
         }
 
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        C_DGESV_wrapper(A_solve, i_qa);
+        MetricFactor metric_factor(*full_metric_, ribfs_ij);
+        metric_factor.solve_full(*i_qa);
 
         auto K_pao_ij = linalg::doublet(i_qa, j_qa, true, false);
 
@@ -2931,24 +3410,27 @@ void DLPNO::pno_transform() {
         // ==> Canonicalize PAOs of pair ij <== //
         //                                      //
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
+        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, paos_ij, paos_ij);
+        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, paos_ij, paos_ij);
 
         SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
         SharedVector e_pao_ij;  // energies of the canonical PAOs
         std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
 
-        // S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
-        F_pao_ij = linalg::triplet(X_pao_ij, F_pao_ij, X_pao_ij, true, false, false);
-        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
-
         // number of PAOs in the domain after removing linear dependencies
         int npao_can_ij = X_pao_ij->ncol();
+        F_pao_ij = std::make_shared<Matrix>(npao_can_ij, npao_can_ij);
+        F_pao_ij->set_diagonal(e_pao_ij);
+        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
+
         auto T_pao_ij = K_pao_ij->clone();
+        const double f_ii_jj = F_lmo_->get(i, i) + F_lmo_->get(j, j);
+        const double* e_pao_ptr = e_pao_ij->pointer();
         for (int a = 0; a < npao_can_ij; ++a) {
+            const double denom_a = -e_pao_ptr[a] + f_ii_jj;
+            double* t_row = T_pao_ij->pointer()[a];
             for (int b = 0; b < npao_can_ij; ++b) {
-                T_pao_ij->set(a, b, T_pao_ij->get(a, b) /
-                                        (-e_pao_ij->get(b) + -e_pao_ij->get(a) + F_lmo_->get(i, i) + F_lmo_->get(j, j)));
+                t_row[b] /= (denom_a - e_pao_ptr[b]);
             }
         }
 

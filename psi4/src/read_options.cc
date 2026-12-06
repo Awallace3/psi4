@@ -2756,6 +2756,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Perform automatic memory checks to toggle between core and disk? 
             (NOT recommended to change this for average user). -*/
         options.add_bool("DLPNO_TOGGLE_MEMORY", true);
+        /*- Use Brueckner orbitals? -*/
+        options.add_bool("DLPNO_BRUECKNER_ORBS", false);
+        /*- Scaling factor for orbital rotation for DLPNO Brueckner orbitals
+            (1.0 = full unitary exp(T1) rotation; reduce e.g. to 0.25-0.5 for extreme T1) -*/
+        options.add_double("DLPNO_BRUECKNER_ALPHA", 1.0);
+        /*- When to start applying DIIS for Brueckner optimizations -*/
+        options.add_double("BRUECKNER_DIIS_START", 20);
 
         /*- SUBSECTION Expert Options -*/
 

@@ -76,39 +76,80 @@ void DLPNOMP2::compute_pno_overlaps() {
 
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
+    const int nbf = S_pao_->ncol();
+    const double f_cut = options_.get_double("F_CUT");
+    double* const* S_pao_ptr = S_pao_->pointer();
 
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_ik_.resize(n_lmo_pairs);
 
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij];
+#pragma omp parallel
+    {
+        std::vector<double> S_rows;
+        std::vector<double> XS_ij;
+        std::vector<double> gather_buf;
 
-        if (n_pno_[ij] == 0) continue;
-        if (i < j) continue;
+        auto overlap_from_XS = [&](int npno_ij, const std::vector<int>& paos_kl, const Matrix& X_kl) -> SharedMatrix {
+            const int npao_kl = static_cast<int>(paos_kl.size());
+            const int npno_kl = X_kl.ncol();
+            auto out = std::make_shared<Matrix>(npno_ij, npno_kl);
+            if (npno_ij == 0 || npao_kl == 0 || npno_kl == 0) return out;
+            gather_buf.resize(static_cast<size_t>(npno_ij) * npao_kl);
+            for (int a = 0; a < npno_ij; ++a) {
+                const double* src = XS_ij.data() + static_cast<size_t>(a) * nbf;
+                double* dst = gather_buf.data() + static_cast<size_t>(a) * npao_kl;
+                for (int u = 0; u < npao_kl; ++u) {
+                    dst[u] = src[paos_kl[u]];
+                }
+            }
+            C_DGEMM('N', 'N', npno_ij, npno_kl, npao_kl, 1.0, gather_buf.data(), npao_kl,
+                    const_cast<double*>(X_kl.pointer()[0]), npno_kl, 0.0, out->pointer()[0], npno_kl);
+            return out;
+        };
 
-        S_pno_ij_kj_[ij] = std::vector<SharedMatrix>(naocc);
-        S_pno_ij_ik_[ij] = std::vector<SharedMatrix>(naocc);
+#pragma omp for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            int i, j;
+            std::tie(i, j) = ij_to_i_j_[ij];
+            int ji = ij_to_ji_[ij];
 
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-            if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > options_.get_double("F_CUT") && n_pno_[kj] > 0) {
-                S_pno_ij_kj_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-                S_pno_ij_kj_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj_[ij][k], X_pno_[kj], true, false, false);
+            if (n_pno_[ij] == 0) continue;
+            if (i < j) continue;
+
+            S_pno_ij_kj_[ij] = std::vector<SharedMatrix>(naocc);
+            S_pno_ij_ik_[ij] = std::vector<SharedMatrix>(naocc);
+
+            const auto& paos_ij = lmopair_to_paos_[ij];
+            const int npao_ij = static_cast<int>(paos_ij.size());
+            const int npno_ij = n_pno_[ij];
+
+            // Precompute XS_ij = X_pno_[ij]^T * S_pao_[paos_ij, :] once per unique pair
+            S_rows.resize(static_cast<size_t>(npao_ij) * nbf);
+            for (int u = 0; u < npao_ij; ++u) {
+                std::copy_n(S_pao_ptr[paos_ij[u]], nbf, S_rows.data() + static_cast<size_t>(u) * nbf);
+            }
+            XS_ij.resize(static_cast<size_t>(npno_ij) * nbf);
+            if (npao_ij > 0 && nbf > 0) {
+                C_DGEMM('T', 'N', npno_ij, nbf, npao_ij, 1.0, X_pno_[ij]->pointer()[0], npno_ij, S_rows.data(), nbf,
+                        0.0, XS_ij.data(), nbf);
             }
 
-            int ik = i_j_to_ij_[i][k];
-            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > options_.get_double("F_CUT") && n_pno_[ik] > 0) {
-                S_pno_ij_ik_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
-                S_pno_ij_ik_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_ik_[ij][k], X_pno_[ik], true, false, false);
-            }
-        }
+            for (int k = 0; k < naocc; ++k) {
+                int kj = i_j_to_ij_[k][j];
+                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > f_cut && n_pno_[kj] > 0) {
+                    S_pno_ij_kj_[ij][k] = overlap_from_XS(npno_ij, lmopair_to_paos_[kj], *X_pno_[kj]);
+                }
 
-        if (i > j) {
-            S_pno_ij_kj_[ji] = S_pno_ij_ik_[ij];
-            S_pno_ij_ik_[ji] = S_pno_ij_kj_[ij];
+                int ik = i_j_to_ij_[i][k];
+                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > f_cut && n_pno_[ik] > 0) {
+                    S_pno_ij_ik_[ij][k] = overlap_from_XS(npno_ij, lmopair_to_paos_[ik], *X_pno_[ik]);
+                }
+            }
+
+            if (i > j) {
+                S_pno_ij_kj_[ji] = S_pno_ij_ik_[ij];
+                S_pno_ij_ik_[ji] = S_pno_ij_kj_[ij];
+            }
         }
     }
 }

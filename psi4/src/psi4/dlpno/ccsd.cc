@@ -225,6 +225,26 @@ void accumulate_t1_fock_terms(const std::vector<SharedMatrix>& Qab, const std::v
     }
 }
 
+SharedMatrix compute_pno_overlap_from_XS(const double* XS_ij, int npno_ij, int nbf, const std::vector<int>& paos_kl,
+                                         const Matrix& X_kl, std::vector<double>& gather_buf) {
+    const int npao_kl = static_cast<int>(paos_kl.size());
+    const int npno_kl = X_kl.ncol();
+    auto out = std::make_shared<Matrix>(npno_ij, npno_kl);
+    if (npno_ij == 0 || npao_kl == 0 || npno_kl == 0) return out;
+
+    gather_buf.resize(static_cast<size_t>(npno_ij) * npao_kl);
+    for (int a = 0; a < npno_ij; ++a) {
+        const double* src = XS_ij + static_cast<size_t>(a) * nbf;
+        double* dst = gather_buf.data() + static_cast<size_t>(a) * npao_kl;
+        for (int u = 0; u < npao_kl; ++u) {
+            dst[u] = src[paos_kl[u]];
+        }
+    }
+    C_DGEMM('N', 'N', npno_ij, npno_kl, npao_kl, 1.0, gather_buf.data(), npao_kl,
+            const_cast<double*>(X_kl.pointer()[0]), npno_kl, 0.0, out->pointer()[0], npno_kl);
+    return out;
+}
+
 }  // namespace
 
 DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {}
@@ -333,6 +353,10 @@ inline std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
 void DLPNOCCSD::compute_pno_overlaps() {
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
+
+    S_pno_ij_kj_.clear();
+    S_pno_ij_nn_.clear();
+    S_pno_ij_mn_.clear();
 
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_nn_.resize(n_lmo_pairs);
@@ -561,50 +585,75 @@ void DLPNOCCSD::compute_pno_overlaps() {
 #endif
     }
 
-#pragma omp parallel for schedule(dynamic, 1)
+    const int nbf = S_pao_->ncol();
+    double* const* S_pao_ptr = S_pao_->pointer();
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
-
         S_pno_ij_kj_[ij].resize(naocc);
+    }
 
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+#pragma omp parallel
+    {
+        std::vector<double> S_rows;
+        std::vector<double> XS_ij;
+        std::vector<double> gather_buf;
 
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
+#pragma omp for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            int i, j;
+            std::tie(i, j) = ij_to_i_j_[ij];
+            if (i > j) continue;
 
-            if (kj == -1) continue;
+            const int ji = ij_to_ji_[ij];
+            const auto& paos_ij = lmopair_to_paos_[ij];
+            const int npao_ij = static_cast<int>(paos_ij.size());
+            const int npno_ij = n_pno_[ij];
+            const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
 
-            S_pno_ij_kj_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-            S_pno_ij_kj_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj_[ij][k], X_pno_[kj], true, false, false);
-        }
+            // Precompute XS_ij = X_pno_[ij]^T * S_pao_[paos_ij, :] ONCE per unique pair
+            S_rows.resize(static_cast<size_t>(npao_ij) * nbf);
+            for (int u = 0; u < npao_ij; ++u) {
+                std::copy_n(S_pao_ptr[paos_ij[u]], nbf, S_rows.data() + static_cast<size_t>(u) * nbf);
+            }
+            XS_ij.resize(static_cast<size_t>(npno_ij) * nbf);
+            if (npno_ij > 0 && npao_ij > 0 && nbf > 0) {
+                C_DGEMM('T', 'N', npno_ij, nbf, npao_ij, 1.0, X_pno_[ij]->pointer()[0], npno_ij, S_rows.data(), nbf,
+                        0.0, XS_ij.data(), nbf);
+            }
 
-        if (i > j) continue;
+            for (int k = 0; k < naocc; ++k) {
+                int kj = i_j_to_ij_[k][j];
+                if (kj != -1) {
+                    S_pno_ij_kj_[ij][k] =
+                        compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf, lmopair_to_paos_[kj], *X_pno_[kj], gather_buf);
+                }
+                if (i < j) {
+                    int ki = i_j_to_ij_[k][i];
+                    if (ki != -1) {
+                        S_pno_ij_kj_[ji][k] = compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf,
+                                                                          lmopair_to_paos_[ki], *X_pno_[ki], gather_buf);
+                    }
+                }
+            }
 
-        S_pno_ij_nn_[ij].resize(naocc);
+            S_pno_ij_nn_[ij].resize(naocc);
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                int k = lmopair_to_lmos_[ij][k_ij];
+                int kk = i_j_to_ij_[k][k];
+                S_pno_ij_nn_[ij][k] =
+                    compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf, lmopair_to_paos_[kk], *X_pno_[kk], gather_buf);
+            }
 
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
-            int kk = i_j_to_ij_[k][k];
-
-            S_pno_ij_nn_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kk]);
-            S_pno_ij_nn_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_nn_[ij][k], X_pno_[kk], true, false, false);
-        }
-
-        if (!low_memory_overlap_) {
-            S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
-
-            for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
-                const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
-                const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
-                const int mn = i_j_to_ij_[m][n];
-
-                // If these are true, the quantity has already been formed in a previous intermediate
-                if (i == m || i == n || j == m || j == n || m == n) continue;
-                if (mn == -1 || m_ij > n_ij) continue;
-
-                S_pno_ij_mn_[ij][mn_ij] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
-                S_pno_ij_mn_[ij][mn_ij] = linalg::triplet(X_pno_[ij], S_pno_ij_mn_[ij][mn_ij], X_pno_[mn], true, false, false);
+            if (!low_memory_overlap_) {
+                S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
+                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                    const int mn = i_j_to_ij_[m][n];
+                    if (i == m || i == n || j == m || j == n || m == n) continue;
+                    if (mn == -1 || m_ij > n_ij) continue;
+                    S_pno_ij_mn_[ij][mn_ij] =
+                        compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf, lmopair_to_paos_[mn], *X_pno_[mn], gather_buf);
+                }
             }
         }
     }
@@ -1077,6 +1126,17 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     if constexpr (!crude) {
         outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LMP2) <==\n");
 
+        K_iajb_.clear();
+        T_iajb_.clear();
+        Tt_iajb_.clear();
+        X_pno_.clear();
+        e_pno_.clear();
+        n_pno_.clear();
+        occ_pno_.clear();
+        trace_pno_.clear();
+        e_ratio_pno_.clear();
+        de_pno_.clear();
+
         K_iajb_.resize(n_lmo_pairs);
         T_iajb_.resize(n_lmo_pairs);
         Tt_iajb_.resize(n_lmo_pairs);
@@ -1102,27 +1162,46 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         // ==> Assemble (ia|jb) for pair ij in PAO basis <== //
         //                                                   //
 
+        const auto& paos_ij = lmopair_to_paos_[ij];
+        const auto& ribfs_ij = lmopair_to_ribfs_[ij];
+
         // number of PAOs in the pair domain (before removing linear dependencies)
-        int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
+        int npao_ij = paos_ij.size();  // X_pao_ij->rowspi(0);
 
         // number of auxiliary basis in the domain
-        int naux_ij = lmopair_to_ribfs_[ij].size();
+        int naux_ij = ribfs_ij.size();
 
         auto i_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
         auto j_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
 
+        std::vector<int> pao_idx(npao_ij);
+        int prev_center = -1;
+        int i_q = -1, j_q = -1;
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-            int q = lmopair_to_ribfs_[ij][q_ij];
-            int centerq = ribasis_->function_to_center(q);
+            const int q = ribfs_ij[q_ij];
+            const int centerq = ribasis_->function_to_center(q);
+            if (centerq != prev_center) {
+                prev_center = centerq;
+                i_q = riatom_to_lmos_ext_dense_[centerq][i];
+                j_q = riatom_to_lmos_ext_dense_[centerq][j];
+                const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
+                    pao_idx[a_ij] = pao_dense[paos_ij[a_ij]];
+                }
+            }
+            const double* qia_i = qia_[q]->pointer()[i_q];
+            const double* qia_j = qia_[q]->pointer()[j_q];
+            double* dst_i = i_qa->pointer()[q_ij];
+            double* dst_j = j_qa->pointer()[q_ij];
             for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
-                int a = lmopair_to_paos_[ij][a_ij];
-                i_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]));
-                j_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]));
+                const int a_q = pao_idx[a_ij];
+                dst_i[a_ij] = qia_i[a_q];
+                dst_j[a_ij] = qia_j[a_q];
             }
         }
 
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        C_DGESV_wrapper(A_solve, i_qa);
+        MetricFactor metric_factor(*full_metric_, ribfs_ij);
+        metric_factor.solve_full(*i_qa);
 
         auto K_pao_ij = linalg::doublet(i_qa, j_qa, true, false);
 
@@ -1130,24 +1209,29 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         // ==> Canonicalize PAOs of pair ij <== //
         //                                      //
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
+        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, paos_ij, paos_ij);
+        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, paos_ij, paos_ij);
 
         SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
         SharedVector e_pao_ij;  // energies of the canonical PAOs
         std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
 
-        S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
-        F_pao_ij = linalg::triplet(X_pao_ij, F_pao_ij, X_pao_ij, true, false, false);
-        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
-
         // number of PAOs in the domain after removing linear dependencies
         int npao_can_ij = X_pao_ij->ncol();
+        if constexpr (!crude) {
+            F_pao_ij = std::make_shared<Matrix>(npao_can_ij, npao_can_ij);
+            F_pao_ij->set_diagonal(e_pao_ij);
+        }
+        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
+
         auto T_pao_ij = K_pao_ij->clone();
+        const double f_ii_jj = F_lmo_->get(i, i) + F_lmo_->get(j, j);
+        const double* e_pao_ptr = e_pao_ij->pointer();
         for (int a = 0; a < npao_can_ij; ++a) {
+            const double denom_a = -e_pao_ptr[a] + f_ii_jj;
+            double* t_row = T_pao_ij->pointer()[a];
             for (int b = 0; b < npao_can_ij; ++b) {
-                T_pao_ij->set(a, b, T_pao_ij->get(a, b) /
-                                        (-e_pao_ij->get(b) + -e_pao_ij->get(a) + F_lmo_->get(i, i) + F_lmo_->get(j, j)));
+                t_row[b] /= (denom_a - e_pao_ptr[b]);
             }
         }
 
@@ -1194,18 +1278,27 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
 
             double e_pno = 0.0;
+            double e_pno_next = 0.0;
             double occ_pno = 0.0;
 
             int nvir_ij_final = 0;
             std::vector<int> a_curr;
+            a_curr.reserve(nvir_ij);
             auto K_pno_init = linalg::triplet(X_pno_ij, K_pao_ij, X_pno_ij, true, false, false);
             auto Tt_pno_init = linalg::triplet(X_pno_ij, Tt_pao_ij, X_pno_ij, true, false, false);
+            double* const* K_init_ptr = K_pno_init->pointer();
+            double* const* Tt_init_ptr = Tt_pno_init->pointer();
 
             for (size_t a = 0; a < nvir_ij; ++a) {
                 if (fabs(pno_occ.get(a)) >= t_cut_scale * T_CUT_PNO_MP2_ || occ_pno / occ_total < T_CUT_TRACE_MP2_ ||
                         std::fabs(e_pno) < T_CUT_ENERGY_MP2_ * std::fabs(e_ij_initial) || a < MIN_PNOS) {
-                    // Energy criteria
-                    e_pno = submatrix_rows_and_cols(*K_pno_init, a_curr, a_curr)->vector_dot(submatrix_rows_and_cols(*Tt_pno_init, a_curr, a_curr));
+                    // Energy criteria (evaluated on a_curr prior to inserting a, matching original semantics)
+                    e_pno = e_pno_next;
+                    double delta_e = K_init_ptr[a][a] * Tt_init_ptr[a][a];
+                    for (int p : a_curr) {
+                        delta_e += K_init_ptr[p][a] * Tt_init_ptr[p][a] + K_init_ptr[a][p] * Tt_init_ptr[a][p];
+                    }
+                    e_pno_next += delta_e;
 
                     // Trace criteria
                     occ_pno += pno_occ.get(a);
@@ -1410,30 +1503,53 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 
     std::vector<std::vector<SharedMatrix>> S_pno_ij_ik(n_lmo_pairs);
     std::vector<std::vector<SharedMatrix>> S_pno_ij_kj(n_lmo_pairs);
+    const int nbf_s = S_pao_->ncol();
+    double* const* S_pao_ptr = S_pao_->pointer();
 
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+#pragma omp parallel
+    {
+        std::vector<double> S_rows;
+        std::vector<double> XS_ij;
+        std::vector<double> gather_buf;
 
-        if (i > j) continue;
+#pragma omp for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
 
-        S_pno_ij_ik[ij].resize(naocc);
-        S_pno_ij_kj[ij].resize(naocc);
+            if (i > j) continue;
 
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-            int ik = i_j_to_ij_[i][k];
+            S_pno_ij_ik[ij].resize(naocc);
+            S_pno_ij_kj[ij].resize(naocc);
 
-            if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2) {
-                S_pno_ij_kj[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-                S_pno_ij_kj[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj[ij][k], X_pno_[kj], true, false, false);
+            const auto& paos_ij = lmopair_to_paos_[ij];
+            const int npao_ij = static_cast<int>(paos_ij.size());
+            const int npno_ij = n_pno_[ij];
+
+            S_rows.resize(static_cast<size_t>(npao_ij) * nbf_s);
+            for (int u = 0; u < npao_ij; ++u) {
+                std::copy_n(S_pao_ptr[paos_ij[u]], nbf_s, S_rows.data() + static_cast<size_t>(u) * nbf_s);
             }
-            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2) {
-                S_pno_ij_ik[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
-                S_pno_ij_ik[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_ik[ij][k], X_pno_[ik], true, false, false);
+            XS_ij.resize(static_cast<size_t>(npno_ij) * nbf_s);
+            if (npno_ij > 0 && npao_ij > 0 && nbf_s > 0) {
+                C_DGEMM('T', 'N', npno_ij, nbf_s, npao_ij, 1.0, X_pno_[ij]->pointer()[0], npno_ij, S_rows.data(),
+                        nbf_s, 0.0, XS_ij.data(), nbf_s);
             }
-        } // end k
-    } // end ij
+
+            for (int k = 0; k < naocc; ++k) {
+                int kj = i_j_to_ij_[k][j];
+                int ik = i_j_to_ij_[i][k];
+
+                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2) {
+                    S_pno_ij_kj[ij][k] = compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf_s,
+                                                                     lmopair_to_paos_[kj], *X_pno_[kj], gather_buf);
+                }
+                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2) {
+                    S_pno_ij_ik[ij][k] = compute_pno_overlap_from_XS(XS_ij.data(), npno_ij, nbf_s,
+                                                                     lmopair_to_paos_[ik], *X_pno_[ik], gather_buf);
+                }
+            } // end k
+        } // end ij
+    }
 
     // Store the energy for each pair (used to filter out strong and weak pairs later)
     std::vector<double> e_ijs(n_lmo_pairs);
@@ -1594,15 +1710,15 @@ void DLPNOCCSD::recompute_pnos() {
 
         if (i > j) continue;
 
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pno_ij_init = linalg::triplet(X_pno_[ij], F_pao_ij, X_pno_[ij], true, false, false);
+        const int nvir_ij = n_pno_[ij];
+        // X_pno_[ij] is already canonical in F_pao_ij with eigenvalues e_pno_[ij]
+        auto F_pno_ij_init = std::make_shared<Matrix>(nvir_ij, nvir_ij);
+        F_pno_ij_init->set_diagonal(e_pno_[ij]);
 
         // Construct pair density from amplitudes
         auto D_ij = linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], false, true);
         D_ij->add(linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], true, false));
         if (i == j) D_ij->scale(0.5);
-
-        int nvir_ij = F_pno_ij_init->nrow();
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
         auto X_pno_ij = std::make_shared<Matrix>("eigenvectors", nvir_ij, nvir_ij);
@@ -1805,6 +1921,18 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         return delta_e_crude;
 
     } else {
+        // Preserve previous strong-pair map during Brueckner iterations to apply a 20% hysteresis band
+        // around T_CUT_PAIRS_, preventing borderline pairs from causing weak<->strong limit cycles.
+        std::vector<std::vector<int>> prev_strong;
+        if (brueckner_iter_) {
+            prev_strong = std::move(i_j_to_ij_strong_);
+        }
+
+        i_j_to_ij_strong_.clear();
+        i_j_to_ij_weak_.clear();
+        ij_to_i_j_strong_.clear();
+        ij_to_i_j_weak_.clear();
+
         i_j_to_ij_strong_.resize(naocc);
         i_j_to_ij_weak_.resize(naocc);
 
@@ -1818,7 +1946,10 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         int ij_strong = 0, ij_weak = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             auto &[i, j] = ij_to_i_j_[ij];
-            if (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_ || i == j) { // Pair is strong pair, diagonal pairs are ALWAYS strong pairs
+            const bool was_strong =
+                brueckner_iter_ && static_cast<int>(prev_strong.size()) == naocc && prev_strong[i][j] != -1;
+            const double pair_thresh = was_strong ? (0.8 * T_CUT_PAIRS_) : T_CUT_PAIRS_;
+            if (std::fabs(e_ijs[ij]) >= pair_thresh || i == j) { // Pair is strong pair, diagonal pairs are ALWAYS strong pairs
                 i_j_to_ij_strong_[i][j] = ij_strong;
                 ij_to_i_j_strong_.push_back(std::make_pair(i, j));
                 ++ij_strong;
@@ -1896,28 +2027,39 @@ void DLPNOCCSD::compute_pno_integrals() {
     int n_lmo_pairs = ij_to_i_j_.size();
     
     // 1 virtual
+    K_mibj_.clear();
+    J_ijmb_.clear();
+    L_mibj_.clear();
     K_mibj_.resize(n_lmo_pairs);
     J_ijmb_.resize(n_lmo_pairs);
     L_mibj_.resize(n_lmo_pairs);
 
     // 2 virtual
+    L_iajb_.clear();
     L_iajb_.resize(n_lmo_pairs);
 
     // 2-virtual non-projected
+    J_ikac_non_proj_.clear();
+    K_iakc_non_proj_.clear();
     J_ikac_non_proj_.resize(n_lmo_pairs);
     K_iakc_non_proj_.resize(n_lmo_pairs);
 
     // 3 virtual
+    K_ivvv_.clear();
     K_ivvv_.resize(n_lmo_pairs);
 
     // DF integrals (only allocate if writing to RAM)
     if (!write_qia_pno_) {
+        Qma_ij_.clear();
         Qma_ij_.resize(n_lmo_pairs);
     }
     if (!write_qab_pno_) {
+        Qab_ij_.clear();
         Qab_ij_.resize(n_lmo_pairs);
     }
 
+    i_Qa_ij_.clear();
+    i_Qk_ij_.clear();
     i_Qa_ij_.resize(n_lmo_pairs);
     i_Qk_ij_.resize(n_lmo_pairs);
 
@@ -2005,7 +2147,22 @@ void DLPNOCCSD::compute_pno_integrals() {
     }
 
     const int n_work_pairs = static_cast<int>(ij_sorted_by_cost.size());
-#pragma omp parallel for schedule(dynamic, 1)
+    const int nbf = basisset_->nbf();
+
+#pragma omp parallel
+    {
+        std::vector<int> lmo_idx;
+        std::vector<int> pao_idx;
+        std::vector<int> pao_ext_idx;
+        std::vector<int> ext_to_pos(nbf, -1);
+        std::vector<int> kj_ext_pos;
+        std::vector<std::pair<int, int>> qab_map;
+        std::vector<double> q_ov_pao_batch;
+        std::vector<double> q_vv_pao_buf;
+        std::vector<double> X_q_buf;
+        std::vector<double> slice_buf;
+
+#pragma omp for schedule(dynamic, 1)
     for (int ij_idx = 0; ij_idx < n_work_pairs; ++ij_idx) {
         int ij = ij_sorted_by_cost[ij_idx];
 
@@ -2023,230 +2180,402 @@ void DLPNOCCSD::compute_pno_integrals() {
         thread = omp_get_thread_num();
 #endif
 
-        // number of LMOs in the pair domain
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        // number of PAOs in the pair domain (before removing linear dependencies)
-        const int npao_ij = lmopair_to_paos_[ij].size();
-        // number of auxiliary functions in the pair domain
-        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const auto& lmos_ij = lmopair_to_lmos_[ij];
+        const auto& paos_ij = lmopair_to_paos_[ij];
+        const auto& ribfs_ij = lmopair_to_ribfs_[ij];
+
+        const int nlmo_ij = static_cast<int>(lmos_ij.size());
+        const int npao_ij = static_cast<int>(paos_ij.size());
+        const int naux_ij = static_cast<int>(ribfs_ij.size());
 
         auto q_pair = std::make_shared<Matrix>(naux_ij, 1);
 
         auto q_io = std::make_shared<Matrix>(naux_ij, nlmo_ij);
-        auto q_jo = std::make_shared<Matrix>(naux_ij, nlmo_ij);
+        auto q_jo = (i != j) ? std::make_shared<Matrix>(naux_ij, nlmo_ij) : q_io;
 
         auto q_iv = std::make_shared<Matrix>(naux_ij, npno_ij);
-        auto q_jv = std::make_shared<Matrix>(naux_ij, npno_ij);
+        auto q_jv = (i != j) ? std::make_shared<Matrix>(naux_ij, npno_ij) : q_iv;
 
         auto q_ov = std::make_shared<Matrix>(naux_ij, nlmo_ij * npno_ij);
         auto q_vv = std::make_shared<Matrix>(naux_ij, npno_ij * npno_ij);
-        
+
         J_ikac_non_proj_[ij].resize(nlmo_ij);
         if (i != j) J_ikac_non_proj_[ji].resize(nlmo_ij);
 
         K_iakc_non_proj_[ij].resize(nlmo_ij);
         if (i != j) K_iakc_non_proj_[ji].resize(nlmo_ij);
 
-        // Extended PAO domain of ij is formed from the union of PAOs
-        // from all interacting k_ij (LMOs k such that ik AND kj form a valid pair)
         std::vector<int> extended_pao_domain;
-        int npao_ext_ij;
-        
-        extended_pao_domain = lmopair_to_paos_[ij];
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
-            extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
+        std::vector<int> paos_ij_in_ext;
+        int npao_ext_ij = 0;
+        SharedMatrix q_vv_partial;
+
+        if (is_strong_pair) {
+            extended_pao_domain = paos_ij;
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                int k = lmos_ij[k_ij];
+                extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
+            }
+            npao_ext_ij = static_cast<int>(extended_pao_domain.size());
+            for (int v_ext = 0; v_ext < npao_ext_ij; ++v_ext) {
+                ext_to_pos[extended_pao_domain[v_ext]] = v_ext;
+            }
+            paos_ij_in_ext.resize(npao_ij);
+            for (int v_ij = 0; v_ij < npao_ij; ++v_ij) {
+                paos_ij_in_ext[v_ij] = ext_to_pos[paos_ij[v_ij]];
+            }
+            q_vv_partial = std::make_shared<Matrix>("q_vv_partial", naux_ij, npno_ij * npao_ext_ij);
         }
-        npao_ext_ij = extended_pao_domain.size();
 
         if (thread == 0) timer_on("DLPNO-CCSD: Setup Integrals");
 
-        for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-            const int q = lmopair_to_ribfs_[ij][q_ij];
-            const int centerq = ribasis_->function_to_center(q);
+        const int i_in_ij = lmopair_to_lmos_dense_[ij][i];
+        const int j_in_ij = lmopair_to_lmos_dense_[ij][j];
+        const bool slice_iv_from_ov = (i_in_ij != -1);
+        const bool slice_jv_from_ov = (i != j && j_in_ij != -1);
 
-            const int i_sparse = riatom_to_lmos_ext_dense_[centerq][i];
-            const int j_sparse = riatom_to_lmos_ext_dense_[centerq][j];
-            const std::vector<int> i_slice(1, i_sparse);
-            const std::vector<int> j_slice(1, j_sparse);
+        SharedMatrix q_iv_pao_fallback;
+        SharedMatrix q_jv_pao_fallback;
+        if (!slice_iv_from_ov) q_iv_pao_fallback = std::make_shared<Matrix>(naux_ij, npao_ij);
+        if (i != j && !slice_jv_from_ov) q_jv_pao_fallback = std::make_shared<Matrix>(naux_ij, npao_ij);
 
-            const auto sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
-            const auto sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], lmopair_to_paos_[ij]);
+        double* X_pno_ptr = (npao_ij > 0 && npno_ij > 0) ? X_pno_[ij]->pointer()[0] : nullptr;
 
-            q_pair->set(q_ij, 0, (*qij_[q])(i_sparse, j_sparse));
-            
-            auto q_io_tmp = submatrix_rows_and_cols(*qij_[q], i_slice, sparse_lmo_list);
-            ::memcpy(&(*q_io)(q_ij, 0), &(*q_io_tmp)(0,0), nlmo_ij * sizeof(double));
+        constexpr size_t Q_OV_BATCH_DOUBLES = 262144;
+        const size_t q_ov_slice = std::max<size_t>(1, static_cast<size_t>(nlmo_ij) * npao_ij);
+        const int q_batch = std::max(1, std::min(naux_ij, static_cast<int>(Q_OV_BATCH_DOUBLES / q_ov_slice)));
+        q_ov_pao_batch.resize(static_cast<size_t>(q_batch) * nlmo_ij * npao_ij);
 
-            auto q_jo_tmp = submatrix_rows_and_cols(*qij_[q], j_slice, sparse_lmo_list);
-            ::memcpy(&(*q_jo)(q_ij, 0), &(*q_jo_tmp)(0,0), nlmo_ij * sizeof(double));
+        const int vv_cols = is_strong_pair ? npao_ext_ij : npao_ij;
+        q_vv_pao_buf.resize(static_cast<size_t>(npao_ij) * vv_cols);
+        X_q_buf.resize(static_cast<size_t>(npno_ij) * npao_ij);
 
-            auto q_iv_tmp = submatrix_rows_and_cols(*qia_[q], i_slice, sparse_pao_list);
-            q_iv_tmp = linalg::doublet(q_iv_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_iv)(q_ij, 0), &(*q_iv_tmp)(0,0), npno_ij * sizeof(double));
+        lmo_idx.resize(nlmo_ij);
+        pao_idx.resize(npao_ij);
+        int prev_center = -1;
+        int i_sparse = -1, j_sparse = -1;
 
-            auto q_jv_tmp = submatrix_rows_and_cols(*qia_[q], j_slice, sparse_pao_list);
-            q_jv_tmp = linalg::doublet(q_jv_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_jv)(q_ij, 0), &(*q_jv_tmp)(0,0), npno_ij * sizeof(double));
+        for (int q_start = 0; q_start < naux_ij; q_start += q_batch) {
+            const int cur_batch = std::min(q_batch, naux_ij - q_start);
+            for (int b = 0; b < cur_batch; ++b) {
+                const int q_ij = q_start + b;
+                const int q = ribfs_ij[q_ij];
+                const int centerq = ribasis_->function_to_center(q);
 
-            auto q_ov_tmp = submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list);
-            q_ov_tmp = linalg::doublet(q_ov_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_ov)(q_ij, 0), &(*q_ov_tmp)(0,0), nlmo_ij * npno_ij * sizeof(double));
+                if (centerq != prev_center) {
+                    prev_center = centerq;
+                    const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+                    const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                    const auto& pao_pair_dense = riatom_to_pao_pairs_dense_[centerq];
+                    i_sparse = lmo_dense[i];
+                    j_sparse = lmo_dense[j];
+                    for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                        lmo_idx[l_ij] = lmo_dense[lmos_ij[l_ij]];
+                    }
+                    for (int a_ij = 0; a_ij < npao_ij; ++a_ij) {
+                        pao_idx[a_ij] = pao_dense[paos_ij[a_ij]];
+                    }
+                    qab_map.clear();
+                    const auto& v_domain = is_strong_pair ? extended_pao_domain : paos_ij;
+                    for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
+                        const auto& pair_row = pao_pair_dense[paos_ij[u_ij]];
+                        const int row_off = u_ij * vv_cols;
+                        for (int v_ij = 0; v_ij < vv_cols; ++v_ij) {
+                            const int uv_idx = pair_row[v_domain[v_ij]];
+                            if (uv_idx != -1) {
+                                qab_map.emplace_back(row_off + v_ij, uv_idx);
+                            }
+                        }
+                    }
+                }
 
-            SharedMatrix q_vv_tmp = std::make_shared<Matrix>(npao_ij, npao_ij);
-            
-            for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
-                int u = lmopair_to_paos_[ij][u_ij];
-                for (int v_ij = 0; v_ij < npao_ij; ++v_ij) {
-                    int v = lmopair_to_paos_[ij][v_ij];
-                    int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                    if (uv_idx == -1) continue;
-                    q_vv_tmp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
+                double* const* qij_ptr = qij_[q]->pointer();
+                const double* qij_i = qij_ptr[i_sparse];
+                q_pair->pointer()[q_ij][0] = qij_i[j_sparse];
+
+                double* dst_io = q_io->pointer()[q_ij];
+                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                    dst_io[l_ij] = qij_i[lmo_idx[l_ij]];
+                }
+                if (i != j) {
+                    const double* qij_j = qij_ptr[j_sparse];
+                    double* dst_jo = q_jo->pointer()[q_ij];
+                    for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                        dst_jo[l_ij] = qij_j[lmo_idx[l_ij]];
+                    }
+                }
+
+                double* const* qia_ptr = qia_[q]->pointer();
+                double* dst_ov_b = q_ov_pao_batch.data() + static_cast<size_t>(b) * nlmo_ij * npao_ij;
+                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                    const double* src_l = qia_ptr[lmo_idx[l_ij]];
+                    double* dst_l = dst_ov_b + static_cast<size_t>(l_ij) * npao_ij;
+                    for (int a_ij = 0; a_ij < npao_ij; ++a_ij) {
+                        dst_l[a_ij] = src_l[pao_idx[a_ij]];
+                    }
+                }
+                if (!slice_iv_from_ov) {
+                    const double* src_i = qia_ptr[i_sparse];
+                    double* dst_iv = q_iv_pao_fallback->pointer()[q_ij];
+                    for (int a_ij = 0; a_ij < npao_ij; ++a_ij) {
+                        dst_iv[a_ij] = src_i[pao_idx[a_ij]];
+                    }
+                }
+                if (i != j && !slice_jv_from_ov) {
+                    const double* src_j = qia_ptr[j_sparse];
+                    double* dst_jv = q_jv_pao_fallback->pointer()[q_ij];
+                    for (int a_ij = 0; a_ij < npao_ij; ++a_ij) {
+                        dst_jv[a_ij] = src_j[pao_idx[a_ij]];
+                    }
+                }
+
+                std::fill_n(q_vv_pao_buf.data(), static_cast<size_t>(npao_ij) * vv_cols, 0.0);
+                const double* qab_q = (qab_[q]->rowdim() > 0) ? qab_[q]->pointer()[0] : nullptr;
+                if (qab_q) {
+                    for (const auto& entry : qab_map) {
+                        q_vv_pao_buf[entry.first] = qab_q[entry.second];
+                    }
+                }
+
+                if (npao_ij > 0 && npno_ij > 0) {
+                    if (is_strong_pair) {
+                        double* q_vv_part_row = q_vv_partial->pointer()[q_ij];
+                        if (npao_ext_ij > 0) {
+                            C_DGEMM('T', 'N', npno_ij, npao_ext_ij, npao_ij, 1.0, X_pno_ptr, npno_ij,
+                                    q_vv_pao_buf.data(), npao_ext_ij, 0.0, q_vv_part_row, npao_ext_ij);
+                            for (int a = 0; a < npno_ij; ++a) {
+                                const double* src_a = q_vv_part_row + static_cast<size_t>(a) * npao_ext_ij;
+                                double* dst_a = X_q_buf.data() + static_cast<size_t>(a) * npao_ij;
+                                for (int v_ij = 0; v_ij < npao_ij; ++v_ij) {
+                                    dst_a[v_ij] = src_a[paos_ij_in_ext[v_ij]];
+                                }
+                            }
+                            C_DGEMM('N', 'N', npno_ij, npno_ij, npao_ij, 1.0, X_q_buf.data(), npao_ij, X_pno_ptr,
+                                    npno_ij, 0.0, q_vv->pointer()[q_ij], npno_ij);
+                        }
+                    } else {
+                        C_DGEMM('T', 'N', npno_ij, npao_ij, npao_ij, 1.0, X_pno_ptr, npno_ij, q_vv_pao_buf.data(),
+                                npao_ij, 0.0, X_q_buf.data(), npao_ij);
+                        C_DGEMM('N', 'N', npno_ij, npno_ij, npao_ij, 1.0, X_q_buf.data(), npao_ij, X_pno_ptr, npno_ij,
+                                0.0, q_vv->pointer()[q_ij], npno_ij);
+                    }
                 }
             }
-            
-            q_vv_tmp = linalg::triplet(X_pno_[ij], q_vv_tmp, X_pno_[ij], true, false, false);
-            ::memcpy(&(*q_vv)(q_ij, 0), &(*q_vv_tmp)(0,0), npno_ij * npno_ij * sizeof(double));
+
+            if (cur_batch > 0 && nlmo_ij > 0 && npno_ij > 0 && npao_ij > 0) {
+                C_DGEMM('N', 'N', cur_batch * nlmo_ij, npno_ij, npao_ij, 1.0, q_ov_pao_batch.data(), npao_ij,
+                        X_pno_ptr, npno_ij, 0.0, q_ov->pointer()[q_start], npno_ij);
+                for (int b = 0; b < cur_batch; ++b) {
+                    const int q_ij = q_start + b;
+                    const double* q_ov_row = q_ov->pointer()[q_ij];
+                    if (slice_iv_from_ov) {
+                        std::copy_n(q_ov_row + static_cast<size_t>(i_in_ij) * npno_ij, npno_ij, q_iv->pointer()[q_ij]);
+                    }
+                    if (slice_jv_from_ov) {
+                        std::copy_n(q_ov_row + static_cast<size_t>(j_in_ij) * npno_ij, npno_ij, q_jv->pointer()[q_ij]);
+                    }
+                }
+            }
         }
 
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
+        if (!slice_iv_from_ov && naux_ij > 0 && npno_ij > 0 && npao_ij > 0) {
+            C_DGEMM('N', 'N', naux_ij, npno_ij, npao_ij, 1.0, q_iv_pao_fallback->pointer()[0], npao_ij, X_pno_ptr,
+                    npno_ij, 0.0, q_iv->pointer()[0], npno_ij);
+        }
+        if (i != j && !slice_jv_from_ov && naux_ij > 0 && npno_ij > 0 && npao_ij > 0) {
+            C_DGEMM('N', 'N', naux_ij, npno_ij, npao_ij, 1.0, q_jv_pao_fallback->pointer()[0], npao_ij, X_pno_ptr,
+                    npno_ij, 0.0, q_jv->pointer()[0], npno_ij);
+        }
+
+        // Factor local Coulomb metric A = L L^T once; apply L^{-1} in-place to all half-transformed tensors.
+        MetricFactor metric_factor(*full_metric_, ribfs_ij);
+        metric_factor.apply_half(*q_pair);
+        metric_factor.apply_half(*q_io);
+        metric_factor.apply_half(*q_iv);
+        if (i != j) {
+            metric_factor.apply_half(*q_jo);
+            metric_factor.apply_half(*q_jv);
+        }
+        metric_factor.apply_half(*q_ov);
+        metric_factor.apply_half(*q_vv);
+
         SharedMatrix q_io_clone;
         SharedMatrix q_jo_clone;
         SharedMatrix q_iv_clone;
         SharedMatrix q_jv_clone;
-        
-        // (P_{ij}|Q_{ij})^{-1} (Q_{ij}|m_{ij}i)
-        q_io_clone = q_io->clone();
-        C_DGESV_wrapper(A_solve->clone(), q_io_clone);
-        if (i != j) {
-            q_jo_clone = q_jo->clone();
-            C_DGESV_wrapper(A_solve->clone(), q_jo_clone);
+        if (is_strong_pair) {
+            q_io_clone = q_io->clone();
+            metric_factor.apply_half_transpose(*q_io_clone);
+            q_iv_clone = q_iv->clone();
+            metric_factor.apply_half_transpose(*q_iv_clone);
+            if (i != j) {
+                q_jo_clone = q_jo->clone();
+                metric_factor.apply_half_transpose(*q_jo_clone);
+                q_jv_clone = q_jv->clone();
+                metric_factor.apply_half_transpose(*q_jv_clone);
+            }
         }
-        
-        // (P_{ij}|Q_{ij})^{-1} (Q_{ij}|a_{ij}i)
-        q_iv_clone = q_iv->clone();
-        C_DGESV_wrapper(A_solve->clone(), q_iv_clone);
-        if (i != j) {
-            q_jv_clone = q_jv->clone();
-            C_DGESV_wrapper(A_solve->clone(), q_jv_clone);
-        }
-        
-        A_solve->power(0.5, 1.0e-14);
-
-        // (P_{ij}|Q_{ij})^{-1/2} (Q_{ij}|p q)
-        C_DGESV_wrapper(A_solve->clone(), q_pair);
-        C_DGESV_wrapper(A_solve->clone(), q_io);
-        C_DGESV_wrapper(A_solve->clone(), q_jo);
-        C_DGESV_wrapper(A_solve->clone(), q_iv);
-        C_DGESV_wrapper(A_solve->clone(), q_jv);
-        C_DGESV_wrapper(A_solve->clone(), q_ov);
-        C_DGESV_wrapper(A_solve->clone(), q_vv);
 
         if (thread == 0) timer_off("DLPNO-CCSD: Setup Integrals");
 
         if (is_strong_pair) {
-
             if (thread == 0) timer_on("DLPNO-CCSD: J_ikac integrals");
-
-            // Partially transformed q_vv with first index transformed into PNO virtual space,
-            // second in extended PAO space
-            SharedMatrix q_vv_partial = std::make_shared<Matrix>("q_vv_partial", naux_ij, npno_ij * npao_ext_ij);
-
-            // Compute (i k_{ij} | a_{ij} b_{kj}) integrals through density-fitting
-            for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-                const int q = lmopair_to_ribfs_[ij][q_ij];
-                const int centerq = ribasis_->function_to_center(q);
-                
-                auto q_cd_temp = std::make_shared<Matrix>(npao_ij, npao_ext_ij);
-                q_cd_temp->zero();
-                for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
-                    int u = lmopair_to_paos_[ij][u_ij];
-                    for (int v_ij = 0; v_ij < npao_ext_ij; ++v_ij) {
-                        int v = extended_pao_domain[v_ij];
-                        int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                        if (uv_idx == -1) continue;
-                        q_cd_temp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
-                    }
-                }
-                q_cd_temp = linalg::doublet(X_pno_[ij], q_cd_temp, true, false);
-                ::memcpy(&(*q_vv_partial)(q_ij, 0), q_cd_temp->get_pointer(), npno_ij * npao_ext_ij * sizeof(double));
-            }
 
             SharedMatrix K_iovv_partial = linalg::doublet(q_io_clone, q_vv_partial, true, false);
             SharedMatrix K_jovv_partial;
-
             if (i != j) {
                 K_jovv_partial = linalg::doublet(q_jo_clone, q_vv_partial, true, false);
             }
+            q_vv_partial.reset();
 
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
-                int ik = i_j_to_ij_[i][k], kj = i_j_to_ij_[k][j];
+                const int k = lmos_ij[k_ij];
+                const int ik = i_j_to_ij_[i][k], kj = i_j_to_ij_[k][j];
 
-                auto K_iovv_slice = submatrix_rows(*K_iovv_partial, std::vector<int>(1, k_ij));
-                K_iovv_slice->reshape(npno_ij, npao_ext_ij);
-                K_iovv_slice = submatrix_cols(*K_iovv_slice, index_list(extended_pao_domain, lmopair_to_paos_[kj]));
-                J_ikac_non_proj_[ij][k_ij] = linalg::doublet(K_iovv_slice, X_pno_[kj]);
+                {
+                    const auto& paos_kj = lmopair_to_paos_[kj];
+                    const int npao_kj = static_cast<int>(paos_kj.size());
+                    const int npno_kj = n_pno_[kj];
+                    kj_ext_pos.resize(npao_kj);
+                    for (int p = 0; p < npao_kj; ++p) kj_ext_pos[p] = ext_to_pos[paos_kj[p]];
+
+                    slice_buf.resize(static_cast<size_t>(npno_ij) * npao_kj);
+                    const double* src = K_iovv_partial->pointer()[k_ij];
+                    for (int a = 0; a < npno_ij; ++a) {
+                        const double* src_a = src + static_cast<size_t>(a) * npao_ext_ij;
+                        double* dst_a = slice_buf.data() + static_cast<size_t>(a) * npao_kj;
+                        for (int p = 0; p < npao_kj; ++p) {
+                            dst_a[p] = src_a[kj_ext_pos[p]];
+                        }
+                    }
+                    auto J_out = std::make_shared<Matrix>(npno_ij, npno_kj);
+                    if (npno_ij > 0 && npno_kj > 0 && npao_kj > 0) {
+                        C_DGEMM('N', 'N', npno_ij, npno_kj, npao_kj, 1.0, slice_buf.data(), npao_kj,
+                                X_pno_[kj]->pointer()[0], npno_kj, 0.0, J_out->pointer()[0], npno_kj);
+                    }
+                    J_ikac_non_proj_[ij][k_ij] = std::move(J_out);
+                }
 
                 if (i != j) {
-                    auto K_jovv_slice = submatrix_rows(*K_jovv_partial, std::vector<int>(1, k_ij));
-                    K_jovv_slice->reshape(npno_ij, npao_ext_ij);
-                    K_jovv_slice = submatrix_cols(*K_jovv_slice, index_list(extended_pao_domain, lmopair_to_paos_[ik]));
-                    J_ikac_non_proj_[ji][k_ij] = linalg::doublet(K_jovv_slice, X_pno_[ik]);
-                } // end if
-            } // end for
+                    const auto& paos_ik = lmopair_to_paos_[ik];
+                    const int npao_ik = static_cast<int>(paos_ik.size());
+                    const int npno_ik = n_pno_[ik];
+                    kj_ext_pos.resize(npao_ik);
+                    for (int p = 0; p < npao_ik; ++p) kj_ext_pos[p] = ext_to_pos[paos_ik[p]];
+
+                    slice_buf.resize(static_cast<size_t>(npno_ij) * npao_ik);
+                    const double* src = K_jovv_partial->pointer()[k_ij];
+                    for (int a = 0; a < npno_ij; ++a) {
+                        const double* src_a = src + static_cast<size_t>(a) * npao_ext_ij;
+                        double* dst_a = slice_buf.data() + static_cast<size_t>(a) * npao_ik;
+                        for (int p = 0; p < npao_ik; ++p) {
+                            dst_a[p] = src_a[kj_ext_pos[p]];
+                        }
+                    }
+                    auto J_out = std::make_shared<Matrix>(npno_ij, npno_ik);
+                    if (npno_ij > 0 && npno_ik > 0 && npao_ik > 0) {
+                        C_DGEMM('N', 'N', npno_ij, npno_ik, npao_ik, 1.0, slice_buf.data(), npao_ik,
+                                X_pno_[ik]->pointer()[0], npno_ik, 0.0, J_out->pointer()[0], npno_ik);
+                    }
+                    J_ikac_non_proj_[ji][k_ij] = std::move(J_out);
+                }
+            }
 
             if (thread == 0) timer_off("DLPNO-CCSD: J_ikac integrals");
 
             if (thread == 0) timer_on("DLPNO-CCSD: K_iakc integrals");
 
-            // Global q_ov_ext containing lmos in ij and paos in extended domain of ij
             SharedMatrix q_ov_ext = std::make_shared<Matrix>("q_ov_ext", naux_ij, nlmo_ij * npao_ext_ij);
-
-            // Compute (i k_{ij} | a_{ij} b_{kj}) integrals through density-fitting
-
+            pao_ext_idx.resize(npao_ext_ij);
+            int prev_center_k = -1;
             for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-                const int q = lmopair_to_ribfs_[ij][q_ij];
+                const int q = ribfs_ij[q_ij];
                 const int centerq = ribasis_->function_to_center(q);
-
-                const auto sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
-                const auto sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], extended_pao_domain);
-
-                auto q_ov_ext_tmp = submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list);
-                ::memcpy(&(*q_ov_ext)(q_ij, 0), q_ov_ext_tmp->get_pointer(), nlmo_ij * npao_ext_ij * sizeof(double));
+                if (centerq != prev_center_k) {
+                    prev_center_k = centerq;
+                    const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+                    const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                    for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                        lmo_idx[l_ij] = lmo_dense[lmos_ij[l_ij]];
+                    }
+                    for (int v_ext = 0; v_ext < npao_ext_ij; ++v_ext) {
+                        pao_ext_idx[v_ext] = pao_dense[extended_pao_domain[v_ext]];
+                    }
+                }
+                double* const* qia_ptr = qia_[q]->pointer();
+                double* dst_row = q_ov_ext->pointer()[q_ij];
+                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                    const double* src_l = qia_ptr[lmo_idx[l_ij]];
+                    double* dst_l = dst_row + static_cast<size_t>(l_ij) * npao_ext_ij;
+                    for (int v_ext = 0; v_ext < npao_ext_ij; ++v_ext) {
+                        dst_l[v_ext] = src_l[pao_ext_idx[v_ext]];
+                    }
+                }
             }
 
             SharedMatrix K_oviv = linalg::doublet(q_ov_ext, q_iv_clone, true, false);
-            K_oviv->reshape(nlmo_ij, npao_ext_ij * npno_ij);
             SharedMatrix K_ovjv;
-
             if (i != j) {
                 K_ovjv = linalg::doublet(q_ov_ext, q_jv_clone, true, false);
-                K_ovjv->reshape(nlmo_ij, npao_ext_ij * npno_ij);
             }
+            q_ov_ext.reset();
+
+            const double* K_oviv_base = (nlmo_ij > 0 && npao_ext_ij > 0 && npno_ij > 0) ? K_oviv->pointer()[0] : nullptr;
+            const double* K_ovjv_base = (i != j && K_oviv_base) ? K_ovjv->pointer()[0] : nullptr;
 
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
-                int ik = i_j_to_ij_[i][k], kj = i_j_to_ij_[k][j];
+                const int k = lmos_ij[k_ij];
+                const int ik = i_j_to_ij_[i][k], kj = i_j_to_ij_[k][j];
 
-                auto K_oviv_slice = submatrix_rows(*K_oviv, std::vector<int>(1, k_ij));
-                K_oviv_slice->reshape(npao_ext_ij, npno_ij);
-                K_oviv_slice = submatrix_rows(*K_oviv_slice, index_list(extended_pao_domain, lmopair_to_paos_[kj]));
-                K_oviv_slice = linalg::doublet(X_pno_[kj], K_oviv_slice, true, false);
-                K_iakc_non_proj_[ij][k_ij] = K_oviv_slice->transpose();
+                {
+                    const auto& paos_kj = lmopair_to_paos_[kj];
+                    const int npao_kj = static_cast<int>(paos_kj.size());
+                    const int npno_kj = n_pno_[kj];
+                    slice_buf.resize(static_cast<size_t>(npao_kj) * npno_ij);
+                    if (K_oviv_base && npao_kj > 0) {
+                        const double* src_k = K_oviv_base + static_cast<size_t>(k_ij) * npao_ext_ij * npno_ij;
+                        for (int p = 0; p < npao_kj; ++p) {
+                            const int v_ext = ext_to_pos[paos_kj[p]];
+                            std::copy_n(src_k + static_cast<size_t>(v_ext) * npno_ij, npno_ij,
+                                        slice_buf.data() + static_cast<size_t>(p) * npno_ij);
+                        }
+                    }
+                    auto K_out = std::make_shared<Matrix>(npno_ij, npno_kj);
+                    if (npno_ij > 0 && npno_kj > 0 && npao_kj > 0) {
+                        C_DGEMM('T', 'N', npno_ij, npno_kj, npao_kj, 1.0, slice_buf.data(), npno_ij,
+                                X_pno_[kj]->pointer()[0], npno_kj, 0.0, K_out->pointer()[0], npno_kj);
+                    }
+                    K_iakc_non_proj_[ij][k_ij] = std::move(K_out);
+                }
 
                 if (i != j) {
-                    auto K_ovjv_slice = submatrix_rows(*K_ovjv, std::vector<int>(1, k_ij));
-                    K_ovjv_slice->reshape(npao_ext_ij, npno_ij);
-                    K_ovjv_slice = submatrix_rows(*K_ovjv_slice, index_list(extended_pao_domain, lmopair_to_paos_[ik]));
-                    K_ovjv_slice = linalg::doublet(X_pno_[ik], K_ovjv_slice, true, false);
-                    K_iakc_non_proj_[ji][k_ij] = K_ovjv_slice->transpose();
-                } // end if
+                    const auto& paos_ik = lmopair_to_paos_[ik];
+                    const int npao_ik = static_cast<int>(paos_ik.size());
+                    const int npno_ik = n_pno_[ik];
+                    slice_buf.resize(static_cast<size_t>(npao_ik) * npno_ij);
+                    if (K_ovjv_base && npao_ik > 0) {
+                        const double* src_k = K_ovjv_base + static_cast<size_t>(k_ij) * npao_ext_ij * npno_ij;
+                        for (int p = 0; p < npao_ik; ++p) {
+                            const int v_ext = ext_to_pos[paos_ik[p]];
+                            std::copy_n(src_k + static_cast<size_t>(v_ext) * npno_ij, npno_ij,
+                                        slice_buf.data() + static_cast<size_t>(p) * npno_ij);
+                        }
+                    }
+                    auto K_out = std::make_shared<Matrix>(npno_ij, npno_ik);
+                    if (npno_ij > 0 && npno_ik > 0 && npao_ik > 0) {
+                        C_DGEMM('T', 'N', npno_ij, npno_ik, npao_ik, 1.0, slice_buf.data(), npno_ij,
+                                X_pno_[ik]->pointer()[0], npno_ik, 0.0, K_out->pointer()[0], npno_ik);
+                    }
+                    K_iakc_non_proj_[ji][k_ij] = std::move(K_out);
+                }
+            }
+
+            for (int v_ext = 0; v_ext < npao_ext_ij; ++v_ext) {
+                ext_to_pos[extended_pao_domain[v_ext]] = -1;
             }
 
             if (thread == 0) timer_off("DLPNO-CCSD: K_iakc integrals");
-
-        } // end if
+        } // end if (is_strong_pair)
 
         if (thread == 0) timer_on("DLPNO-CCSD: Contract Integrals");
         
@@ -2336,6 +2665,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             }
         }
     }
+    }  // end omp parallel
 
     std::time_t time_stop = std::time(nullptr);
     int time_elapsed = (int) time_stop - (int) time_start;
@@ -2356,49 +2686,67 @@ void DLPNOCCSD::t1_ints() {
     }
 #endif
 
-    int naocc = nalpha_ - nfrzc();
     int n_lmo_pairs = ij_to_i_j_.size();
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         auto &[i, j] = ij_to_i_j_[ij];
 
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int npno_ij = n_pno_[ij];
-        int pair_idx = (i > j) ? ij_to_ji_[ij] : ij;
-        int i_ij = lmopair_to_lmos_dense_[ij][i], j_ij = lmopair_to_lmos_dense_[ij][j];
-
-        // These are only needed to be computed over strong pairs
+        // Loop over unique strong pairs (i <= j) so QIA_PNO / QAB_PNO are fetched once and reused in cache for ji
+        if (i > j) continue;
         if (i_j_to_ij_strong_[i][j] == -1) continue;
+
+        const int ji = ij_to_ji_[ij];
+        const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
+        const int naux_ij = static_cast<int>(lmopair_to_ribfs_[ij].size());
+        const int npno_ij = n_pno_[ij];
+        const int i_ij = lmopair_to_lmos_dense_[ij][i];
+        const int j_ij = lmopair_to_lmos_dense_[ij][j];
 
         // => Jiang Eq. 91 <= //
         // \widetilde{B}^{Q}_{ki} = B^{Q}_{ki} + B^{Q}_{ka} T_{i}^{a}
-        i_Qk_t1_[ij] = i_Qk_ij_[ij]->clone(); // (Q, k)
+        i_Qk_t1_[ij] = i_Qk_ij_[ij]->clone();  // (Q, k)
+        if (i < j) i_Qk_t1_[ji] = i_Qk_ij_[ji]->clone();
 
-        auto qma_ij = QIA_PNO(ij);
-        for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
-                    (*i_Qk_t1_[ij])(q_ij, k_ij) += (*qma_ij[q_ij])(k_ij, a_ij) * (*T_n_ij_[ij])(i_ij, a_ij);
+        if (naux_ij > 0 && nlmo_ij > 0 && npno_ij > 0) {
+            auto qma_ij = QIA_PNO(ij);
+            double* t_i = T_n_ij_[ij]->pointer()[i_ij];
+            double* t_j = (i < j) ? T_n_ij_[ji]->pointer()[j_ij] : nullptr;
+            for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
+                double* qma_q = qma_ij[q_ij]->pointer()[0];
+                C_DGEMV('N', nlmo_ij, npno_ij, 1.0, qma_q, npno_ij, t_i, 1, 1.0, i_Qk_t1_[ij]->pointer()[q_ij], 1);
+                if (i < j) {
+                    C_DGEMV('N', nlmo_ij, npno_ij, 1.0, qma_q, npno_ij, t_j, 1, 1.0, i_Qk_t1_[ji]->pointer()[q_ij], 1);
                 }
             }
         }
 
         // => Jiang Eq. 92 <= //
-        // \widetilde{B}^{Q}_{ai} = B^{Q}_{ai} - T_{k}^{a} B^{Q}_{ki} + B^{Q}_{ab} T_{i}^{b} - T_{k}^{a} B^{Q}_{kb} T_{i}^{b}
-        // = B^{Q}_{ai} - T_{k}^{a} \widetilde{B}^{Q}_{ki} + B^{Q}_{ab} T_{i}^{b}
-        i_Qa_t1_[ij] = i_Qa_ij_[ij]->clone(); // (Q, a)
-        i_Qa_t1_[ij]->subtract(linalg::doublet(i_Qk_t1_[ij], T_n_ij_[ij])); // (Q, k) (k, a)
+        // \widetilde{B}^{Q}_{ai} = B^{Q}_{ai} - T_{k}^{a} \widetilde{B}^{Q}_{ki} + B^{Q}_{ab} T_{i}^{b}
+        i_Qa_t1_[ij] = i_Qa_ij_[ij]->clone();  // (Q, a)
+        if (i < j) i_Qa_t1_[ji] = i_Qa_ij_[ji]->clone();
 
-        auto qab_ij = QAB_PNO(ij);
-        for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
-            for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
-                for (int b_ij = 0; b_ij < npno_ij; ++b_ij) {
-                    (*i_Qa_t1_[ij])(q_ij, a_ij) += (*qab_ij[q_ij])(a_ij, b_ij) * (*T_n_ij_[ij])(i_ij, b_ij); // (Q, a, b) (i, b)
-                } // end b_ij
-            } // end a_ij
-        } // end q_ij
+        if (naux_ij > 0 && npno_ij > 0) {
+            if (nlmo_ij > 0) {
+                C_DGEMM('N', 'N', naux_ij, npno_ij, nlmo_ij, -1.0, i_Qk_t1_[ij]->pointer()[0], nlmo_ij,
+                        T_n_ij_[ij]->pointer()[0], npno_ij, 1.0, i_Qa_t1_[ij]->pointer()[0], npno_ij);
+                if (i < j) {
+                    C_DGEMM('N', 'N', naux_ij, npno_ij, nlmo_ij, -1.0, i_Qk_t1_[ji]->pointer()[0], nlmo_ij,
+                            T_n_ij_[ji]->pointer()[0], npno_ij, 1.0, i_Qa_t1_[ji]->pointer()[0], npno_ij);
+                }
+            }
+
+            auto qab_ij = QAB_PNO(ij);
+            double* t_i = T_n_ij_[ij]->pointer()[i_ij];
+            double* t_j = (i < j) ? T_n_ij_[ji]->pointer()[j_ij] : nullptr;
+            for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
+                double* qab_q = qab_ij[q_ij]->pointer()[0];
+                C_DGEMV('N', npno_ij, npno_ij, 1.0, qab_q, npno_ij, t_i, 1, 1.0, i_Qa_t1_[ij]->pointer()[q_ij], 1);
+                if (i < j) {
+                    C_DGEMV('N', npno_ij, npno_ij, 1.0, qab_q, npno_ij, t_j, 1, 1.0, i_Qa_t1_[ji]->pointer()[q_ij], 1);
+                }
+            }
+        }
     }
 
     timer_off("DLPNO-CCSD: T1 Ints");
@@ -2453,8 +2801,12 @@ void DLPNOCCSD::t1_fock() {
 
             // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
             // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
-            // In closed-shell RHF reference, f_{kc} is zero
-            Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
+            // In closed-shell RHF reference, f_{kc} is zero (nonzero for rotated Brueckner orbitals)
+            if (brueckner_iter_) {
+                Fkc_bar[ij] = Fkc_bar_bare_[ij]->clone();
+            } else {
+                Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
+            }
 
             // \overline{F}_{ab} = f_{ab} + [2(ab|me) - (ae|mb)] T_{m}^{e}
             // In canonical PNO representation, f_{ab} is diagonal
@@ -2463,8 +2815,14 @@ void DLPNOCCSD::t1_fock() {
 
             // Partially dress Fai (Jiang Eq. 100), for diagonal pairs only
             // \overline{F}_{ai} = f_{ai} + [2(ai|me) - (ae|mi)] T_{m}^{e}
-            // In closed-shell RHF reference, f_{ai} is zero
-            if (i == j) Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
+            // In closed-shell RHF reference, f_{ai} is zero (nonzero for rotated Brueckner orbitals)
+            if (i == j) {
+                if (brueckner_iter_) {
+                    Fai_bar[i] = Fai_bar_bare_[i]->clone();
+                } else {
+                    Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
+                }
+            }
 
             accumulate_t1_fock_terms(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *Fkc_bar[ij], *Fab_bar[ij], i_Qa_ij_[ij],
                                      i_Qk_ij_[ij], (i == j) ? Fai_bar[i] : nullptr, AUX_CHUNK_DOUBLES);
@@ -2475,6 +2833,9 @@ void DLPNOCCSD::t1_fock() {
     // => Step 2: Dressing over the free/non-contracted indices <= //
 
     Fkj_ = Fij_bar->clone();
+    Fkc_.clear();
+    Fai_.clear();
+    Fab_.clear();
     Fkc_.resize(n_lmo_pairs);
     Fai_.resize(naocc);
     Fab_.resize(n_lmo_pairs);
@@ -2509,7 +2870,11 @@ void DLPNOCCSD::t1_fock() {
         // (built separately since \overline{F}_{kc} intermediate is NOT built over weak pairs)
         // \widetilde{F}_{ia} = \overline{F}_{ia} = f_{ia} + [2(ia|kc) - (ic|ka)] T_{k}^{c}
         // => L_{ik}^{ac} T_{k}^{c}
-        Fkc_[ij] = std::make_shared<Matrix>(npno_ij, 1);
+        if (brueckner_iter_) {
+            Fkc_[ij] = Fkc_bare_[ij]->clone();
+        } else {
+            Fkc_[ij] = std::make_shared<Matrix>(npno_ij, 1);
+        }
 
         std::vector<double> work;  // scratch for accumulate_triplet
         for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
@@ -3177,8 +3542,32 @@ void DLPNOCCSD::lccsd_iterations() {
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
 
+    // Precompute bare non-canonical Fock PNO blocks once per Brueckner macro-iteration (shared by GPU & CPU paths)
+    Fkc_bar_bare_.clear();
+    Fai_bar_bare_.clear();
+    Fkc_bare_.clear();
+    if (brueckner_iter_) {
+        Fkc_bar_bare_.resize(n_lmo_pairs);
+        Fai_bar_bare_.resize(naocc);
+        Fkc_bare_.resize(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
+            auto f_ia = submatrix_rows_and_cols(*F_lmo_pao_, std::vector<int>(1, i), lmopair_to_paos_[ij]);
+            Fkc_bare_[ij] = linalg::doublet(f_ia, X_pno_[ij], false, false)->transpose();
+            if (i <= j && i_j_to_ij_strong_[i][j] != -1) {
+                auto f_kc = submatrix_rows_and_cols(*F_lmo_pao_, lmopair_to_lmos_[ij], lmopair_to_paos_[ij]);
+                Fkc_bar_bare_[ij] = linalg::doublet(f_kc, X_pno_[ij], false, false);
+                if (i == j) {
+                    Fai_bar_bare_[i] = Fkc_bare_[ij]->clone();
+                }
+            }
+        }
+    }
+
 #ifdef USING_cuEST
     if (gpu_ccsd_state_) {
+        gpu_ccsd_state_->set_bare_fock_terms(Fkc_bar_bare_, Fai_bar_bare_);
         DlpnoGpuLccsdArgs gpu_lccsd_args{
             naocc,
             low_memory_overlap_,
@@ -3204,6 +3593,7 @@ void DLPNOCCSD::lccsd_iterations() {
             lmopair_to_paos_,
             X_pno_,
             DlpnoGpuQHostRefs{&Qma_ij_, &Qab_ij_, &i_Qk_ij_, &i_Qa_ij_, write_qia_pno_, write_qab_pno_, psio_},
+            brueckner_iter_ ? &Fkc_bare_ : nullptr,
             T_ia_,
             T_iajb_,
             Tt_iajb_,
@@ -3297,6 +3687,7 @@ void DLPNOCCSD::lccsd_iterations() {
 
     // => Initialize Singles Residuals and Amplitudes <= //
 
+    T_ia_.clear();
     T_ia_.resize(naocc);
 
 #pragma omp parallel for
@@ -3332,6 +3723,10 @@ void DLPNOCCSD::lccsd_iterations() {
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
 
     double F_CUT = options_.get_double("F_CUT");
+
+    i_Qk_t1_.clear();
+    i_Qa_t1_.clear();
+    T_n_ij_.clear();
 
     i_Qk_t1_.resize(n_lmo_pairs);
     i_Qa_t1_.resize(n_lmo_pairs);
@@ -3512,7 +3907,7 @@ void DLPNOCCSD::lccsd_iterations() {
 #endif
 }
 
-double DLPNOCCSD::compute_energy() {
+double DLPNOCCSD::compute_dlpno_ccsd_energy() {
 
     timer_on("DLPNO-CCSD");
 
@@ -3576,7 +3971,7 @@ double DLPNOCCSD::compute_energy() {
     timer_off("Refined Pair Prescreening");
 
     // Set variables from LMP2
-    double e_scf = reference_wavefunction_->energy();
+    double e_scf = variables_["SCF TOTAL ENERGY"];
     double e_lmp2_corr = e_lmp2_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     double e_lmp2_total = e_scf + e_lmp2_corr;
 
@@ -3658,6 +4053,151 @@ double DLPNOCCSD::compute_energy() {
     set_scalar_variable("DLPNO PNO TRUNCATION ERROR", de_pno_total_);
 
     return e_ccsd_total;
+}
+
+void DLPNOCCSD::clear_brueckner_iteration_intermediates() {
+    auto release_vec = [](auto& v) {
+        v.clear();
+        v.shrink_to_fit();
+    };
+#ifdef USING_cuEST
+    gpu_ccsd_state_.reset();
+    gpu_qia_.reset();
+#endif
+    release_vec(S_pno_ij_kj_);
+    release_vec(S_pno_ij_nn_);
+    release_vec(S_pno_ij_mn_);
+    release_vec(Qma_ij_);
+    release_vec(Qab_ij_);
+    release_vec(i_Qk_ij_);
+    release_vec(i_Qa_ij_);
+    release_vec(i_Qk_t1_);
+    release_vec(i_Qa_t1_);
+    release_vec(K_mibj_);
+    release_vec(J_ijmb_);
+    release_vec(L_mibj_);
+    release_vec(L_iajb_);
+    release_vec(J_ikac_non_proj_);
+    release_vec(K_iakc_non_proj_);
+    release_vec(K_ivvv_);
+    Fkj_.reset();
+    release_vec(Fkc_);
+    release_vec(Fai_);
+    release_vec(Fab_);
+    release_vec(Fkc_bar_bare_);
+    release_vec(Fai_bar_bare_);
+    release_vec(Fkc_bare_);
+    release_vec(qij_);
+    release_vec(qia_);
+    release_vec(qab_);
+    release_vec(K_iajb_);
+    release_vec(T_iajb_);
+    release_vec(Tt_iajb_);
+    release_vec(X_pno_);
+    release_vec(e_pno_);
+    release_vec(n_pno_);
+    release_vec(occ_pno_);
+    release_vec(trace_pno_);
+    release_vec(e_ratio_pno_);
+    release_vec(de_pno_);
+    release_vec(de_pno_os_);
+    release_vec(de_pno_ss_);
+    release_vec(T_ia_);
+    release_vec(T_n_ij_);
+}
+
+double DLPNOCCSD::compute_energy() {
+    if (brueckner_orbs_) {
+        int nbf = basisset_->nbf();
+        int naocc = nalpha_ - nfrzc();
+
+        bool brueckner_converged = false;
+        int iteration = 0;
+        const int BRUECKNER_MAXITER = options_.get_int("BRUECKNER_MAXITER");
+        const double BRUECKNER_R_CONV = options_.get_double("BRUECKNER_ORBS_R_CONVERGENCE");
+
+        double e_dlpno_ccsd = 0.0;
+
+        while (!brueckner_converged) {
+            outfile->Printf("\n  ==> Brueckner Orbital Optimization Iteration %d <==\n\n", iteration);
+
+            e_dlpno_ccsd = compute_dlpno_ccsd_energy();
+
+            double T1_max = 0.0;
+            for (size_t i = 0; i < T_ia_.size(); ++i) {
+                T1_max = std::max(T1_max, T_ia_[i]->absmax());
+            }
+
+            outfile->Printf("\n    Brueckner Iteration %d: Energy = %16.12f, Max R1 = %10.3e\n", iteration, e_dlpno_ccsd, T1_max);
+
+            if (fabs(T1_max) < BRUECKNER_R_CONV) {
+                brueckner_converged = true;
+                outfile->Printf("    Brueckner orbital optimization converged in %d iterations!\n", iteration);
+                break;
+            } else if (iteration >= BRUECKNER_MAXITER) {
+                outfile->Printf("    WARNING: Brueckner orbital optimization did not converge in %d iterations! Max R1 = %10.3e\n", iteration, T1_max);
+                break;
+            }
+
+            timer_on("Brueckner: Build kappa_ia");
+            SharedMatrix X_pao_canon;
+            SharedVector e_pao_canon;
+            std::tie(X_pao_canon, e_pao_canon) = orthocanonicalizer(S_pao_, F_pao_);
+
+            auto T_pao = std::make_shared<Matrix>("T_pao", nbf, naocc);
+#pragma omp parallel for
+            for (int i = 0; i < naocc; ++i) {
+                int ii = i_j_to_ij_[i][i];
+                const auto& paos = lmopair_to_paos_[ii];
+                const int npao_ii = static_cast<int>(paos.size());
+                const int npno_ii = n_pno_[ii];
+                if (npao_ii == 0 || npno_ii == 0) continue;
+                std::vector<double> t_loc(npao_ii, 0.0);
+                C_DGEMV('N', npao_ii, npno_ii, 1.0, X_pno_[ii]->pointer()[0], npno_ii,
+                        T_ia_[i]->pointer()[0], 1, 0.0, t_loc.data(), 1);
+                double** tp = T_pao->pointer();
+                for (int u_ii = 0; u_ii < npao_ii; ++u_ii) {
+                    tp[paos[u_ii]][i] = t_loc[u_ii];
+                }
+            }
+            auto ST_pao = linalg::doublet(S_pao_, T_pao, false, false);          // (nbf, naocc)
+            auto kappa_ia = linalg::doublet(ST_pao, X_pao_canon, true, false);   // (naocc, nvirt_can)
+            timer_off("Brueckner: Build kappa_ia");
+
+            // Release previous macro-iteration CCSD/DF/overlap/GPU buffers before rotating orbitals.
+            clear_brueckner_iteration_intermediates();
+
+            brueckner_iter_ = true;
+
+            timer_on("Brueckner: Rotation");
+            brueckner_rotation(kappa_ia, X_pao_canon);
+            timer_off("Brueckner: Rotation");
+
+            timer_on("Brueckner: LMO Canonicalize");
+            lmo_canonicalize();
+            timer_off("Brueckner: LMO Canonicalize");
+
+            iteration++;
+        }
+
+        jk_.reset();
+        doi_grid_.reset();
+        ao_dipole_.clear();
+        brueckner_C_av_.reset();
+        brueckner_SC_av_.reset();
+        brueckner_diis_e_.clear();
+        brueckner_diis_p_.clear();
+        Fkc_bar_bare_.clear();
+        Fai_bar_bare_.clear();
+        Fkc_bare_.clear();
+#ifdef USING_cuEST
+        cuest_df_cache_.reset();
+        gpu_qia_.reset();
+#endif
+        return e_dlpno_ccsd;
+    } else {
+        return compute_dlpno_ccsd_energy();
+    }
 }
 
 void DLPNOCCSD::print_integral_sparsity() {

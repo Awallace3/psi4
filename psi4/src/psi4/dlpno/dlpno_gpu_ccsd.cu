@@ -904,6 +904,11 @@ struct DlpnoGpuCcsdState::Impl {
     CcsdGpuBuf<double> d_beta_all;
     CcsdGpuBuf<double> d_KA_all;
 
+    // Optional non-canonical bare Fock blocks (Brueckner orbitals)
+    bool has_bare_fock = false;
+    CcsdGpuBuf<double> d_Fkc_bare;
+    CcsdGpuBuf<double> d_Fai_bare;
+
     // Reusable pinned host buffers for single-transfer H2D / D2H per stage
     CcsdPinnedBuf<double> h_tn_all;
     CcsdPinnedBuf<double> h_t2_all;
@@ -1226,6 +1231,9 @@ struct DlpnoGpuCcsdState::Impl {
         d_Fai_all.reset();
         d_beta_all.reset();
         d_KA_all.reset();
+        has_bare_fock = false;
+        d_Fkc_bare.reset();
+        d_Fai_bare.reset();
         h_tn_all.reset();
         h_t2_all.reset();
         h_fkc_all.reset();
@@ -1649,6 +1657,49 @@ void DlpnoGpuCcsdState::materialize_device_integrals_to_host(
     clear_device_integrals();
 }
 
+void DlpnoGpuCcsdState::set_bare_fock_terms(
+    const std::vector<SharedMatrix>& Fkc_bar_bare,
+    const std::vector<SharedMatrix>& Fai_bar_bare) {
+    if (!impl_) return;
+    impl_->g_t1_fock.reset();
+    if (Fkc_bar_bare.empty() && Fai_bar_bare.empty()) {
+        impl_->has_bare_fock = false;
+        impl_->d_Fkc_bare.reset();
+        impl_->d_Fai_bare.reset();
+        return;
+    }
+    if (impl_->strong_pairs.empty()) {
+        impl_->has_bare_fock = false;
+        return;
+    }
+
+    cuest_common::ensure_cuest_initialized();
+    std::vector<double> h_fkc_bare(impl_->tot_fkc, 0.0);
+    std::vector<double> h_fai_bare(impl_->tot_fai, 0.0);
+    for (const auto& sp : impl_->strong_pairs) {
+        const size_t fkc_el = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
+        if (fkc_el > 0 && sp.ij < static_cast<int>(Fkc_bar_bare.size()) && Fkc_bar_bare[sp.ij]) {
+            std::memcpy(h_fkc_bare.data() + sp.fkc_off, Fkc_bar_bare[sp.ij]->pointer()[0], fkc_el * sizeof(double));
+        }
+        if (!sp.off_diag && sp.npno > 0 && sp.i < static_cast<int>(Fai_bar_bare.size()) && Fai_bar_bare[sp.i]) {
+            std::memcpy(h_fai_bare.data() + sp.fai_off, Fai_bar_bare[sp.i]->pointer()[0],
+                        static_cast<size_t>(sp.npno) * sizeof(double));
+        }
+    }
+    if (impl_->tot_fkc > 0) {
+        impl_->d_Fkc_bare.ensure(impl_->tot_fkc, "CCSD d_Fkc_bare");
+        CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fkc_bare.get(), h_fkc_bare.data(), impl_->tot_fkc * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream_handle));
+    }
+    if (impl_->tot_fai > 0) {
+        impl_->d_Fai_bare.ensure(impl_->tot_fai, "CCSD d_Fai_bare");
+        CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fai_bare.get(), h_fai_bare.data(), impl_->tot_fai * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream_handle));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    impl_->has_bare_fock = true;
+}
+
 void DlpnoGpuCcsdState::ensure_device_outputs(
     double*& out_d_Fkc_all,
     double*& out_d_Fab_all,
@@ -1909,7 +1960,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_device(
                                            : std::max<size_t>(1ULL << 20, impl_->lccsd_scratch_budget / sizeof(double));
         impl_->g_t1_fock.run(stream_handle, d_T_n_all, nullptr, use_ms, [&]() {
             if (impl_->tot_fkc > 0) {
-                CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+                if (impl_->has_bare_fock) {
+                    CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fkc_all.get(), impl_->d_Fkc_bare.get(),
+                                               impl_->tot_fkc * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+                } else {
+                    CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+                }
             }
             if (impl_->tot_fab > 0) {
                 ccsd_init_fab_diag_batch_kernel<<<static_cast<unsigned int>(impl_->strong_pairs.size()), 128, 0, stream_handle>>>(
@@ -1918,7 +1974,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_device(
                 CHECK_CUDA(cudaGetLastError());
             }
             if (impl_->tot_fai > 0) {
-                CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+                if (impl_->has_bare_fock) {
+                    CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fai_all.get(), impl_->d_Fai_bare.get(),
+                                               impl_->tot_fai * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+                } else {
+                    CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+                }
             }
 
             if (use_ms) impl_->q_streams.fork_from(stream_handle);
@@ -1980,7 +2041,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_device(
         });
     } else {
         if (impl_->tot_fkc > 0) {
-            CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+            if (impl_->has_bare_fock) {
+                CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fkc_all.get(), impl_->d_Fkc_bare.get(),
+                                           impl_->tot_fkc * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+            } else {
+                CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+            }
         }
         if (impl_->tot_fab > 0) {
             ccsd_init_fab_diag_batch_kernel<<<static_cast<unsigned int>(impl_->strong_pairs.size()), 128, 0, stream_handle>>>(
@@ -1989,7 +2055,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_device(
             CHECK_CUDA(cudaGetLastError());
         }
         if (impl_->tot_fai > 0) {
-            CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+            if (impl_->has_bare_fock) {
+                CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fai_all.get(), impl_->d_Fai_bare.get(),
+                                           impl_->tot_fai * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+            } else {
+                CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+            }
         }
 
         const size_t scratch_doubles = std::max<size_t>(1ULL << 20, impl_->lccsd_scratch_budget / sizeof(double));
@@ -2533,7 +2604,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_gpu(
 
     if (impl_->tot_fkc > 0) {
         impl_->d_Fkc_all.ensure(impl_->tot_fkc, "CCSD d_Fkc_all");
-        CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+        if (impl_->has_bare_fock) {
+            CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fkc_all.get(), impl_->d_Fkc_bare.get(),
+                                       impl_->tot_fkc * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+        } else {
+            CHECK_CUDA(cudaMemsetAsync(impl_->d_Fkc_all.get(), 0, impl_->tot_fkc * sizeof(double), stream_handle));
+        }
     }
     if (impl_->tot_fab > 0) {
         impl_->d_Fab_all.ensure(impl_->tot_fab, "CCSD d_Fab_all");
@@ -2544,7 +2620,12 @@ void DlpnoGpuCcsdState::t1_fock_q_terms_gpu(
     }
     if (impl_->tot_fai > 0) {
         impl_->d_Fai_all.ensure(impl_->tot_fai, "CCSD d_Fai_all");
-        CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+        if (impl_->has_bare_fock) {
+            CHECK_CUDA(cudaMemcpyAsync(impl_->d_Fai_all.get(), impl_->d_Fai_bare.get(),
+                                       impl_->tot_fai * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
+        } else {
+            CHECK_CUDA(cudaMemsetAsync(impl_->d_Fai_all.get(), 0, impl_->tot_fai * sizeof(double), stream_handle));
+        }
     }
 
     const double one = 1.0, two = 2.0, zero = 0.0, minus_one = -1.0;

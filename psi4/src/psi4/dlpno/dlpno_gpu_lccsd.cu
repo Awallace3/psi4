@@ -1831,10 +1831,11 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
 
     // When use_dev_ovl / use_dev_ints == true, those tensors are ALREADY allocated on the GPU
     // (reflected in free_bytes & already_held).
+    const bool has_fkc_bare = (args.Fkc_bare != nullptr && !args.Fkc_bare->empty());
     const size_t ovl_new_elems = use_dev_ovl ? 0 : tot_ovl;
     const size_t ints_new_elems = use_dev_ints ? 0 : (3 * tot_ov + tot_ivvv + 2 * tot_nonproj);
     const size_t solver_fixed_bytes =
-        (ovl_new_elems + 2 * tot_vv + ints_new_elems + tot_v1 +
+        (ovl_new_elems + 2 * tot_vv + ints_new_elems + tot_v1 + (has_fkc_bare ? tot_v1 : 0) +
          2 * n_diis + 5 * tot_vv + tot_mkl + tot_tn_u + 5 * tot_v1 + 2 * tot_ov + 5 * tot_fab_s + tot_t1 +
          5 * static_cast<size_t>(naocc) * naocc) *
             sizeof(double) +
@@ -2066,6 +2067,22 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdGpuBuf<double> d_E_kl(std::max<size_t>(1, tot_vv), "LCCSD E_kl");
     LccsdGpuBuf<double> d_T_n(std::max<size_t>(1, tot_tn_u), "LCCSD T_n");
     LccsdGpuBuf<double> d_Fkc(std::max<size_t>(1, tot_v1), "LCCSD Fkc");
+    LccsdGpuBuf<double> d_Fkc_bare;
+    if (has_fkc_bare && tot_v1 > 0) {
+        std::vector<double> h_fkc_bare(tot_v1, 0.0);
+        const auto& fkc_bare_ref = *args.Fkc_bare;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const int np = args.n_pno[ij];
+            if (np > 0 && ij < static_cast<int>(fkc_bare_ref.size()) && fkc_bare_ref[ij]) {
+                std::memcpy(h_fkc_bare.data() + p_v1_off[ij], fkc_bare_ref[ij]->pointer()[0],
+                            static_cast<size_t>(np) * sizeof(double));
+            }
+        }
+        d_Fkc_bare.ensure(tot_v1, "LCCSD Fkc_bare");
+        CHECK_CUDA(cudaMemcpyAsync(d_Fkc_bare.get(), h_fkc_bare.data(), tot_v1 * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    }
     LccsdGpuBuf<double> d_T_k_in_ik(std::max<size_t>(1, tot_v1), "LCCSD T_k_in_ik");
     LccsdGpuBuf<double> d_tmp_ik(std::max<size_t>(1, tot_v1), "LCCSD tmp_ik");
     LccsdGpuBuf<double> d_tmp_c(std::max<size_t>(1, tot_v1), "LCCSD tmp_c");
@@ -2269,7 +2286,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
                     auto ov = get_ovl(ij, ik);
                     fkc_edges.push_back({ov.ptr, d_tmp_ik.get() + p_v1_off[ik], np_ik, ov.ld, 1.0, ov.trans});
                 }
-                fkc_dsts.push_back({d_Fkc.get() + p_v1_off[ij], np, es, static_cast<int>(fkc_edges.size()), 0.0});
+                fkc_dsts.push_back({d_Fkc.get() + p_v1_off[ij], np, es, static_cast<int>(fkc_edges.size()),
+                                    has_fkc_bare ? 1.0 : 0.0});
             }
         }
         d_fij_bar_descs.ensure(h_fij.size(), "LCCSD fij_bar_descs");
@@ -3350,6 +3368,10 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
 
         plan_T_k_in_ik.launch();
         plan_tmp_ik.launch();
+        if (has_fkc_bare && tot_v1 > 0) {
+            CHECK_CUDA(cudaMemcpyAsync(d_Fkc.get(), d_Fkc_bare.get(), tot_v1 * sizeof(double),
+                                       cudaMemcpyDeviceToDevice, stream_handle));
+        }
         plan_Fkc.launch();
 
         if (tot_fab_s > 0) {

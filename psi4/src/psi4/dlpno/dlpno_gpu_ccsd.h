@@ -216,6 +216,10 @@ class DlpnoGpuCcsdState {
 
     // Zero-D2H device-to-device Q-tensor methods for full GPU LCCSD solver.
     // Supports BOTH q_resident() == true (pure VRAM) and q_resident() == false (host/disk-streamed via host_q).
+    // Optional non-canonical bare Fock blocks (Brueckner orbitals) added to Fkc_bar and Fai_bar on GPU.
+    void set_bare_fock_terms(
+        const std::vector<SharedMatrix>& Fkc_bar_bare,
+        const std::vector<SharedMatrix>& Fai_bar_bare);
     void ensure_device_outputs(
         double*& out_d_Fkc_all,
         double*& out_d_Fab_all,
@@ -354,6 +358,8 @@ struct DlpnoGpuLccsdArgs {
     const std::vector<SharedMatrix>& X_pno;
     // Host/disk Q-tensor refs (used when !state.q_resident())
     DlpnoGpuQHostRefs host_q;
+    // Optional non-canonical bare f_ia blocks in pair PNO basis (Brueckner orbitals; nullptr for canonical RHF)
+    const std::vector<SharedMatrix>* Fkc_bare = nullptr;
 
     // Input/Output amplitudes and final energies
     std::vector<SharedMatrix>& T_ia;
