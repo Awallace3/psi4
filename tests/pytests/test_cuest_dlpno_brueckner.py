@@ -1,0 +1,156 @@
+"""Correctness, non-canonical bare-Fock, and streaming tests for cuEST-accelerated DLPNO-BCCD / BCCD(T)."""
+
+import psi4
+import pytest
+
+from addons import uusing
+from utils import compare_values
+
+pytestmark = [pytest.mark.psi, pytest.mark.api]
+
+_WATER = """
+0 1
+O  0.000000  0.000000  0.000000
+H  0.000000 -0.757000  0.587000
+H  0.000000  0.757000  0.587000
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+
+_O3 = """
+0 1
+O  0.000000  0.000000  0.000000
+O  1.272000  0.000000  0.000000
+O -0.576200  1.134000  0.000000
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+
+_PENTANE = """
+0 1
+C  -2.549   0.379   0.000
+C  -1.275  -0.462   0.000
+C   0.000   0.379   0.000
+C   1.275  -0.462   0.000
+C   2.549   0.379   0.000
+H  -3.438  -0.259   0.000
+H  -2.599   1.026   0.883
+H  -2.599   1.026  -0.883
+H  -1.275  -1.124   0.876
+H  -1.275  -1.124  -0.876
+H   0.000   1.042   0.876
+H   0.000   1.042  -0.876
+H   1.275  -1.124   0.876
+H   1.275  -1.124  -0.876
+H   3.438  -0.259   0.000
+H   2.599   1.026   0.883
+H   2.599   1.026  -0.883
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+
+
+def _reset():
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.core.clean_variables()
+    psi4.core.set_num_threads(4)
+
+
+def _run_scf(geom, basis, use_cuest=False, freeze_core=True):
+    _reset()
+    mol = psi4.geometry(geom)
+    psi4.set_options({
+        "basis": basis,
+        "reference": "rhf",
+        "scf_type": "df",
+        "freeze_core": freeze_core,
+        "e_convergence": 1e-11,
+        "d_convergence": 1e-10,
+        "ints_tolerance": 1e-12,
+        "save_jk": False,
+        "use_cuest": use_cuest,
+        "cuest_mixed_precision": False,
+    })
+    return psi4.energy("scf", molecule=mol, return_wfn=True)
+
+
+def _run_dlpno_bcc(scf_wfn, method, basis, use_cuest, pno_conv="NORMAL", gpu_mem_mb=0, extra_opts=None):
+    psi4.core.clean_options()
+    psi4.core.clean_variables()
+    opts = {
+        "basis": basis,
+        "scf_type": "df",
+        "freeze_core": True,
+        "pno_convergence": pno_conv,
+        "dlpno_brueckner_orbs": True,
+        "brueckner_maxiter": 25,
+        "brueckner_orbs_r_convergence": 1e-5,
+        "use_cuest": use_cuest,
+        "cuest_mixed_precision": False,
+        "dlpno_gpu_memory_mb": gpu_mem_mb,
+    }
+    if extra_opts:
+        opts.update(extra_opts)
+    psi4.set_options(opts)
+    e_tot = psi4.energy(method, ref_wfn=scf_wfn)
+    out = {
+        "total": e_tot,
+        "ccsd": psi4.variable("CCSD TOTAL ENERGY"),
+        "scf": psi4.variable("SCF TOTAL ENERGY"),
+    }
+    if "(t" in method.lower():
+        out["t0"] = psi4.variable("DLPNO SEMICANONICAL (T0) ENERGY")
+        out["t_corr"] = psi4.variable("(T) CORRECTION ENERGY")
+    return out
+
+
+@uusing("cuest")
+def test_cuest_dlpno_bccdt_water_parity():
+    _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=False, pno_conv="TIGHT")
+    gpu = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", gpu_mem_mb=0)
+    cap = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", gpu_mem_mb=64)
+
+    for label, res in [("gpu", gpu), ("cap64", cap)]:
+        compare_values(ref["scf"], res["scf"], 10, f"water BCCD(T) {label} rotated SCF energy")
+        compare_values(ref["ccsd"], res["ccsd"], 10, f"water BCCD(T) {label} BCCD total")
+        compare_values(ref["t0"], res["t0"], 10, f"water BCCD(T) {label} (T0) energy")
+        compare_values(ref["total"], res["total"], 7, f"water BCCD(T) {label} BCCD(T) total")
+
+    tight_opts = {"e_convergence": 1e-10, "r_convergence": 1e-10, "t_cut_iter": 0.0}
+    ref_tight = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=False, pno_conv="TIGHT", extra_opts=tight_opts)
+    gpu_tight = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd(t)", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", extra_opts=tight_opts)
+    compare_values(ref_tight["total"], gpu_tight["total"], 10, "water BCCD(T) tight fixed-point total")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_bccd_o3_multireference_parity():
+    """Ozone has large initial T1 (Max R1 ~ 0.04) and strong non-canonical f_ia coupling."""
+    _, scf_wfn = _run_scf(_O3, "cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=False, pno_conv="NORMAL")
+    gpu = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, pno_conv="NORMAL")
+
+    compare_values(ref["scf"], gpu["scf"], 9, "O3 BCCD rotated SCF energy")
+    compare_values(ref["ccsd"], gpu["ccsd"], 9, "O3 BCCD total energy")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_bccd_pentane_resident_and_streamed():
+    """Verify both GPU-resident (Tier 1) and disk-Q-streamed + low_memory_overlap (Tier 2/3) BCCD."""
+    _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
+    ref = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False, pno_conv="NORMAL")
+    gpu = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, pno_conv="NORMAL")
+    stream = _run_dlpno_bcc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, pno_conv="NORMAL",
+        extra_opts={"write_qia_pno": True, "write_qab_pno": True, "low_memory_overlap": True},
+    )
+
+    compare_values(ref["ccsd"], gpu["ccsd"], 9, "pentane BCCD GPU-resident total")
+    compare_values(ref["ccsd"], stream["ccsd"], 9, "pentane BCCD streamed+low_mem total")
