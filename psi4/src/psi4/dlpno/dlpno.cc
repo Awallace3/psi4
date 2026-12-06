@@ -362,8 +362,8 @@ std::pair<SharedMatrix, SharedVector> DLPNO::canonicalizer(SharedMatrix C, Share
  * linear dependencies are removed with keyword S_CUT, so (mo_new <= mo)
  */
 std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, SharedMatrix F) {
-    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, 0.0, options_.get_double("S_CUT"),
-                                     0);
+    const double s_cut = options_.get_double("S_CUT");
+    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, s_cut, s_cut, 0);
     auto X = orthog.basis_to_orthog_basis();
 
     int nmo_initial = X->nrow();
