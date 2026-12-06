@@ -371,7 +371,8 @@ std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, 
         // Large near-linear-dependent PAO domains (e.g., VERY_TIGHT triplets) can yield a reduced
         // Cholesky submatrix with residual eigenvalues << S_CUT that trip check_orth(). Escalate
         // lindep_tol minimally so only singular modes are pruned while keeping check_orth() strict.
-        const double fallbacks[] = {1e-2 * s_cut, 1e-1 * s_cut, s_cut, std::max(10.0 * s_cut, 1e-7)};
+        const double fallbacks[] = {1e-2 * s_cut, 1e-1 * s_cut, s_cut, std::max(10.0 * s_cut, 1e-7),
+                                    std::max(100.0 * s_cut, 1e-6)};
         for (size_t idx = 0; idx < sizeof(fallbacks) / sizeof(fallbacks[0]); ++idx) {
             try {
                 BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, fallbacks[idx], s_cut,

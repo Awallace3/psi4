@@ -33,6 +33,7 @@
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/matrix.h"
+#include "psi4/libmints/orthog.h"
 #include "psi4/libmints/vector.h"
 #include "psi4/liboptions/liboptions.h"
 #include "psi4/libpsi4util/PsiOutStream.h"
@@ -48,6 +49,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <sstream>
@@ -712,6 +714,130 @@ __global__ void finalize_eigvecs_kernel(
     }
 }
 
+// Check conditioning / finiteness of X_can = L_sub^{-T} * U_F (col-major [C, C]).
+// Note ||X_can||_F^2 = tr(S_norm_sub^{-1}) >= 1 / lambda_min(S_norm_sub), so flagging
+// frob2 > frob2_thresh catches any near-singular Cholesky submatrix with zero overhead on healthy domains.
+__global__ void pno_check_xcan_cond_kernel(
+    int B,
+    int C,
+    double frob2_thresh,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_syev_info,
+    const double* __restrict__ d_X_can,
+    int* __restrict__ d_bad_flags,
+    int* __restrict__ d_bad_count) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const int rank = d_n_can[b];
+    int local_bad = (d_syev_info[b] != 0) ? 1 : 0;
+    double local_sum = 0.0;
+    if (rank > 0 && !local_bad) {
+        const double* X = d_X_can + static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(C);
+        const int n2 = rank * rank;
+        for (int idx = tid; idx < n2; idx += blockDim.x) {
+            const int r = idx % rank;
+            const int c = idx / rank;
+            const double v = X[r + static_cast<size_t>(c) * static_cast<size_t>(C)];
+            if (!isfinite(v)) {
+                local_bad = 1;
+                break;
+            }
+            local_sum += v * v;
+        }
+    }
+    __shared__ double s_sum[256];
+    __shared__ int s_bad[256];
+    s_sum[tid] = local_sum;
+    s_bad[tid] = local_bad;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+            s_bad[tid] |= s_bad[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const int is_bad = (s_bad[0] != 0 || !isfinite(s_sum[0]) || s_sum[0] > frob2_thresh) ? 1 : 0;
+        d_bad_flags[b] = is_bad;
+        if (is_bad) atomicAdd(d_bad_count, 1);
+    }
+}
+
+// Rare-domain host canonical orthogonalization fallback matching CPU DLPNO::orthocanonicalizer's
+// escalating lindep_tol ladder on a single Cholesky-kept normalized PAO submatrix.
+int pno_host_orthocanonicalize_submatrix(
+    const SharedMatrix& S_pao,
+    const SharedMatrix& F_pao,
+    const std::vector<int>& paos,
+    const int* kept_pao,
+    const double* inv_sqrt,
+    int rank,
+    int C,
+    double s_cut,
+    double* out_X_can_colmaj,
+    double* out_e_pao) {
+    std::memset(out_X_can_colmaj, 0, static_cast<size_t>(C) * static_cast<size_t>(C) * sizeof(double));
+    std::memset(out_e_pao, 0, static_cast<size_t>(C) * sizeof(double));
+    if (rank <= 0) return 0;
+
+    auto S_sub = std::make_shared<Matrix>("S_norm_sub", rank, rank);
+    auto F_sub = std::make_shared<Matrix>("F_norm_sub", rank, rank);
+    double** sp = S_sub->pointer();
+    double** fp = F_sub->pointer();
+    double** S_all = S_pao->pointer();
+    double** F_all = F_pao->pointer();
+    for (int a = 0; a < rank; ++a) {
+        const int la = kept_pao[a];
+        const int ga = paos[la];
+        const double sa = inv_sqrt[la];
+        for (int b = 0; b <= a; ++b) {
+            const int lb = kept_pao[b];
+            const int gb = paos[lb];
+            const double sab = sa * inv_sqrt[lb];
+            const double sv = S_all[ga][gb] * sab;
+            const double fv = F_all[ga][gb] * sab;
+            sp[a][b] = sv;
+            sp[b][a] = sv;
+            fp[a][b] = fv;
+            fp[b][a] = fv;
+        }
+    }
+
+    SharedMatrix X_sub;
+    const double tols[] = {0.0, 1e-2 * s_cut, 1e-1 * s_cut, s_cut, std::max(10.0 * s_cut, 1e-7),
+                           std::max(100.0 * s_cut, 1e-6)};
+    for (size_t idx = 0; idx < sizeof(tols) / sizeof(tols[0]); ++idx) {
+        try {
+            BasisSetOrthogonalization orthog(BasisSetOrthogonalization::Canonical, S_sub, tols[idx], 0.0, 0);
+            X_sub = orthog.basis_to_orthog_basis();
+            break;
+        } catch (const PsiException&) {
+            if (idx + 1 == sizeof(tols) / sizeof(tols[0])) throw;
+        }
+    }
+
+    const int n_mo = X_sub->ncol();
+    if (n_mo <= 0) return 0;
+
+    auto F_orth = linalg::triplet(X_sub, F_sub, X_sub, true, false, false);
+    auto U = std::make_shared<Matrix>("U_F", n_mo, n_mo);
+    auto e = std::make_shared<Vector>("e_pao", n_mo);
+    F_orth->diagonalize(U, e, descending);
+
+    auto X_can = linalg::doublet(X_sub, U, false, false);
+    double** xp = X_can->pointer();
+    const double* ep = e->pointer();
+    for (int c = 0; c < n_mo; ++c) {
+        out_e_pao[c] = ep[c];
+        for (int r = 0; r < rank; ++r) {
+            out_X_can_colmaj[r + static_cast<size_t>(c) * static_cast<size_t>(C)] = xp[r][c];
+        }
+    }
+    return n_mo;
+}
+
 // Form T_pao, Tt_pao, and initial pair energies (e_init, e_os_init) in canonical PAO basis [0..n_can-1].
 __global__ void form_t_tt_init_e_kernel(
     int B,
@@ -1346,6 +1472,10 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     double t_pno_eig_s = 0.0;
     double t_d2h_scatter_s = 0.0;
     int potrf_fallbacks = 0;
+    int orth_fallbacks = 0;
+    const char* force_orth_env = std::getenv("PSI4_DLPNO_FORCE_ORTH_FALLBACK");
+    const bool force_orth_fb = (force_orth_env != nullptr && force_orth_env[0] == '1');
+    const double frob2_thresh = force_orth_fb ? -1.0 : std::min(1.0e9, 10.0 / std::max(s_cut, 1.0e-12));
     size_t n_chunks_total = 0;
     double sum_naux_eff = 0.0, sum_A_eff = 0.0;
     double sum_ncan_eff = 0.0, sum_C_eff = 0.0;
@@ -1776,6 +1906,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             PnoGpuBuf<char> d_syev_work(c_syev_d_bytes, "DLPNO PNO syev dev ws");
             std::vector<char> h_syev_work(c_syev_h_bytes);
 
+            CHECK_CUDA(cudaMemsetAsync(d_syev_info.get(), 0, B * sizeof(int), stream_handle));
             CHECK_CUSOLVER(cusolverDnXsyevBatched(
                 cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
                 static_cast<int64_t>(C), CUDA_R_64F, d_work.get(), static_cast<int64_t>(C),
@@ -1785,24 +1916,13 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 d_syev_info.get(), static_cast<int64_t>(B)));
 
             std::vector<int> h_syev_info(B, 0);
-            CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int),
-                                       cudaMemcpyDeviceToHost, stream_handle));
-            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-            for (int b = 0; b < B; ++b) {
-                if (h_syev_info[b] != 0) {
-                    std::ostringstream msg;
-                    msg << "DLPNO cuEST PNO Transform: F_orth cusolverDnXsyevBatched failed at batch item "
-                        << b << " with info=" << h_syev_info[b] << ".";
-                    throw PSIEXCEPTION(msg.str());
-                }
-            }
 
             finalize_eigvecs_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
                 B, C, true, d_n_can.get(), d_work.get(), d_W.get(), d_U_F.get(), d_e_pao.get());
             CHECK_CUDA(cudaGetLastError());
 
             // Form X_can = L_sub^{-T} * U_F in-place in d_U_F (1 TRSM replaces 2 K_orth TRSMs + 1 W_final TRSM!),
-            // then immediately free d_L_sub before Stage 3.
+            // then verify conditioning/finiteness before freeing d_L_sub.
             std::vector<double*> h_U_ptrs(B);
             for (int b = 0; b < B; ++b) {
                 h_U_ptrs[b] = d_U_F.get() + static_cast<size_t>(b) * cc_stride;
@@ -1812,7 +1932,60 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             CHECK_CUBLAS(cublasDtrsmBatched(
                 cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
                 C, C, &one, d_L_ptrs.get(), C, d_F_ptrs.get(), C, B));
+
+            PnoGpuBuf<int> d_n_mo(B, "DLPNO PNO n_mo");
+            PnoGpuBuf<int> d_orth_bad(B, "DLPNO PNO orth bad");
+            PnoGpuBuf<int> d_orth_bad_count(1, "DLPNO PNO orth bad count");
+            CHECK_CUDA(cudaMemcpyAsync(d_n_mo.get(), d_n_can.get(), B * sizeof(int),
+                                       cudaMemcpyDeviceToDevice, stream_handle));
+            CHECK_CUDA(cudaMemsetAsync(d_orth_bad_count.get(), 0, sizeof(int), stream_handle));
+            pno_check_xcan_cond_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                B, C, frob2_thresh, d_n_can.get(), d_syev_info.get(), d_U_F.get(),
+                d_orth_bad.get(), d_orth_bad_count.get());
+            CHECK_CUDA(cudaGetLastError());
+
+            int h_orth_bad_count = 0;
+            CHECK_CUDA(cudaMemcpyAsync(&h_orth_bad_count, d_orth_bad_count.get(), sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream_handle));
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+            if (h_orth_bad_count > 0) {
+                std::vector<int> h_orth_bad(B, 0);
+                std::vector<int> h_n_mo = h_n_can;
+                CHECK_CUDA(cudaMemcpy(h_orth_bad.data(), d_orth_bad.get(), B * sizeof(int), cudaMemcpyDeviceToHost));
+                std::vector<int> h_kept_b;
+                std::vector<double> h_inv_b;
+                std::vector<double> h_X_fix(cc_stride), h_e_fix(C);
+                for (int b = 0; b < B; ++b) {
+                    if (h_orth_bad[b] == 0) continue;
+                    const int ij = bucket_pairs[pos + b];
+                    const int rank = h_n_can[b];
+                    const int npao_u = h_meta[b].npao_u;
+                    h_kept_b.resize(std::max(1, rank));
+                    h_inv_b.resize(std::max(1, npao_u));
+                    if (rank > 0) {
+                        CHECK_CUDA(cudaMemcpy(h_kept_b.data(), d_kept_pao.get() + static_cast<size_t>(b) * P,
+                                              static_cast<size_t>(rank) * sizeof(int), cudaMemcpyDeviceToHost));
+                    }
+                    if (npao_u > 0) {
+                        CHECK_CUDA(cudaMemcpy(h_inv_b.data(), d_inv_sqrt.get() + static_cast<size_t>(b) * P,
+                                              static_cast<size_t>(npao_u) * sizeof(double), cudaMemcpyDeviceToHost));
+                    }
+                    const int n_mo_new = pno_host_orthocanonicalize_submatrix(
+                        S_pao, F_pao, lmopair_to_paos[ij], h_kept_b.data(), h_inv_b.data(), rank, C, s_cut,
+                        h_X_fix.data(), h_e_fix.data());
+                    h_n_mo[b] = n_mo_new;
+                    ++orth_fallbacks;
+                    CHECK_CUDA(cudaMemcpyAsync(d_U_F.get() + static_cast<size_t>(b) * cc_stride, h_X_fix.data(),
+                                               cc_stride * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_e_pao.get() + static_cast<size_t>(b) * C, h_e_fix.data(),
+                                               static_cast<size_t>(C) * sizeof(double), cudaMemcpyHostToDevice,
+                                               stream_handle));
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_n_mo.get(), h_n_mo.data(), B * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            }
             d_L_sub.reset();
             d_L_ptrs.reset();
             d_F_ptrs.reset();
@@ -1844,7 +2017,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             PnoGpuBuf<int> d_n_pno(B, "DLPNO PNO n_pno");
 
             form_t_tt_init_e_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, C, d_meta.get(), d_n_can.get(), d_e_pao.get(), d_K_sub.get(),
+                B, C, d_meta.get(), d_n_mo.get(), d_e_pao.get(), d_K_sub.get(),
                 d_T_pao.get(), d_Tt_pao.get(), d_e_init.get(), d_e_os_init.get());
             CHECK_CUDA(cudaGetLastError());
 
@@ -1877,11 +2050,12 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 d_T_pao.get(), C, static_cast<long long>(cc_stride),
                 &one, d_work.get(), C, static_cast<long long>(cc_stride), B));
 
-            // Pad inactive diagonal with -(||D||_F + 1) so physical eigenvalues sit at top [C-n_can .. C-1].
+            // Pad inactive diagonal with -(||D||_F + 1) so physical eigenvalues sit at top [C-n_mo .. C-1].
             pad_sym_diag_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, C, -1.0, 1.0, d_n_can.get(), d_work.get());
+                B, C, -1.0, 1.0, d_n_mo.get(), d_work.get());
             CHECK_CUDA(cudaGetLastError());
 
+            CHECK_CUDA(cudaMemsetAsync(d_syev_info.get(), 0, B * sizeof(int), stream_handle));
             CHECK_CUSOLVER(cusolverDnXsyevBatched(
                 cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
                 static_cast<int64_t>(C), CUDA_R_64F, d_work.get(), static_cast<int64_t>(C),
@@ -1935,7 +2109,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
                 count_pnos_ccsd_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
                     B, C, min_pno, criteria.min_pnos_floor, criteria.t_cut_trace, criteria.t_cut_energy,
-                    d_meta.get(), d_n_can.get(), d_W.get(), d_e_init.get(),
+                    d_meta.get(), d_n_mo.get(), d_W.get(), d_e_init.get(),
                     d_K_pno_init.get(), criteria.t_cut_energy > 0.0 ? d_Tt_pao.get() : nullptr,
                     d_n_pno.get(), d_occ_last.get(), d_trace_out.get());
                 CHECK_CUDA(cudaGetLastError());
@@ -1953,7 +2127,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
             } else {
                 count_pnos_kernel<<<static_cast<unsigned int>((B + 127) / 128), 128, 0, stream_handle>>>(
-                    B, C, min_pno, d_meta.get(), d_n_can.get(), d_W.get(), d_n_pno.get());
+                    B, C, min_pno, d_meta.get(), d_n_mo.get(), d_W.get(), d_n_pno.get());
                 CHECK_CUDA(cudaGetLastError());
             }
 
@@ -2049,7 +2223,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
                 // Reuse d_Tt_pao for X_pno_sub [Bs, C, Qs] and d_tmp1 for FX_pno_sub [Bs, C, Qs].
                 pack_pno_sub_and_scaled_kernel<<<static_cast<unsigned int>(Bs), 256, 0, stream_handle>>>(
-                    Bs, C, Qs, d_sub_idx.get(), d_n_can.get(), d_n_pno.get(), d_e_pao.get(), d_work.get(),
+                    Bs, C, Qs, d_sub_idx.get(), d_n_mo.get(), d_n_pno.get(), d_e_pao.get(), d_work.get(),
                     d_Tt_pao.get(), d_tmp1.get());
                 CHECK_CUDA(cudaGetLastError());
 
@@ -2319,11 +2493,11 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
     outfile->Printf(
         "\n    cuEST PNO Transform summary: gather=%.3fs, metric+K=%.3fs, orth+can=%.3fs, pno_eig=%.3fs, d2h+scatter=%.3fs\n"
-        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
+        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, orth_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
         t_gather_s, t_metric_k_s, t_orth_can_s, t_pno_eig_s, t_d2h_scatter_s,
         n_unique, p_buckets.size(), n_chunks_total,
         has_gpu_qia ? "GPU-resident" : "host-pinned",
-        potrf_fallbacks,
+        potrf_fallbacks, orth_fallbacks,
         (sum_naux_eff > 0.0) ? (sum_A_eff / sum_naux_eff) : 1.0,
         (sum_npao_eff > 0.0) ? (sum_P_eff / sum_npao_eff) : 1.0,
         (sum_ncan_eff > 0.0) ? (sum_C_eff / sum_ncan_eff) : 1.0);
