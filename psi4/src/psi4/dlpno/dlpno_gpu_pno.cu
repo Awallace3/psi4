@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <sstream>
 #include <utility>
@@ -714,13 +715,14 @@ __global__ void finalize_eigvecs_kernel(
     }
 }
 
-// Check conditioning / finiteness of X_can = L_sub^{-T} * U_F (col-major [C, C]).
-// Note ||X_can||_F^2 = tr(S_norm_sub^{-1}) >= 1 / lambda_min(S_norm_sub), so flagging
-// frob2 > frob2_thresh catches any near-singular Cholesky submatrix with zero overhead on healthy domains.
+// Stage 1: Fast conditioning / finiteness screen on X_can = L_sub^{-T} * U_F (col-major [C, C]).
+// Note ||X_can||_F^2 = tr(S_norm_sub^{-1}) >= 1 / lambda_min(S_norm_sub).
+// Emits flag=0 (healthy), flag=1 (candidate for exact GPU check_orth), or flag=2 (hard fail / forced fallback).
 __global__ void pno_check_xcan_cond_kernel(
     int B,
     int C,
     double frob2_thresh,
+    int force_mode,
     const int* __restrict__ d_n_can,
     const int* __restrict__ d_syev_info,
     const double* __restrict__ d_X_can,
@@ -759,9 +761,98 @@ __global__ void pno_check_xcan_cond_kernel(
         __syncthreads();
     }
     if (tid == 0) {
-        const int is_bad = (s_bad[0] != 0 || !isfinite(s_sum[0]) || s_sum[0] > frob2_thresh) ? 1 : 0;
-        d_bad_flags[b] = is_bad;
-        if (is_bad) atomicAdd(d_bad_count, 1);
+        int flag = 0;
+        if (s_bad[0] != 0 || (rank > 0 && (force_mode == 1 || !isfinite(s_sum[0])))) {
+            flag = 2;
+        } else if (rank > 0 && (force_mode == 2 || s_sum[0] > frob2_thresh)) {
+            flag = 1;
+        }
+        d_bad_flags[b] = flag;
+        if (flag != 0) atomicAdd(d_bad_count, 1);
+    }
+}
+
+// Stage 2a: Pack normalized S_sub (col-major [C, C], zero outside [0..rank-1]) for K flagged candidates.
+__global__ void pno_pack_s_sub_cand_kernel(
+    int K,
+    int P,
+    int C,
+    int nbf,
+    const int* __restrict__ d_cand_b,
+    const ChunkPairMeta* __restrict__ meta,
+    const int* __restrict__ pao_idx,
+    const int* __restrict__ d_n_can,
+    const int* __restrict__ d_kept_pao,
+    const double* __restrict__ d_inv_sqrt,
+    const double* __restrict__ d_S_pao,
+    double* __restrict__ d_S_sub) {
+    const int m = blockIdx.x;
+    if (m >= K) return;
+    const int b = d_cand_b[m];
+    const int rank = d_n_can[b];
+    const ChunkPairMeta mb = meta[b];
+    const size_t p_off = static_cast<size_t>(b) * static_cast<size_t>(P);
+    const int* kept = d_kept_pao + p_off;
+    const double* inv_sqrt = d_inv_sqrt + p_off;
+    double* dst = d_S_sub + static_cast<size_t>(m) * static_cast<size_t>(C) * static_cast<size_t>(C);
+    const int n2 = C * C;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % C;
+        const int c = t / C;
+        double val = 0.0;
+        if (r < rank && c < rank) {
+            const int pr = kept[r];
+            const int pc = kept[c];
+            const int gr = pao_idx[mb.pao_off + pr];
+            const int gc = pao_idx[mb.pao_off + pc];
+            val = d_S_pao[static_cast<size_t>(gr) * static_cast<size_t>(nbf) + gc] * inv_sqrt[pr] * inv_sqrt[pc];
+        }
+        dst[t] = val;
+    }
+}
+
+// Stage 2b: Exact CPU-equivalent check_orth() on K candidates: ||X_can^T S_norm_sub X_can - I||_F^2 >= 1e-10.
+__global__ void pno_check_orth_err_kernel(
+    int K,
+    int C,
+    const int* __restrict__ d_cand_b,
+    const int* __restrict__ d_n_can,
+    const double* __restrict__ d_XtSX,
+    int* __restrict__ d_cand_fail) {
+    const int m = blockIdx.x;
+    if (m >= K) return;
+    const int tid = threadIdx.x;
+    const int b = d_cand_b[m];
+    const int rank = d_n_can[b];
+    const double* M = d_XtSX + static_cast<size_t>(m) * static_cast<size_t>(C) * static_cast<size_t>(C);
+    double local_err = 0.0;
+    int local_nan = 0;
+    const int n2 = rank * rank;
+    for (int idx = tid; idx < n2; idx += blockDim.x) {
+        const int r = idx % rank;
+        const int c = idx / rank;
+        const double v = M[r + static_cast<size_t>(c) * static_cast<size_t>(C)];
+        const double diff = (r == c) ? (v - 1.0) : v;
+        if (!isfinite(diff)) {
+            local_nan = 1;
+            break;
+        }
+        local_err += diff * diff;
+    }
+    __shared__ double s_err[256];
+    __shared__ int s_nan[256];
+    s_err[tid] = local_err;
+    s_nan[tid] = local_nan;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_err[tid] += s_err[tid + stride];
+            s_nan[tid] |= s_nan[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_cand_fail[m] = (s_nan[0] != 0 || !isfinite(s_err[0]) || s_err[0] >= 1.0e-10) ? 1 : 0;
     }
 }
 
@@ -1473,9 +1564,13 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     double t_d2h_scatter_s = 0.0;
     int potrf_fallbacks = 0;
     int orth_fallbacks = 0;
+    int orth_checked = 0;
     const char* force_orth_env = std::getenv("PSI4_DLPNO_FORCE_ORTH_FALLBACK");
-    const bool force_orth_fb = (force_orth_env != nullptr && force_orth_env[0] == '1');
-    const double frob2_thresh = force_orth_fb ? -1.0 : std::min(1.0e9, 10.0 / std::max(s_cut, 1.0e-12));
+    const int force_orth_mode =
+        (force_orth_env != nullptr && force_orth_env[0] == '1')
+            ? 1
+            : ((force_orth_env != nullptr && force_orth_env[0] == '2') ? 2 : 0);
+    const double frob2_thresh = std::min(1.0e9, 10.0 / std::max(s_cut, 1.0e-12));
     size_t n_chunks_total = 0;
     double sum_naux_eff = 0.0, sum_A_eff = 0.0;
     double sum_ncan_eff = 0.0, sum_C_eff = 0.0;
@@ -1940,7 +2035,7 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                                        cudaMemcpyDeviceToDevice, stream_handle));
             CHECK_CUDA(cudaMemsetAsync(d_orth_bad_count.get(), 0, sizeof(int), stream_handle));
             pno_check_xcan_cond_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
-                B, C, frob2_thresh, d_n_can.get(), d_syev_info.get(), d_U_F.get(),
+                B, C, frob2_thresh, force_orth_mode, d_n_can.get(), d_syev_info.get(), d_U_F.get(),
                 d_orth_bad.get(), d_orth_bad_count.get());
             CHECK_CUDA(cudaGetLastError());
 
@@ -1951,40 +2046,137 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
             if (h_orth_bad_count > 0) {
                 std::vector<int> h_orth_bad(B, 0);
-                std::vector<int> h_n_mo = h_n_can;
                 CHECK_CUDA(cudaMemcpy(h_orth_bad.data(), d_orth_bad.get(), B * sizeof(int), cudaMemcpyDeviceToHost));
-                std::vector<int> h_kept_b;
-                std::vector<double> h_inv_b;
-                std::vector<double> h_X_fix(cc_stride), h_e_fix(C);
+                std::vector<int> cand_b, true_bad_b;
+                cand_b.reserve(h_orth_bad_count);
+                true_bad_b.reserve(h_orth_bad_count);
                 for (int b = 0; b < B; ++b) {
-                    if (h_orth_bad[b] == 0) continue;
-                    const int ij = bucket_pairs[pos + b];
-                    const int rank = h_n_can[b];
-                    const int npao_u = h_meta[b].npao_u;
-                    h_kept_b.resize(std::max(1, rank));
-                    h_inv_b.resize(std::max(1, npao_u));
-                    if (rank > 0) {
-                        CHECK_CUDA(cudaMemcpy(h_kept_b.data(), d_kept_pao.get() + static_cast<size_t>(b) * P,
-                                              static_cast<size_t>(rank) * sizeof(int), cudaMemcpyDeviceToHost));
+                    if (h_orth_bad[b] == 1) {
+                        cand_b.push_back(b);
+                    } else if (h_orth_bad[b] == 2) {
+                        true_bad_b.push_back(b);
                     }
-                    if (npao_u > 0) {
-                        CHECK_CUDA(cudaMemcpy(h_inv_b.data(), d_inv_sqrt.get() + static_cast<size_t>(b) * P,
-                                              static_cast<size_t>(npao_u) * sizeof(double), cudaMemcpyDeviceToHost));
-                    }
-                    const int n_mo_new = pno_host_orthocanonicalize_submatrix(
-                        S_pao, F_pao, lmopair_to_paos[ij], h_kept_b.data(), h_inv_b.data(), rank, C, s_cut,
-                        h_X_fix.data(), h_e_fix.data());
-                    h_n_mo[b] = n_mo_new;
-                    ++orth_fallbacks;
-                    CHECK_CUDA(cudaMemcpyAsync(d_U_F.get() + static_cast<size_t>(b) * cc_stride, h_X_fix.data(),
-                                               cc_stride * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-                    CHECK_CUDA(cudaMemcpyAsync(d_e_pao.get() + static_cast<size_t>(b) * C, h_e_fix.data(),
-                                               static_cast<size_t>(C) * sizeof(double), cudaMemcpyHostToDevice,
-                                               stream_handle));
                 }
-                CHECK_CUDA(cudaMemcpyAsync(d_n_mo.get(), h_n_mo.data(), B * sizeof(int),
-                                           cudaMemcpyHostToDevice, stream_handle));
-                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                // Stage 2: Exact GPU check_orth() (||X_can^T S_norm_sub X_can - I||_F^2 >= 1e-10) on candidates only,
+                // reusing dead d_L_sub and d_work with zero extra matrix allocations.
+                if (!cand_b.empty()) {
+                    const int K = static_cast<int>(cand_b.size());
+                    orth_checked += K;
+                    CHECK_CUDA(cudaMemcpyAsync(d_orth_bad.get(), cand_b.data(), K * sizeof(int),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    pno_pack_s_sub_cand_kernel<<<static_cast<unsigned int>(K), 256, 0, stream_handle>>>(
+                        K, P, C, nbf, d_orth_bad.get(), d_meta.get(), d_pao_idx.get(), d_n_can.get(),
+                        d_kept_pao.get(), d_inv_sqrt.get(), d_S_pao.get(), d_L_sub.get());
+                    CHECK_CUDA(cudaGetLastError());
+
+                    std::vector<double*> h_pS(K), h_pX(K), h_pSX(K);
+                    for (int m = 0; m < K; ++m) {
+                        h_pS[m] = d_L_sub.get() + static_cast<size_t>(m) * cc_stride;
+                        h_pX[m] = d_U_F.get() + static_cast<size_t>(cand_b[m]) * cc_stride;
+                        h_pSX[m] = d_work.get() + static_cast<size_t>(m) * cc_stride;
+                    }
+                    PnoGpuBuf<double*> d_pSX(K, "DLPNO PNO orth SX ptrs");
+                    PnoGpuBuf<int> d_orth_fail(K, "DLPNO PNO orth fail");
+                    CHECK_CUDA(cudaMemcpyAsync(d_L_ptrs.get(), h_pS.data(), K * sizeof(double*),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_F_ptrs.get(), h_pX.data(), K * sizeof(double*),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_pSX.get(), h_pSX.data(), K * sizeof(double*),
+                                               cudaMemcpyHostToDevice, stream_handle));
+
+                    CHECK_CUBLAS(cublasDgemmBatched(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, C, C, &one,
+                        static_cast<const double* const*>(d_L_ptrs.get()), C,
+                        static_cast<const double* const*>(d_F_ptrs.get()), C,
+                        &zero, d_pSX.get(), C, K));
+                    CHECK_CUBLAS(cublasDgemmBatched(
+                        cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, C, C, C, &one,
+                        static_cast<const double* const*>(d_F_ptrs.get()), C,
+                        static_cast<const double* const*>(d_pSX.get()), C,
+                        &zero, d_L_ptrs.get(), C, K));
+
+                    pno_check_orth_err_kernel<<<static_cast<unsigned int>(K), 256, 0, stream_handle>>>(
+                        K, C, d_orth_bad.get(), d_n_can.get(), d_L_sub.get(), d_orth_fail.get());
+                    CHECK_CUDA(cudaGetLastError());
+
+                    std::vector<int> h_orth_fail(K, 0);
+                    CHECK_CUDA(cudaMemcpyAsync(h_orth_fail.data(), d_orth_fail.get(), K * sizeof(int),
+                                               cudaMemcpyDeviceToHost, stream_handle));
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    for (int m = 0; m < K; ++m) {
+                        if (h_orth_fail[m] != 0) true_bad_b.push_back(cand_b[m]);
+                    }
+                }
+
+                // Stage 3: OpenMP-parallel canonical orthogonalization host fallback for true failures only.
+                if (!true_bad_b.empty()) {
+                    const int M = static_cast<int>(true_bad_b.size());
+                    std::vector<int> h_kept_all(static_cast<size_t>(M) * static_cast<size_t>(P), 0);
+                    std::vector<double> h_inv_all(static_cast<size_t>(M) * static_cast<size_t>(P), 0.0);
+                    for (int m = 0; m < M; ++m) {
+                        const int b = true_bad_b[m];
+                        const int rank = h_n_can[b];
+                        const int npao_u = h_meta[b].npao_u;
+                        if (rank > 0) {
+                            CHECK_CUDA(cudaMemcpyAsync(
+                                h_kept_all.data() + static_cast<size_t>(m) * P,
+                                d_kept_pao.get() + static_cast<size_t>(b) * P,
+                                static_cast<size_t>(rank) * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+                        }
+                        if (npao_u > 0) {
+                            CHECK_CUDA(cudaMemcpyAsync(
+                                h_inv_all.data() + static_cast<size_t>(m) * P,
+                                d_inv_sqrt.get() + static_cast<size_t>(b) * P,
+                                static_cast<size_t>(npao_u) * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        }
+                    }
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+                    std::vector<double> h_X_fix_all(static_cast<size_t>(M) * cc_stride, 0.0);
+                    std::vector<double> h_e_fix_all(static_cast<size_t>(M) * C, 0.0);
+                    std::vector<int> h_n_mo_fix(M, 0);
+                    std::exception_ptr first_exc = nullptr;
+
+#pragma omp parallel for schedule(dynamic, 1) if (M > 1)
+                    for (int m = 0; m < M; ++m) {
+                        try {
+                            const int b = true_bad_b[m];
+                            const int ij = bucket_pairs[pos + b];
+                            h_n_mo_fix[m] = pno_host_orthocanonicalize_submatrix(
+                                S_pao, F_pao, lmopair_to_paos[ij],
+                                h_kept_all.data() + static_cast<size_t>(m) * P,
+                                h_inv_all.data() + static_cast<size_t>(m) * P,
+                                h_n_can[b], C, s_cut,
+                                h_X_fix_all.data() + static_cast<size_t>(m) * cc_stride,
+                                h_e_fix_all.data() + static_cast<size_t>(m) * C);
+                        } catch (...) {
+#pragma omp critical
+                            {
+                                if (!first_exc) first_exc = std::current_exception();
+                            }
+                        }
+                    }
+                    if (first_exc) std::rethrow_exception(first_exc);
+
+                    std::vector<int> h_n_mo = h_n_can;
+                    for (int m = 0; m < M; ++m) {
+                        const int b = true_bad_b[m];
+                        h_n_mo[b] = h_n_mo_fix[m];
+                        CHECK_CUDA(cudaMemcpyAsync(
+                            d_U_F.get() + static_cast<size_t>(b) * cc_stride,
+                            h_X_fix_all.data() + static_cast<size_t>(m) * cc_stride,
+                            cc_stride * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(
+                            d_e_pao.get() + static_cast<size_t>(b) * C,
+                            h_e_fix_all.data() + static_cast<size_t>(m) * C,
+                            static_cast<size_t>(C) * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                    }
+                    orth_fallbacks += M;
+                    CHECK_CUDA(cudaMemcpyAsync(d_n_mo.get(), h_n_mo.data(), B * sizeof(int),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                }
             }
             d_L_sub.reset();
             d_L_ptrs.reset();
@@ -2493,11 +2685,11 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
     outfile->Printf(
         "\n    cuEST PNO Transform summary: gather=%.3fs, metric+K=%.3fs, orth+can=%.3fs, pno_eig=%.3fs, d2h+scatter=%.3fs\n"
-        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, orth_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
+        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, orth_fallbacks=%d, orth_checked=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
         t_gather_s, t_metric_k_s, t_orth_can_s, t_pno_eig_s, t_d2h_scatter_s,
         n_unique, p_buckets.size(), n_chunks_total,
         has_gpu_qia ? "GPU-resident" : "host-pinned",
-        potrf_fallbacks, orth_fallbacks,
+        potrf_fallbacks, orth_fallbacks, orth_checked,
         (sum_naux_eff > 0.0) ? (sum_A_eff / sum_naux_eff) : 1.0,
         (sum_npao_eff > 0.0) ? (sum_P_eff / sum_npao_eff) : 1.0,
         (sum_ncan_eff > 0.0) ? (sum_C_eff / sum_ncan_eff) : 1.0);
