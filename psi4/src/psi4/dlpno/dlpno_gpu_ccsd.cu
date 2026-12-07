@@ -545,7 +545,7 @@ __global__ void ccsd_gather_qab_slice_kernel(
 }
 
 // Per-RI-atom compact q_ov gather: row-major [qn, n_m, n_v] for qn auxiliary functions all on one RI atom.
-// Reads m_loc and v_loc ONCE and reuses across all qn functions (coalesced along v_i).
+// Reads m_loc and v_loc ONCE and caches qia offsets in shared memory across all qn functions (coalesced along v_i).
 // Grid: dim3(n_m, (n_v + 127) / 128, 1), Block: 128.
 __global__ void ccsd_gather_qov_atom_kernel(
     int qn,
@@ -558,23 +558,35 @@ __global__ void ccsd_gather_qov_atom_kernel(
     const size_t* __restrict__ d_qia_off,
     const double* __restrict__ d_qia_data,
     double* __restrict__ d_out) {
+    __shared__ size_t s_qoff[128];
     const int m_i = blockIdx.x;
-    if (m_i >= n_m) return;
     const int v_i = blockIdx.y * blockDim.x + threadIdx.x;
-    if (v_i >= n_v) return;
+    const bool active = (m_i < n_m && v_i < n_v);
 
-    const size_t mv_off = static_cast<size_t>(d_m_loc[m_i]) * static_cast<size_t>(npao_q) + d_v_loc[v_i];
+    size_t mv_off = 0, dst_off = 0;
+    if (active) {
+        mv_off = static_cast<size_t>(d_m_loc[m_i]) * static_cast<size_t>(npao_q) + d_v_loc[v_i];
+        dst_off = static_cast<size_t>(m_i) * static_cast<size_t>(n_v) + v_i;
+    }
     const size_t q_stride = static_cast<size_t>(n_m) * static_cast<size_t>(n_v);
-    const size_t dst_off = static_cast<size_t>(m_i) * static_cast<size_t>(n_v) + v_i;
 
-    for (int qi = 0; qi < qn; ++qi) {
-        const int q = d_ribfs_q[qi];
-        d_out[static_cast<size_t>(qi) * q_stride + dst_off] = d_qia_data[d_qia_off[q] + mv_off];
+    for (int qb = 0; qb < qn; qb += 128) {
+        const int qlen = (qn - qb < 128) ? (qn - qb) : 128;
+        if (threadIdx.x < qlen) {
+            s_qoff[threadIdx.x] = d_qia_off[d_ribfs_q[qb + threadIdx.x]];
+        }
+        __syncthreads();
+        if (active) {
+            for (int qi = 0; qi < qlen; ++qi) {
+                d_out[static_cast<size_t>(qb + qi) * q_stride + dst_off] = d_qia_data[s_qoff[qi] + mv_off];
+            }
+        }
+        __syncthreads();
     }
 }
 
 // Per-RI-atom compact q_ab gather: row-major [qn, n_v, n_u] for qn auxiliary functions all on one RI atom.
-// Looks up uv_idx = uv_map[v_loc, u_loc] ONCE and reuses across all qn functions (coalesced along u_i).
+// Looks up uv_idx ONCE and caches qab offsets in shared memory across all qn functions (coalesced along u_i).
 // Grid: dim3(n_v, (n_u + 127) / 128, 1), Block: 128.
 __global__ void ccsd_gather_qab_atom_kernel(
     int qn,
@@ -588,26 +600,39 @@ __global__ void ccsd_gather_qab_atom_kernel(
     const size_t* __restrict__ d_qab_off,
     const double* __restrict__ d_qab_data,
     double* __restrict__ d_out) {
+    __shared__ size_t s_qoff[128];
     const int v_i = blockIdx.x;
-    if (v_i >= n_v) return;
     const int u_i = blockIdx.y * blockDim.x + threadIdx.x;
-    if (u_i >= n_u) return;
+    const bool active = (v_i < n_v && u_i < n_u);
 
-    const int v_loc = d_v_loc[v_i];
-    const int u_loc = d_u_loc[u_i];
-    const int uv_idx = d_uv_map_c[static_cast<size_t>(v_loc) * static_cast<size_t>(npao_q) + u_loc];
+    int uv_idx = -1;
+    size_t vu_off = 0;
+    if (active) {
+        const int v_loc = d_v_loc[v_i];
+        const int u_loc = d_u_loc[u_i];
+        uv_idx = d_uv_map_c[static_cast<size_t>(v_loc) * static_cast<size_t>(npao_q) + u_loc];
+        vu_off = static_cast<size_t>(v_i) * static_cast<size_t>(n_u) + u_i;
+    }
     const size_t q_stride = static_cast<size_t>(n_v) * static_cast<size_t>(n_u);
-    const size_t vu_off = static_cast<size_t>(v_i) * static_cast<size_t>(n_u) + u_i;
 
-    if (uv_idx < 0) {
-        for (int qi = 0; qi < qn; ++qi) {
-            d_out[static_cast<size_t>(qi) * q_stride + vu_off] = 0.0;
+    for (int qb = 0; qb < qn; qb += 128) {
+        const int qlen = (qn - qb < 128) ? (qn - qb) : 128;
+        if (threadIdx.x < qlen) {
+            s_qoff[threadIdx.x] = d_qab_off[d_ribfs_q[qb + threadIdx.x]];
         }
-    } else {
-        for (int qi = 0; qi < qn; ++qi) {
-            const int q = d_ribfs_q[qi];
-            d_out[static_cast<size_t>(qi) * q_stride + vu_off] = d_qab_data[d_qab_off[q] + uv_idx];
+        __syncthreads();
+        if (active) {
+            if (uv_idx < 0) {
+                for (int qi = 0; qi < qlen; ++qi) {
+                    d_out[static_cast<size_t>(qb + qi) * q_stride + vu_off] = 0.0;
+                }
+            } else {
+                for (int qi = 0; qi < qlen; ++qi) {
+                    d_out[static_cast<size_t>(qb + qi) * q_stride + vu_off] = d_qab_data[s_qoff[qi] + uv_idx];
+                }
+            }
         }
+        __syncthreads();
     }
 }
 
@@ -3683,7 +3708,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         return args.lmopair_to_ribfs[a].size() < args.lmopair_to_ribfs[b].size();
     });
 
-    // Pre-compute extended PAO domains and ij_in_ext in parallel for all strong unique pairs.
+    // Pre-compute extended PAO domains ordered [pair_paos..., ext \ pair_paos...] in parallel.
+    // Having pair_paos occupy [0..npao_u-1] directly eliminates extract_cols & scatter on dense RI atoms!
     std::vector<std::vector<int>> u_ext_paos(n_upairs);
     std::vector<std::vector<int>> u_ij_in_ext(n_upairs);
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3694,12 +3720,21 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         if (args.i_j_to_ij_strong[i][j] == -1) continue;
         const auto& pair_paos = args.lmopair_to_paos[ij];
         const auto& pair_lmos = args.lmopair_to_lmos[ij];
-        std::vector<int> ext = pair_paos;
+        std::vector<int> ext_sorted = pair_paos;
         for (int k : pair_lmos) {
-            ext = merge_lists(ext, args.lmo_to_paos[k]);
+            ext_sorted = merge_lists(ext_sorted, args.lmo_to_paos[k]);
         }
-        u_ij_in_ext[u] = index_list(ext, pair_paos);
-        u_ext_paos[u] = std::move(ext);
+        std::vector<char> in_p(nbf, 0);
+        for (int p : pair_paos) in_p[p] = 1;
+        std::vector<int> ext_ord;
+        ext_ord.reserve(ext_sorted.size());
+        ext_ord.insert(ext_ord.end(), pair_paos.begin(), pair_paos.end());
+        for (int p : ext_sorted) {
+            if (!in_p[p]) ext_ord.push_back(p);
+        }
+        u_ij_in_ext[u].resize(pair_paos.size());
+        for (size_t t = 0; t < pair_paos.size(); ++t) u_ij_in_ext[u][t] = static_cast<int>(t);
+        u_ext_paos[u] = std::move(ext_ord);
     }
 
     // Max auxiliary functions on any single RI atom (bounds single-atom q_ab / q_ov tiles).
@@ -4633,8 +4668,10 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
             const int slot = w.h2d_slot;
             if (w.ev_h2d_armed[slot]) {
+                auto tw0 = clock::now();
                 CHECK_CUDA(cudaEventSynchronize(w.ev_h2d[slot].get()));
                 w.ev_h2d_armed[slot] = false;
+                t_contract_d2h_s += secs_since(tw0);
             }
 
             const int upair_idx = pair_to_upair[ij];
@@ -4832,8 +4869,9 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
             if (df_on_gpu) {
                 CHECK_CUDA(cudaMemsetAsync(p_B_ov, 0, total_ov_q * sizeof(double), w_stream));
+                const size_t m_ext = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npao_ext);
                 if (is_strong) {
-                    const size_t k_ov_elems = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npao_ext) * static_cast<size_t>(npno_u);
+                    const size_t k_ov_elems = m_ext * static_cast<size_t>(npno_u);
                     w.d_K_oviv.ensure(k_ov_elems, "CCSD K_oviv");
                     CHECK_CUDA(cudaMemsetAsync(w.d_K_oviv.get(), 0, k_ov_elems * sizeof(double), w_stream));
                     if (off_diag) {
@@ -4842,8 +4880,76 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                     }
                 }
                 const int nv_comb = mul_od * npno_u;
-                for (const auto& run : prep.runs) {
-                    if (run.n_m == 0 || run.n_v == 0) continue;
+                const int q_step_ov_dense = static_cast<int>(std::max<size_t>(
+                    1, std::min<size_t>(naux_u, per_stream_tile_budget / std::max<size_t>(1, m_ext * sizeof(double)))));
+                auto is_dense_ov = [&](const PairAtomRunHost& r) {
+                    return (r.n_m == nlmo_u && r.n_u == npao_u && r.n_v == npao_ext);
+                };
+
+                size_t ri = 0;
+                while (ri < prep.runs.size()) {
+                    const auto& run0 = prep.runs[ri];
+                    if (run0.n_m == 0 || run0.n_v == 0) {
+                        ++ri;
+                        continue;
+                    }
+                    // Coalesce consecutive fully-dense RI atoms into ONE big super-tile:
+                    // keeps fast atom-reused gather AND eliminates per-atom scatter-add / tiny k GEMMs!
+                    if (is_dense_ov(run0) && run0.n_q <= q_step_ov_dense) {
+                        int qn_big = run0.n_q;
+                        size_t rj = ri + 1;
+                        while (rj < prep.runs.size() && is_dense_ov(prep.runs[rj]) &&
+                               qn_big + prep.runs[rj].n_q <= q_step_ov_dense) {
+                            qn_big += prep.runs[rj].n_q;
+                            ++rj;
+                        }
+                        const int q_start_big = run0.q_start;
+                        w.d_ov_tile1.ensure(static_cast<size_t>(qn_big) * m_ext, "CCSD q_ov_dense tile");
+
+                        for (size_t rk = ri; rk < rj; ++rk) {
+                            const auto& rk_run = prep.runs[rk];
+                            const int npao_q = h_atom_npao[rk_run.center];
+                            const int* d_v_loc = w.d_atom_idx.get() + rk_run.v_loc_off;
+                            const int* d_m_loc = w.d_atom_idx.get() + rk_run.m_loc_off;
+                            dim3 grid(static_cast<unsigned int>(nlmo_u),
+                                      static_cast<unsigned int>((npao_ext + 127) / 128), 1);
+                            ccsd_gather_qov_atom_kernel<<<grid, 128, 0, w_stream>>>(
+                                rk_run.n_q, nlmo_u, npao_ext, npao_q,
+                                d_ribfs_b + rk_run.q_start, d_m_loc, d_v_loc,
+                                d_qia_off.get(), d_qia_data.get(),
+                                w.d_ov_tile1.get() + static_cast<size_t>(rk_run.q_start - q_start_big) * m_ext);
+                            CHECK_CUDA(cudaGetLastError());
+                        }
+
+                        // First npao_u cols ARE pair_paos -> zero extract_cols copy!
+                        CHECK_CUBLAS(cublasDgemm(
+                            w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            npno_u, qn_big * nlmo_u, npao_u,
+                            &one, d_X_ij, npno_u, w.d_ov_tile1.get(), npao_ext,
+                            &zero, p_B_ov + static_cast<size_t>(q_start_big) * ov_row_elems, npno_u));
+
+                        if (is_strong) {
+                            CHECK_CUBLAS(cublasDgemm(
+                                w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                npno_u, static_cast<int>(m_ext), qn_big,
+                                &one, w.d_C_iv.get() + static_cast<size_t>(q_start_big) * npno_u, npno_u,
+                                w.d_ov_tile1.get(), static_cast<int>(m_ext),
+                                &one, w.d_K_oviv.get(), npno_u));
+                            if (off_diag) {
+                                CHECK_CUBLAS(cublasDgemm(
+                                    w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                    npno_u, static_cast<int>(m_ext), qn_big,
+                                    &one, w.d_C_jv.get() + static_cast<size_t>(q_start_big) * npno_u, npno_u,
+                                    w.d_ov_tile1.get(), static_cast<int>(m_ext),
+                                    &one, w.d_K_ovjv.get(), npno_u));
+                            }
+                        }
+                        ri = rj;
+                        continue;
+                    }
+
+                    // Sparse RI atom (or tight tile cap): compact active (M_c, U_c, V_c) path.
+                    const auto& run = run0;
                     const int npao_q = h_atom_npao[run.center];
                     const int* d_u_pao = w.d_atom_idx.get() + run.u_pao_off;
                     const int* d_v_ext = w.d_atom_idx.get() + run.v_ext_off;
@@ -4888,7 +4994,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             double* bov_dst = (run.n_m == nlmo_u)
                                                   ? (p_B_ov + static_cast<size_t>(q_abs) * ov_row_elems)
                                                   : w.d_ov_tile2.get();
-                            // First n_u columns of each row of d_ov_tile1 ARE U_c -> zero extract_cols copy!
                             CHECK_CUBLAS(cublasDgemm(
                                 w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                 npno_u, qn * run.n_m, run.n_u,
@@ -4918,6 +5023,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             CHECK_CUDA(cudaGetLastError());
                         }
                     }
+                    ++ri;
                 }
             } else if (!is_strong) {
                 const size_t per_q_ov = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npao_u) * sizeof(double);
@@ -5047,9 +5153,207 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                     }
                 }
                 const int nm_comb = mul_od * nlmo_u;
+                const int n_e_dense = is_strong ? (npao_ext - npao_u) : 0;
+                const size_t tmp_E_dense_elems =
+                    static_cast<size_t>(nm_comb) * static_cast<size_t>(n_e_dense) * static_cast<size_t>(npao_u);
+                const bool use_dual_E_dense =
+                    is_strong && (n_e_dense > 0) && (npno_u > nm_comb) &&
+                    (tmp_E_dense_elems * sizeof(double) <= per_stream_tile_budget / 2);
+                const int nv_p1_dense = use_dual_E_dense ? npao_u : npao_ext;
+                const size_t per_q_vv_dense =
+                    (static_cast<size_t>(nv_p1_dense) * npao_u + static_cast<size_t>(nv_p1_dense) * npno_u) *
+                    sizeof(double);
+                const int q_step_vv_dense = static_cast<int>(std::max<size_t>(
+                    1, std::min<size_t>(naux_u, per_stream_tile_budget / std::max<size_t>(1, per_q_vv_dense))));
+                auto is_dense_vv = [&](const PairAtomRunHost& r) {
+                    return (r.n_u == npao_u && r.n_v == npao_ext);
+                };
 
-                for (const auto& run : prep.runs) {
-                    if (run.n_u == 0 || run.n_v == 0) continue;
+                size_t ri = 0;
+                while (ri < prep.runs.size()) {
+                    const auto& run0 = prep.runs[ri];
+                    if (run0.n_u == 0 || run0.n_v == 0) {
+                        ++ri;
+                        continue;
+                    }
+                    // Coalesce consecutive fully-dense RI atoms into ONE big super-tile:
+                    // keeps fast atom-reused shared-mem gather AND eliminates per-atom scatter-add & small-batch GEMMs!
+                    if (is_dense_vv(run0) && run0.n_q <= q_step_vv_dense) {
+                        int qn_big = run0.n_q;
+                        size_t rj = ri + 1;
+                        while (rj < prep.runs.size() && is_dense_vv(prep.runs[rj]) &&
+                               qn_big + prep.runs[rj].n_q <= q_step_vv_dense) {
+                            qn_big += prep.runs[rj].n_q;
+                            ++rj;
+                        }
+                        const int q_start_big = run0.q_start;
+                        const size_t p1_q_stride = static_cast<size_t>(nv_p1_dense) * static_cast<size_t>(npao_u);
+                        w.d_vv_tile1.ensure(static_cast<size_t>(qn_big) * p1_q_stride, "CCSD q_ab_dense tile");
+                        w.d_vv_tile2.ensure(static_cast<size_t>(qn_big) * nv_p1_dense * npno_u, "CCSD q_vv_dense out");
+
+                        if (prof_ev) ev_g.record(w_stream);
+                        for (size_t rk = ri; rk < rj; ++rk) {
+                            const auto& rk_run = prep.runs[rk];
+                            const int npao_q = h_atom_npao[rk_run.center];
+                            const int* d_uv_map_c = d_atom_uv_map.get() + h_atom_uv_off[rk_run.center];
+                            const int* d_u_loc = w.d_atom_idx.get() + rk_run.u_loc_off;
+                            const int* d_v_loc = w.d_atom_idx.get() + rk_run.v_loc_off;
+                            dim3 grid(static_cast<unsigned int>(nv_p1_dense),
+                                      static_cast<unsigned int>((npao_u + 127) / 128), 1);
+                            ccsd_gather_qab_atom_kernel<<<grid, 128, 0, w_stream>>>(
+                                rk_run.n_q, nv_p1_dense, npao_u, npao_q,
+                                d_ribfs_b + rk_run.q_start, d_v_loc, d_u_loc, d_uv_map_c,
+                                d_qab_off.get(), d_qab_data.get(),
+                                w.d_vv_tile1.get() + static_cast<size_t>(rk_run.q_start - q_start_big) * p1_q_stride);
+                            CHECK_CUDA(cudaGetLastError());
+                        }
+                        if (prof_ev) {
+                            ev_h.record(w_stream);
+                            CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                            ev_qab_gath_s += ev_ms(ev_g, ev_h);
+                        }
+
+                        // ONE big contiguous DGEMM across all coalesced atoms: out [qn_big * nv_p1, npno_u] = qab * X_ij
+                        CHECK_CUBLAS(cublasDgemm(
+                            w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            npno_u, qn_big * nv_p1_dense, npao_u,
+                            &one, d_X_ij, npno_u, w.d_vv_tile1.get(), npao_u,
+                            &zero, w.d_vv_tile2.get(), npno_u));
+
+                        // ONE big strided-batched B_vv_raw across all qn_big (first npao_u rows ARE pair_paos!)
+                        CHECK_CUBLAS(cublasDgemmStridedBatched(
+                            w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                            npno_u, npno_u, npao_u,
+                            &one, w.d_vv_tile2.get(), npno_u, static_cast<long long>(nv_p1_dense) * npno_u,
+                            d_X_ij, npno_u, 0LL,
+                            &zero, p_B_vv + static_cast<size_t>(q_start_big) * vv_row_elems, npno_u,
+                            static_cast<long long>(vv_row_elems), qn_big));
+
+                        // Direct beta=1.0 K_iovv/K_jovv accumulation (zero d_tmp_K, zero scatter-add!)
+                        if (is_strong) {
+                            const int vp1 = nv_p1_dense * npno_u;
+                            const int ldc_k = npao_ext * npno_u;
+                            CHECK_CUBLAS(cublasDgemm(
+                                w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                vp1, nlmo_u, qn_big,
+                                &one, w.d_vv_tile2.get(), vp1,
+                                w.d_C_io.get() + static_cast<size_t>(q_start_big) * nlmo_u, nlmo_u,
+                                &one, w.d_K_iovv.get(), ldc_k));
+                            if (off_diag) {
+                                CHECK_CUBLAS(cublasDgemm(
+                                    w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                    vp1, nlmo_u, qn_big,
+                                    &one, w.d_vv_tile2.get(), vp1,
+                                    w.d_C_jo.get() + static_cast<size_t>(q_start_big) * nlmo_u, nlmo_u,
+                                    &one, w.d_K_jovv.get(), ldc_k));
+                            }
+                        }
+
+                        // Sub-pass 2 (Path 2 dual contraction on E = [npao_u..npao_ext-1] when npno_u > mul_od * nlmo_u)
+                        if (use_dual_E_dense) {
+                            w.d_vv_tile3.ensure(tmp_E_dense_elems, "CCSD tmp_E_dense");
+                            CHECK_CUDA(cudaMemsetAsync(w.d_vv_tile3.get(), 0, tmp_E_dense_elems * sizeof(double), w_stream));
+                            const size_t eu = static_cast<size_t>(n_e_dense) * static_cast<size_t>(npao_u);
+                            const int q_stepE = static_cast<int>(std::max<size_t>(
+                                1, std::min<size_t>(qn_big, (per_stream_tile_budget / 2) / std::max<size_t>(1, eu * sizeof(double)))));
+                            size_t rk = ri;
+                            while (rk < rj) {
+                                int qn_e = 0;
+                                size_t rl = rk;
+                                const int q_start_e = prep.runs[rk].q_start;
+                                if (prep.runs[rk].n_q <= q_stepE) {
+                                    while (rl < rj && qn_e + prep.runs[rl].n_q <= q_stepE) {
+                                        qn_e += prep.runs[rl].n_q;
+                                        ++rl;
+                                    }
+                                    w.d_vv_tile1.ensure(static_cast<size_t>(qn_e) * eu, "CCSD q_ab_E_dense");
+                                    if (prof_ev) ev_g.record(w_stream);
+                                    for (size_t rm = rk; rm < rl; ++rm) {
+                                        const auto& rm_run = prep.runs[rm];
+                                        const int npao_q = h_atom_npao[rm_run.center];
+                                        const int* d_uv_map_c = d_atom_uv_map.get() + h_atom_uv_off[rm_run.center];
+                                        const int* d_u_loc = w.d_atom_idx.get() + rm_run.u_loc_off;
+                                        const int* d_v_loc = w.d_atom_idx.get() + rm_run.v_loc_off;
+                                        dim3 grid(static_cast<unsigned int>(n_e_dense),
+                                                  static_cast<unsigned int>((npao_u + 127) / 128), 1);
+                                        ccsd_gather_qab_atom_kernel<<<grid, 128, 0, w_stream>>>(
+                                            rm_run.n_q, n_e_dense, npao_u, npao_q,
+                                            d_ribfs_b + rm_run.q_start, d_v_loc + npao_u, d_u_loc, d_uv_map_c,
+                                            d_qab_off.get(), d_qab_data.get(),
+                                            w.d_vv_tile1.get() + static_cast<size_t>(rm_run.q_start - q_start_e) * eu);
+                                        CHECK_CUDA(cudaGetLastError());
+                                    }
+                                    if (prof_ev) {
+                                        ev_h.record(w_stream);
+                                        CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                                        ev_qab_gath_s += ev_ms(ev_g, ev_h);
+                                    }
+                                    CHECK_CUBLAS(cublasDgemm(
+                                        w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                        static_cast<int>(eu), nm_comb, qn_e,
+                                        &one, w.d_vv_tile1.get(), static_cast<int>(eu),
+                                        d_C_ijo_ptr + static_cast<size_t>(q_start_e) * nm_comb, nm_comb,
+                                        &one, w.d_vv_tile3.get(), static_cast<int>(eu)));
+                                    rk = rl;
+                                } else {
+                                    const auto& rk_run = prep.runs[rk];
+                                    const int npao_q = h_atom_npao[rk_run.center];
+                                    const int* d_uv_map_c = d_atom_uv_map.get() + h_atom_uv_off[rk_run.center];
+                                    const int* d_u_loc = w.d_atom_idx.get() + rk_run.u_loc_off;
+                                    const int* d_v_loc = w.d_atom_idx.get() + rk_run.v_loc_off;
+                                    w.d_vv_tile1.ensure(static_cast<size_t>(q_stepE) * eu, "CCSD q_ab_E_sub");
+                                    for (int q_sub = 0; q_sub < rk_run.n_q; q_sub += q_stepE) {
+                                        const int qn = std::min(q_stepE, rk_run.n_q - q_sub);
+                                        const int q_abs = rk_run.q_start + q_sub;
+                                        if (prof_ev) ev_g.record(w_stream);
+                                        dim3 grid(static_cast<unsigned int>(n_e_dense),
+                                                  static_cast<unsigned int>((npao_u + 127) / 128), 1);
+                                        ccsd_gather_qab_atom_kernel<<<grid, 128, 0, w_stream>>>(
+                                            qn, n_e_dense, npao_u, npao_q,
+                                            d_ribfs_b + q_abs, d_v_loc + npao_u, d_u_loc, d_uv_map_c,
+                                            d_qab_off.get(), d_qab_data.get(), w.d_vv_tile1.get());
+                                        CHECK_CUDA(cudaGetLastError());
+                                        if (prof_ev) {
+                                            ev_h.record(w_stream);
+                                            CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                                            ev_qab_gath_s += ev_ms(ev_g, ev_h);
+                                        }
+                                        CHECK_CUBLAS(cublasDgemm(
+                                            w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                            static_cast<int>(eu), nm_comb, qn,
+                                            &one, w.d_vv_tile1.get(), static_cast<int>(eu),
+                                            d_C_ijo_ptr + static_cast<size_t>(q_abs) * nm_comb, nm_comb,
+                                            &one, w.d_vv_tile3.get(), static_cast<int>(eu)));
+                                    }
+                                    ++rk;
+                                }
+                            }
+                            // Direct beta=1.0 strided-batched write into d_K_iovv[:, npao_u..npao_ext-1, :] (zero scatter!)
+                            CHECK_CUBLAS(cublasDgemmStridedBatched(
+                                w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                npno_u, n_e_dense, npao_u,
+                                &one, d_X_ij, npno_u, 0LL,
+                                w.d_vv_tile3.get(), npao_u, static_cast<long long>(eu),
+                                &one, w.d_K_iovv.get() + static_cast<size_t>(npao_u) * npno_u, npno_u,
+                                static_cast<long long>(npao_ext) * npno_u, nlmo_u));
+                            if (off_diag) {
+                                CHECK_CUBLAS(cublasDgemmStridedBatched(
+                                    w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    npno_u, n_e_dense, npao_u,
+                                    &one, d_X_ij, npno_u, 0LL,
+                                    w.d_vv_tile3.get() + static_cast<size_t>(nlmo_u) * eu, npao_u,
+                                    static_cast<long long>(eu),
+                                    &one, w.d_K_jovv.get() + static_cast<size_t>(npao_u) * npno_u, npno_u,
+                                    static_cast<long long>(npao_ext) * npno_u, nlmo_u));
+                            }
+                        }
+
+                        ri = rj;
+                        continue;
+                    }
+
+                    // Sparse RI atom (or tight tile cap): compact active (U_c, V_c) path.
+                    const auto& run = run0;
                     const int npao_q = h_atom_npao[run.center];
                     const int* d_uv_map_c = d_atom_uv_map.get() + h_atom_uv_off[run.center];
                     const int* d_u_pao = w.d_atom_idx.get() + run.u_pao_off;
@@ -5073,7 +5377,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         is_strong && (n_e > 0) && (npno_u > nm_comb) &&
                         (tmp_E_elems * sizeof(double) <= per_stream_tile_budget / 2);
 
-                    // Sub-pass 1: X_c-first on either all V_c (Path 1) or U_c only (Path 2).
                     const int nv_p1 = use_dual_E ? run.n_u : run.n_v;
                     const size_t per_q_p1 =
                         (static_cast<size_t>(nv_p1) * run.n_u + static_cast<size_t>(nv_p1) * npno_u) * sizeof(double);
@@ -5102,14 +5405,12 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             ev_qab_gath_s += ev_ms(ev_g, ev_h);
                         }
 
-                        // ONE big contiguous DGEMM: out_c [qn * nv_p1, npno_u] = qab_c [qn * nv_p1, n_u] * X_c [n_u, npno_u]
                         CHECK_CUBLAS(cublasDgemm(
                             w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                             npno_u, qn * nv_p1, run.n_u,
                             &one, d_X_c_ptr, npno_u, w.d_vv_tile1.get(), run.n_u,
                             &zero, w.d_vv_tile2.get(), npno_u));
 
-                        // B_vv_raw[q] [npno_u, npno_u] = X_c^T * out_c[q, 0..n_u-1, :] (zero extract_cols copy!)
                         CHECK_CUBLAS(cublasDgemmStridedBatched(
                             w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                             npno_u, npno_u, run.n_u,
@@ -5135,7 +5436,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         }
                     }
 
-                    // Sub-pass 2 (Path 2 dual contraction on E_c = V_c \ U_c when npno_u > mul_od * nlmo_u):
                     if (use_dual_E) {
                         w.d_vv_tile3.ensure(tmp_E_elems, "CCSD tmp_E_dual");
                         CHECK_CUDA(cudaMemsetAsync(w.d_vv_tile3.get(), 0, tmp_E_elems * sizeof(double), w_stream));
@@ -5163,7 +5463,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                 ev_qab_gath_s += ev_ms(ev_g, ev_h);
                             }
 
-                            // tmp_E [nm_comb, n_e * n_u] += C_ijo_q^T * qab_E [qn, n_e * n_u]
                             CHECK_CUBLAS(cublasDgemm(
                                 w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                                 eu, nm_comb, qn,
@@ -5171,7 +5470,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                 d_C_ijo_ptr + static_cast<size_t>(q_abs) * nm_comb, nm_comb,
                                 &one, w.d_vv_tile3.get(), eu));
                         }
-                        // tmp_K_E [nm_comb * n_e, npno_u] = tmp_E [nm_comb * n_e, n_u] * X_c [n_u, npno_u]
                         CHECK_CUBLAS(cublasDgemm(
                             w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                             npno_u, nm_comb * n_e, run.n_u,
@@ -5184,6 +5482,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             w.d_K_iovv.get(), off_diag ? w.d_K_jovv.get() : nullptr);
                         CHECK_CUDA(cudaGetLastError());
                     }
+                    ++ri;
                 }
             } else if (!is_strong) {
                 const size_t per_q_vv =
@@ -5901,10 +6200,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
     }
 
+    const double t_total_s = secs_since(t_upload0);
     outfile->Printf(
-        "\n    cuEST CCSD PNO Integrals summary: upload=%.3fs, chol+small=%.3fs, q_ov+K=%.3fs, q_vv+J=%.3fs, nonproj=%.3fs, contract+d2h=%.3fs\n"
+        "\n    cuEST CCSD PNO Integrals summary: total=%.3fs, upload=%.3fs, chol+small=%.3fs, q_ov+K=%.3fs, q_vv+J=%.3fs, nonproj=%.3fs, contract+d2h=%.3fs\n"
         "      unique_pairs=%d, chol_chunks=%zu, streams=%d, df=%s, q_state=%s (%.1f MiB), ints=%s (%.1f MiB), potrf_fallbacks=%zu\n\n",
-        t_upload_s, t_chol_s, t_ov_s, t_vv_s, t_nonproj_s, t_contract_d2h_s,
+        t_total_s, t_upload_s, t_chol_s, t_ov_s, t_vv_s, t_nonproj_s, t_contract_d2h_s,
         n_upairs, n_chunks, n_workers, df_on_gpu ? "GPU-resident" : "host-streamed",
         q_resident ? "GPU-resident" : "host/disk-streamed",
         static_cast<double>(q_lccsd_total_bytes) / (1024.0 * 1024.0),
