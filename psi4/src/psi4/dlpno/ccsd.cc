@@ -1988,11 +1988,19 @@ template<bool crude> void DLPNOCCSD::pair_prescreening() {
         int n_lmo_pairs_init = ij_to_i_j_.size();
 
         const std::vector<double>& e_ijs_crude = compute_pair_energies<true>();
+        double min_offdiag_e = 1.0e300;
+        for (int ij = 0; ij < n_lmo_pairs_init; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
+            if (i != j) {
+                min_offdiag_e = std::min(min_offdiag_e, std::fabs(e_ijs_crude[ij]));
+            }
+        }
         de_lmp2_eliminated_ = filter_pairs<true>(e_ijs_crude);
 
         int n_lmo_pairs_final = ij_to_i_j_.size();
         int n_eliminated_pairs = n_lmo_pairs_init - n_lmo_pairs_final;
         brueckner_prev_crude_elim_ = n_eliminated_pairs;
+        brueckner_prev_crude_min_e_ = min_offdiag_e;
 
         outfile->Printf("    Eliminated Pairs (SC-LMP2)         = %d\n", n_eliminated_pairs);
         outfile->Printf("    Surviving Pairs                    = %d\n", n_lmo_pairs_final);
@@ -3566,27 +3574,6 @@ void DLPNOCCSD::lccsd_iterations() {
         }
     }
 
-    // Determine effective inner LCCSD tolerances (loosened on early Brueckner macro-iterations,
-    // guaranteed full E_CONVERGENCE / R_CONVERGENCE before accepting Brueckner convergence).
-    const double base_e_conv = options_.get_double("E_CONVERGENCE");
-    const double base_r_conv = options_.get_double("R_CONVERGENCE");
-    double e_conv_eff = base_e_conv;
-    double r_conv_eff = base_r_conv;
-    brueckner_last_solve_tight_ = true;
-    if (brueckner_orbs_ && !brueckner_force_tight_) {
-        const double brk_r_conv = options_.get_double("BRUECKNER_ORBS_R_CONVERGENCE");
-        if (brueckner_prev_t1_max_ < 0.0) {
-            const double cap = std::min(1e-4, 10.0 * brk_r_conv);
-            r_conv_eff = std::max(base_r_conv, cap);
-            e_conv_eff = std::max(base_e_conv, cap);
-        } else if (brueckner_prev_t1_max_ >= 5.0 * brk_r_conv) {
-            const double dyn = std::min(1e-4, 0.02 * brueckner_prev_t1_max_);
-            r_conv_eff = std::max(base_r_conv, dyn);
-            e_conv_eff = std::max(base_e_conv, dyn);
-        }
-        brueckner_last_solve_tight_ = (r_conv_eff <= base_r_conv && e_conv_eff <= base_e_conv);
-    }
-
 #ifdef USING_cuEST
     if (gpu_ccsd_state_) {
         gpu_ccsd_state_->set_bare_fock_terms(Fkc_bar_bare_, Fai_bar_bare_);
@@ -3621,8 +3608,6 @@ void DLPNOCCSD::lccsd_iterations() {
             Tt_iajb_,
             e_lccsd_,
             de_weak_,
-            e_conv_eff,
-            r_conv_eff,
         };
         if (solve_lccsd_gpu(gpu_lccsd_args)) {
             return;
@@ -3699,8 +3684,8 @@ void DLPNOCCSD::lccsd_iterations() {
 #endif
 
     outfile->Printf("\n  ==> Local CCSD <==\n\n");
-    outfile->Printf("    E_CONVERGENCE = %.2e\n", e_conv_eff);
-    outfile->Printf("    R_CONVERGENCE = %.2e\n\n", r_conv_eff);
+    outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
+    outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
     outfile->Printf("                      Corr. Energy    Delta E     Max R1     Max R2     Time (s)\n");
 
     // => Initialize Residuals and Amplitudes <= //
@@ -3906,9 +3891,9 @@ void DLPNOCCSD::lccsd_iterations() {
         double r_curr1 = *max_element(R_ia_rms.begin(), R_ia_rms.end());
         double r_curr2 = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
 
-        r_converged = (fabs(r_curr1) < r_conv_eff);
-        r_converged &= (fabs(r_curr2) < r_conv_eff);
-        e_converged = (fabs(e_curr - e_prev) < e_conv_eff);
+        r_converged = (fabs(r_curr1) < options_.get_double("R_CONVERGENCE"));
+        r_converged &= (fabs(r_curr2) < options_.get_double("R_CONVERGENCE"));
+        e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
 
         std::time_t time_stop = std::time(nullptr);
 
@@ -3954,29 +3939,35 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Compute Metric");
 
     // On Brueckner macro-iterations >= 1, skip redundant crude prescreening when safe:
-    //  (a) If Iter 0 eliminated zero pairs in crude prescreening, run dipole screening + refined domains directly
-    //      (exact: zero pairs lost, de_lmp2_eliminated_ = 0).
-    //  (b) If some pairs were eliminated on Iter 0, on intermediate macro-iterations (before tightening for
-    //      convergence) reuse the surviving pair list i_j_to_ij_ when Boys/PM localization preserved LMO
-    //      index ordering (min_i |<i_prev|i_curr>| > 0.90); the final tight pass always re-runs full crude
-    //      prescreening so de_dipole_ and de_lmp2_eliminated_ are exact on the converged Brueckner orbitals.
+    //  (a) Exact fast-path: if the prior crude prescreening eliminated zero pairs with comfortable margin
+    //      (min |e_ij| > 5 * T_CUT_PAIRS_MP2_), run dipole screening + refined domains directly
+    //      (0 pairs lost, de_lmp2_eliminated_ = 0).
+    //  (b) Intermediate pair-reuse fast-path: when pairs were eliminated previously, AFTER the initial
+    //      large orbital relaxation has settled (prev Max R1 < 5e-3) and BEFORE the final convergence
+    //      band (prev Max R1 >= 8 * BRUECKNER_ORBS_R_CONVERGENCE), reuse surviving pairs i_j_to_ij_ when
+    //      Boys/PM localization preserved LMO ordering (min_i |<i_prev|i_curr>| > 0.99). The final
+    //      converging pass always runs exact crude prescreening so de_dipole_ and de_lmp2_eliminated_
+    //      are exact on the converged Brueckner orbitals without adding extra macro-iterations.
     bool skip_crude_prescreen = false;
     bool skip_crude_reuse_pairs = false;
     if (brueckner_orbs_ && brueckner_iter_) {
         const double brk_r_conv = options_.get_double("BRUECKNER_ORBS_R_CONVERGENCE");
-        const bool need_exact_prescreen =
-            brueckner_force_tight_ ||
-            (brueckner_prev_t1_max_ >= 0.0 && brueckner_prev_t1_max_ < 5.0 * brk_r_conv);
-        if (brueckner_prev_crude_elim_ == 0) {
+        const bool exact_zero_elim =
+            (brueckner_prev_crude_elim_ == 0) && (brueckner_prev_crude_min_e_ > 5.0 * T_CUT_PAIRS_MP2_);
+        const bool intermediate_band =
+            !brueckner_force_exact_prescreen_ &&
+            (brueckner_prev_t1_max_ >= 8.0 * brk_r_conv) &&
+            (brueckner_prev_t1_max_ < 5.0e-3);
+        if (exact_zero_elim) {
             skip_crude_prescreen = true;
             skip_crude_reuse_pairs = false;
-        } else if (!need_exact_prescreen && brueckner_prev_crude_elim_ > 0 && brueckner_prev_C_lmo_) {
+        } else if (intermediate_band && brueckner_prev_crude_elim_ > 0 && brueckner_prev_C_lmo_) {
             auto ovl = linalg::triplet(brueckner_prev_C_lmo_, reference_wavefunction_->S(), C_lmo_, true, false, false);
             double min_diag = 1.0;
             for (int i = 0; i < ovl->nrow(); ++i) {
                 min_diag = std::min(min_diag, std::fabs(ovl->get(i, i)));
             }
-            if (min_diag > 0.90) {
+            if (min_diag > 0.99) {
                 skip_crude_prescreen = true;
                 skip_crude_reuse_pairs = true;
             }
@@ -4185,9 +4176,9 @@ double DLPNOCCSD::compute_energy() {
         const double BRUECKNER_R_CONV = options_.get_double("BRUECKNER_ORBS_R_CONVERGENCE");
 
         brueckner_prev_t1_max_ = -1.0;
-        brueckner_force_tight_ = false;
-        brueckner_last_solve_tight_ = true;
+        brueckner_force_exact_prescreen_ = false;
         brueckner_prev_crude_elim_ = -1;
+        brueckner_prev_crude_min_e_ = 0.0;
         brueckner_skipped_crude_on_elim_ = false;
         brueckner_prev_C_lmo_.reset();
 
@@ -4205,14 +4196,14 @@ double DLPNOCCSD::compute_energy() {
 
             outfile->Printf("\n    Brueckner Iteration %d: Energy = %16.12f, Max R1 = %10.3e\n", iteration, e_dlpno_ccsd, T1_max);
 
-            const bool exact_final_pass = brueckner_last_solve_tight_ && !brueckner_skipped_crude_on_elim_;
+            const bool exact_final_pass = !brueckner_skipped_crude_on_elim_;
             if (fabs(T1_max) < BRUECKNER_R_CONV && exact_final_pass) {
                 brueckner_converged = true;
                 outfile->Printf("    Brueckner orbital optimization converged in %d iterations!\n", iteration);
                 break;
             } else if (fabs(T1_max) < BRUECKNER_R_CONV && !exact_final_pass) {
-                outfile->Printf("    Brueckner Max R1 below threshold under accelerated intermediate pass; running exact tight verification pass...\n");
-                brueckner_force_tight_ = true;
+                outfile->Printf("    Brueckner Max R1 below threshold on reused-pair pass; running exact prescreening verification pass...\n");
+                brueckner_force_exact_prescreen_ = true;
             } else if (iteration >= BRUECKNER_MAXITER) {
                 outfile->Printf("    WARNING: Brueckner orbital optimization did not converge in %d iterations! Max R1 = %10.3e\n", iteration, T1_max);
                 break;

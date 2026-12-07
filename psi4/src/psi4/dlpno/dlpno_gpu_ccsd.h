@@ -367,9 +367,6 @@ struct DlpnoGpuLccsdArgs {
     std::vector<SharedMatrix>& Tt_iajb;
     double& e_lccsd;
     double& de_weak;
-    // Optional dynamic inner convergence overrides (> 0 overrides options E_CONVERGENCE / R_CONVERGENCE)
-    double e_conv_override = -1.0;
-    double r_conv_override = -1.0;
 };
 
 /**
