@@ -3323,8 +3323,10 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
 
     // 5. Run Full GPU-Resident LCCSD Iterations!
     outfile->Printf("\n  ==> Local CCSD (cuEST GPU-Resident Solver) <==\n\n");
-    const double e_conv = args.options.get_double("E_CONVERGENCE");
-    const double r_conv = args.options.get_double("R_CONVERGENCE");
+    const double e_conv =
+        (args.e_conv_override > 0.0) ? args.e_conv_override : args.options.get_double("E_CONVERGENCE");
+    const double r_conv =
+        (args.r_conv_override > 0.0) ? args.r_conv_override : args.options.get_double("R_CONVERGENCE");
     const int max_iteration = args.options.get_int("DLPNO_MAXITER");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", e_conv);
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", r_conv);

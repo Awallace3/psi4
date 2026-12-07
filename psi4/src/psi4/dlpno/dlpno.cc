@@ -2474,8 +2474,11 @@ void DLPNO::compute_qia_cuest() {
     }
 
     // Cache cuESTMOInts plan + J^{+1/2} for CCSD / CCSD(T) reuse in compute_qij_qab_cuest() when budget-safe.
+    // For Brueckner orbitals (reused across macro-iterations), allow up to eff_budget / 5 (20%) while keeping
+    // 80% of free VRAM for PNO integrals and GPU-resident LCCSD.
+    const size_t df_cache_cap = brueckner_orbs_ ? (eff_budget / 5) : (eff_budget / 8);
     if (!reused_df_cache && algorithm_ != DLPNOMethod::MP2 &&
-        (plan_persistent + jhalf_bytes) <= (eff_budget / 8)) {
+        (plan_persistent + jhalf_bytes) <= df_cache_cap) {
         auto cache = std::make_unique<CuestDfPlanCache>();
         cache->mo_ints = std::move(local_mo_ints);
         cache->d_Jhalf = local_d_Jhalf.release();
@@ -3080,7 +3083,7 @@ void DLPNO::compute_qij_qab_cuest() {
         timer_off("(mn|K)->(ab|K)");
     }
 
-    if (brueckner_orbs_ && !reused_df_cache && (plan_persistent + jhalf_bytes) <= (budget / 8)) {
+    if (brueckner_orbs_ && !reused_df_cache && (plan_persistent + jhalf_bytes) <= (budget / 5)) {
         auto cache = std::make_unique<CuestDfPlanCache>();
         cache->mo_ints = std::move(local_mo_ints);
         cache->d_Jhalf = local_d_Jhalf.release();

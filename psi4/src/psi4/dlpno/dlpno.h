@@ -457,6 +457,14 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<SharedMatrix> Fai_bar_bare_;
     std::vector<SharedMatrix> Fkc_bare_;
 
+    // Brueckner macro-iteration state for dynamic inner tolerances and crude prescreening reuse
+    double brueckner_prev_t1_max_ = -1.0;
+    bool brueckner_force_tight_ = false;
+    bool brueckner_last_solve_tight_ = true;
+    int brueckner_prev_crude_elim_ = -1;
+    bool brueckner_skipped_crude_on_elim_ = false;
+    SharedMatrix brueckner_prev_C_lmo_;
+
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
     double e_lccsd_; ///< raw (uncorrected) local CCSD correlation energy
 

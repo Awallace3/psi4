@@ -3775,6 +3775,18 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     double t_contract_d2h_s = 0.0;
     size_t n_chunks = 0;
 
+    // Optional per-stage CUDA event profiler (enabled via PSI4_DLPNO_GPU_PROFILE=1; zero cost when unset).
+    const bool prof_ev = (std::getenv("PSI4_DLPNO_GPU_PROFILE") != nullptr);
+    CcsdCudaEvent ev_a, ev_b, ev_c, ev_d, ev_e, ev_f, ev_g, ev_h;
+    double ev_potrf_s = 0.0, ev_small_s = 0.0, ev_qov_gemm_s = 0.0, ev_qov_trsm_s = 0.0;
+    double ev_qab_gath_s = 0.0, ev_qvv_tot_s = 0.0, ev_qvv_trsm_s = 0.0;
+    double ev_nonproj_g_s = 0.0, ev_nonproj_h_s = 0.0, ev_final_s = 0.0;
+    auto ev_ms = [](const CcsdCudaEvent& s, const CcsdCudaEvent& e) -> double {
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, s.get(), e.get()));
+        return static_cast<double>(ms) * 1e-3;
+    };
+
     const double one = 1.0, zero = 0.0;
 
     int pos = 0;
@@ -3825,6 +3837,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                        cudaMemcpyHostToDevice, stream_handle));
         }
 
+        if (prof_ev) ev_a.record(stream_handle);
         ccsd_gather_metric_padded_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
             B, A, naux, d_spans.get(), d_chunk_ribfs.get(), d_full_metric.get(), d_L_chunk.get());
         CHECK_CUDA(cudaGetLastError());
@@ -3837,11 +3850,13 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                    cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUSOLVER(cusolverDnDpotrfBatched(
             cusolver_handle, CUBLAS_FILL_MODE_LOWER, A, d_L_ptrs.get(), A, d_potrf_info.get(), B));
+        if (prof_ev) ev_b.record(stream_handle);
 
         std::vector<int> h_potrf_info(B, 0);
         CHECK_CUDA(cudaMemcpyAsync(h_potrf_info.data(), d_potrf_info.get(), B * sizeof(int),
                                    cudaMemcpyDeviceToHost, stream_handle));
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        if (prof_ev) ev_potrf_s += ev_ms(ev_a, ev_b);
         t_chol_s += secs_since(tc0);
 
         // ---- Pack chunk-level pair index arrays once & run chunk-batched Step 3.1 TRSMs (Phase 7A) ----
@@ -3914,6 +3929,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             df_on_gpu && !valid_small_b.empty() && (2 * small_tot_el * sizeof(double) <= tile_scratch_budget);
 
         if (chunk_small_batched) {
+            if (prof_ev) ev_a.record(stream_handle);
             d_small_B_chunk.ensure(small_tot_el, "CCSD small_B_chunk");
             CHECK_CUDA(cudaMemsetAsync(d_small_B_chunk.get(), 0, small_tot_el * sizeof(double), stream_handle));
 
@@ -4015,6 +4031,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 CHECK_CUBLAS(cublasDtrsmBatched(
                     cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
                     W_max_chk, A, &one, d_L_str_ptrs.get(), A, d_C_str_ptrs.get(), W_max_chk, B_str));
+            }
+            if (prof_ev) {
+                ev_b.record(stream_handle);
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                ev_small_s += ev_ms(ev_a, ev_b);
             }
         }
         t_chol_s += secs_since(ts_chk0);
@@ -4217,6 +4238,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
             // ---- Step 3.2: B_ov [naux_u, nlmo_u * npno_u] (+ K_oviv/K_ovjv for strong pairs in ONE qia pass!) ----
             auto tov0 = clock::now();
+            if (prof_ev) ev_a.record(stream_handle);
             const size_t ov_row_elems = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npno_u);
             d_B_ov.ensure(static_cast<size_t>(naux_u) * ov_row_elems, "CCSD B_ov");
 
@@ -4341,9 +4363,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             }
 
             // L_ij * B_ov = q_ov_raw
+            if (prof_ev) ev_b.record(stream_handle);
             CHECK_CUBLAS(cublasDtrsm(
                 cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
                 static_cast<int>(ov_row_elems), naux_u, &one, d_L_ij, A, d_B_ov.get(), static_cast<int>(ov_row_elems)));
+            if (prof_ev) ev_c.record(stream_handle);
             t_ov_s += secs_since(tov0);
 
             // ---- Step 3.3: B_vv [naux_u, npno_u^2] (+ K_iovv/K_jovv for strong pairs, reusing q_vv_partial!) ----
@@ -4362,6 +4386,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
                     if (df_on_gpu) {
+                        if (prof_ev) ev_g.record(stream_handle);
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(npao_u), 1);
                         ccsd_gather_qab_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, npao_u, npao_u, nbf,
@@ -4370,6 +4395,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             d_atom_uv_off.get(), d_atom_uv_map.get(),
                             d_qab_off.get(), d_qab_data.get(), d_vv_tile1.get());
                         CHECK_CUDA(cudaGetLastError());
+                        if (prof_ev) {
+                            ev_h.record(stream_handle);
+                            CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                            ev_qab_gath_s += ev_ms(ev_g, ev_h);
+                        }
                     } else {
                         const size_t el = static_cast<size_t>(qn) * npao_u * npao_u;
                         h_stage_in2.ensure(el, "CCSD host q_vv_pao");
@@ -4431,6 +4461,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
                     if (df_on_gpu) {
+                        if (prof_ev) ev_g.record(stream_handle);
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(npao_u), 1);
                         ccsd_gather_qab_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, npao_u, npao_ext, nbf,
@@ -4439,6 +4470,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             d_atom_uv_off.get(), d_atom_uv_map.get(),
                             d_qab_off.get(), d_qab_data.get(), d_vv_tile1.get());
                         CHECK_CUDA(cudaGetLastError());
+                        if (prof_ev) {
+                            ev_h.record(stream_handle);
+                            CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                            ev_qab_gath_s += ev_ms(ev_g, ev_h);
+                        }
                     } else {
                         const size_t el = static_cast<size_t>(qn) * npao_u * npao_ext;
                         h_stage_in2.ensure(el, "CCSD host q_ab_ext");
@@ -4501,9 +4537,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             }
 
             // L_ij * B_vv = q_vv_raw
+            if (prof_ev) ev_d.record(stream_handle);
             CHECK_CUBLAS(cublasDtrsm(
                 cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
                 static_cast<int>(vv_row_elems), naux_u, &one, d_L_ij, A, d_B_vv.get(), static_cast<int>(vv_row_elems)));
+            if (prof_ev) ev_e.record(stream_handle);
             t_vv_s += secs_since(tvv0);
 
             // ---- Step 3.4: Strong-pair final non-projected J_ikac & K_iakc projections via grouped-batched GEMM ----
@@ -4597,6 +4635,10 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 if (n_tasks > 0) {
                     d_nonproj_idx.ensure(std::max<size_t>(1, h_np_idx.size()), "CCSD nonproj_idx");
                     d_np_descs.ensure(n_tasks, "CCSD nonproj_descs");
+                    if (prof_ev) {
+                        ev_nonproj_h_s += secs_since(tnp0);
+                        ev_g.record(stream_handle);
+                    }
                     CHECK_CUDA(cudaMemcpyAsync(d_nonproj_idx.get(), h_np_idx.data(), h_np_idx.size() * sizeof(int),
                                                cudaMemcpyHostToDevice, stream_handle));
                     CHECK_CUDA(cudaMemcpyAsync(d_np_descs.get(), h_np_descs.data(), n_tasks * sizeof(NonProjGatherDesc),
@@ -4654,12 +4696,18 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         be_a.data(),
                         d_np_C.get(), ldc_a.data(),
                         static_cast<int>(gs_a.size()), gs_a.data()));
+                    if (prof_ev) {
+                        ev_h.record(stream_handle);
+                        CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                        ev_nonproj_g_s += ev_ms(ev_g, ev_h);
+                    }
                 }
                 t_nonproj_s += secs_since(tnp0);
             }
 
             // ---- Step 3.5: Final contractions (K_mibj, J_ijmb, K_ivvv) + D2H + Host scatter ----
             auto tcd0 = clock::now();
+            if (prof_ev) ev_f.record(stream_handle);
             const size_t ov_el = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npno_u);
             const size_t vvv_el = static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u);
             if (!ints_resident) {
@@ -4741,6 +4789,15 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                                    n_iv * sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
                     }
                 }
+            }
+            if (prof_ev) {
+                ev_h.record(stream_handle);
+                CHECK_CUDA(cudaEventSynchronize(ev_h.get()));
+                ev_qov_gemm_s += ev_ms(ev_a, ev_b);
+                ev_qov_trsm_s += ev_ms(ev_b, ev_c);
+                ev_qvv_tot_s += ev_ms(ev_c, ev_d);
+                ev_qvv_trsm_s += ev_ms(ev_d, ev_e);
+                ev_final_s += ev_ms(ev_f, ev_h);
             }
 
             if (ints_resident) {
@@ -5078,6 +5135,14 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         ints_resident ? "GPU-resident" : "host",
         static_cast<double>(ints_total_bytes) / (1024.0 * 1024.0),
         fallback_pairs.size());
+    if (prof_ev) {
+        const double ev_qvv_gemm_s = std::max(0.0, ev_qvv_tot_s - ev_qab_gath_s);
+        outfile->Printf(
+            "    cuEST CCSD PNO Integrals gpu-events: potrf=%.3fs, small=%.3fs, qov_gemm=%.3fs, qov_trsm=%.3fs, "
+            "qab_gath=%.3fs, qvv_gemm=%.3fs, qvv_trsm=%.3fs, nonproj_g=%.3fs (host=%.3fs), final=%.3fs\n\n",
+            ev_potrf_s, ev_small_s, ev_qov_gemm_s, ev_qov_trsm_s,
+            ev_qab_gath_s, ev_qvv_gemm_s, ev_qvv_trsm_s, ev_nonproj_g_s, ev_nonproj_h_s, ev_final_s);
+    }
 
     return fallback_pairs;
 }
