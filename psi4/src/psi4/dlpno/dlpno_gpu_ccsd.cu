@@ -273,6 +273,19 @@ __global__ void ccsd_gather_metric_padded_kernel(
     }
 }
 
+// Initialize B identity matrices [B, A, A] (col-major) for batched triangular inversion L * L_inv = I.
+__global__ void ccsd_init_identity_batched_kernel(int B, int A, double* __restrict__ d_out) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const size_t base = static_cast<size_t>(b) * static_cast<size_t>(A) * static_cast<size_t>(A);
+    const int n2 = A * A;
+    for (int t = threadIdx.x; t < n2; t += blockDim.x) {
+        const int r = t % A;
+        const int c = t / A;
+        d_out[base + t] = (r == c) ? 1.0 : 0.0;
+    }
+}
+
 // Gather q_pair [naux_u], q_io [naux_u, nlmo_u], q_jo [naux_u, nlmo_u] (if off_diag),
 // q_iv_pao [naux_u, npao_u], and q_jv_pao [naux_u, npao_u] (if off_diag) directly on GPU.
 __global__ void ccsd_gather_small_df_kernel(
@@ -3680,10 +3693,10 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     const double t_upload_s = secs_since(t_upload0);
 
     const size_t work_budget = rem_after_q - (df_on_gpu ? df_resident_bytes : 0);
-    const size_t L_chunk_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20)
-                             : (work_budget > (4ULL << 30))  ? (512ULL << 20)
+    const size_t L_chunk_cap = (work_budget > (16ULL << 30)) ? (1024ULL << 20)
+                             : (work_budget > (4ULL << 30))  ? (256ULL << 20)
                                                              : (128ULL << 20);
-    const size_t max_L_chunk_bytes = std::min<size_t>(L_chunk_cap, work_budget / 4);
+    const size_t max_L_chunk_bytes = std::min<size_t>(L_chunk_cap, work_budget / 6);
     const size_t tile_scr_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20) : (512ULL << 20);
     const size_t tile_scratch_budget =
         std::max<size_t>(16ULL << 20, std::min<size_t>(tile_scr_cap, (work_budget * 2) / 5));
@@ -3760,7 +3773,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         CcsdGpuBuf<double> d_B_pair, d_B_io, d_B_jo, d_B_iv, d_B_jv;
         CcsdGpuBuf<double> d_C_io, d_C_jo, d_C_iv, d_C_jv, d_C_ijo, d_C_ijv;
         CcsdGpuBuf<double> d_q_iv_pao, d_q_jv_pao;
-        CcsdGpuBuf<double> d_B_ov, d_B_vv, d_B_vv_tri;
+        CcsdGpuBuf<double> d_B_ov, d_B_ov_tmp, d_B_vv, d_B_vv_tri, d_B_vv_tri_out;
         CcsdGpuBuf<double> d_X_c;
         CcsdGpuBuf<double> d_ov_tile1, d_ov_tile2;
         CcsdGpuBuf<double> d_vv_tile1, d_vv_tile2, d_vv_tile3, d_tmp_K;
@@ -3803,14 +3816,16 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     // Reusable chunk-level GPU & pinned host staging buffers.
     CcsdGpuBuf<CcsdMetricPairSpan> d_spans;
     CcsdGpuBuf<int> d_chunk_ribfs, d_chunk_lmos, d_chunk_paos, d_chunk_ext_paos, d_chunk_ij_in_ext;
-    CcsdGpuBuf<double> d_L_chunk, d_small_B_chunk, d_small_C_chunk;
+    CcsdGpuBuf<double> d_L_chunk, d_L_inv_chunk, d_small_B_chunk, d_small_C_chunk;
     CcsdGpuBuf<double*> d_L_ptrs, d_L_val_ptrs, d_B_val_ptrs, d_L_str_ptrs, d_C_str_ptrs;
+    CcsdGpuBuf<double*> d_Linv_L_ptrs, d_Linv_dst_ptrs;
     CcsdGpuBuf<int> d_potrf_info;
 
     CcsdPinnedBuf<CcsdMetricPairSpan> h_spans_pin;
     CcsdPinnedBuf<int> h_chunk_ribfs_pin, h_potrf_info_pin;
     CcsdPinnedBuf<int> h_chunk_lmos_pin, h_chunk_paos_pin, h_chunk_ext_pin, h_chunk_ije_pin;
     CcsdPinnedBuf<double*> h_L_ptrs_pin, h_Lv_pin, h_Bv_pin, h_Ls_pin, h_Cs_pin;
+    CcsdPinnedBuf<double*> h_Linv_L_pin, h_Linv_dst_pin;
 
     // Global maxima & dry-run chunk sizing to size workers and pre-allocate buffers cleanly.
     size_t max_naux = 0, max_nlmo = 0, max_npao = 0, max_npao_ext = 0, max_npno = 0;
@@ -3940,11 +3955,11 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         max_atom_nq * max_pao_eff * max_npno * sizeof(double));
     const size_t est_worker_fixed_bytes =
         (max_naux + mul_od_global * (3 * max_n_io + max_n_iv_pao + 3 * max_n_iv) +
-         (q_resident ? max_weak_ov_q : max_ov_q) + (q_resident ? max_weak_vv_q : max_vv_q) + max_vv_tri_q +
+         max_ov_q + max_weak_ov_q + (q_resident ? max_weak_vv_q : max_vv_q) + 2 * max_vv_tri_q +
          max_npao * max_npno + mul_od_global * (max_k_ov + max_k_io) + max_np_in +
          (ints_resident ? 0 : (max_np_out + (mul_od_global + 1) * max_ov_el + mul_od_global * max_vvv_el))) *
         sizeof(double);
-    const size_t chunk_shared_bytes = (max_L_el + 2 * max_small_tot_el) * sizeof(double);
+    const size_t chunk_shared_bytes = (2 * max_L_el + 2 * max_small_tot_el) * sizeof(double);
     const size_t avail_for_workers =
         (work_budget > chunk_shared_bytes) ? (work_budget - chunk_shared_bytes) : (16ULL << 20);
     while (n_workers > 1) {
@@ -3962,6 +3977,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     d_B_val_ptrs.ensure(MAX_CHOL_BATCH, "CCSD B_val_ptrs");
     d_L_str_ptrs.ensure(MAX_CHOL_BATCH, "CCSD L_str_ptrs");
     d_C_str_ptrs.ensure(MAX_CHOL_BATCH, "CCSD C_str_ptrs");
+    d_Linv_L_ptrs.ensure(MAX_CHOL_BATCH, "CCSD Linv_L_ptrs");
+    d_Linv_dst_ptrs.ensure(MAX_CHOL_BATCH, "CCSD Linv_dst_ptrs");
     d_potrf_info.ensure(MAX_CHOL_BATCH, "CCSD potrf_info");
     h_spans_pin.ensure(MAX_CHOL_BATCH, "CCSD h_spans_pin");
     h_potrf_info_pin.ensure(MAX_CHOL_BATCH, "CCSD h_potrf_info_pin");
@@ -3970,6 +3987,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     h_Bv_pin.ensure(MAX_CHOL_BATCH, "CCSD h_Bv_pin");
     h_Ls_pin.ensure(MAX_CHOL_BATCH, "CCSD h_Ls_pin");
     h_Cs_pin.ensure(MAX_CHOL_BATCH, "CCSD h_Cs_pin");
+    h_Linv_L_pin.ensure(MAX_CHOL_BATCH, "CCSD h_Linv_L_pin");
+    h_Linv_dst_pin.ensure(MAX_CHOL_BATCH, "CCSD h_Linv_dst_pin");
     if (max_chunk_ribfs > 0) {
         d_chunk_ribfs.ensure(max_chunk_ribfs, "CCSD chunk ribfs");
         h_chunk_ribfs_pin.ensure(max_chunk_ribfs, "CCSD h_chunk_ribfs_pin");
@@ -3990,7 +4009,12 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         d_chunk_ij_in_ext.ensure(max_chunk_ije, "CCSD chunk ij_in_ext");
         h_chunk_ije_pin.ensure(max_chunk_ije, "CCSD h_chunk_ije_pin");
     }
-    if (max_L_el > 0) d_L_chunk.ensure(max_L_el, "CCSD L_chunk");
+    if (max_L_el > 0) {
+        d_L_chunk.ensure(max_L_el, "CCSD L_chunk");
+        if (2 * max_L_el * sizeof(double) <= work_budget / 3) {
+            d_L_inv_chunk.ensure(max_L_el, "CCSD L_inv_chunk");
+        }
+    }
     if (max_small_tot_el > 0) {
         d_small_B_chunk.ensure(max_small_tot_el, "CCSD small_B_chunk");
         d_small_C_chunk.ensure(max_small_tot_el, "CCSD small_C_chunk");
@@ -4034,9 +4058,13 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             }
             const size_t pre_ov = q_resident ? max_weak_ov_q : max_ov_q;
             const size_t pre_vv = q_resident ? max_weak_vv_q : max_vv_q;
-            if (pre_ov > 0) w.d_B_ov.ensure(pre_ov, "CCSD B_ov");
+            if (max_ov_q > 0) w.d_B_ov.ensure(max_ov_q, "CCSD B_ov");
             if (pre_vv > 0) w.d_B_vv.ensure(pre_vv, "CCSD B_vv");
-            if (max_vv_tri_q > 0) w.d_B_vv_tri.ensure(max_vv_tri_q, "CCSD B_vv_tri");
+            if (max_vv_tri_q > 0) {
+                w.d_B_vv_tri.ensure(max_vv_tri_q, "CCSD B_vv_tri");
+                w.d_B_vv_tri_out.ensure(max_vv_tri_q, "CCSD B_vv_tri_out");
+            }
+            (void)pre_ov;
             if (max_npao * max_npno > 0) w.d_X_c.ensure(max_npao * max_npno, "CCSD X_c");
             if (max_np_in > 0) w.d_nonproj_in.ensure(max_np_in, "CCSD nonproj_in");
             if (!ints_resident && max_np_out > 0) w.d_nonproj_out.ensure(max_np_out, "CCSD nonproj_out");
@@ -4469,7 +4497,39 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             }
         }
 
-        // Notify aux worker streams that chunk Cholesky + Step 3.1 small slabs are ready on GPU.
+        // Batched triangular inversion L_b * L_inv_b = I across all valid pairs in this chunk,
+        // turning per-pair sequential DTRSMs on B_ov & B_vv_tri into fully parallel Tensor-Core DTRMMs!
+        const bool use_linv_trmm =
+            !valid_small_b.empty() && (2 * static_cast<size_t>(B) * aa_stride * sizeof(double) <= work_budget / 3);
+        if (use_linv_trmm) {
+            if (prof_ev) ev_a.record(stream_handle);
+            d_L_inv_chunk.ensure(static_cast<size_t>(B) * aa_stride, "CCSD L_inv_chunk");
+            ccsd_init_identity_batched_kernel<<<static_cast<unsigned int>(B), 256, 0, stream_handle>>>(
+                B, A, d_L_inv_chunk.get());
+            CHECK_CUDA(cudaGetLastError());
+            const int B_inv = static_cast<int>(valid_small_b.size());
+            for (int vi = 0; vi < B_inv; ++vi) {
+                const int b = valid_small_b[vi];
+                h_Linv_L_pin.get()[vi] = d_L_chunk.get() + static_cast<size_t>(b) * aa_stride;
+                h_Linv_dst_pin.get()[vi] = d_L_inv_chunk.get() + static_cast<size_t>(b) * aa_stride;
+            }
+            d_Linv_L_ptrs.ensure(B_inv, "CCSD Linv_L_ptrs");
+            d_Linv_dst_ptrs.ensure(B_inv, "CCSD Linv_dst_ptrs");
+            CHECK_CUDA(cudaMemcpyAsync(d_Linv_L_ptrs.get(), h_Linv_L_pin.get(), B_inv * sizeof(double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_Linv_dst_ptrs.get(), h_Linv_dst_pin.get(), B_inv * sizeof(double*),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUBLAS(cublasDtrsmBatched(
+                cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                A, A, &one, d_Linv_L_ptrs.get(), A, d_Linv_dst_ptrs.get(), A, B_inv));
+            if (prof_ev) {
+                ev_b.record(stream_handle);
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                ev_potrf_s += ev_ms(ev_a, ev_b);
+            }
+        }
+
+        // Notify aux worker streams that chunk Cholesky + L_inv + Step 3.1 small slabs are ready on GPU.
         if (n_workers > 1) {
             ev_chunk_ready.record(stream_handle);
             for (int wi = 1; wi < n_workers; ++wi) {
@@ -4866,9 +4926,19 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 w.d_B_ov.ensure(total_ov_q, "CCSD B_ov");
                 p_B_ov = w.d_B_ov.get();
             }
+            double* p_B_ov_raw = p_B_ov;
+            if (use_linv_trmm) {
+                if (direct_q_dst) {
+                    w.d_B_ov.ensure(total_ov_q, "CCSD B_ov_raw");
+                    p_B_ov_raw = w.d_B_ov.get();
+                } else {
+                    w.d_B_ov_tmp.ensure(total_ov_q, "CCSD B_ov_tmp");
+                    p_B_ov_raw = w.d_B_ov_tmp.get();
+                }
+            }
 
             if (df_on_gpu) {
-                CHECK_CUDA(cudaMemsetAsync(p_B_ov, 0, total_ov_q * sizeof(double), w_stream));
+                CHECK_CUDA(cudaMemsetAsync(p_B_ov_raw, 0, total_ov_q * sizeof(double), w_stream));
                 const size_t m_ext = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npao_ext);
                 if (is_strong) {
                     const size_t k_ov_elems = m_ext * static_cast<size_t>(npno_u);
@@ -4926,7 +4996,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                             npno_u, qn_big * nlmo_u, npao_u,
                             &one, d_X_ij, npno_u, w.d_ov_tile1.get(), npao_ext,
-                            &zero, p_B_ov + static_cast<size_t>(q_start_big) * ov_row_elems, npno_u));
+                            &zero, p_B_ov_raw + static_cast<size_t>(q_start_big) * ov_row_elems, npno_u));
 
                         if (is_strong) {
                             CHECK_CUBLAS(cublasDgemm(
@@ -4992,7 +5062,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
                         if (run.n_u > 0) {
                             double* bov_dst = (run.n_m == nlmo_u)
-                                                  ? (p_B_ov + static_cast<size_t>(q_abs) * ov_row_elems)
+                                                  ? (p_B_ov_raw + static_cast<size_t>(q_abs) * ov_row_elems)
                                                   : w.d_ov_tile2.get();
                             CHECK_CUBLAS(cublasDgemm(
                                 w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -5003,7 +5073,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                 dim3 sgrid(static_cast<unsigned int>(qn), static_cast<unsigned int>(run.n_m), 1);
                                 ccsd_scatter_bov_atom_kernel<<<sgrid, 64, 0, w_stream>>>(
                                     qn, run.n_m, nlmo_u, npno_u, d_m_lmo,
-                                    w.d_ov_tile2.get(), p_B_ov + static_cast<size_t>(q_abs) * ov_row_elems);
+                                    w.d_ov_tile2.get(), p_B_ov_raw + static_cast<size_t>(q_abs) * ov_row_elems);
                                 CHECK_CUDA(cudaGetLastError());
                             }
                         }
@@ -5055,7 +5125,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                         npno_u, qn * nlmo_u, npao_u,
                         &one, d_X_ij, npno_u, w.d_ov_tile1.get(), npao_u,
-                        &zero, p_B_ov + static_cast<size_t>(q0) * ov_row_elems, npno_u));
+                        &zero, p_B_ov_raw + static_cast<size_t>(q0) * ov_row_elems, npno_u));
                     if (q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(w_stream));
                 }
             } else {
@@ -5103,7 +5173,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         w_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                         npno_u, qn * nlmo_u, npao_u,
                         &one, d_X_ij, npno_u, w.d_ov_tile2.get(), npao_u,
-                        &zero, p_B_ov + static_cast<size_t>(q0) * ov_row_elems, npno_u));
+                        &zero, p_B_ov_raw + static_cast<size_t>(q0) * ov_row_elems, npno_u));
 
                     CHECK_CUBLAS(cublasDgemm(
                         w_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
@@ -5123,11 +5193,20 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 }
             }
 
-            // L_ij * B_ov = q_ov_raw
+            // B_ov = L_ij^{-1} * q_ov_raw (parallel DTRMM via chunk-batched L_inv, fallback DTRSM)
             if (prof_ev) ev_b.record(w_stream);
-            CHECK_CUBLAS(cublasDtrsm(
-                w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                static_cast<int>(ov_row_elems), naux_u, &one, d_L_ij, A, p_B_ov, static_cast<int>(ov_row_elems)));
+            if (use_linv_trmm) {
+                const double* d_Linv_ij = d_L_inv_chunk.get() + static_cast<size_t>(b) * aa_stride;
+                CHECK_CUBLAS(cublasDtrmm(
+                    w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                    static_cast<int>(ov_row_elems), naux_u, &one, d_Linv_ij, A,
+                    p_B_ov_raw, static_cast<int>(ov_row_elems),
+                    p_B_ov, static_cast<int>(ov_row_elems)));
+            } else {
+                CHECK_CUBLAS(cublasDtrsm(
+                    w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                    static_cast<int>(ov_row_elems), naux_u, &one, d_L_ij, A, p_B_ov, static_cast<int>(ov_row_elems)));
+            }
             if (prof_ev) ev_c.record(w_stream);
             t_ov_s += secs_since(tov0);
 
@@ -5606,18 +5685,30 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 }
             }
 
-            // L_ij * B_vv = q_vv_raw using symmetric upper-triangle packing (2x fewer TRSM columns!)
+            // B_vv = L_ij^{-1} * q_vv_raw using symmetric upper-triangle packing (2x fewer columns!) + parallel DTRMM
             if (prof_ev) ev_d.record(w_stream);
             {
                 const int vv_tri_elems = (npno_u * (npno_u + 1)) / 2;
-                w.d_B_vv_tri.ensure(static_cast<size_t>(naux_u) * static_cast<size_t>(vv_tri_elems), "CCSD B_vv_tri");
+                const size_t tri_tot = static_cast<size_t>(naux_u) * static_cast<size_t>(vv_tri_elems);
+                w.d_B_vv_tri.ensure(tri_tot, "CCSD B_vv_tri");
                 dim3 tgrid(static_cast<unsigned int>(naux_u), static_cast<unsigned int>(npno_u), 1);
                 ccsd_pack_sym_tri_kernel<<<tgrid, 64, 0, w_stream>>>(naux_u, npno_u, p_B_vv, w.d_B_vv_tri.get());
                 CHECK_CUDA(cudaGetLastError());
-                CHECK_CUBLAS(cublasDtrsm(
-                    w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                    vv_tri_elems, naux_u, &one, d_L_ij, A, w.d_B_vv_tri.get(), vv_tri_elems));
-                ccsd_unpack_sym_tri_kernel<<<tgrid, 64, 0, w_stream>>>(naux_u, npno_u, w.d_B_vv_tri.get(), p_B_vv);
+                if (use_linv_trmm) {
+                    const double* d_Linv_ij = d_L_inv_chunk.get() + static_cast<size_t>(b) * aa_stride;
+                    w.d_B_vv_tri_out.ensure(tri_tot, "CCSD B_vv_tri_out");
+                    CHECK_CUBLAS(cublasDtrmm(
+                        w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        vv_tri_elems, naux_u, &one, d_Linv_ij, A,
+                        w.d_B_vv_tri.get(), vv_tri_elems,
+                        w.d_B_vv_tri_out.get(), vv_tri_elems));
+                    ccsd_unpack_sym_tri_kernel<<<tgrid, 64, 0, w_stream>>>(naux_u, npno_u, w.d_B_vv_tri_out.get(), p_B_vv);
+                } else {
+                    CHECK_CUBLAS(cublasDtrsm(
+                        w_cublas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        vv_tri_elems, naux_u, &one, d_L_ij, A, w.d_B_vv_tri.get(), vv_tri_elems));
+                    ccsd_unpack_sym_tri_kernel<<<tgrid, 64, 0, w_stream>>>(naux_u, npno_u, w.d_B_vv_tri.get(), p_B_vv);
+                }
                 CHECK_CUDA(cudaGetLastError());
             }
             if (prof_ev) ev_e.record(w_stream);
