@@ -4303,6 +4303,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     };
 
     // Sample active-PAO fraction m_c / npao_u across up to 128 evenly-spaced active triplets (< 0.5 ms host cost).
+    const int n_act = static_cast<int>(active_triplets.size());
     double pao_act_lin = 0.0, pao_act_sq = 0.0;
     {
         size_t n_samp_q = 0;
@@ -4384,7 +4385,6 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     std::vector<double*> h_L_ptrs, h_L_val, h_qo_val, h_Yv_val, h_Zv_val;
     std::vector<int> h_potrf_info;
 
-    const int n_act = static_cast<int>(active_triplets.size());
     int pos = 0;
     while (pos < n_act) {
         const int ijk0 = active_triplets[pos];
