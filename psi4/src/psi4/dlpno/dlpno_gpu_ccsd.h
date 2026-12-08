@@ -34,6 +34,7 @@
 #include "psi4/libmints/typedefs.h"
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -110,6 +111,18 @@ struct DlpnoGpuQHostRefs {
 // and any VRAM already held by persistent state (0 if GPU memory query fails).
 size_t dlpno_gpu_ccsd_avail_budget(Options& options, size_t already_held_bytes = 0);
 
+// Computes VRAM budget (in bytes) available for persistent packed strong-pair Q-tensors
+// while reserving explicit headroom for PNO integral build (ints + DF + workers) and
+// GPU LCCSD (ints + low-memory overlaps + amplitudes/DIIS + scratch).
+size_t dlpno_gpu_ccsd_q_vram_budget(
+    size_t total_gpu_budget,
+    size_t static_gpu_bytes,
+    size_t ints_total_bytes,
+    size_t df_resident_bytes,
+    size_t lccsd_solver_reserve_bytes,
+    bool write_qia_pno,
+    bool write_qab_pno);
+
 struct DlpnoGpuStrongPairRef {
     int ij;
     int ji;
@@ -143,8 +156,21 @@ class DlpnoGpuCcsdState {
     DlpnoGpuCcsdState& operator=(const DlpnoGpuCcsdState&) = delete;
 
     bool q_resident() const noexcept;
+    bool q_any_gpu() const noexcept;
+    bool has_packed_host_q() const noexcept;
+    size_t n_gpu_q_pairs() const noexcept;
+    size_t n_strong_q_pairs() const noexcept;
     size_t q_resident_bytes() const noexcept;
+    size_t q_host_slab_bytes() const noexcept;
     size_t q_work_bytes() const noexcept;
+    std::string q_mode_string() const;
+    // Fallback materializer if GPU LCCSD declines: unpacks GPU-resident and packed host-slab
+    // strong-pair Q-tensors into Psi4 SharedMatrix containers and releases GPU/slab Q storage.
+    void materialize_q_to_host(
+        std::vector<std::vector<SharedMatrix>>& Qma_ij,
+        std::vector<std::vector<SharedMatrix>>& Qab_ij,
+        std::vector<SharedMatrix>& i_Qk_ij,
+        std::vector<SharedMatrix>& i_Qa_ij);
     void release() noexcept;
 
     // Attach unique PNO overlap blocks computed by compute_pno_overlaps() for full GPU LCCSD.

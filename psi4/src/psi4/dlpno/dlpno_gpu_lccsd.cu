@@ -1640,7 +1640,8 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     }
     const bool semi_direct_bf = args.low_memory_overlap;
     const bool q_resident = args.state.q_resident();
-    if (!q_resident && (!args.host_q.Qma_ij || !args.host_q.Qab_ij || !args.host_q.i_Qk_ij || !args.host_q.i_Qa_ij)) {
+    const bool needs_external_host_q = !q_resident && !args.state.has_packed_host_q();
+    if (needs_external_host_q && (!args.host_q.Qma_ij || !args.host_q.Qab_ij || !args.host_q.i_Qk_ij || !args.host_q.i_Qa_ij)) {
         return false;
     }
     if (semi_direct_bf && !args.S_pao) {
@@ -3339,7 +3340,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     double t_q_s = 0.0, t_fock_r1_s = 0.0, t_gd_s = 0.0, t_bf_s = 0.0, t_cdeg_s = 0.0, t_upd_s = 0.0;
     LccsdEventTimer ev_timer;
 
-    const DlpnoGpuQHostRefs* host_q_ptr = q_resident ? nullptr : &args.host_q;
+    const DlpnoGpuQHostRefs* host_q_ptr = needs_external_host_q ? &args.host_q : nullptr;
 
     while (!(e_converged && r_converged)) {
         std::time_t time_start = std::time(nullptr);
@@ -3793,11 +3794,12 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         args.state.clear_device_integrals();
     }
 
+    const std::string q_mode_str = args.state.q_mode_string();
     outfile->Printf(
         "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu, bf_graph=%s):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
-        q_resident ? "GPU-resident" : "host/disk-streamed",
+        q_mode_str.c_str(),
         use_dev_ints ? "zero-copy" : "uploaded",
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         use_dev_ovl ? "zero-copy" : "uploaded",

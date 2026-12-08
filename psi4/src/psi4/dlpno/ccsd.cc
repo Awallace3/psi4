@@ -704,7 +704,7 @@ void DLPNOCCSD::estimate_memory() {
         } // end if
     } // end ij
 
-    size_t oo = 0, ov = 0, vv = 0, vv_non_proj = 0, vvv = 0, qo = 0, qv = 0, qov = 0, qvv = 0;
+    size_t oo = 0, ov = 0, vv = 0, vv_non_proj = 0, vvv = 0, qo = 0, qv = 0, qov = 0, qvv = 0, qvv_tri = 0;
 
     // oo => n_lmo_pairs * (nlmo_{ij}, nlmo_{ij})-like quantities: \beta_{ij}^{kl} (1 case over strong pairs, restricted indexing)
 
@@ -724,7 +724,7 @@ void DLPNOCCSD::estimate_memory() {
     // qov => B^{Q_{ij}}_{k_{ij} a_{ij}} (1 case over strong pairs, restricted indexing)
     // qvv => B^{Q_{ij}}_{a_{ij} b_{ij}} (1 case over strong pairs, restricted indexing)
 
-#pragma omp parallel for schedule(dynamic) reduction(+ : oo, ov, vv, vv_non_proj, vvv, qo, qv, qov, qvv)
+#pragma omp parallel for schedule(dynamic) reduction(+ : oo, ov, vv, vv_non_proj, vvv, qo, qv, qov, qvv, qvv_tri)
     for (int ij = 0; ij < n_lmo_pairs; ij++) {
         auto &[i, j] = ij_to_i_j_[ij];
 
@@ -754,8 +754,9 @@ void DLPNOCCSD::estimate_memory() {
                 oo += nlmo_ij * nlmo_ij; // 1 case over strong pairs, restricted indexing
                 ov += nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
                 vv += 2 * npno_ij * npno_ij; // 2 cases over strong pairs, restricted indexing
-                qov += naux_ij * nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
-                qvv += naux_ij * npno_ij * npno_ij; // 1 case over strong pairs, restricted indexing
+                qov += static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                qvv += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                qvv_tri += static_cast<size_t>(naux_ij) * (static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij + 1) / 2);
             } // end if
 
         } // end if
@@ -795,7 +796,10 @@ void DLPNOCCSD::estimate_memory() {
     if (write_qia_pno_) qov = 0;
 
     write_qab_pno_ = options_.get_bool("WRITE_QAB_PNO");
-    if (write_qab_pno_) qvv = 0;
+    if (write_qab_pno_) {
+        qvv = 0;
+        qvv_tri = 0;
+    }
 
 // Thread and OMP Parallel info
     int nthreads = 1;
@@ -808,6 +812,7 @@ void DLPNOCCSD::estimate_memory() {
 
     bool use_gpu_ccsd = false;
     bool gpu_q_resident_est = false;
+    bool gpu_q_hybrid_est = false;
     bool gpu_ints_resident_est = false;
     bool gpu_ovl_resident_est = false;
     size_t host_ov = ov, host_vv_non_proj = vv_non_proj, host_vvv = vvv;
@@ -820,31 +825,49 @@ void DLPNOCCSD::estimate_memory() {
         use_gpu_ccsd = true;
         const size_t gpu_budget = dlpno_gpu_ccsd_avail_budget(options_, 0);
         const size_t naux_global = static_cast<size_t>(ribasis_->nbf());
+        const size_t nbf_global = static_cast<size_t>(basisset_->nbf());
         size_t x_elems_u = 0;
+        size_t tot_vv_all = 0;
+        size_t tot_v1_all = 0;
+        size_t tot_t1_all = 0;
+        for (int i = 0; i < naocc; ++i) {
+            tot_t1_all += static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
+        }
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const size_t np = static_cast<size_t>(n_pno_[ij]);
+            tot_vv_all += np * np;
+            tot_v1_all += np;
             if (ij_to_i_j_[ij].first <= ij_to_i_j_[ij].second) {
-                x_elems_u += lmopair_to_paos_[ij].size() * static_cast<size_t>(n_pno_[ij]);
+                x_elems_u += lmopair_to_paos_[ij].size() * np;
             }
         }
         const size_t static_gpu_bytes = (naux_global * naux_global + x_elems_u) * sizeof(double);
         const size_t rem_after_static = (gpu_budget > static_gpu_bytes) ? (gpu_budget - static_gpu_bytes) : 0;
-        const size_t gpu_q_bytes = (qov + qvv + 2 * (qo + qv)) * sizeof(double);
-        gpu_q_resident_est =
-            !write_qia_pno_ && !write_qab_pno_ &&
-            (gpu_q_bytes <= rem_after_static / 2) &&
-            (rem_after_static > gpu_q_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
+        const size_t gpu_ints_bytes = (ov + vv_non_proj + vvv) * sizeof(double);
+        const size_t max_diis = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
+        const size_t semi_ovl_bytes = (nbf_global * nbf_global + x_elems_u + low_overlap_memory) * sizeof(double);
+        const size_t lccsd_solver_reserve_bytes =
+            (12 * tot_vv_all + 3 * ov + 8 * tot_v1_all + 2 * (tot_t1_all + tot_vv_all) * (1 + max_diis) +
+             oo + ov + vv) * sizeof(double) +
+            semi_ovl_bytes;
+        const size_t q_vram_budget = dlpno_gpu_ccsd_q_vram_budget(
+            gpu_budget, static_gpu_bytes, gpu_ints_bytes, total_df_memory * sizeof(double),
+            lccsd_solver_reserve_bytes, write_qia_pno_, write_qab_pno_);
+
+        // Packed upper-triangular Q_ab halves Q_ab VRAM & host-slab footprint.
+        const size_t gpu_q_packed_bytes = (qov + qvv_tri + qo + qv) * sizeof(double);
+        gpu_q_resident_est = !write_qia_pno_ && !write_qab_pno_ && (gpu_q_packed_bytes <= q_vram_budget);
+        gpu_q_hybrid_est = !write_qia_pno_ && !write_qab_pno_ && !gpu_q_resident_est && (q_vram_budget > (64ULL << 20));
+        const size_t gpu_q_used_bytes =
+            gpu_q_resident_est ? gpu_q_packed_bytes : (gpu_q_hybrid_est ? std::min(gpu_q_packed_bytes, q_vram_budget) : 0);
 
         const size_t rem_after_q_raw =
-            (rem_after_static > (gpu_q_resident_est ? gpu_q_bytes : 0))
-                ? (rem_after_static - (gpu_q_resident_est ? gpu_q_bytes : 0))
-                : 0;
-        const size_t gpu_ints_bytes = (ov + vv_non_proj + vvv) * sizeof(double);
+            (rem_after_static > gpu_q_used_bytes) ? (rem_after_static - gpu_q_used_bytes) : 0;
         gpu_ints_resident_est =
-            (gpu_ints_bytes <= rem_after_q_raw / 3) &&
-            (rem_after_q_raw > gpu_ints_bytes + std::min<size_t>(64ULL << 20, rem_after_q_raw / 4));
+            (gpu_ints_bytes <= (rem_after_q_raw * 2) / 3) &&
+            (rem_after_q_raw > gpu_ints_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
 
-        const size_t gpu_held_est =
-            (gpu_q_resident_est ? gpu_q_bytes : 0) + (gpu_ints_resident_est ? gpu_ints_bytes : 0);
+        const size_t gpu_held_est = gpu_q_used_bytes + (gpu_ints_resident_est ? gpu_ints_bytes : 0);
         const size_t rem_after_q = (gpu_budget > gpu_held_est) ? (gpu_budget - gpu_held_est) : 0;
         const bool full_ovl_fits_gpu =
             !low_memory_overlap_ && (pno_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
@@ -856,6 +879,16 @@ void DLPNOCCSD::estimate_memory() {
             host_qv = 0;
             host_qov = 0;
             host_qvv = 0;
+        } else if (!write_qia_pno_ && !write_qab_pno_) {
+            // Host-overflow strong pairs are stored in flat packed upper-triangular slabs inside DlpnoGpuCcsdState.
+            const double host_frac =
+                (gpu_q_packed_bytes > 0 && gpu_q_used_bytes < gpu_q_packed_bytes)
+                    ? (static_cast<double>(gpu_q_packed_bytes - gpu_q_used_bytes) / static_cast<double>(gpu_q_packed_bytes))
+                    : 0.0;
+            host_qo = static_cast<size_t>(static_cast<double>(qo) * host_frac);
+            host_qv = static_cast<size_t>(static_cast<double>(qv) * host_frac);
+            host_qov = static_cast<size_t>(static_cast<double>(qov) * host_frac);
+            host_qvv = static_cast<size_t>(static_cast<double>(qvv_tri) * host_frac);
         }
         if (gpu_ints_resident_est) {
             host_ov = 0;
@@ -896,14 +929,15 @@ void DLPNOCCSD::estimate_memory() {
                     gpu_ints_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]%s\n", vvv * DOUBLES_TO_GB,
                     gpu_ints_resident_est ? " [GPU-resident]" : "");
-    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]%s\n", qo * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
-    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
-    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]%s\n", qov * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
-    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n", qvv * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    const char* q_tag = gpu_q_resident_est ? " [GPU-resident]" : (gpu_q_hybrid_est ? " [GPU/host hybrid]" : "");
+    const char* qvv_tag = gpu_q_resident_est
+                              ? " [GPU-resident, packed]"
+                              : (gpu_q_hybrid_est ? " [GPU/host hybrid, packed]" : (use_gpu_ccsd && !write_qab_pno_ ? " [host-packed]" : ""));
+    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]%s\n", qo * DOUBLES_TO_GB, q_tag);
+    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB, q_tag);
+    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]%s\n", qov * DOUBLES_TO_GB, q_tag);
+    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n",
+                    (use_gpu_ccsd && !write_qab_pno_ ? qvv_tri : qvv) * DOUBLES_TO_GB, qvv_tag);
 
     outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
@@ -3612,8 +3646,11 @@ void DLPNOCCSD::lccsd_iterations() {
         if (solve_lccsd_gpu(gpu_lccsd_args)) {
             return;
         }
-        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while PNO integrals or S_pno stayed GPU-resident,
-        // materialize them cleanly on host before falling back to CPU LCCSD iterations.
+        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while Q-tensors, PNO integrals, or S_pno
+        // stayed GPU-resident or packed in host slabs, materialize them cleanly before CPU LCCSD fallback.
+        if (gpu_ccsd_state_->q_any_gpu() || gpu_ccsd_state_->has_packed_host_q()) {
+            gpu_ccsd_state_->materialize_q_to_host(Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_);
+        }
         if (gpu_ccsd_state_->has_device_integrals()) {
             gpu_ccsd_state_->materialize_device_integrals_to_host(
                 ij_to_i_j_, ij_to_ji_, i_j_to_ij_, i_j_to_ij_strong_, lmopair_to_lmos_, n_pno_,
