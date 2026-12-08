@@ -2078,9 +2078,10 @@ size_t dlpno_gpu_ccsd_q_vram_budget(
 
     // Stage B/C (Overlaps + GPU LCCSD): metric, X_pno, DF, and Stage A scratch are freed before LCCSD;
     // ALWAYS preserve full ints_total_bytes (even if ints spilled in Stage A, solve_lccsd_gpu uploads them!)
-    // plus solver fixed/DIIS/low-overlap (1.4x for solve_lccsd_gpu's 4/5 check) + LCCSD scratch.
+    // plus solver fixed/DIIS/low-overlap (1.4x for solve_lccsd_gpu's 4/5 check) + LCCSD scratch
+    // (>= 224 MiB floor covers min_edge_scratch 64 MiB + bf_ws + Q tile scratch divided by 0.8).
     const size_t lccsd_scratch_res = std::max<size_t>(
-        std::min<size_t>(128ULL << 20, total_gpu_budget / 4),
+        224ULL << 20,
         std::min<size_t>(8ULL << 30, total_gpu_budget / 8));
     const size_t stage_c_need =
         (((ints_total_bytes + lccsd_solver_reserve_bytes) * 14) / 10) + lccsd_scratch_res;
