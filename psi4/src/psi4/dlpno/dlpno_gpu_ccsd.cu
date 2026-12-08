@@ -2138,26 +2138,89 @@ size_t DlpnoGpuCcsdState::q_work_bytes() const noexcept {
         (impl_->tot_epno + impl_->tot_fkc + impl_->tot_fab + impl_->tot_fai + impl_->tot_beta + impl_->tot_ka) *
         sizeof(double);
     if (impl_->strong_pairs.empty()) return out_bytes;
-    size_t max_pair_doubles = 0;
-    for (const auto& sp : impl_->strong_pairs) {
-        if (sp.naux == 0 || sp.npno == 0) continue;
-        const size_t ov_row = static_cast<size_t>(sp.nlmo) * sp.npno;
-        const size_t vv_row = static_cast<size_t>(sp.npno) * sp.npno;
-        const size_t oo_row = static_cast<size_t>(sp.nlmo) * sp.nlmo;
-        const size_t fock_el = static_cast<size_t>(sp.naux) * (2 * oo_row + 2 * ov_row + vv_row + 1);
-        const size_t ka_el = static_cast<size_t>(sp.naux) * (2 * vv_row + ov_row);
-        const size_t beta_el = static_cast<size_t>(sp.naux) * (2 * ov_row);
-        max_pair_doubles = std::max(max_pair_doubles, std::max(fock_el, std::max(ka_el, beta_el)));
+
+    const size_t gpu_pool_budget =
+        (impl_->q_any_gpu && impl_->n_host_q_pairs > 0)
+            ? (impl_->lccsd_scratch_budget / 2)
+            : (impl_->q_any_gpu ? impl_->lccsd_scratch_budget : 0);
+    const size_t host_stream_budget =
+        (impl_->n_host_q_pairs > 0) ? (impl_->lccsd_scratch_budget - gpu_pool_budget) : 0;
+
+    size_t gpu_scr_bytes = 0;
+    if (impl_->q_any_gpu) {
+        size_t max_gpu_pair_doubles = 0;
+        for (const auto& sp : impl_->strong_pairs) {
+            if (!sp.q_on_gpu || sp.naux == 0 || sp.npno == 0) continue;
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * sp.npno;
+            const size_t vv_row = static_cast<size_t>(sp.npno) * sp.npno;
+            const size_t oo_row = static_cast<size_t>(sp.nlmo) * sp.nlmo;
+            const size_t fock_el = static_cast<size_t>(sp.naux) * (2 * oo_row + 2 * ov_row + vv_row + 1);
+            const size_t ka_el = static_cast<size_t>(sp.naux) * (2 * vv_row + ov_row);
+            const size_t beta_el = static_cast<size_t>(sp.naux) * (2 * ov_row);
+            max_gpu_pair_doubles = std::max(max_gpu_pair_doubles, std::max(fock_el, std::max(ka_el, beta_el)));
+        }
+        const size_t k_est =
+            (impl_->n_gpu_q_pairs >= 4 && gpu_pool_budget >= (64ULL << 20))
+                ? ((gpu_pool_budget >= (256ULL << 20) && impl_->n_gpu_q_pairs >= 8) ? 8 : 4)
+                : 1;
+        const size_t ws_est =
+            (k_est > 1) ? (k_est * ((gpu_pool_budget >= (256ULL << 20)) ? (4ULL << 20) : (2ULL << 20))) : 0;
+        gpu_scr_bytes = std::min<size_t>(
+            gpu_pool_budget, k_est * max_gpu_pair_doubles * sizeof(double) + ws_est + (16ULL << 20));
     }
-    const size_t k_est = (impl_->q_any_gpu && impl_->n_gpu_q_pairs >= 4 && impl_->lccsd_scratch_budget >= (64ULL << 20))
-                             ? ((impl_->lccsd_scratch_budget >= (256ULL << 20) && impl_->n_gpu_q_pairs >= 8) ? 8 : 4)
-                             : 1;
-    const size_t ws_est = (k_est > 1) ? (k_est * ((impl_->lccsd_scratch_budget >= (256ULL << 20)) ? (4ULL << 20) : (2ULL << 20))) : 0;
-    const size_t est_scratch =
-        (impl_->n_host_q_pairs > 0)
-            ? (impl_->lccsd_scratch_budget + ws_est + (16ULL << 20))
-            : std::min<size_t>(impl_->lccsd_scratch_budget, k_est * max_pair_doubles * sizeof(double) + ws_est + (16ULL << 20));
-    return out_bytes + est_scratch;
+
+    size_t host_scr_bytes = 0;
+    if (impl_->n_host_q_pairs > 0) {
+        const size_t hs_doubles = std::max<size_t>(1ULL << 20, host_stream_budget / sizeof(double));
+        size_t max_gam = 0, max_z = 0, max_w = 0, max_qab_u = 0, max_xy = 0, max_m = 0;
+        size_t max_qma_s = 0, max_qab_s = 0, max_qk_s = 0, max_qa_s = 0;
+        bool any_host_od = false;
+        for (const auto& sp : impl_->strong_pairs) {
+            if (sp.q_on_gpu || sp.naux == 0) continue;
+            if (sp.off_diag) any_host_od = true;
+            const size_t ov_row = static_cast<size_t>(sp.nlmo) * sp.npno;
+            const size_t vv_row = static_cast<size_t>(sp.npno) * sp.npno;
+            const size_t vv_s_row = impl_->host_q_packed ? ccsd_tri_size(sp.npno) : vv_row;
+            const size_t oo_row = static_cast<size_t>(sp.nlmo) * sp.nlmo;
+            const size_t mul_od = sp.off_diag ? 2 : 1;
+            if (sp.nlmo > 0 && sp.npno > 0) {
+                const size_t pq_t1 = 2 * (ov_row + vv_s_row + mul_od * (static_cast<size_t>(sp.nlmo) + sp.npno));
+                const size_t nq_t1 = std::max<size_t>(1, std::min<size_t>(sp.naux, hs_doubles / std::max<size_t>(1, pq_t1)));
+                max_qma_s = std::max(max_qma_s, nq_t1 * ov_row);
+                max_qab_s = std::max(max_qab_s, nq_t1 * vv_s_row);
+                max_qk_s = std::max(max_qk_s, nq_t1 * sp.nlmo);
+                max_qa_s = std::max(max_qa_s, nq_t1 * sp.npno);
+
+                const size_t pq_f = 2 * oo_row + 2 * ov_row + 1 + (impl_->host_q_packed ? vv_row : 0) +
+                                    2 * (ov_row + vv_s_row + (!sp.off_diag ? (static_cast<size_t>(sp.nlmo) + sp.npno) : 0));
+                const size_t nq_f = std::max<size_t>(1, std::min<size_t>(sp.naux, hs_doubles / std::max<size_t>(1, pq_f)));
+                max_gam = std::max(max_gam, nq_f);
+                max_z = std::max(max_z, nq_f * oo_row);
+                max_w = std::max(max_w, nq_f * ov_row);
+                if (impl_->host_q_packed) max_qab_u = std::max(max_qab_u, nq_f * vv_row);
+                max_qma_s = std::max(max_qma_s, nq_f * ov_row);
+                max_qab_s = std::max(max_qab_s, nq_f * vv_s_row);
+            }
+            if (sp.npno > 0) {
+                const size_t pq_k = 2 * vv_row + ov_row + 2 * (vv_s_row + ov_row + mul_od * sp.npno);
+                const size_t nq_k = std::max<size_t>(1, std::min<size_t>(sp.naux, hs_doubles / std::max<size_t>(1, pq_k)));
+                max_qab_s = std::max(max_qab_s, nq_k * vv_s_row);
+                max_qa_s = std::max(max_qa_s, nq_k * sp.npno);
+                max_xy = std::max(max_xy, nq_k * vv_row);
+                if (sp.nlmo > 0) {
+                    max_qma_s = std::max(max_qma_s, nq_k * ov_row);
+                    max_m = std::max(max_m, nq_k * ov_row);
+                }
+            }
+        }
+        const size_t od_f = any_host_od ? 2 : 1;
+        const size_t host_dev_doubles =
+            2 * (max_qma_s + max_qab_s + 2 * od_f * (max_qk_s + max_qa_s)) +
+            max_gam + 2 * max_z + 2 * max_w + max_qab_u + 2 * max_xy + max_m;
+        host_scr_bytes = std::min<size_t>(host_stream_budget + (32ULL << 20), host_dev_doubles * sizeof(double) + (16ULL << 20));
+    }
+
+    return out_bytes + gpu_scr_bytes + host_scr_bytes;
 }
 
 void DlpnoGpuCcsdState::release() noexcept {
