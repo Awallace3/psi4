@@ -2077,11 +2077,13 @@ size_t dlpno_gpu_ccsd_q_vram_budget(
     const size_t stage_a_cap = (rem_after_static > stage_a_need) ? (rem_after_static - stage_a_need) : 0;
 
     // Stage B/C (Overlaps + GPU LCCSD): metric, X_pno, DF, and Stage A scratch are freed before LCCSD;
-    // preserve ints + solver fixed/DIIS/low-overlap (1.4x for solve_lccsd_gpu's 4/5 check) + LCCSD scratch.
+    // ALWAYS preserve full ints_total_bytes (even if ints spilled in Stage A, solve_lccsd_gpu uploads them!)
+    // plus solver fixed/DIIS/low-overlap (1.4x for solve_lccsd_gpu's 4/5 check) + LCCSD scratch.
     const size_t lccsd_scratch_res = std::max<size_t>(
         std::min<size_t>(128ULL << 20, total_gpu_budget / 4),
         std::min<size_t>(8ULL << 30, total_gpu_budget / 8));
-    const size_t stage_c_need = stage_a_ints_res + ((lccsd_solver_reserve_bytes * 14) / 10) + lccsd_scratch_res;
+    const size_t stage_c_need =
+        (((ints_total_bytes + lccsd_solver_reserve_bytes) * 14) / 10) + lccsd_scratch_res;
     const size_t stage_c_cap = (total_gpu_budget > stage_c_need) ? (total_gpu_budget - stage_c_need) : 0;
 
     // Never consume more than 75% of total GPU budget on persistent Q-tensors.
