@@ -2123,7 +2123,7 @@ std::string DlpnoGpuCcsdState::q_mode_string() const {
             << (impl_->host_q_packed ? " host-packed)" : " host/disk)");
         return oss.str();
     }
-    return impl_->host_q_packed ? "host-packed-streamed" : "disk/host-streamed";
+    return impl_->host_q_packed ? "host-packed-streamed" : "host/disk-streamed";
 }
 
 void DlpnoGpuCcsdState::materialize_q_to_host(

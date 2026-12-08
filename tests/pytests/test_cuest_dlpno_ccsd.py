@@ -255,6 +255,47 @@ def test_cuest_dlpno_ccsdt_t0_and_stage_toggle():
 
 
 @uusing("cuest")
+def test_cuest_dlpno_ccsd_hybrid_and_host_packed_streaming(tmp_path):
+    """Verify packed Q_ab (Tier-1), hybrid GPU+host-packed (Tier-1.5), and pure host-packed-streamed (Tier-2) inside GPU LCCSD."""
+    propane = """
+    0 1
+    C  -1.275  -0.256   0.000
+    C   0.000   0.585   0.000
+    C   1.275  -0.256   0.000
+    H  -2.164   0.382   0.000
+    H  -1.325  -0.903   0.883
+    H  -1.325  -0.903  -0.883
+    H   0.000   1.248   0.876
+    H   0.000   1.248  -0.876
+    H   2.164   0.382   0.000
+    H   1.325  -0.903   0.883
+    H   1.325  -0.903  -0.883
+    units angstrom
+    symmetry c1
+    no_reorient
+    no_com
+    """
+    _, scf_wfn = _run_scf(propane, "aug-cc-pvdz", use_cuest=False)
+    ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "aug-cc-pvdz", use_cuest=False)
+
+    cases = [
+        ("tier1_packed", 0, "Q=GPU-resident (packed Qab)"),
+        ("tier15_hybrid", 440, "Q=hybrid ("),
+        ("tier2_host_packed", 320, "Q=host-packed-streamed"),
+    ]
+    for label, cap_mb, expected_tag in cases:
+        out_f = tmp_path / f"propane_{label}.out"
+        psi4.core.set_output_file(str(out_f), False)
+        res = _run_dlpno_cc(
+            scf_wfn, "dlpno-ccsd", "aug-cc-pvdz", use_cuest=True, gpu_mem_mb=cap_mb,
+        )
+        compare_values(ref["ccsd"], res["ccsd"], 7, f"propane {label} CCSD total")
+        txt = out_f.read_text(errors="replace")
+        assert "cuEST GPU-Resident LCCSD summary" in txt, f"{label} fell back from GPU LCCSD"
+        assert expected_tag in txt, f"{label} missing expected tag {expected_tag!r}"
+
+
+@uusing("cuest")
 def test_cuest_dlpno_ccsd_cartesian_aux_rejected():
     _, scf_wfn = _run_scf(_WATER, "cc-pvdz", use_cuest=False)
     with pytest.raises(RuntimeError, match="Cartesian"):
