@@ -28,11 +28,18 @@
 
 #include "psi4/pybind11.h"
 
+#include <pybind11/numpy.h>
+
+#include <vector>
+
 #include "psi4/libfock/jk.h"
 #include "psi4/libfock/soscf.h"
 #include "psi4/lib3index/denominator.h"
 #include "psi4/lib3index/dftensor.h"
 #include "psi4/lib3index/dfhelper.h"
+#ifdef USING_cuEST
+#include "psi4/lib3index/cuESTRawDF.h"
+#endif
 #include "psi4/libmints/molecule.h"
 #include "psi4/libmints/matrix.h"
 #include "psi4/libmints/vector.h"
@@ -219,4 +226,58 @@ void export_fock(py::module &m) {
         .def("Db", &scf::SADGuess::Db)
         .def("Ca", &scf::SADGuess::Ca)
         .def("Cb", &scf::SADGuess::Cb);
+
+#ifdef USING_cuEST
+    using CArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
+    py::class_<cuESTRawDF, std::shared_ptr<cuESTRawDF>>(
+        m, "cuESTRawDF",
+        "Raw (unfitted) three-index MO integrals (Q|l r) built on the GPU by cuEST: the fitted "
+        "cuEST integrals multiplied by J^{+1/2} on the device. The plan and J^{+1/2} are built once.")
+        .def(py::init([](std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
+                         size_t max_device_bytes, double pq_threshold) {
+                 return std::make_shared<cuESTRawDF>(primary, auxiliary, Process::environment.options,
+                                                     max_device_bytes, pq_threshold);
+             }),
+             "primary"_a, "auxiliary"_a, "max_device_bytes"_a = 0, "pq_threshold"_a = -1.0)
+        .def_property_readonly("naux", &cuESTRawDF::naux)
+        .def_property_readonly("nbf", &cuESTRawDF::nbf)
+        .def_property_readonly("n_dropped_eigs", &cuESTRawDF::n_dropped_eigs)
+        .def(
+            "compute",
+            [](cuESTRawDF& self, CArray C_left, CArray C_right) {
+                if (C_left.ndim() != 2 || C_right.ndim() != 2 ||
+                    static_cast<size_t>(C_left.shape(0)) != self.nbf() ||
+                    static_cast<size_t>(C_right.shape(0)) != self.nbf()) {
+                    throw PSIEXCEPTION("cuESTRawDF.compute: coefficient matrices must be (nbf, nmo)");
+                }
+                const size_t nbf = self.nbf(), nl = C_left.shape(1), nr = C_right.shape(1);
+                // cuEST takes the coefficients as row-major [nmo][nbf].
+                auto transpose = [nbf](const CArray& C, size_t n) {
+                    std::vector<double> T(n * nbf);
+                    auto c = C.unchecked<2>();
+                    for (size_t m = 0; m < nbf; ++m)
+                        for (size_t k = 0; k < n; ++k) T[k * nbf + m] = c(m, k);
+                    return T;
+                };
+                std::vector<double> ClT = transpose(C_left, nl), CrT = transpose(C_right, nr);
+                CArray out({self.naux(), nl, nr});
+                double* dst = out.mutable_data();
+                {
+                    py::gil_scoped_release release;
+                    self.compute(ClT.data(), nl, CrT.data(), nr, dst);
+                }
+                return out;
+            },
+            "C_left"_a, "C_right"_a,
+            "(Q|l r) as a (naux, nl, nr) array, from (nbf, nl) and (nbf, nr) coefficient matrices.")
+        .def("timings", [](const cuESTRawDF& self) {
+            py::dict d;
+            d["plan"] = self.t_plan();
+            d["metric"] = self.t_metric();
+            d["transform"] = self.t_transform();
+            d["unfit"] = self.t_unfit();
+            d["d2h"] = self.t_d2h();
+            return d;
+        });
+#endif
 }

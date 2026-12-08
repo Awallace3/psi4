@@ -9,6 +9,7 @@ set(sources
 if(TARGET cuEST::cuEST)
     list(APPEND sources
         cuESTMOInts.cc
+        cuESTRawDF.cc
         )
 endif()
 
