@@ -694,19 +694,19 @@ void DLPNOCCSD::estimate_memory() {
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
                 int k = lmopair_to_lmos_[ij][k_ij];
                 int ik = i_j_to_ij_[i][k], jk = i_j_to_ij_[j][k];
-                vv_non_proj += 2 * n_pno_[ij] * n_pno_[jk]; // 2 cases
+                vv_non_proj += 2 * static_cast<size_t>(n_pno_[ij]) * static_cast<size_t>(n_pno_[jk]); // 2 cases
             } // end k_ij
 
-            qo += 2 * naux_ij * nlmo_ij; // 2 cases over all strong pairs
-            qv += 2 * naux_ij * npno_ij; // 2 cases over all strong pairs
+            qo += 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij); // 2 cases over all strong pairs
+            qv += 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij); // 2 cases over all strong pairs
 
             // Only over unique pairs
             if (i <= j) {
-                oo += nlmo_ij * nlmo_ij; // 1 case over strong pairs, restricted indexing
-                ov += nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
-                vv += 2 * npno_ij * npno_ij; // 2 cases over strong pairs, restricted indexing
-                qov += naux_ij * nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
-                qvv += naux_ij * npno_ij * npno_ij; // 1 case over strong pairs, restricted indexing
+                oo += static_cast<size_t>(nlmo_ij) * static_cast<size_t>(nlmo_ij); // 1 case over strong pairs, restricted indexing
+                ov += static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                vv += 2 * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 2 cases over strong pairs, restricted indexing
+                qov += static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                qvv += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
             } // end if
 
         } // end if
@@ -731,11 +731,14 @@ void DLPNOCCSD::estimate_memory() {
         }
         const int npao_ext_ij = extended_pao_domain.size();
 
-        size_t buff_a_est = naux_ij * npao_ext_ij * (nlmo_ij + npno_ij); // Buffer size used in computed projected integrals
-        buff_a_est += naux_ij * npno_ij * (nlmo_ij + npno_ij); // Buffer size for storing computing qov and qvv
+        size_t buff_a_est = static_cast<size_t>(naux_ij) * static_cast<size_t>(npao_ext_ij) *
+                            static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size used in computed projected integrals
+        buff_a_est += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) *
+                      static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size for storing computing qov and qvv
         thread_buffer_a = std::max(thread_buffer_a, buff_a_est);
 
-        size_t buff_b_est = 2 * naux_ij * npno_ij * (nlmo_ij + npno_ij); // Buffer size for qov and qvv (worst case 2 copies of each)
+        size_t buff_b_est = 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) *
+                            static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size for qov and qvv (worst case 2 copies of each)
         thread_buffer_b = std::max(thread_buffer_b, buff_b_est);
     }
 

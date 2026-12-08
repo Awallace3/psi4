@@ -252,6 +252,19 @@ class DlpnoGpuCcsdState {
         const std::vector<size_t>& pair_t2_off,
         double*& out_d_KA_all,
         const DlpnoGpuQHostRefs* host_q = nullptr);
+    // Single-pass 4-in-1 fused + double-buffered async Tier-3 Q-term streaming (q_resident == false):
+    // computes t1_fock, t1_ints (on-GPU only), beta, and K+A in one pass over Qma/Qab per iteration.
+    void fused_q_terms_streamed_device(
+        const double* d_T_n_all,
+        const std::vector<size_t>& pair_tn_off,
+        const double* d_T2_all,
+        const std::vector<size_t>& pair_t2_off,
+        double*& out_d_Fkc_all,
+        double*& out_d_Fab_all,
+        double*& out_d_Fai_all,
+        double*& out_d_beta_all,
+        double*& out_d_KA_all,
+        const DlpnoGpuQHostRefs* host_q);
 
     void t1_ints_gpu(
         const std::vector<SharedMatrix>& T_n_ij,

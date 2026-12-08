@@ -4268,11 +4268,17 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     TriplesCudaEvent ev_chol0, ev_chol1, ev_2abc0, ev_2abc1;
     std::vector<TriplesCudaEvent> ev_proj0(T0_B_MAX), ev_proj1(T0_B_MAX);
     std::vector<TriplesCudaEvent> ev_qvv0(T0_B_MAX), ev_qvv1(T0_B_MAX), ev_wvt0(T0_B_MAX), ev_wvt1(T0_B_MAX);
+    struct QvvWaveEv {
+        TriplesCudaEvent e0, e1, e2, e3, e4;
+    };
+    std::vector<QvvWaveEv> ev_qvv_waves;
+    size_t prev_wave_cnt = 0;
     bool prev_has_2abc = false;
     int prev_proj_cnt = 0;
     int prev_valid_cnt = 0;
 
     double t_chol_s = 0.0, t_qvv_s = 0.0, t_wvt_s = 0.0, t_save_s = 0.0;
+    double t_qvv_gather_s = 0.0, t_qvv_vv1_s = 0.0, t_qvv_vv2_s = 0.0, t_qvv_kvvv_s = 0.0;
     auto drain_prev_chunk_events = [&]() {
         if (prev_has_2abc) {
             t_qvv_s += TriplesCudaEvent::elapsed_sec(ev_2abc0, ev_2abc1);
@@ -4287,7 +4293,47 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
             t_wvt_s += TriplesCudaEvent::elapsed_sec(ev_wvt0[k], ev_wvt1[k]);
         }
         prev_valid_cnt = 0;
+        for (size_t w = 0; w < prev_wave_cnt; ++w) {
+            t_qvv_gather_s += TriplesCudaEvent::elapsed_sec(ev_qvv_waves[w].e0, ev_qvv_waves[w].e1);
+            t_qvv_vv1_s += TriplesCudaEvent::elapsed_sec(ev_qvv_waves[w].e1, ev_qvv_waves[w].e2);
+            t_qvv_vv2_s += TriplesCudaEvent::elapsed_sec(ev_qvv_waves[w].e2, ev_qvv_waves[w].e3);
+            t_qvv_kvvv_s += TriplesCudaEvent::elapsed_sec(ev_qvv_waves[w].e3, ev_qvv_waves[w].e4);
+        }
+        prev_wave_cnt = 0;
     };
+
+    // Sample active-PAO fraction m_c / npao_u across up to 128 evenly-spaced active triplets (< 0.5 ms host cost).
+    double pao_act_lin = 0.0, pao_act_sq = 0.0;
+    {
+        size_t n_samp_q = 0;
+        const int n_t_samp = std::min(128, n_act);
+        const int step = std::max(1, n_act / std::max(1, n_t_samp));
+        for (int idx = 0, tag = 0; idx < n_act && tag < n_t_samp; idx += step, ++tag) {
+            const int ijk = active_triplets[idx];
+            const auto& paos = args.lmotriplet_to_paos[ijk];
+            const auto& ribfs = args.lmotriplet_to_ribfs[ijk];
+            const int npa = static_cast<int>(paos.size());
+            if (npa <= 0 || ribfs.empty()) continue;
+            std::vector<int> atom_cnt(st.natom, 0);
+            for (int q : ribfs) atom_cnt[st.q_to_center[q]]++;
+            for (int c = 0; c < st.natom; ++c) {
+                if (atom_cnt[c] == 0) continue;
+                const auto& pao_d = args.riatom_to_paos_ext_dense[c];
+                int mc = 0;
+                for (int u : paos) {
+                    if (pao_d[u] >= 0) ++mc;
+                }
+                const double r = static_cast<double>(mc) / static_cast<double>(npa);
+                pao_act_lin += r * atom_cnt[c];
+                pao_act_sq += (r * r) * atom_cnt[c];
+                n_samp_q += static_cast<size_t>(atom_cnt[c]);
+            }
+        }
+        if (n_samp_q > 0) {
+            pao_act_lin /= static_cast<double>(n_samp_q);
+            pao_act_sq /= static_cast<double>(n_samp_q);
+        }
+    }
 
     auto ensure_sync = [&](auto& buf, size_t need, const char* label) {
         if (need > buf.capacity()) {
@@ -5036,16 +5082,25 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                                                    cudaMemcpyHostToDevice, stream_handle));
                         const int use_smem = (max_npao_w <= 11000) ? 1 : 0;
                         const size_t smem_bytes = use_smem ? (static_cast<size_t>(max_npao_w) * sizeof(int)) : 0;
+                        if (prev_wave_cnt >= ev_qvv_waves.size()) {
+                            ev_qvv_waves.emplace_back();
+                        }
+                        auto& wev = ev_qvv_waves[prev_wave_cnt++];
+                        wev.e0.record(stream_handle);
                         triples_gather_qab_batch_kernel<<<static_cast<unsigned int>(n_qitems), 256, smem_bytes, stream_handle>>>(
                             n_qitems, st.nbf, use_smem, d_qab_items.get(), d_chunk_paos.get(),
                             st.d_q_to_center.get(), st.d_atom_npao.get(), st.d_atom_pao_dense.get(),
                             st.d_atom_uv_off.get(), st.d_atom_uv_map.get(), st.d_qab_off.get(),
                             st.d_qab_data.get());
                         CHECK_CUDA(cudaGetLastError());
+                        wev.e1.record(stream_handle);
 
                         grp_vv1.run(h_vv1_ops, stream_handle);
+                        wev.e2.record(stream_handle);
                         grp_vv2.run(h_vv2_ops, stream_handle);
+                        wev.e3.record(stream_handle);
                         grp_kvvv.run(h_kvvv_ops, stream_handle);
+                        wev.e4.record(stream_handle);
                     }
                     ev_qvv1[ev_idx].record(stream_handle);
 
@@ -5500,11 +5555,12 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     const double dt_all = secs_since(t_all0);
     outfile->Printf(
         "    cuEST GPU LCCSD(T0) summary (%d triplets, save_mem=%s, iter_gpu=%s%s, total=%.3fs):\n"
-        "      chol=%.3fs, q_vv+K=%.3fs, W+V+T+E=%.3fs, save_d2h=%.3fs, fallbacks=%zu\n",
+        "      chol=%.3fs, q_vv+K=%.3fs (gather=%.3fs, vv1=%.3fs, vv2=%.3fs, kvvv=%.3fs, pao_act=%.2f/sq=%.2f), W+V+T+E=%.3fs, save_d2h=%.3fs, fallbacks=%zu\n",
         n_act, args.save_memory ? "true" : "false",
         keep_iter_on_gpu ? (use_iter_pad ? "yes(pad8)" : "yes") : "no",
         tno_zero_copy ? ", X_tno=zero-copy" : "",
-        dt_all, t_chol_s, t_qvv_s, t_wvt_s, t_save_s, args.fallback_triplets.size());
+        dt_all, t_chol_s, t_qvv_s, t_qvv_gather_s, t_qvv_vv1_s, t_qvv_vv2_s, t_qvv_kvvv_s,
+        pao_act_lin, pao_act_sq, t_wvt_s, t_save_s, args.fallback_triplets.size());
 
     return E_T0;
 }

@@ -3327,10 +3327,16 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         std::time_t time_start = std::time(nullptr);
         auto it0 = clock::now();
 
-        // Stage 2: T1-dressed Q-integrals (on GPU, using current d_T_n; iter 1 already has d_T_n == 0).
+        // Stage 2: T1-dressed Q-integrals + Fock Q-terms (and beta + K+A fused in one pass when !q_resident).
         ev_timer.mark(0, stream_handle);
-        args.state.t1_ints_device(d_T_n.get(), pair_tn_off, host_q_ptr);
-        args.state.t1_fock_q_terms_device(d_T_n.get(), pair_tn_off, d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, host_q_ptr);
+        if (q_resident) {
+            args.state.t1_ints_device(d_T_n.get(), pair_tn_off, nullptr);
+            args.state.t1_fock_q_terms_device(d_T_n.get(), pair_tn_off, d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, nullptr);
+        } else {
+            args.state.fused_q_terms_streamed_device(
+                d_T_n.get(), pair_tn_off, d_T2, p_vv_off,
+                d_Fkc_bar_ptr, d_Fab_bar_ptr, d_Fai_bar_ptr, d_beta_ptr, d_KA_ptr, host_q_ptr);
+        }
         ev_timer.mark(1, stream_handle);
 
         // Stage 3: T1-Fock (Fij_bar, Fkj, Fkc, Fab, Fai) + Stage 4 (Fkj'') + Stage 5 (R1)
@@ -3405,9 +3411,11 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         }
         ev_timer.mark(2, stream_handle);
 
-        // Stage 6: beta + K+A (on GPU, zero D2H!)
-        args.state.compute_beta_device(d_T2, p_vv_off, d_beta_ptr, host_q_ptr);
-        args.state.compute_K_and_A_device(d_T_n.get(), pair_tn_off, d_T2, p_vv_off, d_KA_ptr, host_q_ptr);
+        // Stage 6: beta + K+A (on GPU, zero D2H!; already computed in single-pass fused stream when !q_resident)
+        if (q_resident) {
+            args.state.compute_beta_device(d_T2, p_vv_off, d_beta_ptr, nullptr);
+            args.state.compute_K_and_A_device(d_T_n.get(), pair_tn_off, d_T2, p_vv_off, d_KA_ptr, nullptr);
+        }
         ev_timer.mark(3, stream_handle);
 
         // Stage 7 & 8: gamma & delta
@@ -3775,7 +3783,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu, bf_graph=%s):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
-        q_resident ? "GPU-resident" : "host/disk-streamed",
+        q_resident ? "GPU-resident" : "host/disk-streamed (fused-db)",
         use_dev_ints ? "zero-copy" : "uploaded",
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         use_dev_ovl ? "zero-copy" : "uploaded",
