@@ -70,9 +70,12 @@ class cuESTRawDF {
      * (Q|l r) for l over the nl columns of Cleft and r over the nr columns of Cright.
      *
      * Cleft_T / Cright_T: HOST row-major [nl][nbf] / [nr][nbf] (coefficient matrices transposed).
-     * out:                HOST buffer of naux * nl * nr doubles, row-major [Q][l][r].
+     * out:                HOST buffer of naux * nl * nr doubles, row-major [Q][l][r], or
+     *                     [l][r][Q] when aux_fastest (the column-major (Q, r, l) layout a
+     *                     tensor library with the auxiliary index fastest takes as-is).
      */
-    void compute(const double* Cleft_T, size_t nl, const double* Cright_T, size_t nr, double* out);
+    void compute(const double* Cleft_T, size_t nl, const double* Cright_T, size_t nr, double* out,
+                 bool aux_fastest = false);
 
     double t_plan() const { return t_plan_; }
     double t_metric() const { return t_metric_; }

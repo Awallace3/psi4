@@ -244,7 +244,7 @@ void export_fock(py::module &m) {
         .def_property_readonly("n_dropped_eigs", &cuESTRawDF::n_dropped_eigs)
         .def(
             "compute",
-            [](cuESTRawDF& self, CArray C_left, CArray C_right) {
+            [](cuESTRawDF& self, CArray C_left, CArray C_right, bool aux_fastest) {
                 if (C_left.ndim() != 2 || C_right.ndim() != 2 ||
                     static_cast<size_t>(C_left.shape(0)) != self.nbf() ||
                     static_cast<size_t>(C_right.shape(0)) != self.nbf()) {
@@ -260,16 +260,17 @@ void export_fock(py::module &m) {
                     return T;
                 };
                 std::vector<double> ClT = transpose(C_left, nl), CrT = transpose(C_right, nr);
-                CArray out({self.naux(), nl, nr});
+                CArray out = aux_fastest ? CArray({nl, nr, self.naux()}) : CArray({self.naux(), nl, nr});
                 double* dst = out.mutable_data();
                 {
                     py::gil_scoped_release release;
-                    self.compute(ClT.data(), nl, CrT.data(), nr, dst);
+                    self.compute(ClT.data(), nl, CrT.data(), nr, dst, aux_fastest);
                 }
                 return out;
             },
-            "C_left"_a, "C_right"_a,
-            "(Q|l r) as a (naux, nl, nr) array, from (nbf, nl) and (nbf, nr) coefficient matrices.")
+            "C_left"_a, "C_right"_a, "aux_fastest"_a = false,
+            "(Q|l r) from (nbf, nl) and (nbf, nr) coefficient matrices: a (naux, nl, nr) array, or "
+            "(nl, nr, naux) with aux_fastest.")
         .def("timings", [](const cuESTRawDF& self) {
             py::dict d;
             d["plan"] = self.t_plan();

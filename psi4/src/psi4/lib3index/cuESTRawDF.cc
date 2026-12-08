@@ -190,7 +190,8 @@ void cuESTRawDF::build_jhalf(double condition) {
     d_Jhalf_ = d_J.release();
 }
 
-void cuESTRawDF::compute(const double* Cleft_T, size_t nl, const double* Cright_T, size_t nr, double* out) {
+void cuESTRawDF::compute(const double* Cleft_T, size_t nl, const double* Cright_T, size_t nr, double* out,
+                         bool aux_fastest) {
     const size_t naux = naux_, nbf = nbf_;
     if (naux == 0 || nl == 0 || nr == 0) return;
 
@@ -224,18 +225,34 @@ void cuESTRawDF::compute(const double* Cleft_T, size_t nl, const double* Cright_
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         t_transform_ += seconds_since(t0);
 
-        // Row-major R[Q][M] = J^{1/2}[Q][P] B[P][M]  <=>  column-major R[M,Q] = B[M,P] J^{1/2}[P,Q].
+        // cuEST writes B row-major [P][m], i.e. column-major B[m, P], with m = l * nr + r.
         t0 = clock_type::now();
-        CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(M), static_cast<int>(naux),
-                                 static_cast<int>(naux), &one, d_B.get(), static_cast<int>(M), d_Jhalf_,
-                                 static_cast<int>(naux), &zero, d_R.get(), static_cast<int>(M)));
+        if (aux_fastest) {
+            // Column-major R[Q, m] = J^{1/2}[Q, P] B[m, P]^T: Q fastest, then r, then l.
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(naux),
+                                     static_cast<int>(M), static_cast<int>(naux), &one, d_Jhalf_,
+                                     static_cast<int>(naux), d_B.get(), static_cast<int>(M), &zero, d_R.get(),
+                                     static_cast<int>(naux)));
+        } else {
+            // Column-major R[m, Q] = B[m, P] J^{1/2}[P, Q], i.e. row-major R[Q][m].
+            CHECK_CUBLAS(cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(M),
+                                     static_cast<int>(naux), static_cast<int>(naux), &one, d_B.get(),
+                                     static_cast<int>(M), d_Jhalf_, static_cast<int>(naux), &zero, d_R.get(),
+                                     static_cast<int>(M)));
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         t_unfit_ += seconds_since(t0);
 
-        // Each Q row of the tile lands at out[Q][l0:l0+n_l][:].
         t0 = clock_type::now();
-        CHECK_CUDA(cudaMemcpy2DAsync(out + l0 * nr, nl * nr * sizeof(double), d_R.get(), M * sizeof(double),
-                                     M * sizeof(double), naux, cudaMemcpyDeviceToHost, stream_handle));
+        if (aux_fastest) {
+            // The tile is the contiguous slab out[l0:l0+n_l][:][:].
+            CHECK_CUDA(cudaMemcpyAsync(out + l0 * nr * naux, d_R.get(), M * naux * sizeof(double),
+                                       cudaMemcpyDeviceToHost, stream_handle));
+        } else {
+            // Each Q row of the tile lands at out[Q][l0:l0+n_l][:].
+            CHECK_CUDA(cudaMemcpy2DAsync(out + l0 * nr, nl * nr * sizeof(double), d_R.get(), M * sizeof(double),
+                                         M * sizeof(double), naux, cudaMemcpyDeviceToHost, stream_handle));
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         t_d2h_ += seconds_since(t0);
     }
