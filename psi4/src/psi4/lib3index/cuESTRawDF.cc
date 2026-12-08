@@ -41,7 +41,7 @@
 #include <cusolverDn.h>
 
 #include "psi4/lib3index/cuESTMOInts.h"
-#include "psi4/lib3index/fittingmetric.h"
+#include "psi4/lib3index/3index.h"
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/matrix.h"
