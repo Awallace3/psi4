@@ -48,10 +48,12 @@
 #include "psi4/liboptions/liboptions.h"
 #include "psi4/libpsi4util/exception.h"
 
-namespace psi {
+// The process-global handles live at global scope (cuest_runtime.cc).
 extern cudaStream_t stream_handle;
 extern cublasHandle_t cublas_handle;
 extern cusolverDnHandle_t cusolver_handle;
+
+namespace psi {
 
 namespace {
 
