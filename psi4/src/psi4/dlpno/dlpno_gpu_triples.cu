@@ -4278,10 +4278,34 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     const size_t tile_scratch_budget = std::max<size_t>(16ULL << 20, std::min<size_t>(6144ULL << 20, rem_work / 4));
     const size_t proj_scratch_budget = std::max<size_t>(16ULL << 20, std::min<size_t>(3072ULL << 20, rem_work / 6));
 
-    // When DF is GPU-resident, sort spatially by (i, j, k) so chunks of up to 64 triplets share
-    // RI atoms & PAO domains (~90-95% overlap) for atom-centric shared-Q_c q_vv+K!
+    // When DF is GPU-resident, precompute 64-bit PAO bitmasks & centroids and sort by
+    // (coarse naux bin, PAO centroid bin, (i, j, k)) for BOTH tight Cholesky chunks AND high PAO overlap!
+    std::vector<uint64_t> t_pao_mask(n_triplets, 0ULL);
+    std::vector<int> t_pao_mean(n_triplets, 0);
     if (st.df_on_gpu) {
+        if (st.nbf > 0) {
+            for (int ijk : active_triplets) {
+                const auto& paos = args.lmotriplet_to_paos[ijk];
+                if (paos.empty()) continue;
+                uint64_t m = 0ULL;
+                size_t s = 0;
+                for (int u : paos) {
+                    const int bin = static_cast<int>((static_cast<size_t>(u) * 64ULL) / static_cast<size_t>(st.nbf));
+                    m |= (1ULL << (bin < 64 ? bin : 63));
+                    s += static_cast<size_t>(u);
+                }
+                t_pao_mask[ijk] = m;
+                t_pao_mean[ijk] = static_cast<int>(s / paos.size());
+            }
+        }
+        const int pao_bin_w = std::max(1, st.nbf / 16);
         std::sort(active_triplets.begin(), active_triplets.end(), [&](int a, int b) {
+            const int qa = triples_quantize_dim(std::max(1, static_cast<int>(args.lmotriplet_to_ribfs[a].size()))) / 256;
+            const int qb = triples_quantize_dim(std::max(1, static_cast<int>(args.lmotriplet_to_ribfs[b].size()))) / 256;
+            if (qa != qb) return qa < qb;
+            const int pa = t_pao_mean[a] / pao_bin_w;
+            const int pb = t_pao_mean[b] / pao_bin_w;
+            if (pa != pb) return pa < pb;
             return args.ijk_to_i_j_k[a] < args.ijk_to_i_j_k[b];
         });
     } else {
@@ -5137,6 +5161,23 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             return ++pao_mark_tag;
                         };
 
+                        auto roofline_cost = [](double m_u, double n_g) -> double {
+                            const double ramp = std::min(1.0, n_g / 512.0);
+                            const double n_eff = 32.0 + 30.0 * ramp;
+                            return (m_u * m_u) * (3.0 + std::max(1.0, n_g / n_eff));
+                        };
+
+                        struct AtomCand {
+                            int vi;
+                            int q_start;
+                            int ijk;
+                            int nt_vi;
+                            int act_vi;
+                            uint64_t mask;
+                        };
+                        std::vector<AtomCand> cands;
+                        std::vector<uint8_t> cand_used;
+
                         for (int c = 0; c < st.natom; ++c) {
                             const auto& mems = atom_members[c];
                             if (mems.empty()) continue;
@@ -5144,31 +5185,8 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             const int n_q_c = static_cast<int>(atom_q_ref[c].size());
                             if (n_q_c <= 0) continue;
 
-                            AtomSubGroup cur;
-                            cur.atom_c = c;
-                            cur.n_q_c = n_q_c;
-                            int tag = next_mark();
-                            double cur_sum_npao2 = 0.0;
-
-                            auto finalize_group = [&]() {
-                                if (cur.vi_list.empty() || cur.u_list.empty()) return;
-                                std::sort(cur.u_list.begin(), cur.u_list.end());
-                                cur.uc_list.resize(cur.u_list.size());
-                                for (size_t idx = 0; idx < cur.u_list.size(); ++idx) {
-                                    cur.uc_list[idx] = pao_d[cur.u_list[idx]];
-                                }
-                                const size_t m_U = cur.u_list.size();
-                                cur.x_el = m_U * static_cast<size_t>(cur.N_G);
-                                cur.per_q_el = m_U * m_U + cur.x_el + cur.sum_nt2;
-                                atom_grp_cnt++;
-                                atom_grp_triplets += cur.vi_list.size();
-                                const double avg_np2 = cur_sum_npao2 / static_cast<double>(cur.vi_list.size());
-                                if (avg_np2 > 0.0) {
-                                    atom_grp_exp_sum += (static_cast<double>(m_U) * static_cast<double>(m_U)) / avg_np2;
-                                }
-                                atom_groups.push_back(std::move(cur));
-                            };
-
+                            cands.clear();
+                            cands.reserve(mems.size());
                             for (const auto& ref : mems) {
                                 const int vi = ref.vi;
                                 const int pb = v0 + vi;
@@ -5177,52 +5195,116 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                                 const auto& paos_vi = args.lmotriplet_to_paos[ijk];
                                 const int nt_vi = v_ntno[vi];
                                 if (nt_vi <= 0 || paos_vi.empty() || t_x_ptrs[ijk] == nullptr) continue;
-
                                 int act_vi = 0;
-                                int added = 0;
                                 for (int u : paos_vi) {
-                                    if (pao_d[u] >= 0) {
-                                        ++act_vi;
-                                        if (pao_mark[u] != tag) ++added;
-                                    }
+                                    if (pao_d[u] >= 0) ++act_vi;
                                 }
                                 if (act_vi == 0) continue;
-
-                                const size_t new_m_U = cur.u_list.size() + static_cast<size_t>(added);
-                                const size_t new_N_G = static_cast<size_t>(cur.N_G) + static_cast<size_t>(nt_vi);
-                                const size_t new_sum_nt2 = cur.sum_nt2 + static_cast<size_t>(nt_vi) * static_cast<size_t>(nt_vi);
-                                const size_t new_x_bytes = new_m_U * new_N_G * sizeof(double);
-                                const size_t new_per_q_bytes =
-                                    (new_m_U * new_m_U + new_m_U * new_N_G + new_sum_nt2) * sizeof(double);
-                                const double new_avg_np2 =
-                                    (cur_sum_npao2 + static_cast<double>(act_vi) * static_cast<double>(act_vi)) /
-                                    static_cast<double>(cur.vi_list.size() + 1);
-
-                                if (!cur.vi_list.empty() &&
-                                    ((static_cast<double>(new_m_U) * static_cast<double>(new_m_U) > 1.25 * new_avg_np2) ||
-                                     (new_per_q_bytes > max_per_q_bytes) || (new_x_bytes > max_x_bytes))) {
-                                    finalize_group();
-                                    cur = AtomSubGroup{};
-                                    cur.atom_c = c;
-                                    cur.n_q_c = n_q_c;
-                                    tag = next_mark();
-                                    cur_sum_npao2 = 0.0;
-                                }
-
-                                for (int u : paos_vi) {
-                                    if (pao_d[u] >= 0 && pao_mark[u] != tag) {
-                                        pao_mark[u] = tag;
-                                        cur.u_list.push_back(u);
-                                    }
-                                }
-                                cur.vi_list.push_back(vi);
-                                cur.q_start_list.push_back(ref.q_start);
-                                cur.col_off_list.push_back(cur.N_G);
-                                cur.N_G += nt_vi;
-                                cur.sum_nt2 += static_cast<size_t>(nt_vi) * static_cast<size_t>(nt_vi);
-                                cur_sum_npao2 += static_cast<double>(act_vi) * static_cast<double>(act_vi);
+                                cands.push_back({vi, ref.q_start, ijk, nt_vi, act_vi, t_pao_mask[ijk]});
                             }
-                            finalize_group();
+                            if (cands.empty()) continue;
+
+                            const int n_cands = static_cast<int>(cands.size());
+                            cand_used.assign(static_cast<size_t>(n_cands), 0);
+                            int n_rem = n_cands;
+
+                            while (n_rem > 0) {
+                                int seed = -1;
+                                for (int ci = 0; ci < n_cands; ++ci) {
+                                    if (cand_used[ci]) continue;
+                                    if (seed < 0 || cands[ci].act_vi < cands[seed].act_vi) seed = ci;
+                                }
+                                AtomSubGroup cur;
+                                cur.atom_c = c;
+                                cur.n_q_c = n_q_c;
+                                const int tag = next_mark();
+                                double cur_sum_npao2 = 0.0;
+                                uint64_t cur_mask = 0ULL;
+
+                                auto add_cand_to_cur = [&](int ci) {
+                                    const auto& cd = cands[ci];
+                                    const auto& paos_vi = args.lmotriplet_to_paos[cd.ijk];
+                                    for (int u : paos_vi) {
+                                        if (pao_d[u] >= 0 && pao_mark[u] != tag) {
+                                            pao_mark[u] = tag;
+                                            cur.u_list.push_back(u);
+                                        }
+                                    }
+                                    cur.vi_list.push_back(cd.vi);
+                                    cur.q_start_list.push_back(cd.q_start);
+                                    cur.col_off_list.push_back(cur.N_G);
+                                    cur.N_G += cd.nt_vi;
+                                    cur.sum_nt2 += static_cast<size_t>(cd.nt_vi) * static_cast<size_t>(cd.nt_vi);
+                                    cur_sum_npao2 += static_cast<double>(cd.act_vi) * static_cast<double>(cd.act_vi);
+                                    cur_mask |= cd.mask;
+                                    cand_used[ci] = 1;
+                                    --n_rem;
+                                };
+
+                                add_cand_to_cur(seed);
+
+                                while (n_rem > 0) {
+                                    int best = -1;
+                                    int best_new_bits = 100;
+                                    for (int ci = 0; ci < n_cands; ++ci) {
+                                        if (cand_used[ci]) continue;
+                                        const int nb = __builtin_popcountll(cands[ci].mask & ~cur_mask);
+                                        if (best < 0 || nb < best_new_bits ||
+                                            (nb == best_new_bits && cands[ci].act_vi < cands[best].act_vi)) {
+                                            best = ci;
+                                            best_new_bits = nb;
+                                        }
+                                    }
+                                    const auto& cd = cands[best];
+                                    const auto& paos_vi = args.lmotriplet_to_paos[cd.ijk];
+                                    int added = 0;
+                                    for (int u : paos_vi) {
+                                        if (pao_d[u] >= 0 && pao_mark[u] != tag) ++added;
+                                    }
+                                    const size_t new_m_U = cur.u_list.size() + static_cast<size_t>(added);
+                                    const size_t new_N_G = static_cast<size_t>(cur.N_G) + static_cast<size_t>(cd.nt_vi);
+                                    const size_t new_sum_nt2 =
+                                        cur.sum_nt2 + static_cast<size_t>(cd.nt_vi) * static_cast<size_t>(cd.nt_vi);
+                                    const size_t new_x_bytes = new_m_U * new_N_G * sizeof(double);
+                                    const size_t new_per_q_bytes =
+                                        (new_m_U * new_m_U + new_m_U * new_N_G + new_sum_nt2) * sizeof(double);
+                                    const double new_avg_np2 =
+                                        (cur_sum_npao2 + static_cast<double>(cd.act_vi) * static_cast<double>(cd.act_vi)) /
+                                        static_cast<double>(cur.vi_list.size() + 1);
+
+                                    if (new_per_q_bytes > max_per_q_bytes || new_x_bytes > max_x_bytes ||
+                                        static_cast<double>(new_m_U) * static_cast<double>(new_m_U) > 2.2 * new_avg_np2) {
+                                        break;
+                                    }
+                                    const double c_merged =
+                                        roofline_cost(static_cast<double>(new_m_U), static_cast<double>(new_N_G));
+                                    const double c_sep =
+                                        roofline_cost(static_cast<double>(cur.u_list.size()), static_cast<double>(cur.N_G)) +
+                                        roofline_cost(static_cast<double>(cd.act_vi), static_cast<double>(cd.nt_vi));
+                                    if (c_merged >= c_sep) {
+                                        break;
+                                    }
+                                    add_cand_to_cur(best);
+                                }
+
+                                if (!cur.vi_list.empty() && !cur.u_list.empty()) {
+                                    std::sort(cur.u_list.begin(), cur.u_list.end());
+                                    cur.uc_list.resize(cur.u_list.size());
+                                    for (size_t idx = 0; idx < cur.u_list.size(); ++idx) {
+                                        cur.uc_list[idx] = pao_d[cur.u_list[idx]];
+                                    }
+                                    const size_t m_U = cur.u_list.size();
+                                    cur.x_el = m_U * static_cast<size_t>(cur.N_G);
+                                    cur.per_q_el = m_U * m_U + cur.x_el + cur.sum_nt2;
+                                    atom_grp_cnt++;
+                                    atom_grp_triplets += cur.vi_list.size();
+                                    const double avg_np2 = cur_sum_npao2 / static_cast<double>(cur.vi_list.size());
+                                    if (avg_np2 > 0.0) {
+                                        atom_grp_exp_sum += (static_cast<double>(m_U) * static_cast<double>(m_U)) / avg_np2;
+                                    }
+                                    atom_groups.push_back(std::move(cur));
+                                }
+                            }
                         }
 
                         // Wave loop over atom sub-groups: pack multiple atoms per wave up to tile_scratch_budget.

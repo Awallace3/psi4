@@ -941,6 +941,26 @@ struct DlpnoGpuCcsdState::Impl {
     cudaStream_t q_copy_stream = nullptr;
     cudaEvent_t q_h2d_done[2] = {nullptr, nullptr};
     cudaEvent_t q_comp_done[2] = {nullptr, nullptr};
+    // Flat contiguous per-pair host Qma/Qab slabs (indexed by pair ij) when !q_resident and RAM-resident:
+    // eliminates millions of per-q Matrix allocations/memsets and yields sequential DDR5 streaming.
+    std::vector<std::unique_ptr<double[]>> h_qma_flat;
+    std::vector<std::unique_ptr<double[]>> h_qab_flat;
+
+    static void parallel_memcpy_doubles(double* dst, const double* src, size_t n_el) {
+        constexpr size_t kMinParElems = 512ULL * 1024ULL;  // 4 MiB
+        if (n_el < kMinParElems) {
+            std::memcpy(dst, src, n_el * sizeof(double));
+            return;
+        }
+        constexpr size_t kChunk = 256ULL * 1024ULL;  // 2 MiB chunks
+        const size_t n_chunks = (n_el + kChunk - 1) / kChunk;
+#pragma omp parallel for schedule(static)
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const size_t off = c * kChunk;
+            const size_t cnt = std::min(kChunk, n_el - off);
+            std::memcpy(dst + off, src + off, cnt * sizeof(double));
+        }
+    }
 
     // Attached unique PNO overlaps from compute_pno_overlaps() for full GPU LCCSD (Phase 3B / Phase 5B)
     std::vector<std::pair<int, int>> ovl_unique_u_edges;
@@ -1187,7 +1207,9 @@ struct DlpnoGpuCcsdState::Impl {
         d_qma_s.ensure(tot_el, "CCSD d_qma_s");
         double* hp = h_qma_stage.get();
         if (qia_disk) {
-            std::memcpy(hp, qia_disk->pointer()[q0], tot_el * sizeof(double));
+            parallel_memcpy_doubles(hp, qia_disk->pointer()[q0], tot_el);
+        } else if (ij >= 0 && static_cast<size_t>(ij) < h_qma_flat.size() && h_qma_flat[ij]) {
+            parallel_memcpy_doubles(hp, h_qma_flat[ij].get() + static_cast<size_t>(q0) * row_el, tot_el);
         } else {
             const auto& vec = Qma_ij[ij];
 #pragma omp parallel for schedule(static) if (nq >= 32)
@@ -1207,7 +1229,9 @@ struct DlpnoGpuCcsdState::Impl {
         d_qab_s.ensure(tot_el, "CCSD d_qab_s");
         double* hp = h_qab_stage.get();
         if (qab_disk) {
-            std::memcpy(hp, qab_disk->pointer()[q0], tot_el * sizeof(double));
+            parallel_memcpy_doubles(hp, qab_disk->pointer()[q0], tot_el);
+        } else if (ij >= 0 && static_cast<size_t>(ij) < h_qab_flat.size() && h_qab_flat[ij]) {
+            parallel_memcpy_doubles(hp, h_qab_flat[ij].get() + static_cast<size_t>(q0) * row_el, tot_el);
         } else {
             const auto& vec = Qab_ij[ij];
 #pragma omp parallel for schedule(static) if (nq >= 32)
@@ -1304,6 +1328,10 @@ struct DlpnoGpuCcsdState::Impl {
             cudaStreamDestroy(q_copy_stream);
             q_copy_stream = nullptr;
         }
+        h_qma_flat.clear();
+        h_qma_flat.shrink_to_fit();
+        h_qab_flat.clear();
+        h_qab_flat.shrink_to_fit();
         ovl_unique_u_edges.clear();
         ovl_unique_mats.clear();
         ovl_pair_to_upair.clear();
@@ -2536,22 +2564,6 @@ void DlpnoGpuCcsdState::fused_q_terms_streamed_device(
         return out;
     };
 
-    auto parallel_memcpy_doubles = [](double* dst, const double* src, size_t n_el) {
-        constexpr size_t kMinParElems = 512ULL * 1024ULL;  // 4 MiB
-        if (n_el < kMinParElems) {
-            std::memcpy(dst, src, n_el * sizeof(double));
-            return;
-        }
-        constexpr size_t kChunk = 256ULL * 1024ULL;  // 2 MiB chunks
-        const size_t n_chunks = (n_el + kChunk - 1) / kChunk;
-#pragma omp parallel for schedule(static)
-        for (size_t c = 0; c < n_chunks; ++c) {
-            const size_t off = c * kChunk;
-            const size_t cnt = std::min(kChunk, n_el - off);
-            std::memcpy(dst + off, src + off, cnt * sizeof(double));
-        }
-    };
-
     std::future<DiskPairData> next_disk_fut;
     struct FutGuard {
         std::future<DiskPairData>& f;
@@ -2616,7 +2628,9 @@ void DlpnoGpuCcsdState::fused_q_terms_streamed_device(
             if (ov_el > 0) {
                 double* hp = impl_->h_qma_db[slot].get();
                 if (cur_disk.qia) {
-                    parallel_memcpy_doubles(hp, cur_disk.qia->pointer()[q0], ov_el);
+                    Impl::parallel_memcpy_doubles(hp, cur_disk.qia->pointer()[q0], ov_el);
+                } else if (sp.ij >= 0 && static_cast<size_t>(sp.ij) < impl_->h_qma_flat.size() && impl_->h_qma_flat[sp.ij]) {
+                    Impl::parallel_memcpy_doubles(hp, impl_->h_qma_flat[sp.ij].get() + static_cast<size_t>(q0) * ov_row, ov_el);
                 } else {
                     const auto& vec = Qma_ij[sp.ij];
 #pragma omp parallel for schedule(static) if (nq >= 16)
@@ -2631,7 +2645,9 @@ void DlpnoGpuCcsdState::fused_q_terms_streamed_device(
             if (vv_el > 0) {
                 double* hp = impl_->h_qab_db[slot].get();
                 if (cur_disk.qab) {
-                    parallel_memcpy_doubles(hp, cur_disk.qab->pointer()[q0], vv_el);
+                    Impl::parallel_memcpy_doubles(hp, cur_disk.qab->pointer()[q0], vv_el);
+                } else if (sp.ij >= 0 && static_cast<size_t>(sp.ij) < impl_->h_qab_flat.size() && impl_->h_qab_flat[sp.ij]) {
+                    Impl::parallel_memcpy_doubles(hp, impl_->h_qab_flat[sp.ij].get() + static_cast<size_t>(q0) * vv_row, vv_el);
                 } else {
                     const auto& vec = Qab_ij[sp.ij];
 #pragma omp parallel for schedule(static) if (nq >= 16)
@@ -3808,10 +3824,17 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     const double t_upload_s = secs_since(t_upload0);
 
     const size_t work_budget = rem_after_q - (df_on_gpu ? df_resident_bytes : 0);
-    const size_t max_L_chunk_bytes = std::min<size_t>(128ULL << 20, work_budget / 4);
+    const size_t max_L_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20) : (256ULL << 20);
+    const size_t max_L_chunk_bytes = std::max<size_t>(16ULL << 20, std::min<size_t>(max_L_cap, work_budget / 6));
     const size_t tile_scr_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20) : (512ULL << 20);
     const size_t tile_scratch_budget =
         std::max<size_t>(16ULL << 20, std::min<size_t>(tile_scr_cap, (work_budget * 2) / 5));
+
+    const bool use_flat_host_q = (!q_resident && args.options.get_bool("DLPNO_CUEST_CCSD"));
+    if (use_flat_host_q) {
+        if (!args.write_qia_pno) st.h_qma_flat.resize(n_lmo_pairs);
+        if (!args.write_qab_pno) st.h_qab_flat.resize(n_lmo_pairs);
+    }
 
     // 3. Sort unique pairs by naux_ij ascending for tight batched Cholesky chunks.
     std::vector<int> sorted_upairs = unique_pairs;
@@ -5151,35 +5174,47 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             std::memcpy(args.i_Qa_ij[ji]->pointer()[0], h_i_Qa_ji.get(), n_iv * sizeof(double));
                         }
                         if (!args.write_qia_pno) {
-                            args.Qma_ij[ij].resize(naux_u);
+                            if (use_flat_host_q) {
+                                std::unique_ptr<double[]> flat_ov(new double[total_ov_q]);
+                                DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(flat_ov.get(), h_B_ov_out.get(), total_ov_q);
+                                st.h_qma_flat[ij] = std::move(flat_ov);
+                            } else {
+                                args.Qma_ij[ij].resize(naux_u);
 #pragma omp parallel for schedule(static)
-                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
-                                auto mat = std::make_shared<Matrix>(nlmo_u, npno_u);
-                                std::memcpy(mat->pointer()[0], h_B_ov_out.get() + static_cast<size_t>(q_ij) * ov_row_elems,
-                                            ov_row_elems * sizeof(double));
-                                args.Qma_ij[ij][q_ij] = std::move(mat);
+                                for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                    auto mat = std::make_shared<Matrix>(nlmo_u, npno_u);
+                                    std::memcpy(mat->pointer()[0], h_B_ov_out.get() + static_cast<size_t>(q_ij) * ov_row_elems,
+                                                ov_row_elems * sizeof(double));
+                                    args.Qma_ij[ij][q_ij] = std::move(mat);
+                                }
                             }
                         } else {
                             std::stringstream toc_entry;
                             toc_entry << "QIA (PNO) " << ij;
                             auto q_ov_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(ov_row_elems));
-                            std::memcpy(q_ov_mat->pointer()[0], h_B_ov_out.get(), total_ov_q * sizeof(double));
+                            DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_ov_mat->pointer()[0], h_B_ov_out.get(), total_ov_q);
                             q_ov_mat->save(args.psio, PSIF_DLPNO_QIA_PNO, psi::Matrix::SubBlocks);
                         }
                         if (!args.write_qab_pno) {
-                            args.Qab_ij[ij].resize(naux_u);
+                            if (use_flat_host_q) {
+                                std::unique_ptr<double[]> flat_vv(new double[total_vv_q]);
+                                DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(flat_vv.get(), h_B_vv_out.get(), total_vv_q);
+                                st.h_qab_flat[ij] = std::move(flat_vv);
+                            } else {
+                                args.Qab_ij[ij].resize(naux_u);
 #pragma omp parallel for schedule(static)
-                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
-                                auto mat = std::make_shared<Matrix>(npno_u, npno_u);
-                                std::memcpy(mat->pointer()[0], h_B_vv_out.get() + static_cast<size_t>(q_ij) * vv_row_elems,
-                                            vv_row_elems * sizeof(double));
-                                args.Qab_ij[ij][q_ij] = std::move(mat);
+                                for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                    auto mat = std::make_shared<Matrix>(npno_u, npno_u);
+                                    std::memcpy(mat->pointer()[0], h_B_vv_out.get() + static_cast<size_t>(q_ij) * vv_row_elems,
+                                                vv_row_elems * sizeof(double));
+                                    args.Qab_ij[ij][q_ij] = std::move(mat);
+                                }
                             }
                         } else {
                             std::stringstream toc_entry;
                             toc_entry << "QAB (PNO) " << ij;
                             auto q_vv_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(vv_row_elems));
-                            std::memcpy(q_vv_mat->pointer()[0], h_B_vv_out.get(), total_vv_q * sizeof(double));
+                            DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_vv_mat->pointer()[0], h_B_vv_out.get(), total_vv_q);
                             q_vv_mat->save(args.psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
                         }
                     } else {
@@ -5324,39 +5359,51 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             std::memcpy(args.i_Qa_ij[ji]->pointer()[0], h_i_Qa_ji.get(), n_iv * sizeof(double));
                         }
 
-                        // Populate Qma_ij_ (or save to disk).
+                        // Populate Qma_ij_ (or flat host slab / disk).
                         if (!args.write_qia_pno) {
-                            args.Qma_ij[ij].resize(naux_u);
+                            if (use_flat_host_q) {
+                                std::unique_ptr<double[]> flat_ov(new double[total_ov_q]);
+                                DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(flat_ov.get(), h_B_ov_out.get(), total_ov_q);
+                                st.h_qma_flat[ij] = std::move(flat_ov);
+                            } else {
+                                args.Qma_ij[ij].resize(naux_u);
 #pragma omp parallel for schedule(static)
-                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
-                                auto mat = std::make_shared<Matrix>(nlmo_u, npno_u);
-                                std::memcpy(mat->pointer()[0], h_B_ov_out.get() + static_cast<size_t>(q_ij) * ov_row_elems,
-                                            ov_row_elems * sizeof(double));
-                                args.Qma_ij[ij][q_ij] = std::move(mat);
+                                for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                    auto mat = std::make_shared<Matrix>(nlmo_u, npno_u);
+                                    std::memcpy(mat->pointer()[0], h_B_ov_out.get() + static_cast<size_t>(q_ij) * ov_row_elems,
+                                                ov_row_elems * sizeof(double));
+                                    args.Qma_ij[ij][q_ij] = std::move(mat);
+                                }
                             }
                         } else {
                             std::stringstream toc_entry;
                             toc_entry << "QIA (PNO) " << ij;
                             auto q_ov_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(ov_row_elems));
-                            std::memcpy(q_ov_mat->pointer()[0], h_B_ov_out.get(), total_ov_q * sizeof(double));
+                            DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_ov_mat->pointer()[0], h_B_ov_out.get(), total_ov_q);
                             q_ov_mat->save(args.psio, PSIF_DLPNO_QIA_PNO, psi::Matrix::SubBlocks);
                         }
 
-                        // Populate Qab_ij_ (or save to disk).
+                        // Populate Qab_ij_ (or flat host slab / disk).
                         if (!args.write_qab_pno) {
-                            args.Qab_ij[ij].resize(naux_u);
+                            if (use_flat_host_q) {
+                                std::unique_ptr<double[]> flat_vv(new double[total_vv_q]);
+                                DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(flat_vv.get(), h_B_vv_out.get(), total_vv_q);
+                                st.h_qab_flat[ij] = std::move(flat_vv);
+                            } else {
+                                args.Qab_ij[ij].resize(naux_u);
 #pragma omp parallel for schedule(static)
-                            for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
-                                auto mat = std::make_shared<Matrix>(npno_u, npno_u);
-                                std::memcpy(mat->pointer()[0], h_B_vv_out.get() + static_cast<size_t>(q_ij) * vv_row_elems,
-                                            vv_row_elems * sizeof(double));
-                                args.Qab_ij[ij][q_ij] = std::move(mat);
+                                for (int q_ij = 0; q_ij < naux_u; ++q_ij) {
+                                    auto mat = std::make_shared<Matrix>(npno_u, npno_u);
+                                    std::memcpy(mat->pointer()[0], h_B_vv_out.get() + static_cast<size_t>(q_ij) * vv_row_elems,
+                                                vv_row_elems * sizeof(double));
+                                    args.Qab_ij[ij][q_ij] = std::move(mat);
+                                }
                             }
                         } else {
                             std::stringstream toc_entry;
                             toc_entry << "QAB (PNO) " << ij;
                             auto q_vv_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(vv_row_elems));
-                            std::memcpy(q_vv_mat->pointer()[0], h_B_vv_out.get(), total_vv_q * sizeof(double));
+                            DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_vv_mat->pointer()[0], h_B_vv_out.get(), total_vv_q);
                             q_vv_mat->save(args.psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
                         }
                     }
