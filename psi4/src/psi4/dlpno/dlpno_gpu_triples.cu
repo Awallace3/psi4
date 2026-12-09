@@ -4525,7 +4525,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                 sizeof(double);
             if (B_try > T0_B_MAX) break;
             if (st.df_on_gpu) {
-                if (B_try > 8 && A_try > (A_min_try * 5) / 4) break;
+                if (B_try > 16 && A_try > A_min_try * 2) break;
             } else {
                 if (B_try > 8 && A_try > (A_first * 9) / 8) break;
                 if (B_try > 8 && T_try > (T_first * 9) / 8) break;
