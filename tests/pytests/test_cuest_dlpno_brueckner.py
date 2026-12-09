@@ -154,3 +154,98 @@ def test_cuest_dlpno_bccd_pentane_resident_and_streamed():
 
     compare_values(ref["ccsd"], gpu["ccsd"], 9, "pentane BCCD GPU-resident total")
     compare_values(ref["ccsd"], stream["ccsd"], 9, "pentane BCCD streamed+low_mem total")
+
+
+@uusing("cuest")
+def test_cuest_dlpno_bccdt_qmmm_mixed_basis_ghost_cp():
+    """Verify QM/MM external_potentials (including enuc2 across Brueckner rotations),
+    mixed anion-aug basis (cc-pVDZ + aug-cc-pVDZ), and ghost-atom CP parity at PNO=TIGHT."""
+    bohr = 1.8897261246257702
+    mm_charges = [
+        [-0.75, -3.50 * bohr,  1.20 * bohr,  0.80 * bohr],
+        [+0.45, -4.10 * bohr, -1.50 * bohr, -0.60 * bohr],
+        [+0.30, -2.60 * bohr, -2.40 * bohr,  1.10 * bohr],
+        [+0.80,  3.40 * bohr,  1.60 * bohr, -0.50 * bohr],
+        [-0.50,  4.20 * bohr, -1.10 * bohr,  1.20 * bohr],
+        [-0.30,  2.80 * bohr,  2.50 * bohr,  1.40 * bohr],
+    ]
+    psi4.basis_helper(
+        "assign cc-pvdz\nassign O_AN aug-cc-pvdz\nassign H_AN aug-cc-pvdz\n",
+        name="TEST_ANION_AUG", key="BASIS", set_option=False,
+    )
+    psi4.basis_helper(
+        "assign cc-pvdz-jkfit\nassign O_AN aug-cc-pvdz-jkfit\nassign H_AN aug-cc-pvdz-jkfit\n",
+        name="TEST_ANION_AUG_JKFIT", key="DF_BASIS_SCF", set_option=False,
+    )
+    psi4.basis_helper(
+        "assign cc-pvdz-ri\nassign O_AN aug-cc-pvdz-ri\nassign H_AN aug-cc-pvdz-ri\n",
+        name="TEST_ANION_AUG_RI", key="DF_BASIS_MP2", set_option=False,
+    )
+    psi4.basis_helper(
+        "assign cc-pvdz-ri\nassign O_AN aug-cc-pvdz-ri\nassign H_AN aug-cc-pvdz-ri\n",
+        name="TEST_ANION_AUG_RI", key="DF_BASIS_CC", set_option=False,
+    )
+    geoms = {
+        "AB": """
+        0 1
+        O     -1.551007 -0.114520  0.000000
+        H     -1.934259  0.762503  0.000000
+        H     -0.599677  0.040712  0.000000
+        O_AN   1.350625  0.111469  0.000000
+        H_AN   1.680398 -0.373741 -0.758561
+        H_AN   1.680398 -0.373741  0.758561
+        units angstrom
+        symmetry c1
+        no_reorient
+        no_com
+        """,
+        "A_CP": """
+        0 1
+        O      -1.551007 -0.114520  0.000000
+        H      -1.934259  0.762503  0.000000
+        H      -0.599677  0.040712  0.000000
+        @O_AN   1.350625  0.111469  0.000000
+        @H_AN   1.680398 -0.373741 -0.758561
+        @H_AN   1.680398 -0.373741  0.758561
+        units angstrom
+        symmetry c1
+        no_reorient
+        no_com
+        """,
+    }
+    for label, g in geoms.items():
+        _reset()
+        mol = psi4.geometry(g)
+        base_opts = {
+            "basis": "TEST_ANION_AUG",
+            "df_basis_scf": "TEST_ANION_AUG_JKFIT",
+            "df_basis_mp2": "TEST_ANION_AUG_RI",
+            "df_basis_cc": "TEST_ANION_AUG_RI",
+            "scf_type": "df",
+            "freeze_core": True,
+            "pno_convergence": "TIGHT",
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-10,
+            "r_convergence": 1e-8,
+            "ints_tolerance": 1e-12,
+            "brueckner_maxiter": 25,
+            "brueckner_orbs_r_convergence": 1e-6,
+            "cuest_mixed_precision": False,
+        }
+        psi4.set_options({**base_opts, "use_cuest": False, "dlpno_brueckner_orbs": False})
+        e_ccsd_ref = psi4.energy("dlpno-ccsd(t)", molecule=mol, external_potentials=mm_charges)
+        e_scf_ref = psi4.variable("SCF TOTAL ENERGY")
+
+        psi4.set_options({**base_opts, "use_cuest": False, "dlpno_brueckner_orbs": True})
+        e_bccd_cpu = psi4.energy("dlpno-ccsd(t)", molecule=mol, external_potentials=mm_charges)
+        e_scf_cpu = psi4.variable("SCF TOTAL ENERGY")
+
+        psi4.set_options({**base_opts, "use_cuest": True, "dlpno_brueckner_orbs": True})
+        e_bccd_gpu = psi4.energy("dlpno-ccsd(t)", molecule=mol, external_potentials=mm_charges)
+        e_scf_gpu = psi4.variable("SCF TOTAL ENERGY")
+
+        # Brueckner rotation must preserve external MM nuclear repulsion energy (variational dSCF > 0 and small!)
+        assert 0.0 < (e_scf_cpu - e_scf_ref) < 0.02, f"{label} unphysical dSCF={e_scf_cpu - e_scf_ref}"
+        assert abs(e_bccd_cpu - e_ccsd_ref) < 5e-3, f"{label} unphysical BCCD-CCSD={e_bccd_cpu - e_ccsd_ref}"
+        compare_values(e_scf_cpu, e_scf_gpu, 8, f"{label} QM/MM BCCD(T) rotated SCF parity")
+        compare_values(e_bccd_cpu, e_bccd_gpu, 7, f"{label} QM/MM BCCD(T) total parity")

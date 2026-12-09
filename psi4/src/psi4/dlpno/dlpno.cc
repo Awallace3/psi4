@@ -34,6 +34,7 @@
 #include "psi4/libfock/cubature.h"
 #include "psi4/libfock/points.h"
 #include "psi4/libmints/basisset.h"
+#include "psi4/libmints/extern.h"
 #include "psi4/libmints/integral.h"
 #include "psi4/libmints/local.h"
 #include "psi4/libmints/matrix.h"
@@ -858,13 +859,17 @@ void DLPNO::brueckner_rotation(const SharedMatrix& kappa_ia, const SharedMatrix&
     // Add core hamiltonian
     F_ao_->add(H_);
 
-    // Recompute SCF energy (including nuclear repulsion)
+    // Recompute SCF energy (including nuclear repulsion and external MM point-charge nuclear energy)
     auto H_plus_F = F_ao_->clone();
     H_plus_F->add(H_);
     auto D_ao = linalg::doublet(C_occ_new, C_occ_new, false, true);
 
-    variables_["SCF TOTAL ENERGY"] = H_plus_F->vector_dot(D_ao)
-                + molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
+    double e_nuc = molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
+    auto ext_pot = external_pot_ ? external_pot_ : reference_wavefunction_->external_pot();
+    if (ext_pot) {
+        e_nuc += ext_pot->computeNuclearEnergy(molecule_);
+    }
+    variables_["SCF TOTAL ENERGY"] = H_plus_F->vector_dot(D_ao) + e_nuc;
 
     outfile->Printf("\n  *** (Updated) SCF Energy with Rotated Orbitals: %16.12f \n", variables_["SCF TOTAL ENERGY"]);
 
