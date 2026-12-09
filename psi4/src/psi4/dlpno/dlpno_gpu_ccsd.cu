@@ -5471,6 +5471,36 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                                 vv_row * sizeof(double));
                 }
             }
+        } else if (use_flat_host_q) {
+            std::vector<char> is_fb(n_lmo_pairs, 0);
+            for (int fb : fallback_pairs) is_fb[fb] = 1;
+            for (const auto& sp : st.strong_pairs) {
+                if (is_fb[sp.ij] || sp.naux == 0 || sp.nlmo == 0 || sp.npno == 0) continue;
+                const size_t ov_row = static_cast<size_t>(sp.nlmo) * sp.npno;
+                const size_t vv_row = static_cast<size_t>(sp.npno) * sp.npno;
+                if (!args.write_qia_pno && static_cast<size_t>(sp.ij) < st.h_qma_flat.size() && st.h_qma_flat[sp.ij]) {
+                    args.Qma_ij[sp.ij].resize(sp.naux);
+#pragma omp parallel for schedule(static)
+                    for (int q = 0; q < sp.naux; ++q) {
+                        args.Qma_ij[sp.ij][q] = std::make_shared<Matrix>(sp.nlmo, sp.npno);
+                        std::memcpy(args.Qma_ij[sp.ij][q]->pointer()[0],
+                                    st.h_qma_flat[sp.ij].get() + static_cast<size_t>(q) * ov_row,
+                                    ov_row * sizeof(double));
+                    }
+                    st.h_qma_flat[sp.ij].reset();
+                }
+                if (!args.write_qab_pno && static_cast<size_t>(sp.ij) < st.h_qab_flat.size() && st.h_qab_flat[sp.ij]) {
+                    args.Qab_ij[sp.ij].resize(sp.naux);
+#pragma omp parallel for schedule(static)
+                    for (int q = 0; q < sp.naux; ++q) {
+                        args.Qab_ij[sp.ij][q] = std::make_shared<Matrix>(sp.npno, sp.npno);
+                        std::memcpy(args.Qab_ij[sp.ij][q]->pointer()[0],
+                                    st.h_qab_flat[sp.ij].get() + static_cast<size_t>(q) * vv_row,
+                                    vv_row * sizeof(double));
+                    }
+                    st.h_qab_flat[sp.ij].reset();
+                }
+            }
         }
         state->release();
         state.reset();
@@ -5492,12 +5522,25 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
     }
 
+    const char* q_state_label = "host/disk-streamed";
+    if (q_resident) {
+        q_state_label = "GPU-resident";
+    } else if (use_flat_host_q) {
+        if (!args.write_qia_pno && !args.write_qab_pno) {
+            q_state_label = "host-flat-streamed";
+        } else if (!args.write_qia_pno || !args.write_qab_pno) {
+            q_state_label = "host-flat+disk-streamed";
+        } else {
+            q_state_label = "disk-streamed";
+        }
+    }
+
     outfile->Printf(
         "\n    cuEST CCSD PNO Integrals summary: upload=%.3fs, chol+small=%.3fs, q_ov+K=%.3fs, q_vv+J=%.3fs, nonproj=%.3fs, contract+d2h=%.3fs\n"
         "      unique_pairs=%d, chol_chunks=%zu, df=%s, q_state=%s (%.1f MiB), ints=%s (%.1f MiB), potrf_fallbacks=%zu\n\n",
         t_upload_s, t_chol_s, t_ov_s, t_vv_s, t_nonproj_s, t_contract_d2h_s,
         n_upairs, n_chunks, df_on_gpu ? "GPU-resident" : "host-streamed",
-        q_resident ? "GPU-resident" : "host/disk-streamed",
+        q_state_label,
         static_cast<double>(q_lccsd_total_bytes) / (1024.0 * 1024.0),
         ints_resident ? "GPU-resident" : "host",
         static_cast<double>(ints_total_bytes) / (1024.0 * 1024.0),
