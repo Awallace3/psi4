@@ -283,25 +283,33 @@ class DIIS:
         self.adiis_populate()
         n = len(self.stored_vectors)
 
-        def slsqp(x0):
-            return minimize(self.adiis_energy, x0, method="SLSQP",
+        def slsqp(x0, scale=1.0):
+            return minimize(lambda x: self.adiis_energy(x) / scale, x0, method="SLSQP",
                             bounds = tuple((0, 1) for i in self.stored_vectors),
                             constraints = [{"type": "eq", "fun": lambda x: sum(x) - 1, "jac": lambda x: np.ones_like(x)}],
-                            jac=self.adiis_gradient, tol=5e-6, options={"maxiter": 200})
+                            jac=lambda x: self.adiis_gradient(x) / scale, tol=5e-6, options={"maxiter": 200})
 
+        # This first solve is unguarded on purpose: at tol=5e-6 SLSQP routinely stops short of the minimum
+        # (up to 1.5e-3 Eh above the best stored vector across the SCF tests), and ordinary SCFs depend on it.
         result = slsqp(np.ones(n))
         if result.success:
             return result.x
 
-        # A diverging SCF (an anion among ghost diffuse functions can reach +700 Eh by iteration 3) leaves
-        # SLSQP an ill-scaled model it cannot solve from the infeasible all-ones start. Retry from the
-        # simplex centre, else take the best vertex: either is a valid ADIIS step, unlike giving up.
-        retry = slsqp(np.full(n, 1.0 / n))
-        if retry.success:
-            core.print_out("    ADIIS: SLSQP failed from the default start; converged from the simplex centre.\n")
-            return retry.x
+        # A diverging SCF (an anion among ghost diffuse functions can reach +700 Eh by iteration 3) gives
+        # a model whose coefficients reach 1e5 Eh, which SLSQP's absolute tolerance cannot resolve.
+        # Solve it again in units of its largest coefficient, from the feasible simplex centre. A minimizer
+        # over the simplex is never worse than its best vertex, and SLSQP can report success far above one
+        # (+9e4 Eh on psi4/psi4#2641), so the answer must also pass that test, at SLSQP's tolerance.
+        vertex_energies = [self.adiis_energy(np.eye(n)[i]) for i in range(n)]
+        scale = max(np.abs(self.adiis_linear).max(), np.abs(self.adiis_quadratic).max(), 1.0)
+        rescaled = slsqp(np.full(n, 1.0 / n), scale)
+        if rescaled.success and self.adiis_energy(rescaled.x) <= min(vertex_energies) + 5e-6 * scale:
+            core.print_out(f"    ADIIS: SLSQP failed ({result.message}); solved the rescaled model.\n")
+            return rescaled.x
+
+        # Last resort: the best vertex is a valid ADIIS step, and never worse than the newest stored vector.
         vertex = np.zeros(n)
-        vertex[int(np.argmin([self.adiis_energy(np.eye(n)[i]) for i in range(n)]))] = 1.0
+        vertex[int(np.argmin(vertex_energies))] = 1.0
         core.print_out(f"    ADIIS: SLSQP failed ({result.message}); using the lowest-model-energy stored vector.\n")
         return vertex
 
