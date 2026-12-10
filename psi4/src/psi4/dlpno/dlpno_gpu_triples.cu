@@ -1657,8 +1657,44 @@ __global__ void triples_gather_s_rect_kernel(
     }
 }
 
+// Gather F_lmo_pao[{i,j,k}, paos_ijk] (row-major [3, npao_u]) per triplet for Brueckner non-canonical F_ia triples term.
+struct TriplesFiaGatherRec {
+    int i;
+    int j;
+    int k;
+    int npao_u;
+    int pao_off;
+    size_t dst_off;
+};
+
+__global__ void triples_gather_fia_chunk_kernel(
+    int n_recs,
+    int nbf,
+    const TriplesFiaGatherRec* __restrict__ recs,
+    const int* __restrict__ d_chunk_paos,
+    const double* __restrict__ d_F_lmo_pao,
+    double* __restrict__ d_F_sub_chunk) {
+    const int bi = blockIdx.x;
+    if (bi >= n_recs) return;
+    const TriplesFiaGatherRec r = recs[bi];
+    const int* paos = d_chunk_paos + r.pao_off;
+    const double* fi = d_F_lmo_pao + static_cast<size_t>(r.i) * nbf;
+    const double* fj = d_F_lmo_pao + static_cast<size_t>(r.j) * nbf;
+    const double* fk = d_F_lmo_pao + static_cast<size_t>(r.k) * nbf;
+    double* out0 = d_F_sub_chunk + r.dst_off;
+    double* out1 = out0 + r.npao_u;
+    double* out2 = out1 + r.npao_u;
+    for (int u = threadIdx.x; u < r.npao_u; u += blockDim.x) {
+        const int p = paos[u];
+        out0[u] = fi[p];
+        out1[u] = fj[p];
+        out2[u] = fk[p];
+    }
+}
+
 // Form W_ijk, V_ijk, T_ijk ([n_pad, n_pad, n_pad], zero-padded outside [0..n_true)^3) from 3 paired Wpairs
-// ([n_true^2, 2*n_true] each), projected singles T_i/j/k, K_jk/ik/ij (row stride ld_kvv), e_tno, f_ijk.
+// ([n_true^2, 2*n_true] each), projected singles T_i/j/k, K_jk/ik/ij (row stride ld_kvv),
+// optional non-canonical Brueckner F_i/j/k and projected T_jk/ik/ij (row stride n_true), e_tno, f_ijk.
 __global__ void triples_form_wvt_kernel(
     int n_true,
     int n_pad,
@@ -1673,6 +1709,12 @@ __global__ void triples_form_wvt_kernel(
     const double* __restrict__ K_jk,
     const double* __restrict__ K_ik,
     const double* __restrict__ K_ij,
+    const double* __restrict__ F_i,
+    const double* __restrict__ F_j,
+    const double* __restrict__ F_k,
+    const double* __restrict__ T_jk,
+    const double* __restrict__ T_ik,
+    const double* __restrict__ T_ij,
     const double* __restrict__ e_tno,
     double* __restrict__ W_out,
     double* __restrict__ V_out,
@@ -1702,7 +1744,10 @@ __global__ void triples_form_wvt_kernel(
         Wp2[(c * n_true + a) * n2w + b] +
         Wp2[(c * n_true + b) * n2w + n_true + a];
 
-    const double v = w + T_i[a] * K_jk[b * ld_kvv + c] + T_j[b] * K_ik[a * ld_kvv + c] + T_k[c] * K_ij[a * ld_kvv + b];
+    double v = w + T_i[a] * K_jk[b * ld_kvv + c] + T_j[b] * K_ik[a * ld_kvv + c] + T_k[c] * K_ij[a * ld_kvv + b];
+    if (F_i != nullptr) {
+        v += F_i[a] * T_jk[b * n_true + c] + F_j[b] * T_ik[a * n_true + c] + F_k[c] * T_ij[a * n_true + b];
+    }
     const double denom = e_tno[a] + e_tno[b] + e_tno[c] - f_ijk;
     const double t = -w / denom;
 
@@ -1725,6 +1770,12 @@ struct TriplesWvtBatchDesc {
     const double* K_jk;
     const double* K_ik;
     const double* K_ij;
+    const double* F_i;
+    const double* F_j;
+    const double* F_k;
+    const double* T_jk;
+    const double* T_ik;
+    const double* T_ij;
     const double* e_tno;
     double* W_out;
     double* V_out;
@@ -1766,9 +1817,14 @@ __global__ void triples_form_wvt_batch_kernel(
             ds.Wp2[(c * n_true + a) * n2w + b] +
             ds.Wp2[(c * n_true + b) * n2w + n_true + a];
 
-        const double v = w + ds.T_i[a] * ds.K_jk[b * ld_kvv + c] +
-                         ds.T_j[b] * ds.K_ik[a * ld_kvv + c] +
-                         ds.T_k[c] * ds.K_ij[a * ld_kvv + b];
+        double v = w + ds.T_i[a] * ds.K_jk[b * ld_kvv + c] +
+                   ds.T_j[b] * ds.K_ik[a * ld_kvv + c] +
+                   ds.T_k[c] * ds.K_ij[a * ld_kvv + b];
+        if (ds.F_i != nullptr) {
+            v += ds.F_i[a] * ds.T_jk[b * n_true + c] +
+                 ds.F_j[b] * ds.T_ik[a * n_true + c] +
+                 ds.F_k[c] * ds.T_ij[a * n_true + b];
+        }
         const double denom = ds.e_tno[a] + ds.e_tno[b] + ds.e_tno[c] - f_ijk;
         const double t = -w / denom;
 
@@ -2249,12 +2305,14 @@ struct DlpnoGpuTriplesState::Impl {
 
     bool g_pno_on_gpu = false;
     bool df_on_gpu = false;
+    bool has_f_lmo_pao = false;
     size_t static_held_bytes = 0;
 
     // Static device arrays cached across all 3 TNO passes + 3 (T0) passes + iterative (T)
     TriplesGpuBuf<double> d_full_metric;
     TriplesGpuBuf<double> d_S_pao;
     TriplesGpuBuf<double> d_F_pao;
+    TriplesGpuBuf<double> d_F_lmo_pao;
     TriplesGpuBuf<double> d_X_pno;
     TriplesGpuBuf<double> d_D_pair;
     TriplesGpuBuf<double> d_G_pno;
@@ -2360,6 +2418,7 @@ struct DlpnoGpuTriplesState::Impl {
         clear_cur_tno();
         d_full_metric.reset();
         d_F_pao.reset();
+        d_F_lmo_pao.reset();
         d_X_pno.reset();
         d_D_pair.reset();
         d_G_pno.reset();
@@ -2383,6 +2442,7 @@ struct DlpnoGpuTriplesState::Impl {
         d_qab_data.reset();
         g_pno_on_gpu = false;
         df_on_gpu = false;
+        has_f_lmo_pao = false;
         static_held_bytes = (d_S_pao.get() != nullptr)
                                 ? (static_cast<size_t>(nbf) * static_cast<size_t>(nbf) * sizeof(double))
                                 : 0;
@@ -2479,9 +2539,13 @@ std::unique_ptr<DlpnoGpuTriplesState> init_triples_gpu_state(const DlpnoGpuTripl
     size_t free_bytes = 0;
     const size_t budget = triples_compute_gpu_budget(args.options, 0, &free_bytes);
 
+    const bool has_fia =
+        (args.F_lmo_pao != nullptr && args.F_lmo_pao->nrow() == st.naocc && args.F_lmo_pao->ncol() == st.nbf);
+    const size_t fia_el = has_fia ? (static_cast<size_t>(st.naocc) * st.nbf) : 0;
+
     const size_t core_bytes =
         (static_cast<size_t>(st.naux) * st.naux + 2 * static_cast<size_t>(st.nbf) * st.nbf +
-         st.tot_x_pno + st.tot_d_pair + st.tot_t2 + st.tot_t1) *
+         fia_el + st.tot_x_pno + st.tot_d_pair + st.tot_t2 + st.tot_t1) *
         sizeof(double);
     if (core_bytes + (16ULL << 20) > budget) {
         std::ostringstream msg;
@@ -2529,6 +2593,10 @@ std::unique_ptr<DlpnoGpuTriplesState> init_triples_gpu_state(const DlpnoGpuTripl
     st.d_full_metric.ensure(static_cast<size_t>(st.naux) * st.naux, "Triples full_metric");
     st.d_S_pao.ensure(static_cast<size_t>(st.nbf) * st.nbf, "Triples S_pao");
     st.d_F_pao.ensure(static_cast<size_t>(st.nbf) * st.nbf, "Triples F_pao");
+    if (has_fia) {
+        st.has_f_lmo_pao = true;
+        st.d_F_lmo_pao.ensure(fia_el, "Triples F_lmo_pao");
+    }
     st.d_X_pno.ensure(std::max<size_t>(1, st.tot_x_pno), "Triples X_pno");
     st.d_D_pair.ensure(std::max<size_t>(1, st.tot_d_pair), "Triples D_pair");
     st.d_T2.ensure(std::max<size_t>(1, st.tot_t2), "Triples T2");
@@ -2542,6 +2610,10 @@ std::unique_ptr<DlpnoGpuTriplesState> init_triples_gpu_state(const DlpnoGpuTripl
                                static_cast<size_t>(st.nbf) * st.nbf * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
     CHECK_CUDA(cudaMemcpyAsync(st.d_F_pao.get(), args.F_pao->pointer()[0],
                                static_cast<size_t>(st.nbf) * st.nbf * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    if (has_fia && fia_el > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(st.d_F_lmo_pao.get(), args.F_lmo_pao->pointer()[0],
+                                   fia_el * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+    }
     if (st.tot_x_pno > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_X_pno.get(), h_X_pno.data(), st.tot_x_pno * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
     if (st.tot_d_pair > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_D_pair.get(), h_D_pair.data(), st.tot_d_pair * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
     if (st.tot_t2 > 0) CHECK_CUDA(cudaMemcpyAsync(st.d_T2.get(), h_T2.data(), st.tot_t2 * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
@@ -4022,14 +4094,15 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     TriplesGpuBuf<double> d_fb_s_rect, d_fb_m_pair;
 
     // Chunk-batched projection & q_vv+K / Eq.109a/b runners (1 call per batch instead of 1 per triplet!)
-    TriplesGroupedGemmRunner grp_s_stack, grp_s1, grp_s2, grp_t1;
+    TriplesGroupedGemmRunner grp_s_stack, grp_s1, grp_s2, grp_t1, grp_f1;
     TriplesGroupedGemmRunner grp_vv1, grp_vv2, grp_kvvv, grp_109a, grp_109b;
     TriplesGpuBuf<TriplesQabBatchItem> d_qab_items;
     TriplesGpuBuf<TriplesWvtBatchDesc> d_wvt_descs;
+    TriplesGpuBuf<TriplesFiaGatherRec> d_fia_recs;
     TriplesGpuBuf<int> d_batch_nt, d_batch_ijk;
     TriplesGpuBuf<size_t> d_batch_vt_off;
     TriplesGpuBuf<double> d_batch_pref;
-    TriplesGpuBuf<double> d_proj_tmp, d_T_rk_chunk, d_T_l_chunk, d_T1_chunk;
+    TriplesGpuBuf<double> d_proj_tmp, d_T_rk_chunk, d_T_l_chunk, d_T1_chunk, d_F_sub_chunk, d_F1_chunk;
     TriplesGpuBuf<double> d_Wperms(6 * max_ntno3, "T0 Wperms");
 
     std::vector<TriplesQabBatchItem> h_qab_items;
@@ -4132,7 +4205,8 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
     std::vector<int> valid_b;
     valid_b.reserve(T0_B_MAX);
     std::vector<TriplesChunkStackSpan> h_chunk_stack_spans;
-    std::vector<TriplesGrpGemmOp> h_s_stack_ops, h_s1, h_s2, h_t1_ops;
+    std::vector<TriplesFiaGatherRec> h_fia_recs;
+    std::vector<TriplesGrpGemmOp> h_s_stack_ops, h_s1, h_s2, h_t1_ops, h_f1_ops;
     std::vector<ProjT2Rec> h_t2_recs;
     std::vector<ProjT1Rec> h_t1_recs;
     std::vector<std::vector<ProjPairRec>> pb_pairs(T0_B_MAX);
@@ -4392,9 +4466,10 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
         int p_start = 0;
         while (p_start < B_valid) {
             h_chunk_stack_spans.clear();
+            h_fia_recs.clear();
             h_t2_recs.clear();
             h_t1_recs.clear();
-            size_t tot_m_el = 0, tot_s_el = 0, tot_trk_el = 0, tot_tl_el = 0, tot_t1_el = 0, tot_tmp_el = 0;
+            size_t tot_m_el = 0, tot_s_el = 0, tot_trk_el = 0, tot_tl_el = 0, tot_t1_el = 0, tot_tmp_el = 0, tot_fsub_el = 0;
             bool any_zero_trk = false, any_zero_tl = false, any_zero_t1 = false;
 
             int p_end = p_start;
@@ -4445,6 +4520,8 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                 size_t add_trk = 6 * ntno2;
                 size_t add_tl = 3 * static_cast<size_t>(nlmo_u) * ntno2;
                 size_t add_t1 = 3 * static_cast<size_t>(ntno_u);
+                size_t add_fsub = st.has_f_lmo_pao ? (3 * static_cast<size_t>(npao_u)) : 0;
+                size_t add_f1 = st.has_f_lmo_pao ? add_t1 : 0;
                 size_t add_tmp = 0;
                 for (int pi = 0; pi < 6; ++pi) {
                     add_tmp += static_cast<size_t>(ntno_u) * st.u_npno[st.pair_to_upair[perm_rk[pi]]];
@@ -4458,7 +4535,8 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
 
                 const size_t try_bytes =
                     (tot_m_el + add_m + tot_s_el + add_s + tot_trk_el + add_trk +
-                     tot_tl_el + add_tl + tot_t1_el + add_t1 + tot_tmp_el + add_tmp) *
+                     tot_tl_el + add_tl + tot_t1_el + add_t1 + tot_tmp_el + add_tmp +
+                     tot_fsub_el + add_fsub + (st.has_f_lmo_pao ? (tot_t1_el + add_f1) : 0)) *
                     sizeof(double);
                 if (pb > 0 && try_bytes > proj_scratch_budget) {
                     for (int u : u_list) u_seen[u] = -1;
@@ -4531,12 +4609,17 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     }
                 }
 
+                if (st.has_f_lmo_pao && npao_u > 0) {
+                    h_fia_recs.push_back({i, j, k, npao_u, h_pao_off[b], tot_fsub_el});
+                }
+
                 for (int u : u_list) u_seen[u] = -1;
                 tot_m_el += add_m;
                 tot_s_el += add_s;
                 tot_trk_el += add_trk;
                 tot_tl_el += add_tl;
                 tot_t1_el += add_t1;
+                tot_fsub_el += add_fsub;
                 ++p_end;
             }
             const int B_proj = p_end - p_start;
@@ -4549,6 +4632,13 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
             ensure_sync(d_T_l_chunk, std::max<size_t>(1, tot_tl_el), "T0 T_l_chunk");
             ensure_sync(d_T1_chunk, std::max<size_t>(1, tot_t1_el), "T0 T1_chunk");
             ensure_sync(d_proj_tmp, std::max<size_t>(1, tot_tmp_el), "T0 proj_tmp");
+            if (st.has_f_lmo_pao) {
+                ensure_sync(d_F_sub_chunk, std::max<size_t>(1, tot_fsub_el), "T0 F_sub_chunk");
+                ensure_sync(d_F1_chunk, std::max<size_t>(1, tot_t1_el), "T0 F1_chunk");
+                if (tot_t1_el > 0 && static_cast<int>(h_fia_recs.size()) < B_proj) {
+                    CHECK_CUDA(cudaMemsetAsync(d_F1_chunk.get(), 0, tot_t1_el * sizeof(double), stream_handle));
+                }
+            }
             if (any_zero_trk && tot_trk_el > 0) CHECK_CUDA(cudaMemsetAsync(d_T_rk_chunk.get(), 0, tot_trk_el * sizeof(double), stream_handle));
             if (any_zero_tl && tot_tl_el > 0) CHECK_CUDA(cudaMemsetAsync(d_T_l_chunk.get(), 0, tot_tl_el * sizeof(double), stream_handle));
             if (any_zero_t1 && tot_t1_el > 0) CHECK_CUDA(cudaMemsetAsync(d_T1_chunk.get(), 0, tot_t1_el * sizeof(double), stream_handle));
@@ -4647,6 +4737,38 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     };
                 }
                 grp_t1.run(h_t1_ops, stream_handle);
+            }
+            if (st.has_f_lmo_pao && !h_fia_recs.empty()) {
+                const int n_fia = static_cast<int>(h_fia_recs.size());
+                ensure_sync(d_fia_recs, static_cast<size_t>(n_fia), "T0 fia_recs");
+                CHECK_CUDA(cudaMemcpyAsync(d_fia_recs.get(), h_fia_recs.data(),
+                                           h_fia_recs.size() * sizeof(TriplesFiaGatherRec),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                triples_gather_fia_chunk_kernel<<<static_cast<unsigned int>(n_fia), 128, 0, stream_handle>>>(
+                    n_fia, st.nbf, d_fia_recs.get(), d_chunk_paos.get(), st.d_F_lmo_pao.get(), d_F_sub_chunk.get());
+                CHECK_CUDA(cudaGetLastError());
+
+                h_f1_ops.clear();
+                h_f1_ops.reserve(B_proj);
+                size_t fsub_cursor = 0;
+                for (int pb = 0; pb < B_proj; ++pb) {
+                    const int b = valid_b[p_start + pb];
+                    const int ijk = active_triplets[pos + b];
+                    const int npao_u = static_cast<int>(args.lmotriplet_to_paos[ijk].size());
+                    const int ntno_u = args.n_tno[ijk];
+                    if (npao_u <= 0) continue;
+                    h_f1_ops.push_back({
+                        CUBLAS_OP_N, CUBLAS_OP_N,
+                        ntno_u, 3, npao_u,
+                        ntno_u, npao_u, ntno_u,
+                        1.0, 0.0,
+                        t_x_ptrs[ijk],
+                        d_F_sub_chunk.get() + fsub_cursor,
+                        d_F1_chunk.get() + pb_t1_off[pb],
+                    });
+                    fsub_cursor += 3 * static_cast<size_t>(npao_u);
+                }
+                if (!h_f1_ops.empty()) grp_f1.run(h_f1_ops, stream_handle);
             }
             ev_proj1[proj_ev_idx].record(stream_handle);
 
@@ -4933,6 +5055,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             }
                         }
 
+                        const double* d_F1_b = st.has_f_lmo_pao ? (d_F1_chunk.get() + pb_t1_off[pb]) : nullptr;
                         const double* K_vv_b = d_K_vv_chunk.get() + static_cast<size_t>(b) * kvv_stride;
                         double* w_dst = keep_iter_on_gpu ? (st.d_iter_W.get() + t_n3_off_use[ijk]) : nullptr;
                         double* v_dst = keep_iter_on_gpu ? (st.d_iter_V.get() + t_n3_off_use[ijk]) : (d_V_ijk.get() + vt_off[vi]);
@@ -4945,6 +5068,12 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             K_vv_b + static_cast<size_t>(1 * T_max) * T3 + 2 * T_max,
                             K_vv_b + static_cast<size_t>(0 * T_max) * T3 + 2 * T_max,
                             K_vv_b + static_cast<size_t>(0 * T_max) * T3 + 1 * T_max,
+                            d_F1_b ? (d_F1_b + 0 * ntno_u) : nullptr,
+                            d_F1_b ? (d_F1_b + 1 * ntno_u) : nullptr,
+                            d_F1_b ? (d_F1_b + 2 * ntno_u) : nullptr,
+                            d_F1_b ? (d_T_rk_b + 1 * ntno2) : nullptr,
+                            d_F1_b ? (d_T_rk_b + 3 * ntno2) : nullptr,
+                            d_F1_b ? (d_T_rk_b + 5 * ntno2) : nullptr,
                             t_e_ptrs[ijk], w_dst, v_dst, t_dst,
                         };
                         if (!keep_iter_on_gpu) {
@@ -5146,6 +5275,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                 }
 
                 // 2h. Fused W, V, T formation (writing zero-padded [npad_u^3] directly when keep_iter_on_gpu!)
+                const double* d_F1_b = st.has_f_lmo_pao ? (d_F1_chunk.get() + pb_t1_off[pb]) : nullptr;
                 double* w_dst = keep_iter_on_gpu ? (st.d_iter_W.get() + t_n3_off_use[ijk]) : d_W_ijk.get();
                 double* v_dst = keep_iter_on_gpu ? (st.d_iter_V.get() + t_n3_off_use[ijk]) : d_V_ijk.get();
                 double* t_dst = keep_iter_on_gpu ? (st.d_iter_T.get() + t_n3_off_use[ijk]) : d_T_ijk.get();
@@ -5158,8 +5288,14 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     d_Wperms.get() + 1 * 2 * ntno3,
                     d_Wperms.get() + 2 * 2 * ntno3,
                     d_T1_b + 0 * ntno_u, d_T1_b + 1 * ntno_u, d_T1_b + 2 * ntno_u,
-                    d_K_jk, d_K_ik, d_K_ij, d_e_tno,
-                    w_dst, v_dst, t_dst);
+                    d_K_jk, d_K_ik, d_K_ij,
+                    d_F1_b ? (d_F1_b + 0 * ntno_u) : nullptr,
+                    d_F1_b ? (d_F1_b + 1 * ntno_u) : nullptr,
+                    d_F1_b ? (d_F1_b + 2 * ntno_u) : nullptr,
+                    d_F1_b ? (d_T_rk_b + 1 * ntno2) : nullptr,
+                    d_F1_b ? (d_T_rk_b + 3 * ntno2) : nullptr,
+                    d_F1_b ? (d_T_rk_b + 5 * ntno2) : nullptr,
+                    d_e_tno, w_dst, v_dst, t_dst);
                 CHECK_CUDA(cudaGetLastError());
 
                 if (!keep_iter_on_gpu) {

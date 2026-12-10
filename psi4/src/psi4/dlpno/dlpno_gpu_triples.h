@@ -58,6 +58,7 @@ struct DlpnoGpuTriplesInitArgs {
     const SharedMatrix& S_pao;
     const SharedMatrix& F_pao;
     const SharedMatrix& F_lmo;
+    const SharedMatrix& F_lmo_pao;  // non-null when Brueckner non-canonical F_ia triples term is enabled
 
     const std::vector<SharedMatrix>& qij;
     const std::vector<SharedMatrix>& qia;

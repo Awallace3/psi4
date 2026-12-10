@@ -249,3 +249,91 @@ def test_cuest_dlpno_bccdt_qmmm_mixed_basis_ghost_cp():
         assert abs(e_bccd_cpu - e_ccsd_ref) < 5e-3, f"{label} unphysical BCCD-CCSD={e_bccd_cpu - e_ccsd_ref}"
         compare_values(e_scf_cpu, e_scf_gpu, 8, f"{label} QM/MM BCCD(T) rotated SCF parity")
         compare_values(e_bccd_cpu, e_bccd_gpu, 7, f"{label} QM/MM BCCD(T) total parity")
+
+
+@pytest.mark.cuest
+def test_cuest_dlpno_bccdt_triples_fia_canonical_and_toggle():
+    """Verify Brueckner non-canonical F_ia triples term (Eq. 23, arXiv:2611.06600) on stretched N2:
+    - dlpno_brueckner_triples_fia=True (default) matches canonical Psi4 bccd(t)
+    - GPU batched and per-triplet (write_triples_intermediates=True) kernels match CPU
+    - dlpno_brueckner_triples_fia=False toggles cleanly back to BCCD[T] on CPU and GPU."""
+    _reset()
+    mol = psi4.geometry(
+        """
+        0 1
+        N 0.0 0.0 0.0
+        N 0.0 0.0 1.5
+        symmetry c1
+        noreorient
+        nocom
+        """
+    )
+
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "freeze_core": True,
+            "scf_type": "pk",
+            "cc_type": "conv",
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-10,
+            "r_convergence": 1e-9,
+            "brueckner_orbs_r_convergence": 1e-7,
+            "bccd_maxiter": 60,
+        }
+    )
+    e_canon = psi4.energy("bccd(t)", molecule=mol)
+
+    base_dlpno = {
+        "basis": "cc-pvdz",
+        "df_basis_scf": "aug-cc-pvtz-jkfit",
+        "df_basis_mp2": "aug-cc-pvtz-ri",
+        "df_basis_cc": "aug-cc-pvtz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "pno_convergence": "TIGHT",
+        "t0_approximation": False,
+        "e_convergence": 1e-10,
+        "d_convergence": 1e-10,
+        "r_convergence": 1e-9,
+        "dlpno_brueckner_orbs": True,
+        "brueckner_orbs_r_convergence": 1e-7,
+        "brueckner_maxiter": 60,
+        "cuest_mixed_precision": False,
+    }
+
+    _reset()
+    psi4.set_options({**base_dlpno, "use_cuest": False, "dlpno_brueckner_triples_fia": True})
+    e_fia_cpu = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    _reset()
+    psi4.set_options({**base_dlpno, "use_cuest": True, "dlpno_brueckner_triples_fia": True})
+    e_fia_gpu = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    # Force per-triplet GPU triples_form_wvt_kernel path via write_triples_intermediates=True
+    _reset()
+    psi4.set_options(
+        {
+            **base_dlpno,
+            "use_cuest": True,
+            "dlpno_brueckner_triples_fia": True,
+            "write_triples_intermediates": True,
+        }
+    )
+    e_fia_gpu_pertrip = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    _reset()
+    psi4.set_options({**base_dlpno, "use_cuest": False, "dlpno_brueckner_triples_fia": False})
+    e_nofia_cpu = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    _reset()
+    psi4.set_options({**base_dlpno, "use_cuest": True, "dlpno_brueckner_triples_fia": False})
+    e_nofia_gpu = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    compare_values(e_fia_cpu, e_fia_gpu, 8, "N2(1.5A) BCCD(T) f_ia=True GPU batched vs CPU")
+    compare_values(e_fia_cpu, e_fia_gpu_pertrip, 8, "N2(1.5A) BCCD(T) f_ia=True GPU per-triplet vs CPU")
+    compare_values(e_nofia_cpu, e_nofia_gpu, 8, "N2(1.5A) BCCD(T) f_ia=False GPU vs CPU")
+
+    # With f_ia=True, TIGHT DLPNO-BCCD(T) must closely match canonical BCCD(T); without it, error is ~2.4 mEh.
+    assert abs(e_fia_gpu - e_canon) < 2.0e-4, f"f_ia=True error vs canon BCCD(T) too large: {e_fia_gpu - e_canon}"
+    assert (e_nofia_gpu - e_fia_gpu) > 2.0e-3, f"Expected ~2.4 mEh f_ia shift on N2(1.5A), got {e_nofia_gpu - e_fia_gpu}"

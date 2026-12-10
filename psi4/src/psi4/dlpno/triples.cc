@@ -924,6 +924,9 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
         Matrix T_il(ntno_ijk, ntno_ijk);
         std::vector<double> work;  // scratch for accumulate_triplet
 
+        const bool use_fia_triples = brueckner_iter_ && F_lmo_pao_ && options_.get_bool("DLPNO_BRUECKNER_TRIPLES_FIA");
+        SharedMatrix T_jk_tno, T_ik_tno, T_ij_tno;
+
         for (int idx = 0; idx < perms.size(); ++idx) {
             int i, j, k;
             std::tie(i, j, k) = perms[idx];
@@ -938,6 +941,11 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
             auto S_kj_ijk = linalg::doublet(X_pno_[kj], submatrix_rows(*S_ijk, kj_idx_list), true, false);
             // (c_{kj}, d_{kj}) -> (c_{ijk}, d_{ijk})
             auto T_kj = linalg::triplet(S_kj_ijk, T_iajb_[kj], S_kj_ijk, true, false, false);
+            if (use_fia_triples) {
+                if (idx == 1) T_jk_tno = T_kj;       // perms[1]=(i,k,j) -> kj=(j,k) -> T_{jk}^{bc}
+                else if (idx == 3) T_ik_tno = T_kj;  // perms[3]=(j,k,i) -> kj=(i,k) -> T_{ik}^{ac}
+                else if (idx == 5) T_ij_tno = T_kj;  // perms[5]=(k,j,i) -> kj=(i,j) -> T_{ij}^{ab}
+            }
 
             // Jiang Eq. 109a
             // W_{ijk}^{abc} += (ia|bd)t_{kj}^{cd}, with (ia|bd) stored as (a, b * d) and read as (a * b, d)
@@ -1019,6 +1027,35 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
                 } // end c_ijk
             } // end b_ijk
         } // end a_ijk
+
+        // Non-canonical Brueckner occupied-virtual Fock term (Jiang et al., arXiv:2611.06600 Eq. 23):
+        //   V_{ijk}^{abc} += F_{i a_{ijk}} T_{jk}^{b_{ijk} c_{ijk}} + F_{j b_{ijk}} T_{ik}^{a_{ijk} c_{ijk}}
+        //                  + F_{k c_{ijk}} T_{ij}^{a_{ijk} b_{ijk}}
+        if (use_fia_triples) {
+            auto f_ijk = submatrix_rows_and_cols(*F_lmo_pao_, std::vector<int>{i, j, k}, lmotriplet_to_paos_[ijk]);
+            auto F_tno = linalg::doublet(f_ijk, X_tno_[ijk], false, false);  // (3, ntno_ijk)
+            const double* f_i = F_tno->pointer()[0];
+            const double* f_j = F_tno->pointer()[1];
+            const double* f_k = F_tno->pointer()[2];
+            double** Tjk_p = T_jk_tno->pointer();
+            double** Tik_p = T_ik_tno->pointer();
+            double** Tij_p = T_ij_tno->pointer();
+            for (int a_ijk = 0; a_ijk < ntno_ijk; a_ijk++) {
+                const double fia = f_i[a_ijk];
+                const double* Tik_a = Tik_p[a_ijk];
+                const double* Tij_a = Tij_p[a_ijk];
+                double* V_a = V_ijk->pointer()[a_ijk];
+                for (int b_ijk = 0; b_ijk < ntno_ijk; b_ijk++) {
+                    const double fjb = f_j[b_ijk];
+                    const double Tij_ab = Tij_a[b_ijk];
+                    const double* Tjk_b = Tjk_p[b_ijk];
+                    double* V_ab = V_a + b_ijk * ntno_ijk;
+                    for (int c_ijk = 0; c_ijk < ntno_ijk; c_ijk++) {
+                        V_ab[c_ijk] += fia * Tjk_b[c_ijk] + fjb * Tik_a[c_ijk] + f_k[c_ijk] * Tij_ab;
+                    }
+                }
+            }
+        }
 
         if (thread == 0) timer_off("LCCSD(T0): Form V");
 
@@ -1582,6 +1619,9 @@ double DLPNOCCSD_T::compute_energy() {
 
     if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_TRIPLES")) {
 #ifdef USING_cuEST
+        SharedMatrix f_lmo_pao_triples =
+            (brueckner_iter_ && F_lmo_pao_ && options_.get_bool("DLPNO_BRUECKNER_TRIPLES_FIA")) ? F_lmo_pao_
+                                                                                                : SharedMatrix();
         DlpnoGpuTriplesInitArgs init_args{
             basisset_,
             ribasis_,
@@ -1592,6 +1632,7 @@ double DLPNOCCSD_T::compute_energy() {
             S_pao_,
             F_pao_,
             F_lmo_,
+            f_lmo_pao_triples,
             qij_,
             qia_,
             qab_,

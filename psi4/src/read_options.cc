@@ -2761,6 +2761,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Scaling factor for orbital rotation for DLPNO Brueckner orbitals
             (1.0 = full unitary exp(T1) rotation; reduce e.g. to 0.25-0.5 for extreme T1) -*/
         options.add_double("DLPNO_BRUECKNER_ALPHA", 1.0);
+        /*- Include the non-canonical occupied-virtual Fock triples term
+            P_S[F_{ia} T_{jk}^{bc}] in V_{ijk}^{abc} for DLPNO-BCCD(T) (Jiang et al., arXiv:2611.06600 Eq. 23)?
+            True matches canonical BCCD(T); set False to omit it (BCCD[T] / W-only triples). -*/
+        options.add_bool("DLPNO_BRUECKNER_TRIPLES_FIA", true);
         /*- When to start applying DIIS for Brueckner optimizations -*/
         options.add_double("BRUECKNER_DIIS_START", 20);
 
