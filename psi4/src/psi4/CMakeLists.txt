@@ -29,7 +29,7 @@ set (CMAKE_OPTIMIZE_DEPENDENCIES ON)
 add_library(psi4_optional_deps INTERFACE)
 
 if(PSI4_CUDA_ENABLED)
-  target_compile_definitions(psi4_optional_deps INTERFACE PSI4_CUDA_ENABLED)
+  target_compile_definitions(core PRIVATE PSI4_CUDA_ENABLED)
 endif()
 
 if(TARGET gauxc::gauxc)

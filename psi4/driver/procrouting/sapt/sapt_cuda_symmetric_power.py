@@ -36,13 +36,9 @@ def reconstruct_inverse_sqrt(session,transpose_vectors,eigenvalues,*,condition=1
         session.launch("inverse_sqrt_weights",1,128,[N,eigenvalues,policy,weights,stats])
         if float(session.download(stats)[1])!=0.:
             raise ValueError("Native symmetric eigensystem contains nonfinite/oversized eigenvalues")
-        session.launch("linear_combination",1,256,[1,1,0,stats.view((1,)),stats.view((1,)),rank])
-        weighted=session.empty((N,N))
-        session.launch("scale_eigenvector_rows",min(65535,(N*N+255)//256),256,
-                       [N,transpose_vectors,weights,weighted])
-        matrix=session.gemm_at_b(transpose_vectors,weighted)
-        session.launch("linear_combination",min(65535,(N*N+255)//256),256,
-                       [N*N,1,0,matrix,matrix,output])
+        session.copy_d2d(stats.view((1,)), rank)
+        weighted = session.scale_rows(transpose_vectors, weights)
+        session.gemm_at_b(transpose_vectors, weighted, out=output)
     return output,rank
 
 
@@ -131,9 +127,8 @@ class CuSolverSymmetricPower:
                 if observed!=0:raise RuntimeError(f"Native symmetric eigensolver info={observed}")
                 output,rank=reconstruct_inverse_sqrt(session,vectors,eigenvalues,condition=condition)
                 # Outputs were allocated BEFORE the eigen-workspace scope.
-                session.launch("linear_combination",min(65535,(N*N+255)//256),256,
-                               [N*N,1,0,output,output,result_matrix])
-                session.launch("linear_combination",1,256,[1,1,0,rank,rank,result_rank])
+                session.copy_d2d(output, result_matrix)
+                session.copy_d2d(rank, result_rank)
             owner.assert_live()
             return SymmetricPowerDevice(result_matrix,eigenvalues,result_rank)
         except BaseException:

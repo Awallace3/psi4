@@ -335,8 +335,8 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
         a_t = session.gemm(spaces["a"], ua) if localized else spaces["a"]
         b_t = session.gemm(spaces["b"], ub) if localized else spaces["b"]
         OAB = session.empty((nao, OAB_n))
-        session.launch("concat_columns", _grid(nao * OAB_n), 256,
-                       [nao, OA, OB, CA, CB, OAB])
+        session.copy_2d(CA, OAB, dst_col=0)
+        session.copy_2d(CB, OAB, dst_col=OA)
         S_r = session.gemm(S_ao, spaces["r"])
         S_s = session.gemm(S_ao, spaces["s"])
         S_CA = session.gemm(S_ao, CA)
@@ -352,10 +352,10 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
         M_a4_t = session.gemm(SA_B, SB_a, alpha=-2.0)
         M_b4_t = session.gemm(SB_A, SA_b, alpha=-2.0)
         if localized:
-            M_a_t = session.empty((OA, a))
-            session.launch("fill_active_rotation", _grid(OA * a), 256, [OA, frozen_a, a, ua, M_a_t])
-            M_b_t = session.empty((OB, b))
-            session.launch("fill_active_rotation", _grid(OB * b), 256, [OB, frozen_b, b, ub, M_b_t])
+            M_a_t = session.empty((OA, a), zero=True)
+            session.copy_d2d(ua, M_a_t.view((a, a), offset=8 * frozen_a * a))
+            M_b_t = session.empty((OB, b), zero=True)
+            session.copy_d2d(ub, M_b_t.view((b, b), offset=8 * frozen_b * b))
             Qar_t = session.gemm_at_b(ua, corrections["Qar"])
             SBar_t = session.gemm_at_b(ua, corrections["SBar"])
             Qbr_t = session.gemm_at_b(ub, corrections["Qbr"])
@@ -371,11 +371,10 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
 
         X_r = session.empty((OAB_n, nr))
         session.gemm(SA_B, SB_r, alpha=-2.0, out=X_r.view((OA, nr)))
-        session.launch("linear_combination", _grid(OB * nr), 256,
-                       [OB * nr, 2, 0, SB_r, SB_r, X_r.view((OB, nr), offset=8 * OA * nr)])
+        session.geam(SB_r, SB_r, alpha=2.0, beta=0.0,
+                     out=X_r.view((OB, nr), offset=8 * OA * nr))
         X_s = session.empty((OAB_n, ns))
-        session.launch("linear_combination", _grid(OA * ns), 256,
-                       [OA * ns, 2, 0, SA_s, SA_s, X_s.view((OA, ns))])
+        session.geam(SA_s, SA_s, alpha=2.0, beta=0.0, out=X_s.view((OA, ns)))
         session.gemm(SB_A, SA_s, alpha=-2.0,
                      out=X_s.view((OB, ns), offset=8 * OA * ns))
 

@@ -50,10 +50,14 @@ def _parse_cu_registry():
 def test_sapt_cuda_kernels_source_and_registry_in_sync():
     cuh_kernels = _parse_cuh_kernels()
     cu_arities = _parse_cu_registry()
-    assert len(cuh_kernels) == 46
+    assert len(cuh_kernels) == 27
     assert set(cuh_kernels) == set(cu_arities)
     for name, params in cuh_kernels.items():
         assert len(params) == int(cu_arities[name]), f"Arity mismatch for {name}"
+    launched = set()
+    for py_file in SAPT_PY_DIR.glob("*.py"):
+        launched.update(re.findall(r'\.launch\(\s*"(\w+)"', py_file.read_text()))
+    assert launched == set(cuh_kernels), "Compiled kernels and Python callers must stay 1-to-1 synced"
     cuh_text = KERNELS_CUH.read_text()
     assert "1e20" not in cuh_text
     assert "atomicAdd" not in cuh_text
@@ -128,6 +132,118 @@ def test_session_launch_packs_tagged_args_and_guards_ownership():
         session2.launch("pack_factors", 1, 128, [arr, MutateOffset()])
     session2._kernel_launcher.assert_not_called()
     assert session2.failed
+
+
+def test_session_cublas_and_dma_helpers():
+    runtime = _load_runtime()
+
+    calls = []
+    rt_calls = []
+
+    def make_blas_fn(name, *, dot_value=None):
+        def fn(*args):
+            unpacked = []
+            for arg in args:
+                if hasattr(arg, "_obj"):
+                    if dot_value is not None and isinstance(arg._obj, ct.c_double) and arg is args[-1]:
+                        arg._obj.value = dot_value
+                    unpacked.append(arg._obj.value)
+                else:
+                    unpacked.append(arg)
+            calls.append((name, unpacked))
+            return 0
+        return fn
+
+    session = runtime.CUDASession.__new__(runtime.CUDASession)
+    session.closed = session.failed = False
+    session.device = 0
+    session.stream = 11
+    session.handle = 99
+    session.blas_calls = {}
+    session.identity_owner = types.SimpleNamespace(check_live=Mock())
+    session.blas = types.SimpleNamespace(
+        cublasDgeam=make_blas_fn("cublasDgeam"),
+        cublasDdgmm=make_blas_fn("cublasDdgmm"),
+        cublasDdot_v2=make_blas_fn("cublasDdot_v2", dot_value=12.5),
+        cublasDscal_v2=make_blas_fn("cublasDscal_v2"),
+        cublasDaxpy_v2=make_blas_fn("cublasDaxpy_v2"),
+    )
+    memcpy_kind = types.SimpleNamespace(cudaMemcpyDeviceToDevice=3)
+    session.runtime = types.SimpleNamespace(
+        cudaGetDevice=Mock(return_value=(0, 0)),
+        cudaMemcpyKind=memcpy_kind,
+        cudaMemsetAsync=lambda *a: (rt_calls.append(("memset", a)), (0,))[1],
+        cudaMemcpyAsync=lambda *a: (rt_calls.append(("memcpy", a)), (0,))[1],
+        cudaMemcpy2DAsync=lambda *a: (rt_calls.append(("memcpy2d", a)), (0,))[1],
+    )
+
+    def make_arr(shape, ptr):
+        nbytes = int(np.prod(shape)) * 8
+        return runtime.DeviceArray(runtime._Allocation(session, ptr, nbytes), shape)
+
+    a = make_arr((3, 5), 1000)
+    b = make_arr((3, 5), 2000)
+    out = make_arr((3, 5), 3000)
+    t_out = make_arr((2, 3), 4000)
+    w = make_arr((3,), 5000)
+    big = make_arr((6, 7), 6000)
+    blk = make_arr((2, 3), 7000)
+
+    # DMA helpers
+    session.zero_fill(w)
+    assert rt_calls[-1] == ("memset", (5000, 0, 24, 11))
+
+    session.copy_d2d(a, out)
+    assert rt_calls[-1] == ("memcpy", (3000, 1000, 120, 3, 11))
+
+    # Same-range copy_d2d is a no-op; partial overlap is rejected.
+    n_before = len(rt_calls)
+    session.copy_d2d(a, a)
+    assert len(rt_calls) == n_before
+    with pytest.raises(ValueError, match="partially overlap"):
+        session.copy_d2d(a.view((2, 5), offset=0), a.view((2, 5), offset=40))
+
+    session.copy_2d(a, big, src_col=2, dst_col=1, rows=3, cols=2)
+    assert rt_calls[-1] == ("memcpy2d", (6000 + 8, 56, 1000 + 16, 40, 16, 3, 3, 11))
+
+    # transpose_window: C-order a[:, 1:3] (3x2, stride=5) -> t_out (2x3)
+    session.transpose_window(a, start=1, cols=2, out=t_out)
+    assert calls[-1] == ("cublasDgeam", [99, 1, 1, 3, 2, 1.0, 1008, 5, 0.0, 1008, 5, 4000, 3])
+    with pytest.raises(ValueError, match="overlap"):
+        session.transpose_window(a, start=0, cols=5, out=a.view((5, 3)))
+
+    # geam: out = 2*a - 3*b (C-order 3x5 -> col-major m=5, n=3)
+    session.geam(a, b, alpha=2.0, beta=-3.0, out=out)
+    assert calls[-1] == ("cublasDgeam", [99, 0, 0, 5, 3, 2.0, 1000, 5, -3.0, 2000, 5, 3000, 5])
+    # Exact in-place geam allowed; partial overlap rejected.
+    session.geam(a, b, alpha=1.0, beta=0.5, out=b)
+    assert calls[-1] == ("cublasDgeam", [99, 0, 0, 5, 3, 1.0, 1000, 5, 0.5, 2000, 5, 2000, 5])
+
+    # scatter_add: big[2:4, 3:6] += 4.0 * blk[2, 3]
+    session.scatter_add(blk, big, 2, 3, weight=4.0)
+    expected_dst = 6000 + 8 * (2 * 7 + 3)
+    assert calls[-1] == ("cublasDgeam", [99, 0, 0, 3, 2, 4.0, 7000, 3, 1.0, expected_dst, 7, expected_dst, 7])
+
+    # scale_rows: C-order (3, 5) row-scaled by w (3,) -> CUBLAS_SIDE_RIGHT=1, m=5, n=3
+    session.scale_rows(a, w, out=out)
+    assert calls[-1] == ("cublasDdgmm", [99, 1, 5, 3, 1000, 5, 5000, 1, 3000, 5])
+
+    # BLAS-1: dot, scal, axpy
+    assert session.dot(a, b) == 12.5
+    assert calls[-1] == ("cublasDdot_v2", [99, 15, 1000, 1, 2000, 1, 12.5])
+
+    session.scal(out, -2.5)
+    assert calls[-1] == ("cublasDscal_v2", [99, 15, -2.5, 3000, 1])
+
+    session.axpy(a, out, alpha=0.25)
+    assert calls[-1] == ("cublasDaxpy_v2", [99, 15, 0.25, 1000, 1, 3000, 1])
+    assert session.blas_calls == {
+        "cublasDgeam": 4,
+        "cublasDdgmm": 1,
+        "cublasDdot_v2": 1,
+        "cublasDscal_v2": 1,
+        "cublasDaxpy_v2": 1,
+    }
 
 
 def test_bind_compiled_kernels_reports_missing_cuda_build(monkeypatch):
@@ -210,7 +326,7 @@ def test_psi4_core_sapt_cuda_bindings():
     digest = psi4.core.sapt_cuda_kernels_sha256()
 
     if built:
-        assert len(names) == 46
+        assert len(names) == 27
         assert set(names) == set(_parse_cuh_kernels())
         expected_digest = hashlib.sha256(KERNELS_CUH.read_bytes()).hexdigest()
         assert digest == expected_digest

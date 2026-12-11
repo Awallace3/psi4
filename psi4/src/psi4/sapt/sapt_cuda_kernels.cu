@@ -87,32 +87,6 @@ int i32_arg(const char* name, const std::vector<KernelArg>& args, std::size_t in
 
 const std::unordered_map<std::string, LauncherFn>& registry() {
     static const std::unordered_map<std::string, LauncherFn> table = {
-        {"fragment_scale_factor",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("fragment_scale_factor", a, 5);
-             fragment_scale_factor<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("fragment_scale_factor", a, 0),
-                 ptr_arg<const double*>("fragment_scale_factor", a, 1),
-                 ptr_arg<const double*>("fragment_scale_factor", a, 2),
-                 ptr_arg<double*>("fragment_scale_factor", a, 3),
-                 ptr_arg<double*>("fragment_scale_factor", a, 4));
-         }},
-        {"apply_fragment_scale",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("apply_fragment_scale", a, 4);
-             apply_fragment_scale<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("apply_fragment_scale", a, 0),
-                 ptr_arg<const double*>("apply_fragment_scale", a, 1),
-                 ptr_arg<const double*>("apply_fragment_scale", a, 2),
-                 ptr_arg<double*>("apply_fragment_scale", a, 3));
-         }},
-        {"set_identity",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("set_identity", a, 2);
-             set_identity<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("set_identity", a, 0),
-                 ptr_arg<double*>("set_identity", a, 1));
-         }},
         {"ibo_objective",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
              check_arity("ibo_objective", a, 7);
@@ -124,21 +98,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const long long*>("ibo_objective", a, 4),
                  ptr_arg<const double*>("ibo_objective", a, 5),
                  ptr_arg<double*>("ibo_objective", a, 6));
-         }},
-        {"ibo_pair",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("ibo_pair", a, 10);
-             ibo_pair<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("ibo_pair", a, 0),
-                 i64_arg("ibo_pair", a, 1),
-                 i64_arg("ibo_pair", a, 2),
-                 i64_arg("ibo_pair", a, 3),
-                 i64_arg("ibo_pair", a, 4),
-                 i64_arg("ibo_pair", a, 5),
-                 ptr_arg<const long long*>("ibo_pair", a, 6),
-                 ptr_arg<double*>("ibo_pair", a, 7),
-                 ptr_arg<double*>("ibo_pair", a, 8),
-                 ptr_arg<double*>("ibo_pair", a, 9));
          }},
         {"ibo_sweep",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
@@ -153,14 +112,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<double*>("ibo_sweep", a, 6),
                  ptr_arg<double*>("ibo_sweep", a, 7),
                  ptr_arg<double*>("ibo_sweep", a, 8));
-         }},
-        {"ibo_sweep_finish",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("ibo_sweep_finish", a, 3);
-             ibo_sweep_finish<<<dim3(g), dim3(b), 0, s>>>(
-                 ptr_arg<const double*>("ibo_sweep_finish", a, 0),
-                 ptr_arg<double*>("ibo_sweep_finish", a, 1),
-                 ptr_arg<double*>("ibo_sweep_finish", a, 2));
          }},
         {"ibo_fock_diagonal",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
@@ -222,31 +173,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<double*>("inverse_sqrt_weights", a, 3),
                  ptr_arg<double*>("inverse_sqrt_weights", a, 4));
          }},
-        {"scale_eigenvector_rows",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("scale_eigenvector_rows", a, 4);
-             scale_eigenvector_rows<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("scale_eigenvector_rows", a, 0),
-                 ptr_arg<const double*>("scale_eigenvector_rows", a, 1),
-                 ptr_arg<const double*>("scale_eigenvector_rows", a, 2),
-                 ptr_arg<double*>("scale_eigenvector_rows", a, 3));
-         }},
-        {"rhf_response_product",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("rhf_response_product", a, 11);
-             rhf_response_product<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("rhf_response_product", a, 0),
-                 i64_arg("rhf_response_product", a, 1),
-                 i64_arg("rhf_response_product", a, 2),
-                 ptr_arg<const double*>("rhf_response_product", a, 3),
-                 ptr_arg<const double*>("rhf_response_product", a, 4),
-                 ptr_arg<const double*>("rhf_response_product", a, 5),
-                 ptr_arg<const double*>("rhf_response_product", a, 6),
-                 ptr_arg<const double*>("rhf_response_product", a, 7),
-                 ptr_arg<const double*>("rhf_response_product", a, 8),
-                 ptr_arg<const double*>("rhf_response_product", a, 9),
-                 ptr_arg<double*>("rhf_response_product", a, 10));
-         }},
         {"response_accumulate_exchange",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
              check_arity("response_accumulate_exchange", a, 5);
@@ -270,15 +196,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const double*>("response_finish", a, 6),
                  ptr_arg<double*>("response_finish", a, 7));
          }},
-        {"response_dot",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("response_dot", a, 4);
-             response_dot<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("response_dot", a, 0),
-                 ptr_arg<const double*>("response_dot", a, 1),
-                 ptr_arg<const double*>("response_dot", a, 2),
-                 ptr_arg<double*>("response_dot", a, 3));
-         }},
         {"response_precondition",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
              check_arity("response_precondition", a, 6);
@@ -290,37 +207,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const double*>("response_precondition", a, 4),
                  ptr_arg<double*>("response_precondition", a, 5));
          }},
-        {"response_step",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("response_step", a, 7);
-             response_step<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("response_step", a, 0),
-                 ptr_arg<const double*>("response_step", a, 1),
-                 ptr_arg<const double*>("response_step", a, 2),
-                 ptr_arg<const double*>("response_step", a, 3),
-                 ptr_arg<const double*>("response_step", a, 4),
-                 ptr_arg<double*>("response_step", a, 5),
-                 ptr_arg<double*>("response_step", a, 6));
-         }},
-        {"response_direction",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("response_direction", a, 5);
-             response_direction<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("response_direction", a, 0),
-                 ptr_arg<const double*>("response_direction", a, 1),
-                 ptr_arg<const double*>("response_direction", a, 2),
-                 ptr_arg<const double*>("response_direction", a, 3),
-                 ptr_arg<double*>("response_direction", a, 4));
-         }},
-        {"response_metrics",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("response_metrics", a, 4);
-             response_metrics<<<dim3(g), dim3(b), 0, s>>>(
-                 ptr_arg<const double*>("response_metrics", a, 0),
-                 ptr_arg<const double*>("response_metrics", a, 1),
-                 ptr_arg<const double*>("response_metrics", a, 2),
-                 ptr_arg<double*>("response_metrics", a, 3));
-         }},
         {"trace_factors",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
              check_arity("trace_factors", a, 4);
@@ -329,16 +215,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  i64_arg("trace_factors", a, 1),
                  ptr_arg<const double*>("trace_factors", a, 2),
                  ptr_arg<double*>("trace_factors", a, 3));
-         }},
-        {"single_gap_error",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("single_gap_error", a, 5);
-             single_gap_error<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("single_gap_error", a, 0),
-                 i64_arg("single_gap_error", a, 1),
-                 ptr_arg<const double*>("single_gap_error", a, 2),
-                 ptr_arg<const double*>("single_gap_error", a, 3),
-                 ptr_arg<double*>("single_gap_error", a, 4));
          }},
         {"make_single_amplitudes",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
@@ -389,29 +265,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const double*>("diagonal_factors", a, 2),
                  ptr_arg<double*>("diagonal_factors", a, 3));
          }},
-        {"scatter_matrix",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("scatter_matrix", a, 8);
-             scatter_matrix<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("scatter_matrix", a, 0),
-                 i64_arg("scatter_matrix", a, 1),
-                 i64_arg("scatter_matrix", a, 2),
-                 i64_arg("scatter_matrix", a, 3),
-                 i64_arg("scatter_matrix", a, 4),
-                 i64_arg("scatter_matrix", a, 5),
-                 ptr_arg<const double*>("scatter_matrix", a, 6),
-                 ptr_arg<double*>("scatter_matrix", a, 7));
-         }},
-        {"fragment_charge_mask_error",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("fragment_charge_mask_error", a, 5);
-             fragment_charge_mask_error<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("fragment_charge_mask_error", a, 0),
-                 ptr_arg<const double*>("fragment_charge_mask_error", a, 1),
-                 ptr_arg<const double*>("fragment_charge_mask_error", a, 2),
-                 ptr_arg<const double*>("fragment_charge_mask_error", a, 3),
-                 ptr_arg<double*>("fragment_charge_mask_error", a, 4));
-         }},
         {"fragment_nuclear",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
              check_arity("fragment_nuclear", a, 5);
@@ -429,18 +282,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  i64_arg("reduce_values", a, 0),
                  ptr_arg<const double*>("reduce_values", a, 1),
                  ptr_arg<double*>("reduce_values", a, 2));
-         }},
-        {"permute_occupied_a",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("permute_occupied_a", a, 7);
-             permute_occupied_a<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("permute_occupied_a", a, 0),
-                 i64_arg("permute_occupied_a", a, 1),
-                 i64_arg("permute_occupied_a", a, 2),
-                 i64_arg("permute_occupied_a", a, 3),
-                 i32_arg("permute_occupied_a", a, 4),
-                 ptr_arg<const double*>("permute_occupied_a", a, 5),
-                 ptr_arg<double*>("permute_occupied_a", a, 6));
          }},
         {"make_amplitudes",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
@@ -481,16 +322,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const double*>("reduce_localized_dispersion", a, 7),
                  ptr_arg<double*>("reduce_localized_dispersion", a, 8),
                  ptr_arg<double*>("reduce_localized_dispersion", a, 9));
-         }},
-        {"fill_active_rotation",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("fill_active_rotation", a, 5);
-             fill_active_rotation<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("fill_active_rotation", a, 0),
-                 i64_arg("fill_active_rotation", a, 1),
-                 i64_arg("fill_active_rotation", a, 2),
-                 ptr_arg<const double*>("fill_active_rotation", a, 3),
-                 ptr_arg<double*>("fill_active_rotation", a, 4));
          }},
         {"pack_factors",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
@@ -543,40 +374,6 @@ const std::unordered_map<std::string, LauncherFn>& registry() {
                  ptr_arg<const double*>("pack_factor_tails", a, 5),
                  ptr_arg<const double*>("pack_factor_tails", a, 6),
                  ptr_arg<double*>("pack_factor_tails", a, 7));
-         }},
-        {"concat_columns",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("concat_columns", a, 6);
-             concat_columns<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("concat_columns", a, 0),
-                 i64_arg("concat_columns", a, 1),
-                 i64_arg("concat_columns", a, 2),
-                 ptr_arg<const double*>("concat_columns", a, 3),
-                 ptr_arg<const double*>("concat_columns", a, 4),
-                 ptr_arg<double*>("concat_columns", a, 5));
-         }},
-        {"matrix_window",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("matrix_window", a, 7);
-             matrix_window<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("matrix_window", a, 0),
-                 i64_arg("matrix_window", a, 1),
-                 i64_arg("matrix_window", a, 2),
-                 i64_arg("matrix_window", a, 3),
-                 i32_arg("matrix_window", a, 4),
-                 ptr_arg<const double*>("matrix_window", a, 5),
-                 ptr_arg<double*>("matrix_window", a, 6));
-         }},
-        {"linear_combination",
-         [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {
-             check_arity("linear_combination", a, 6);
-             linear_combination<<<dim3(g), dim3(b), 0, s>>>(
-                 i64_arg("linear_combination", a, 0),
-                 i64_arg("linear_combination", a, 1),
-                 i64_arg("linear_combination", a, 2),
-                 ptr_arg<const double*>("linear_combination", a, 3),
-                 ptr_arg<const double*>("linear_combination", a, 4),
-                 ptr_arg<double*>("linear_combination", a, 5));
          }},
         {"reduce_components",
          [](unsigned int g, unsigned int b, cudaStream_t s, const std::vector<KernelArg>& a) {

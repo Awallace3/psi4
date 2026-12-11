@@ -19,6 +19,16 @@ _ARG_KIND_POINTER = 0
 _ARG_KIND_INT64 = 1
 _ARG_KIND_INT32 = 2
 
+_BLAS_COMPUTE_SEAMS = frozenset({
+    "cublasDgemm_v2",
+    "cublasDgemmStridedBatched",
+    "cublasDgeam",
+    "cublasDdgmm",
+    "cublasDdot_v2",
+    "cublasDscal_v2",
+    "cublasDaxpy_v2",
+})
+
 
 def _bind_compiled_kernels():
     """Lazily resolve the AOT-compiled SAPT CUDA kernel launcher from psi4.core."""
@@ -101,6 +111,19 @@ def cleanup(primary, actions):
             raise target
 
 
+def _ranges_overlap(first, second):
+    return (first.allocation is second.allocation
+            and first.offset < second.offset + second.nbytes
+            and second.offset < first.offset + first.nbytes)
+
+
+def _require_fp64_c(session, value, label):
+    if (not isinstance(value, DeviceArray) or value.dtype != np.float64
+            or value.order != "C" or value.allocation.session is not session):
+        raise ValueError(f"{label} needs an owned C-order FP64 array")
+    return _argument_pointer(session, value)
+
+
 def _validate_gemm_out(session, out, shape, left, right):
     if out is None:
         return session.empty(shape)
@@ -110,9 +133,7 @@ def _validate_gemm_out(session, out, shape, left, right):
         raise ValueError("GEMM output needs an owned C-order FP64 extent")
     _argument_pointer(session, out)
     for value in (left, right):
-        if (out.allocation is value.allocation
-                and out.offset < value.offset + value.nbytes
-                and value.offset < out.offset + out.nbytes):
+        if _ranges_overlap(out, value):
             raise ValueError("GEMM output cannot overlap an input")
     return out
 
@@ -426,6 +447,24 @@ class CUDASession:
                 ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int, ct.c_longlong,
                 ct.c_void_p, ct.c_int, ct.c_longlong, ct.POINTER(ct.c_double),
                 ct.c_void_p, ct.c_int, ct.c_longlong, ct.c_int],
+            "cublasDgeam": [
+                ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int,
+                ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int],
+            "cublasDdgmm": [
+                ct.c_void_p, ct.c_int, ct.c_int, ct.c_int,
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int],
+            "cublasDdot_v2": [
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double)],
+            "cublasDscal_v2": [
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double),
+                ct.c_void_p, ct.c_int],
+            "cublasDaxpy_v2": [
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double),
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
         }
         for name, args in specs.items():
             function = getattr(self.blas, name)
@@ -440,7 +479,7 @@ class CUDASession:
 
     def _blas(self, name, *args):
         if (getattr(self,"identity_owner",None) is not None
-                and name in ("cublasDgemm_v2","cublasDgemmStridedBatched")):
+                and name in _BLAS_COMPUTE_SEAMS):
             # Operands were packed without recursive native admission. Check
             # the full proof AND current device at the actual compute seam.
             self.check()
@@ -606,6 +645,232 @@ class CUDASession:
                    _argument_pointer(self,left) + 8*lc0, ld_l, ls,
                    ct.byref(beta_c), _argument_pointer(self,out), n, cs, batches)
         return out
+
+    def zero_fill(self, target):
+        """Stream-ordered zero-fill of an owned contiguous device view."""
+        self.check()
+        if not isinstance(target, DeviceArray) or target.allocation.session is not self:
+            raise ValueError("Zero-fill requires an array owned by this CUDA session")
+        ptr = _argument_pointer(self, target)
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemsetAsync(ptr, 0, target.nbytes, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return target
+
+    def copy_d2d(self, src, dst):
+        """Stream-ordered device-to-device copy between matching owned arrays."""
+        self.check()
+        if (not isinstance(src, DeviceArray) or not isinstance(dst, DeviceArray)
+                or src.allocation.session is not self or dst.allocation.session is not self
+                or src.shape != dst.shape or src.dtype != dst.dtype or src.order != dst.order):
+            raise ValueError("Device copy requires matching arrays owned by this CUDA session")
+        src_ptr = _argument_pointer(self, src)
+        dst_ptr = _argument_pointer(self, dst)
+        if src_ptr == dst_ptr:
+            return dst
+        if _ranges_overlap(src, dst):
+            raise ValueError("Device-to-device copy cannot partially overlap")
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemcpyAsync(
+                dst_ptr, src_ptr, src.nbytes,
+                self.runtime.cudaMemcpyKind.cudaMemcpyDeviceToDevice, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return dst
+
+    def copy_2d(self, src, dst, *, src_col=0, dst_col=0, rows=None, cols=None):
+        """Stream-ordered 2D column-window DMA copy between C-order 2D device arrays."""
+        self.check()
+        if (not isinstance(src, DeviceArray) or not isinstance(dst, DeviceArray)
+                or src.allocation.session is not self or dst.allocation.session is not self
+                or len(src.shape) != 2 or len(dst.shape) != 2
+                or src.dtype != dst.dtype or src.order != "C" or dst.order != "C"):
+            raise ValueError("2D device copy requires owned C-order rank-two arrays of matching dtype")
+        src_rows, src_stride = src.shape
+        dst_rows, dst_stride = dst.shape
+        rows = src_rows if rows is None else rows
+        cols = src_stride - src_col if cols is None else cols
+        if (any(type(v) is not int for v in (src_col, dst_col, rows, cols))
+                or src_col < 0 or dst_col < 0 or rows < 1 or cols < 1
+                or rows > src_rows or rows > dst_rows
+                or src_col + cols > src_stride or dst_col + cols > dst_stride):
+            raise ValueError("Invalid 2D device copy window")
+        src_ptr = _argument_pointer(self, src)
+        dst_ptr = _argument_pointer(self, dst)
+        if _ranges_overlap(src, dst):
+            raise ValueError("2D device copy cannot overlap")
+        itemsize = src.dtype.itemsize
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemcpy2DAsync(
+                dst_ptr + dst_col * itemsize, dst_stride * itemsize,
+                src_ptr + src_col * itemsize, src_stride * itemsize,
+                cols * itemsize, rows,
+                self.runtime.cudaMemcpyKind.cudaMemcpyDeviceToDevice, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return dst
+
+    def transpose_window(self, value, *, start=0, cols=None, out=None):
+        """Transpose C-order 2D column slice value[:, start:start+cols] via cublasDgeam."""
+        self.check()
+        val_ptr = _require_fp64_c(self, value, "Transpose window")
+        if len(value.shape) != 2:
+            raise ValueError("Transpose window requires a rank-two array")
+        rows, stride = value.shape
+        cols = stride - start if cols is None else cols
+        if (type(start) is not int or type(cols) is not int
+                or start < 0 or cols < 1 or start + cols > stride
+                or max(rows, cols, stride) > 2**31 - 1):
+            raise ValueError("Invalid transpose window extent")
+        shape = (cols, rows)
+        if out is None:
+            out = self.empty(shape)
+        else:
+            _require_fp64_c(self, out, "Transpose window output")
+            if out.shape != shape:
+                raise ValueError("Transpose window output shape mismatch")
+            if _ranges_overlap(value, out):
+                raise ValueError("Transpose window output cannot overlap input")
+        out_ptr = _argument_pointer(self, out)
+        # C-order submatrix [rows, cols] with row stride `stride` is col-major
+        # [cols, rows] with lda=stride. Output C-order [cols, rows] is col-major
+        # [rows, cols] with ldc=rows, so C = 1.0 * A^T + 0.0 * A^T.
+        # Pass initialized A for B (with transb=T, ldb=stride >= cols) so beta=0
+        # never references uninitialized output memory.
+        alpha_c = ct.c_double(1.0)
+        beta_c = ct.c_double(0.0)
+        src_ptr = val_ptr + 8 * start
+        self._blas("cublasDgeam", self.handle, 1, 1, rows, cols,
+                   ct.byref(alpha_c), src_ptr, stride,
+                   ct.byref(beta_c), src_ptr, stride,
+                   out_ptr, rows)
+        return out
+
+    def geam(self, left, right, *, alpha=1.0, beta=1.0, out=None):
+        """Elementwise C-order FP64 linear combination: out = alpha*left + beta*right."""
+        self.check()
+        left_ptr = _require_fp64_c(self, left, "GEAM left")
+        right_ptr = _require_fp64_c(self, right, "GEAM right")
+        if left.shape != right.shape:
+            raise ValueError("GEAM inputs require matching shapes")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        beta_c = _validate_gemm_scalar(beta, "beta")
+        m = left.shape[-1] if len(left.shape) >= 2 else left.size
+        n = left.size // m
+        if max(m, n) > 2**31 - 1:
+            raise ValueError("Unsupported GEAM extent")
+        if out is None:
+            out = self.empty(left.shape)
+        else:
+            out_ptr = _require_fp64_c(self, out, "GEAM output")
+            if out.shape != left.shape:
+                raise ValueError("GEAM output shape mismatch")
+            for value, ptr in ((left, left_ptr), (right, right_ptr)):
+                if _ranges_overlap(out, value) and not (out_ptr == ptr and out.nbytes == value.nbytes):
+                    raise ValueError("GEAM output cannot partially overlap an input")
+        out_ptr = _argument_pointer(self, out)
+        self._blas("cublasDgeam", self.handle, 0, 0, m, n,
+                   ct.byref(alpha_c), left_ptr, m,
+                   ct.byref(beta_c), right_ptr, m,
+                   out_ptr, m)
+        return out
+
+    def scatter_add(self, value, output, row0, col0, *, weight=1.0):
+        """Add weight * value[r, c] into C-order output[row0:row0+r, col0:col0+c] via cublasDgeam."""
+        self.check()
+        val_ptr = _require_fp64_c(self, value, "Scatter input")
+        out_ptr = _require_fp64_c(self, output, "Scatter output")
+        if len(value.shape) != 2 or len(output.shape) != 2:
+            raise ValueError("Scatter-add requires rank-two arrays")
+        r, c = value.shape
+        out_rows, stride = output.shape
+        if (type(row0) is not int or type(col0) is not int
+                or row0 < 0 or col0 < 0 or row0 + r > out_rows or col0 + c > stride
+                or max(r, c, stride) > 2**31 - 1):
+            raise ValueError("Invalid scatter-add placement or extent")
+        if _ranges_overlap(value, output):
+            raise ValueError("Scatter-add input cannot overlap output")
+        alpha_c = _validate_gemm_scalar(weight, "weight")
+        beta_c = ct.c_double(1.0)
+        dst_ptr = out_ptr + 8 * (row0 * stride + col0)
+        # C-order [r, c] is col-major [c, r] with lda=c; destination submatrix
+        # has col-major shape [c, r] with ldb=ldc=stride.
+        self._blas("cublasDgeam", self.handle, 0, 0, c, r,
+                   ct.byref(alpha_c), val_ptr, c,
+                   ct.byref(beta_c), dst_ptr, stride,
+                   dst_ptr, stride)
+        return output
+
+    def scale_rows(self, matrix, weights, *, out=None):
+        """Row-scale C-order 2D matrix[i, j] *= weights[i] via cublasDdgmm."""
+        self.check()
+        mat_ptr = _require_fp64_c(self, matrix, "Scale-rows matrix")
+        w_ptr = _require_fp64_c(self, weights, "Scale-rows weights")
+        if len(matrix.shape) != 2 or len(weights.shape) != 1 or weights.shape[0] != matrix.shape[0]:
+            raise ValueError("Scale-rows requires 2D matrix and matching 1D row weights")
+        rows, cols = matrix.shape
+        if max(rows, cols) > 2**31 - 1:
+            raise ValueError("Unsupported scale-rows extent")
+        if out is None:
+            out = self.empty(matrix.shape)
+        else:
+            out_ptr = _require_fp64_c(self, out, "Scale-rows output")
+            if out.shape != matrix.shape:
+                raise ValueError("Scale-rows output shape mismatch")
+            if _ranges_overlap(out, weights):
+                raise ValueError("Scale-rows output cannot overlap weights")
+            if _ranges_overlap(out, matrix) and not (out_ptr == mat_ptr and out.nbytes == matrix.nbytes):
+                raise ValueError("Scale-rows output cannot partially overlap matrix")
+        out_ptr = _argument_pointer(self, out)
+        # C-order [rows, cols] is col-major A[m=cols, n=rows] (lda=cols).
+        # Scaling C rows == scaling col-major columns => C = A * diag(x) (CUBLAS_SIDE_RIGHT=1).
+        self._blas("cublasDdgmm", self.handle, 1, cols, rows,
+                   mat_ptr, cols, w_ptr, 1, out_ptr, cols)
+        return out
+
+    def dot(self, left, right):
+        """FP64 inner product via cublasDdot_v2 (returns host float)."""
+        self.check()
+        left_ptr = _require_fp64_c(self, left, "Dot left")
+        right_ptr = _require_fp64_c(self, right, "Dot right")
+        if left.shape != right.shape or left.size > 2**31 - 1:
+            raise ValueError("Dot requires matching bounded FP64 arrays")
+        result = ct.c_double()
+        self._blas("cublasDdot_v2", self.handle, left.size,
+                   left_ptr, 1, right_ptr, 1, ct.byref(result))
+        return float(result.value)
+
+    def scal(self, target, alpha):
+        """In-place FP64 scaling target *= alpha via cublasDscal_v2."""
+        self.check()
+        ptr = _require_fp64_c(self, target, "Scal target")
+        if target.size > 2**31 - 1:
+            raise ValueError("Unsupported scal extent")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        self._blas("cublasDscal_v2", self.handle, target.size,
+                   ct.byref(alpha_c), ptr, 1)
+        return target
+
+    def axpy(self, x, y, *, alpha=1.0):
+        """In-place FP64 y += alpha * x via cublasDaxpy_v2."""
+        self.check()
+        x_ptr = _require_fp64_c(self, x, "AXPY x")
+        y_ptr = _require_fp64_c(self, y, "AXPY y")
+        if x.shape != y.shape or x.size > 2**31 - 1:
+            raise ValueError("AXPY requires matching bounded FP64 arrays")
+        if _ranges_overlap(x, y) and not (x_ptr == y_ptr and x.nbytes == y.nbytes):
+            raise ValueError("AXPY operands cannot partially overlap")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        self._blas("cublasDaxpy_v2", self.handle, x.size,
+                   ct.byref(alpha_c), x_ptr, 1, y_ptr, 1)
+        return y
 
     def close(self):
         if self.cleanup_complete:

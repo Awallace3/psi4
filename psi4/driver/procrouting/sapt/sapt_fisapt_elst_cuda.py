@@ -40,8 +40,7 @@ def scatter_matrix(session, value, output, row0, col0, *, weight=1):
             or col0+value.shape[1]>output.shape[1]
             or value.allocation is output.allocation):
         raise ValueError("Invalid fragment block placement/alias/weight")
-    session.launch("scatter_matrix",_grid(value.size),256,
-                   [*value.shape,output.shape[1],row0,col0,weight,value,output])
+    session.scatter_add(value, output, row0, col0, weight=float(weight))
 
 
 def sum_values(session,value):
@@ -99,7 +98,7 @@ def nuclear_electronic(session,potential,occupied,output,atom,*,side,natoms):
 
 
 def validated_active_atoms(session,za,zb,active_atoms):
-    """Optional scheduling metadata, checked against resident charges on GPU.
+    """Optional scheduling metadata, checked against resident charges.
 
     None preserves the reference all-atom path. Explicit indices must list
     exactly the nonzero charges, including any negative or fractional ones.
@@ -112,15 +111,15 @@ def validated_active_atoms(session,za,zb,active_atoms):
                    or any(type(i) is not int or not 0<=i<N for i in indices)
                    or tuple(sorted(set(indices)))!=indices for indices in active_atoms)):
         raise ValueError("Sorted unique bounded atom-index tuples required")
-    mask=np.zeros((2,N),dtype=np.float64)
-    for side,indices in enumerate(active_atoms):
-        mask[side,list(indices)]=1.
-    with session.scope():
-        device_mask=session.upload(mask.reshape(-1))
-        error=session.empty((1,))
-        session.launch("fragment_charge_mask_error",1,1,[N,za,zb,device_mask,error])
-        if float(session.download(error)[0])!=0.:
-            raise ValueError("Active-atom metadata differs from resident nuclear charges")
+    m=DeviceMath(session);m.require(za);m.require(zb)
+    za_host=session.download(za)
+    zb_host=session.download(zb)
+    if not (np.isfinite(za_host).all() and np.isfinite(zb_host).all()):
+        raise ValueError("Active-atom metadata differs from resident nuclear charges")
+    expected=(tuple(np.flatnonzero(za_host!=0.0).tolist()),
+              tuple(np.flatnonzero(zb_host!=0.0).tolist()))
+    if active_atoms!=expected:
+        raise ValueError("Active-atom metadata differs from resident nuclear charges")
     return tuple(frozenset(indices) for indices in active_atoms)
 
 

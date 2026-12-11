@@ -130,9 +130,9 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
             factor=scale_factor(session,values,total=exch.total if kind=="exchange" else None)
             for name in (("Exch_AB",) if kind=="exchange" else ("IndAB_AB","IndBA_AB")):
                 device_outputs[name]=apply_scale(session,device_outputs[name],factor)
-            scale_reports[kind]={"factor":float(session.download(factor)[0]),
+            scale_reports[kind]={"factor":float(factor),
                 "raw_final_scalar_inputs":values.tolist(),
-                "numerics":"FP64 GPU ratio and matrix application"}
+                "numerics":"FP64 scalar ratio and cuBLAS matrix scaling"}
         for prefix,value in (("Ind20u",induction.uncoupled.ind20u),
                              ("ExchInd20u",induction.uncoupled.exch_ind20u),
                              ("Ind20r",induction.coupled.induction),

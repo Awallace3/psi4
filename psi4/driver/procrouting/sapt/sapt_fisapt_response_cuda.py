@@ -5,6 +5,7 @@ DFMO factors replace AO JK calls. PCG solves H+Y=W and returns physical x=-Y.
 The caller owns the enclosing CUDA scope and the prepared native provider.
 """
 from dataclasses import dataclass
+import math
 import numpy as np
 
 from .sapt_dispersion_cuda_setup import DeviceMath
@@ -72,12 +73,13 @@ class HFResponseOperator:
             "per_q_batch_allocations":0,"per_q_batch_cleanup_scopes":0}
         self.energies=dict(energies)
         provider.validate_basis(provider.primary_basis,provider.auxiliary_basis)
-        with self.session.scope():
-            error=self.session.empty((1,))
-            self.session.launch("single_gap_error",1,128,
-                [self.O,self.V,energies["o"],energies["v"],error])
-            if float(self.session.download(error)[0])!=0.:
-                raise ValueError("Response requires finite positive orbital gaps")
+        eo_host=self.session.download(energies["o"])
+        ev_host=self.session.download(energies["v"])
+        if (not np.isfinite(eo_host).all() or not np.isfinite(ev_host).all()
+                or float(np.max(np.abs(eo_host)))>=1e300
+                or float(np.max(np.abs(ev_host)))>=1e300
+                or float(np.max(eo_host))>=float(np.min(ev_host))):
+            raise ValueError("Response requires finite positive orbital gaps")
         self.factors=provider.compute_device({"ov":(occupied,virtual),"oo":(occupied,occupied),
                                               "vv":(virtual,virtual)})
         for name,shape in (("ov",(self.Q,self.O,self.V)),("oo",(self.Q,self.O,self.O)),
@@ -152,54 +154,59 @@ class HFResponseOperator:
             raise ValueError("Finite nonnegative tolerances/positive iteration limit required")
         session=self.session;m=DeviceMath(session);grid=min(65535,(self.P+255)//256)
         output=session.empty(rhs.shape,zero=True)
-        def dot(left,right,dest):
-            session.launch("response_dot",1,128,[self.P,left,right,dest])
         with session.scope():
             solution=session.empty(rhs.shape,zero=True)
-            residual=m.combine(rhs,rhs,1,0)
+            residual=session.copy_d2d(rhs,session.empty(rhs.shape))
             z=session.empty(rhs.shape);direction=session.empty(rhs.shape)
-            rho,rho_new,curvature,b2,r2=(session.empty((1,)) for _ in range(5))
-            policy=session.upload(np.array([atol,rtol],dtype=np.float64))
-            report=session.empty((3,))
-            dot(rhs,rhs,b2)
-            def metrics():
-                session.launch("response_metrics",1,1,[r2,b2,policy,report])
-                values=session.download(report)
-                if not np.isfinite(values).all():
+            b2=session.dot(rhs,rhs)
+            def metrics(r2_val):
+                if (not math.isfinite(r2_val) or not math.isfinite(b2)
+                        or r2_val<0.0 or b2<0.0):
                     raise RuntimeError("Nonfinite HF response residual")
-                return float(values[0]),float(values[1]),bool(values[2]==1.)
+                r=math.sqrt(r2_val);b=math.sqrt(b2)
+                threshold=max(float(atol),float(rtol)*b)
+                rel=r/b if b>0.0 else r
+                if not (math.isfinite(r) and math.isfinite(rel)):
+                    raise RuntimeError("Nonfinite HF response residual")
+                return r,rel,bool(r<=threshold)
             def precondition():
                 session.launch("response_precondition",grid,256,
                     [self.O,self.V,self.energies["o"],self.energies["v"],residual,z])
-            dot(residual,residual,r2)
-            absolute,relative,converged=metrics()
+            absolute,relative,converged=metrics(session.dot(residual,residual))
             if converged:return ResponseSolution(output,0,absolute,relative)
-            precondition();dot(residual,z,rho)
-            session.launch("linear_combination",grid,256,[self.P,1,0,z,z,direction])
+            precondition()
+            rho=session.dot(residual,z)
+            if not math.isfinite(rho):
+                raise RuntimeError("Nonfinite HF response residual")
+            session.copy_d2d(z,direction)
             for iteration in range(1,max_iterations+1):
                 with session.scope():
                     product=self.apply(direction)
-                    dot(direction,product,curvature)
-                    observed=float(session.download(curvature)[0])
-                    if not np.isfinite(observed) or observed<=0:
+                    curvature=session.dot(direction,product)
+                    if not math.isfinite(curvature) or curvature<=0.0:
                         raise RuntimeError("HF response has nonpositive/nonfinite curvature")
-                    session.launch("response_step",grid,256,
-                        [self.P,rho,curvature,direction,product,solution,residual])
-                    dot(residual,residual,r2)
-                    absolute,relative,converged=metrics()
+                    alpha=rho/curvature
+                    if not math.isfinite(alpha):
+                        raise RuntimeError("Nonfinite HF response residual")
+                    session.axpy(direction,solution,alpha=alpha)
+                    session.axpy(product,residual,alpha=-alpha)
+                    absolute,relative,converged=metrics(session.dot(residual,residual))
                     if converged:
                         # Recurrence convergence is not sufficient: verify the
                         # actual residual of the positive physical operator.
                         true_residual=m.combine(rhs,self.apply(solution),1,-1)
-                        dot(true_residual,true_residual,r2)
-                        absolute,relative,converged=metrics()
+                        absolute,relative,converged=metrics(session.dot(true_residual,true_residual))
                         if not converged:
                             raise RuntimeError("HF response true residual exceeds tolerance")
-                        session.launch("linear_combination",grid,256,
-                            [self.P,-1,0,solution,solution,output])
+                        session.geam(solution,solution,alpha=-1.0,beta=0.0,out=output)
                         return ResponseSolution(output,iteration,absolute,relative)
-                    precondition();dot(residual,z,rho_new)
-                    session.launch("response_direction",grid,256,
-                        [self.P,rho_new,rho,z,direction])
-                    rho,rho_new=rho_new,rho
+                    precondition()
+                    rho_new=session.dot(residual,z)
+                    if not math.isfinite(rho_new) or rho==0.0:
+                        raise RuntimeError("Nonfinite HF response residual")
+                    beta=rho_new/rho
+                    if not math.isfinite(beta):
+                        raise RuntimeError("Nonfinite HF response residual")
+                    session.geam(z,direction,alpha=1.0,beta=beta,out=direction)
+                    rho=rho_new
             raise RuntimeError("HF response did not converge within its iteration limit")

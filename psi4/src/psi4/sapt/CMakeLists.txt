@@ -24,5 +24,6 @@ if (psi4_ENABLE_PRECOMPILE_HEADERS)
 endif()
 
 if(PSI4_CUDA_ENABLED)
+  target_compile_definitions(sapt PRIVATE PSI4_CUDA_ENABLED)
   target_link_libraries(sapt PRIVATE CUDA::cudart)
 endif()

@@ -94,7 +94,6 @@ def build_iao_device(coefficients,metrics):
         inverse=metrics.power.inverse_sqrt(metric,condition=metrics.condition).matrix
         a=session.gemm(an,inverse)
         b=session.gemm_at_b(coefficients,session.gemm(s11,a))
-        for value,target in ((a,output),(b,occupied_iao)):
-            session.launch("linear_combination",min(65535,(value.size+255)//256),256,
-                           [value.size,1,0,value,value,target])
+        session.copy_d2d(a, output)
+        session.copy_d2d(b, occupied_iao)
     return IAODevice(output,occupied_iao,coefficients,metrics,plan)

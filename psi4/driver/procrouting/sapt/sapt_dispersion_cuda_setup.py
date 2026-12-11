@@ -32,20 +32,21 @@ class DeviceMath:
         if (type(start) is not int or type(columns) is not int
                 or start < 0 or columns < 1 or start+columns > stride):
             raise ValueError("Invalid matrix column window")
-        out = self.session.empty((columns,rows) if transpose else (rows,columns))
-        self.session.launch("matrix_window",min(65535,(out.size+255)//256),256,
-                            [rows,stride,start,columns,bool(transpose),value,out])
-        return out
+        if transpose:
+            return self.session.transpose_window(value, start=start, cols=columns)
+        out = self.session.empty((rows, columns))
+        return self.session.copy_2d(value, out, src_col=start, rows=rows, cols=columns)
 
     def combine(self, left, right, alpha=1, beta=1):
         self.require(left); self.require(right)
         if (left.shape != right.shape or type(alpha) is not int or type(beta) is not int
                 or abs(alpha) > 4 or abs(beta) > 4):
             raise ValueError("Dispersion combination requires matching shapes and small integer weights")
-        out = self.session.empty(left.shape)
-        self.session.launch("linear_combination",min(65535,(out.size+255)//256),256,
-                            [out.size,alpha,beta,left,right,out])
-        return out
+        if alpha == 1 and beta == 0:
+            return self.session.copy_d2d(left, self.session.empty(left.shape))
+        if alpha == 0 and beta == 1:
+            return self.session.copy_d2d(right, self.session.empty(right.shape))
+        return self.session.geam(left, right, alpha=float(alpha), beta=float(beta))
 
     def pack_coefficients(self, matrices):
         """Concatenate transposed AO coefficient matrices on device for DFMO."""
@@ -62,8 +63,7 @@ class DeviceMath:
         for value in matrices:
             rows,columns = value.shape
             target = out.view((columns,rows),offset=offset)
-            self.session.launch("matrix_window",min(65535,(value.size+255)//256),256,
-                                [rows,columns,0,columns,True,value,target])
+            self.session.transpose_window(value, out=target)
             offset += value.nbytes
         return out
 
