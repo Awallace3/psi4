@@ -32,20 +32,21 @@ class DeviceMath:
         if (type(start) is not int or type(columns) is not int
                 or start < 0 or columns < 1 or start+columns > stride):
             raise ValueError("Invalid matrix column window")
-        out = self.session.empty((columns,rows) if transpose else (rows,columns))
-        self.session.launch("matrix_window",min(65535,(out.size+255)//256),256,
-                            [rows,stride,start,columns,bool(transpose),value,out])
-        return out
+        if transpose:
+            return self.session.transpose_window(value, start=start, cols=columns)
+        out = self.session.empty((rows, columns))
+        return self.session.copy_2d(value, out, src_col=start, rows=rows, cols=columns)
 
     def combine(self, left, right, alpha=1, beta=1):
         self.require(left); self.require(right)
         if (left.shape != right.shape or type(alpha) is not int or type(beta) is not int
                 or abs(alpha) > 4 or abs(beta) > 4):
             raise ValueError("Dispersion combination requires matching shapes and small integer weights")
-        out = self.session.empty(left.shape)
-        self.session.launch("linear_combination",min(65535,(out.size+255)//256),256,
-                            [out.size,alpha,beta,left,right,out])
-        return out
+        if alpha == 1 and beta == 0:
+            return self.session.copy_d2d(left, self.session.empty(left.shape))
+        if alpha == 0 and beta == 1:
+            return self.session.copy_d2d(right, self.session.empty(right.shape))
+        return self.session.geam(left, right, alpha=float(alpha), beta=float(beta))
 
     def pack_coefficients(self, matrices):
         """Concatenate transposed AO coefficient matrices on device for DFMO."""
@@ -62,8 +63,7 @@ class DeviceMath:
         for value in matrices:
             rows,columns = value.shape
             target = out.view((columns,rows),offset=offset)
-            self.session.launch("matrix_window",min(65535,(value.size+255)//256),256,
-                                [rows,columns,0,columns,True,value,target])
+            self.session.transpose_window(value, out=target)
             offset += value.nbytes
         return out
 
@@ -86,6 +86,11 @@ class DeviceMath:
         for beta,right in rest:
             out = self.combine(out,right,1,beta)
         return out
+
+
+class _HFSpaces(dict):
+    """Twelve prepared AO spaces carrying borrowed device references for HF factorization."""
+    __slots__ = ("_hf_factorization",)
 
 
 def prepare_hf(session, matrices, energies, *, frozen_a=0, frozen_b=0):
@@ -133,7 +138,7 @@ def prepare_hf(session, matrices, energies, *, frozen_a=0, frozen_b=0):
     DAS,DBS = m.product(DA,S),m.product(DB,S)
     DBr,DAs = m.product(DBS,r),m.product(DAS,s)
     at,bt = m.window(a,transpose=True),m.window(b,transpose=True)
-    spaces = {
+    spaces = _HFSpaces({
         "a":a,"b":b,"r":r,"s":s,
         "r1":m.combine(DBr,r,1,-1),
         "s1":m.combine(DAs,s,1,-1),
@@ -143,6 +148,11 @@ def prepare_hf(session, matrices, energies, *, frozen_a=0, frozen_b=0):
         "s3":m.combine(DAs,m.product(DBS,DAs),2,-2),
         "a4":m.combine(m.product(DAS,DBS,a),a,-2,0),
         "b4":m.combine(m.product(DBS,DAS,b),b,-2,0),
+    })
+    spaces._hf_factorization = {
+        "Cocc_A": d["Cocc_A"], "Cocc_B": d["Cocc_B"],
+        "S": S, "D_A": DA, "D_B": DB,
+        "frozen_a": frozen_a, "frozen_b": frozen_b,
     }
     def p(*values):
         return m.product(*values)

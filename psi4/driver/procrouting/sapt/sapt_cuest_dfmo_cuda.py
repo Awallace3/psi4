@@ -1,31 +1,22 @@
-"""Canonical0.2.50 DFMO C-ABI adapter; no CuPy or cuest.bindings dependency.
+"""cuEST DFMO C-ABI adapter; no CuPy or cuest.bindings dependency.
 
-An audited caller factory supplies native handles, exact Psi4 basis identities,
-configured plan policy and persistent owners. No basis/plan is guessed here.
+An owned plan supplies native handles, exact Psi4 basis identities, configured
+plan policy, and persistent owners.
 """
 import ctypes as ct
 from contextlib import contextmanager
-import hashlib
-import json
 import os
-from pathlib import Path
 import time
 
 import numpy as np
 
-from . import sapt_cuest250_identity as identity
-from .sapt_cuda_runtime import cleanup, library
+from . import sapt_cuest_factory_abi as abi
+from .sapt_cuda_runtime import cleanup
 from .sapt_cuest_basis import require_spherical_basis
 from .sapt_cuest_timing import PhaseTimings
 
-
-class _Descriptor(ct.Structure):
-    _fields_ = [("host_bytes",ct.c_size_t),("device_bytes",ct.c_size_t)]
-
-
-class _Workspace(ct.Structure):
-    _fields_ = [("host",ct.c_size_t),("host_bytes",ct.c_size_t),
-                ("device",ct.c_size_t),("device_bytes",ct.c_size_t)]
+_Descriptor = abi._Descriptor
+_Workspace = abi._Workspace
 
 
 POLICY = {"operator":"coulomb", "exchange_fraction":1.0, "lrc_exchange_fraction":0.0,
@@ -34,40 +25,48 @@ POLICY = {"operator":"coulomb", "exchange_fraction":1.0, "lrc_exchange_fraction"
 
 
 class CuESTDFMOProvider:
-    def __init__(self, *, session, sdk_root, archive, cuda_manifest, cuda_manifest_sha256,
-                 handle, plan, handle_pid,
+    def __init__(self, *, session, handle, plan, handle_pid,
                  primary_basis, auxiliary_basis, keepalive, plan_policy,
-                 output_order, variable_bytes=256*1024**2):
+                 output_order, variable_bytes=256*1024**2,
+                 sdk_root=None, cuest_library=None):
         if (isinstance(handle,bool) or not isinstance(handle,int) or not 0 < handle < 2**64
                 or isinstance(plan,bool) or not isinstance(plan,int) or not 0 < plan < 2**64
                 or handle_pid != os.getpid()
                 or not keepalive or output_order not in ("C","F")):
             raise ValueError("Explicit live same-process owned-plan context/handles/layout required")
-        manifest_data = json.dumps(cuda_manifest,sort_keys=True,separators=(",",":")).encode()
-        if hashlib.sha256(manifest_data).hexdigest() != cuda_manifest_sha256:
-            raise ValueError("CUDA closure manifest differs from the explicit frozen receipt hash")
         if any(plan_policy.get(key) != value for key,value in POLICY.items()):
             raise ValueError("DFMO needs explicit full-Coulomb MATRIXPOWER/relative1/cutoff1e-12 policy")
         if (isinstance(variable_bytes,bool) or not isinstance(variable_bytes,int) or variable_bytes < 0
                 or ct.sizeof(ct.c_size_t) != 8 or ct.sizeof(ct.c_void_p) != 8):
-            raise ValueError("Invalid variable workspace limit or unverified64-bit ABI")
+            raise ValueError("Invalid variable workspace limit or unverified 64-bit ABI")
         require_spherical_basis(primary_basis,role="primary")
         require_spherical_basis(auxiliary_basis,role="auxiliary")
         self.session = session
         self.pid = os.getpid()
-        owner = getattr(session,"identity_owner",None)
-        options = {"owner":owner} if owner is not None else {}
-        self.proof = identity.verify_files(sdk_root,archive,**options)
-        # verify_files already admitted the archive; preserve its locator for
-        # fresh admission when a real sibling plan is requested.
-        self.archive = Path(archive).resolve()
-        self.proof["cuda_manifest_sha256"] = cuda_manifest_sha256
-        self.native, _ = library(self.proof["native_path"],identity.NATIVE_SHA256,**options)
-        identity.configure_abi(self.native)
+        reused = None
+        from .sapt_cuest_plan_owner import DiagnosticPlanOwner
+        for parent in keepalive:
+            if (isinstance(parent, DiagnosticPlanOwner)
+                    and parent.session is session
+                    and parent.built and not parent.closed and not parent.failed
+                    and parent.handle == handle and parent.plan == plan and parent.pid == self.pid
+                    and parent.primary_snapshot.owner is primary_basis
+                    and parent.auxiliary_snapshot.owner is auxiliary_basis):
+                parent.assert_live()
+                reused = parent.api
+                break
+        if reused is not None:
+            self.native = reused.native
+            self.native_path = reused.native_path
+            self.sdk_root = reused.sdk_root if sdk_root is None else str(sdk_root)
+        else:
+            self.native, self.native_path = abi.load_cuest_library(
+                sdk_root=sdk_root, cuest_library=cuest_library)
+            self.sdk_root = None if sdk_root is None else str(sdk_root)
+        abi.configure_dfmo_abi(self.native)
         self.handle, self.plan = handle, plan
         self.primary_basis, self.auxiliary_basis = primary_basis, auxiliary_basis
         self.keepalive = tuple(keepalive)
-        self.cuda_manifest = json.loads(manifest_data)
         self.nao, self.naux = int(primary_basis.nbf()), int(auxiliary_basis.nbf())
         if min(self.nao,self.naux) < 1:
             raise ValueError("Nonempty exact AO/RI bases required")
@@ -80,7 +79,7 @@ class CuESTDFMOProvider:
         self._device_pending = []
         self._device_owner = self._device_ambiguous = self.cleanup_complete = False
         self.device_input_bytes = 0
-        self.assert_identity()
+        self.check_native()
 
     def owned_plan(self):
         """Require the exact live typed parent, not guessed handle ownership.
@@ -118,16 +117,14 @@ class CuESTDFMOProvider:
                 or self.session.native_owners[-1] is not self):
             raise RuntimeError("Prepare the original provider before sibling construction outside CUDA scopes")
         require_spherical_basis(auxiliary_basis,role="auxiliary")
-        api = admit_factory_api(session=self.session,sdk_root=self.proof["sdk_root"],
-            archive=self.archive,cuda_manifest=self.cuda_manifest,
-            cuda_manifest_sha256=self.proof["cuda_manifest_sha256"])
+        api = admit_factory_api(session=self.session, sdk_root=self.sdk_root,
+                                cuest_library=self.native_path)
         with DiagnosticPlanOwner(api,self.primary_basis,auxiliary_basis,
                 coefficient_candidate=owner.COEFFICIENT_CANDIDATE,
                 host_workspace_limit=owner.host_limit,
                 jit_compile_threads=owner.jit_compile_threads) as sibling_owner:
-            with CuESTDFMOProvider(session=self.session,sdk_root=self.proof["sdk_root"],
-                    archive=self.archive,cuda_manifest=self.cuda_manifest,
-                    cuda_manifest_sha256=self.proof["cuda_manifest_sha256"],
+            with CuESTDFMOProvider(session=self.session,
+                    sdk_root=self.sdk_root, cuest_library=self.native_path,
                     handle=sibling_owner.handle,plan=sibling_owner.plan,handle_pid=self.pid,
                     primary_basis=self.primary_basis,auxiliary_basis=auxiliary_basis,
                     keepalive=(sibling_owner,),plan_policy=dict(POLICY),
@@ -135,16 +132,26 @@ class CuESTDFMOProvider:
                 sibling.prepare_device_compute()
                 yield sibling
 
-    def assert_identity(self):
+    def check_native(self):
         self.session.check()
-        owner = getattr(self.session,"identity_owner",None)
-        options = {"owner":owner} if owner is not None else {}
-        self.maps = identity.audit_maps(self.native,self.proof,self.cuda_manifest,**options)
-        self.version = identity.native_version(self.native,self.handle)
-        self.math_mode = identity.native_math_mode(self.native,self.handle)
-        expected = self.maps["cuda_mapped_sha256"].get(self.session.blas_path)
-        if expected != self.session.blas_sha256:
-            raise RuntimeError("DFMO and cuBLAS session do not share the admitted CUDA closure")
+        self.version = abi.native_version(self.native, self.handle)
+        self.math_mode = abi.native_math_mode(self.native, self.handle)
+
+    def _configure_dfmo_parameters(self, parameters):
+        if self.version < (0, 3, 0):
+            return
+        for fn_name in ("cuestParametersConfigure", "cuestParametersQuery"):
+            fn = getattr(self.native, fn_name)
+            fn.argtypes = [ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_size_t]
+            fn.restype = ct.c_int
+        # Explicit cuEST >= 0.3.0 DFMO full-operator weighting (attr 0 = FULL = 0).
+        val, obs = ct.c_int(0), ct.c_int(-1)
+        self.status("DFMO parameters configure",self.native.cuestParametersConfigure(
+            49,parameters,0,ct.byref(val),ct.sizeof(val)))
+        self.status("DFMO parameters query",self.native.cuestParametersQuery(
+            49,parameters,0,ct.byref(obs),ct.sizeof(obs)))
+        if obs.value != 0:
+            raise RuntimeError(f"cuEST >= 0.3.0 DFMO operator weighting readback differs: {obs.value}")
 
     def validate_basis(self, primary, auxiliary):
         if self.closed or self.failed:
@@ -153,12 +160,12 @@ class CuESTDFMOProvider:
             raise ValueError("Factory must retain the exact Psi4 AO/RI basis objects")
         require_spherical_basis(primary,role="primary")
         require_spherical_basis(auxiliary,role="auxiliary")
-        self.assert_identity()
+        self.check_native()
 
     def status(self, label, code):
         if code != 0:
             self.failed = True
-            raise RuntimeError(f"cuEST0.2.50 {label} failed: {code}")
+            raise RuntimeError(f"cuEST {label} failed: {code}")
 
     def compute(self, pairs):
         if self.closed or self.failed:
@@ -167,7 +174,7 @@ class CuESTDFMOProvider:
         try:
             # Borrowed handles can be reconfigured by their owner between calls.
             # Rejection permanently disables computation, never restores the mode.
-            self.math_mode = identity.native_math_mode(self.native,self.handle)
+            self.math_mode = abi.native_math_mode(self.native,self.handle)
         except BaseException:
             self.failed = True
             raise
@@ -189,10 +196,11 @@ class CuESTDFMOProvider:
             cr = self.session.upload(np.concatenate(right,axis=0))
             self.session.synchronize_device()
             parameters = ct.c_void_p()
-            # Exact0.2.50 cuest_parameter_types.h: DFMO parameters kind49.
+            # Exact cuest_parameter_types.h: DFMO parameters kind 49 (0.2.50 & 0.3.0.1).
             self.status("parameters create",self.native.cuestParametersCreate(49,ct.byref(parameters)))
             primary = None
             try:
+                self._configure_dfmo_parameters(parameters)
                 variable = _Descriptor(0,self.variable_bytes)
                 temporary = _Descriptor()
                 nl_values, nr_values = (ct.c_uint64*len(nl))(*nl),(ct.c_uint64*len(nr))(*nr)
@@ -244,7 +252,7 @@ class CuESTDFMOProvider:
             raise RuntimeError("Closed/invalidated or already prepared DFMO provider")
         if getattr(self.session,"scope_depth",0):
             raise ValueError("Prepare device DFMO outside temporary CUDA scopes")
-        self.assert_identity()
+        self.check_native()
         self._device_parameters = ct.c_void_p()
         self.session.retain_native_owner(self)
         self._device_owner = True
@@ -258,6 +266,7 @@ class CuESTDFMOProvider:
             if not self._device_parameters.value:
                 self._device_ambiguous = True
                 raise RuntimeError("Successful DFMO parameter creation returned null")
+            self._configure_dfmo_parameters(self._device_parameters)
             self.session.synchronize_device()
         except BaseException:
             if not observed:
@@ -265,7 +274,7 @@ class CuESTDFMOProvider:
             self.failed = True
             raise
 
-    def compute_device(self, pairs):
+    def compute_device(self, pairs, *, variable_bytes=None):
         """DFMO from this session's device AO coefficients, with no host staging.
 
         Only metadata/descriptors and native host workspace live on the host.
@@ -273,13 +282,19 @@ class CuESTDFMOProvider:
         native parameter teardown after a failed call. No execution retry.
         """
         with self.device_timings.measure("call_total"):
-            return self._compute_device(pairs)
+            return self._compute_device(pairs, variable_bytes=variable_bytes)
 
-    def _compute_device(self, pairs):
+    def _compute_device(self, pairs, *, variable_bytes=None):
         from .sapt_dispersion_cuda_setup import DeviceMath
         if (self.closed or self.failed or self.pid != os.getpid() or not self._device_owner
                 or self._device_parameters is None or self._device_ambiguous):
             raise RuntimeError("Device DFMO requires a prepared live owned parameter object")
+        if variable_bytes is None:
+            var_bytes = self.variable_bytes
+        else:
+            if isinstance(variable_bytes, bool) or not isinstance(variable_bytes, int) or variable_bytes < 0:
+                raise ValueError("DFMO variable_bytes override must be a nonnegative integer")
+            var_bytes = variable_bytes
         self.session.check()
         if not pairs or len(pairs) > 10 or self.order != "C":
             raise ValueError("Device DFMO requires1..10 C-order output pairs")
@@ -297,11 +312,8 @@ class CuESTDFMOProvider:
         # Register BEFORE any operation that can fail after native code borrows.
         self._device_pending.append(pending)
         try:
-            with self.device_timings.measure("identity_and_abi"):
-                self.assert_identity()
-                # Factory map audits can reset ctypes descriptors. Rebind the
-                # exact canonical eleven-argument DFMO ABI before use.
-                identity.configure_abi(self.native)
+            with self.device_timings.measure("check_native"):
+                self.check_native()
             count = self.naux*sum(l*r for l,r in zip(nl,nr))
             with self.device_timings.measure("output_allocation"):
                 output = self.session.empty((count,))
@@ -312,7 +324,7 @@ class CuESTDFMOProvider:
                 pending["packed"] = (cl,cr)
                 nl_values = (ct.c_uint64*len(nl))(*nl)
                 nr_values = (ct.c_uint64*len(nr))(*nr)
-                variable,temporary = _Descriptor(0,self.variable_bytes),_Descriptor()
+                variable,temporary = _Descriptor(0,var_bytes),_Descriptor()
                 pending["descriptors"] = (nl_values,nr_values,variable,temporary)
                 with self.device_timings.measure("pre_query_synchronize"):
                     self.session.synchronize_device()
@@ -354,45 +366,34 @@ class CuESTDFMOProvider:
         return factors
 
     def report(self):
-        # Reaudit after native work to catch late-loaded wrong CUDA libraries.
-        self.assert_identity()
-        return {"producer":"cuEST0.2.50 C-ABI; Python-owned CUDA buffers", "calls":self.calls,
+        self.check_native()
+        ver = ".".join(str(v) for v in self.version)
+        return {"producer":f"cuEST {ver} C-ABI; Python-owned CUDA buffers", "calls":self.calls,
+                "native_path":self.native_path,
                 "coefficient_h2d_bytes":self.input_bytes,"device_factor_bytes":self.output_bytes,
                 "device_coefficient_bytes":self.device_input_bytes,
-                "producer_seconds":self.elapsed,"sdk_file_proof":self.proof,
+                "producer_seconds":self.elapsed,
                 "device_host_phase_timings":self.device_timings.report(),
-                "native_version":self.version,"loaded_maps":self.maps,"declared_plan_policy":POLICY,
-                "native_math_mode":self.math_mode,
-                "basis_metric_rank_eigenvalue_semantics_verified":False,
-                "note":"Policy declarations and capabilities are not DFMO numerical/rank proof"}
+                "native_version":self.version,"declared_plan_policy":POLICY,
+                "native_math_mode":self.math_mode}
 
     def __enter__(self):
         if self.closed or self.failed:
             raise RuntimeError("Closed/invalidated DFMO provider")
-        self.assert_identity()
+        self.check_native()
         return self
 
     def close(self):
         if self._device_owner and not self.cleanup_complete:
             self.closed = True
             try:
-                owner = getattr(self.session,"identity_owner",None)
-                if owner is not None:
-                    owner.check_live()
                 if not self.session.native_owners or self.session.native_owners[-1] is not self:
                     raise RuntimeError("Later native leases must finish before DFMO parameter teardown")
-                # Cleanup may run after the session disables execution. Admit
-                # native destruction independently, never in a fork/on another
-                # device or through an unadmitted mapped library.
                 if self.pid != os.getpid():
                     raise RuntimeError("Native DFMO cleanup belongs to another process")
                 current = self.session.rt(self.session.runtime.cudaGetDevice())
                 if current != self.session.device:
                     raise RuntimeError("Native DFMO cleanup requires the original CUDA device")
-                options = {"owner":owner} if owner is not None else {}
-                maps = identity.audit_maps(self.native,self.proof,self.cuda_manifest,**options)
-                if maps["cuda_mapped_sha256"].get(self.session.blas_path) != self.session.blas_sha256:
-                    raise RuntimeError("Native DFMO cleanup CUDA closure differs from session")
                 self.session.synchronize_device()
                 if self._device_ambiguous:
                     raise RuntimeError("Ambiguous native DFMO parameter outcome; ownership quarantined")

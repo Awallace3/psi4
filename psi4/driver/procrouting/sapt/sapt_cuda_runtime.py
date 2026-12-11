@@ -1,66 +1,128 @@
-"""Lazy, explicit CUDA ownership/NVRTC/cuBLAS transport for SAPT0 Python.
+"""Lazy, explicit CUDA ownership/cuBLAS transport for SAPT0/FISAPT Python.
 
-Requires cuda-bindings, not CuPy. No context reset, global GPU handles, import-time
-CUDA calls, allocation retry or CPU fallback. A session is an explicit lifetime.
+Uses AOT-compiled SAPT CUDA kernels from psi4.core (psi4/src/psi4/sapt/) and
+cuda-bindings runtime, not CuPy or runtime NVRTC. No context reset, global GPU
+handles, import-time CUDA calls, allocation retry or CPU fallback. A session is
+an explicit lifetime.
 """
 from contextlib import contextmanager
 import ctypes as ct
-import hashlib
 import math
+import operator
+import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
-from .sapt_dispersion_cuda_kernels import CUDA_SOURCE
+# Tagged argument kinds matching psi::sapt::cuda_kernels::KernelArg::Kind.
+_ARG_KIND_POINTER = 0
+_ARG_KIND_INT64 = 1
+_ARG_KIND_INT32 = 2
+
+_BLAS_COMPUTE_SEAMS = frozenset({
+    "cublasDgemm_v2",
+    "cublasDgemmStridedBatched",
+    "cublasDgeam",
+    "cublasDdgmm",
+    "cublasDdot_v2",
+    "cublasDscal_v2",
+    "cublasDaxpy_v2",
+})
 
 
-def _identity_guard(session):
-    owner = getattr(session,"identity_owner",None)
-    if owner is not None:
-        owner.check_live()
+def _bind_compiled_kernels():
+    """Lazily resolve the AOT-compiled SAPT CUDA kernel launcher from psi4.core."""
+    from psi4 import core
+
+    if not getattr(core, "built_with_cuda", lambda: False)():
+        raise RuntimeError(
+            "Psi4 was built without compiled SAPT CUDA kernels; "
+            "rebuild with -DPSI4_ENABLE_CUDA=ON"
+        )
+    names = frozenset(core.sapt_cuda_kernel_names())
+    if not names:
+        raise RuntimeError("No compiled SAPT CUDA kernels were exported by psi4.core")
+    return core.launch_sapt_cuda_kernel, names, core.sapt_cuda_kernels_sha256()
 
 
 def _argument_pointer(session, value):
-    """Pure address packing, NOT an identity/context admission.
-
-    Owned native entrypoints validate the complete proof/device again AFTER
-    packing and before enqueue. Do not call DeviceArray.pointer recursively
-    for every operand in that same operation. The public property and legacy
-    adapter retain their existing full checks.
-    """
-    if getattr(session,"identity_owner",None) is None:
-        return value.pointer
-    if not isinstance(value,DeviceArray) or value.allocation.session is not session:
+    """Validate ownership/lifetime and return the raw device pointer."""
+    if not isinstance(value, DeviceArray) or value.allocation.session is not session:
         raise ValueError("Native argument must belong to this CUDA session")
     if value.allocation.freed:
         raise RuntimeError("Device allocation lifetime has ended")
-    return value.allocation.pointer+value.offset
+    return value.allocation.pointer + value.offset
 
 
-def library(path, sha256, *, owner=None):
-    """Bind a filesystem locator at setup; execution uses the retained image.
+def default_cuda_search_dirs(*extra):
+    """Ordered candidate directories for locating CUDA/cuEST shared libraries."""
+    candidates = []
+    for item in extra:
+        if item is not None:
+            candidates.append(Path(item))
+    for entry in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if entry:
+            candidates.append(Path(entry))
+    prefix = Path(sys.prefix)
+    candidates.extend([
+        prefix / "targets" / "x86_64-linux" / "lib",
+        prefix / "lib",
+    ])
+    seen = set()
+    result = []
+    for path in candidates:
+        key = str(path)
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            result.append(path)
+    return tuple(result)
 
-    CUDA manifests may contain SDK-locator symlinks. Sealed owners are keyed
-    by canonical admitted sources, not those mutable locator strings. Resolve
-    here at the cold binding seam, never in kernel/live checks or the sealed
-    owner's direct snapshot API.
-    """
-    if owner is not None:
-        owner.check_live()
+
+def load_library(path_or_names, *, search_dirs=()):
+    """Load a native shared library from an explicit path or candidate SONAMEs."""
+    if isinstance(path_or_names, (str, Path)):
+        candidate = Path(path_or_names)
+        if candidate.is_file():
+            resolved = str(candidate.resolve(strict=True))
+            return ct.CDLL(resolved), resolved
+        names = (str(path_or_names),)
+    else:
+        names = tuple(str(name) for name in path_or_names)
+    if not names:
+        raise ValueError("At least one shared-library path or SONAME is required")
+
+    errors = []
+    for directory in search_dirs:
+        base = Path(directory)
+        if not base.is_dir():
+            continue
+        for name in names:
+            direct = base / name
+            if direct.is_file():
+                resolved = str(direct.resolve(strict=True))
+                try:
+                    return ct.CDLL(resolved), resolved
+                except OSError as error:
+                    errors.append(f"{resolved}: {error}")
+        for name in names:
+            if name.endswith(".so"):
+                for match in sorted(base.glob(name + ".*")):
+                    if match.is_file():
+                        resolved = str(match.resolve(strict=True))
+                        try:
+                            return ct.CDLL(resolved), resolved
+                        except OSError as error:
+                            errors.append(f"{resolved}: {error}")
+
+    for name in names:
         try:
-            canonical = str(Path(path).resolve(strict=True))
-        except BaseException:
-            owner.check_live()
-            raise
-        return owner.load_library(canonical,sha256)
-    path = Path(path).resolve(strict=True)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024**2), b""):
-            digest.update(block)
-    if not path.is_absolute() or digest.hexdigest() != sha256:
-        raise RuntimeError("Native CUDA library identity does not match explicit admission")
-    return ct.CDLL(str(path)), str(path)
+            return ct.CDLL(name), name
+        except OSError as error:
+            errors.append(f"{name}: {error}")
+
+    detail = "; ".join(errors[:4])
+    raise RuntimeError(f"Could not load shared library {names!r}: {detail}")
 
 
 def cleanup(primary, actions):
@@ -78,6 +140,39 @@ def cleanup(primary, actions):
                 target.add_note(f"CUDA cleanup also failed: {type(error).__name__}: {error}")
         if primary is None:
             raise target
+
+
+def _ranges_overlap(first, second):
+    return (first.allocation is second.allocation
+            and first.offset < second.offset + second.nbytes
+            and second.offset < first.offset + first.nbytes)
+
+
+def _require_fp64_c(session, value, label):
+    if (not isinstance(value, DeviceArray) or value.dtype != np.float64
+            or value.order != "C" or value.allocation.session is not session):
+        raise ValueError(f"{label} needs an owned C-order FP64 array")
+    return _argument_pointer(session, value)
+
+
+def _validate_gemm_out(session, out, shape, left, right):
+    if out is None:
+        return session.empty(shape)
+    if (not isinstance(out, DeviceArray) or out.shape != shape
+            or out.dtype != np.float64 or out.order != "C"
+            or out.allocation.session is not session):
+        raise ValueError("GEMM output needs an owned C-order FP64 extent")
+    _argument_pointer(session, out)
+    for value in (left, right):
+        if _ranges_overlap(out, value):
+            raise ValueError("GEMM output cannot overlap an input")
+    return out
+
+
+def _validate_gemm_scalar(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"GEMM {label} must be a finite real scalar")
+    return ct.c_double(float(value))
 
 
 class DeviceArray:
@@ -117,35 +212,34 @@ class _Allocation:
     def free(self):
         if not self.freed:
             try:
-                _identity_guard(self.session)
                 self.session.rt(self.session.runtime.cudaFree(self.pointer))
-                # Preserve the observed successful free even if subsequent
-                # immutable-runtime validation fails. Never free it twice.
                 self.freed = True
                 self.session.live_bytes -= self.nbytes
-                _identity_guard(self.session)
             except BaseException:
                 self.session.failed = True
                 raise
 
 
 class CUDASession:
-    """One existing CUDA runtime context, one owned stream/BLAS handle/module.
+    """One existing CUDA runtime context, one owned stream/BLAS handle, and AOT kernels.
 
-    The caller supplies exact cuBLAS path/hash. CUDA runtime/NVRTC13.3 checks
-    are ABI/preparation evidence only, not numerical/device-execution proof.
+    Uses standard dynamic loading for cuBLAS (explicit path or SONAME search)
+    and AOT-compiled SAPT dispersion/FISAPT CUDA kernels from psi4.core.
     """
-    def __init__(self, *, cublas_library, cublas_sha256, memory_limit_bytes,
-                 native_persistent_bytes, expected_cudart=13030):
+    def __init__(self, *, cublas_library=None, memory_limit_bytes=None,
+                 native_persistent_bytes=0, expected_cudart=None):
         try:
-            from cuda.bindings import runtime, driver, nvrtc
+            from cuda.bindings import runtime
         except ImportError as error:
             raise RuntimeError("Optional cuda-bindings is required; CuPy is not used") from error
-        if (isinstance(memory_limit_bytes, bool) or not isinstance(memory_limit_bytes, int)
-                or memory_limit_bytes <= 0 or not isinstance(native_persistent_bytes, int)
+        if (isinstance(memory_limit_bytes, bool)
+                or (memory_limit_bytes is not None
+                    and (not isinstance(memory_limit_bytes, int) or memory_limit_bytes <= 0))
+                or isinstance(native_persistent_bytes, bool)
+                or not isinstance(native_persistent_bytes, int)
                 or native_persistent_bytes < 0):
             raise ValueError("Explicit live-buffer/native allocation budgets required")
-        self.runtime, self.driver, self.nvrtc = runtime, driver, nvrtc
+        self.runtime = runtime
         self.allocations = []
         self.native_owners = []
         self.scope_depth = 0
@@ -153,21 +247,27 @@ class CUDASession:
         self.limit, self.native_bytes = memory_limit_bytes, native_persistent_bytes
         self.failed = self.closed = False
         self.cleanup_complete = False
-        self.stream = self.handle = self.module = None
-        self.functions = {}
+        self.stream = self.handle = self._kernel_launcher = None
+        self.functions = frozenset()
+        self.cuda_kernels_sha256 = ""
         self.blas_calls = {}
         self.kernel_launches = {}
-        from .sapt_cuest_owned_runtime import owner_for_session
-        self.identity_owner = owner_for_session()
-        options = {"owner":self.identity_owner} if self.identity_owner is not None else {}
-        self.blas, self.blas_path = library(cublas_library, cublas_sha256,**options)
-        self.blas_sha256 = cublas_sha256
-        _identity_guard(self)
+        if cublas_library is not None:
+            self.blas, self.blas_path = load_library(cublas_library)
+        else:
+            self.blas, self.blas_path = load_library(
+                ("libcublas.so.13", "libcublas.so.12", "libcublas.so"),
+                search_dirs=default_cuda_search_dirs(),
+            )
         self.device = self.rt(runtime.cudaGetDevice())
-        if self.rt(runtime.cudaGetDeviceCount()) < 1 or self.rt(runtime.cudaRuntimeGetVersion()) != expected_cudart:
-            raise RuntimeError("An actual NVIDIA device and the pinned CUDA runtime are required")
+        cudart_version = self.rt(runtime.cudaRuntimeGetVersion())
+        if self.rt(runtime.cudaGetDeviceCount()) < 1 or cudart_version <= 0:
+            raise RuntimeError("An actual NVIDIA device and CUDA runtime are required")
+        if expected_cudart is not None and cudart_version != expected_cudart:
+            raise RuntimeError(
+                f"CUDA runtime version {cudart_version} differs from expected {expected_cudart}"
+            )
         try:
-            _identity_guard(self)
             self.stream = self.rt(runtime.cudaStreamCreate())
             # Runtime stream creation establishes its primary context. Never
             # create, switch or release another driver's context.
@@ -175,10 +275,9 @@ class CUDASession:
                 runtime.cudaDeviceAttr.cudaDevAttrComputeCapabilityMajor, self.device))
             minor = self.rt(runtime.cudaDeviceGetAttribute(
                 runtime.cudaDeviceAttr.cudaDevAttrComputeCapabilityMinor, self.device))
-            self.arch = f"compute_{major}{minor}"
+            self.arch = f"sm_{major}{minor}"
             self._setup_blas()
-            self._compile()
-            _identity_guard(self)
+            self._bind_kernels()
         except BaseException as error:
             self.failed = True
             cleanup(error, [self.close])
@@ -194,17 +293,24 @@ class CUDASession:
     def check(self):
         if self.closed or self.failed:
             raise RuntimeError("Closed/invalidated CUDA session or changed device; no retry")
-        _identity_guard(self)
         if self.rt(self.runtime.cudaGetDevice()) != self.device:
             raise RuntimeError("Closed/invalidated CUDA session or changed device; no retry")
-        _identity_guard(self)
 
     def check_memory(self, requested):
         self.check()
+        if requested < 0:
+            free = -1
+            if hasattr(self, "runtime") and hasattr(self.runtime, "cudaMemGetInfo"):
+                free, _ = self.rt(self.runtime.cudaMemGetInfo())
+            raise MemoryError(
+                "Explicit CUDA live-buffer estimate exceeded: "
+                f"requested_bytes={requested}, explicit_live_bytes={self.live_bytes}, "
+                f"native_reserved_bytes={self.native_bytes}, limit_bytes={self.limit}, "
+                f"cuda_free_bytes={free}, rejected_by=negative_request")
+        if self.limit is None:
+            return
         free, _ = self.rt(self.runtime.cudaMemGetInfo())
         reasons = []
-        if requested < 0:
-            reasons.append("negative_request")
         if self.live_bytes + self.native_bytes + requested > self.limit:
             reasons.append("declared_budget")
         if requested > free:
@@ -225,7 +331,15 @@ class CUDASession:
         if size < 1:
             raise ValueError("Empty device allocations are not supported")
         try:
-            allocation = _Allocation(self, self.rt(self.runtime.cudaMalloc(size)), size)
+            malloc_result = self.runtime.cudaMalloc(size)
+            if int(malloc_result[0]) == 2:  # cudaErrorMemoryAllocation
+                info = self.runtime.cudaMemGetInfo()
+                free, total = (int(info[1]), int(info[2])) if int(info[0]) == 0 else (-1, -1)
+                raise MemoryError(
+                    "Physical CUDA allocation failed (cudaErrorMemoryAllocation): "
+                    f"requested_bytes={size}, explicit_live_bytes={self.live_bytes}, "
+                    f"cuda_free_bytes={free}, cuda_total_bytes={total}")
+            allocation = _Allocation(self, self.rt(malloc_result), size)
             self.allocations.append(allocation)
             self.live_bytes += size
             self.peak_live_bytes = max(self.peak_live_bytes, self.live_bytes)
@@ -272,18 +386,14 @@ class CUDASession:
 
     def synchronize(self):
         try:
-            _identity_guard(self)
             self.rt(self.runtime.cudaStreamSynchronize(self.stream))
-            _identity_guard(self)
         except BaseException:
             self.failed = True
             raise
 
     def synchronize_device(self):
         try:
-            _identity_guard(self)
             self.rt(self.runtime.cudaDeviceSynchronize())
-            _identity_guard(self)
         except BaseException:
             self.failed = True
             raise
@@ -357,6 +467,24 @@ class CUDASession:
                 ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int, ct.c_longlong,
                 ct.c_void_p, ct.c_int, ct.c_longlong, ct.POINTER(ct.c_double),
                 ct.c_void_p, ct.c_int, ct.c_longlong, ct.c_int],
+            "cublasDgeam": [
+                ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int,
+                ct.POINTER(ct.c_double), ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int],
+            "cublasDdgmm": [
+                ct.c_void_p, ct.c_int, ct.c_int, ct.c_int,
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int],
+            "cublasDdot_v2": [
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int,
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double)],
+            "cublasDscal_v2": [
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double),
+                ct.c_void_p, ct.c_int],
+            "cublasDaxpy_v2": [
+                ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double),
+                ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
         }
         for name, args in specs.items():
             function = getattr(self.blas, name)
@@ -370,110 +498,48 @@ class CUDASession:
         self._blas("cublasSetAtomicsMode", handle, 0)    # No atomic algorithm.
 
     def _blas(self, name, *args):
-        if (getattr(self,"identity_owner",None) is not None
-                and name in ("cublasDgemm_v2","cublasDgemmStridedBatched")):
-            # Operands were packed without recursive native admission. Check
-            # the full proof AND current device at the actual compute seam.
+        if name in _BLAS_COMPUTE_SEAMS:
             self.check()
-        else:
-            _identity_guard(self)
         status = getattr(self.blas, name)(*args)
         if status != 0:
             self.failed = True
             raise RuntimeError(f"{name} failed: {status}")
-        self.blas_calls[name] = self.blas_calls.get(name,0)+1
+        self.blas_calls[name] = self.blas_calls.get(name, 0) + 1
 
-    def _compile(self):
-        nv, dr = self.nvrtc, self.driver
-        def native(function, *args):
-            _identity_guard(self)
-            return function(*args)
-        major, minor = self.rt(native(nv.nvrtcVersion))
-        if (major, minor) != (13, 3):
-            raise RuntimeError("NVRTC differs from explicitly selected CUDA13.3")
-        program = self.rt(native(nv.nvrtcCreateProgram,
-            CUDA_SOURCE.encode(), b"sapt0_blocks.cu", 0, None, None))
-        primary = None
-        try:
-            self.options = [b"--std=c++14", b"--fmad=false", f"--gpu-architecture={self.arch}".encode()]
-            status = native(nv.nvrtcCompileProgram,program,len(self.options),self.options)
-            if int(status[0]) != 0:
-                length = self.rt(native(nv.nvrtcGetProgramLogSize,program))
-                if length > 1024**2:
-                    raise RuntimeError("NVRTC error log exceeds bounded capture")
-                log = bytearray(length)
-                self.rt(native(nv.nvrtcGetProgramLog,program,log))
-                raise RuntimeError("NVRTC compilation failed: " + bytes(log).decode(errors="replace"))
-            size = self.rt(native(nv.nvrtcGetPTXSize,program))
-            if not 0 < size <= 16 * 1024**2:
-                raise RuntimeError("Invalid/oversized NVRTC PTX")
-            ptx = bytearray(size)
-            self.rt(native(nv.nvrtcGetPTX,program,ptx))
-            self.ptx_sha256 = hashlib.sha256(ptx).hexdigest()
-            self.module = self.rt(native(dr.cuModuleLoadData,bytes(ptx)))
-            for name in ("pack_factors", "reduce_dispersion", "matrix_window",
-                         "fragment_scale_factor", "apply_fragment_scale",
-                         "linear_combination", "reduce_components", "permute_occupied_a",
-                         "make_amplitudes", "rotation_error", "reduce_localized_dispersion",
-                         "diagonal_factors", "scatter_matrix", "fragment_nuclear", "reduce_values",
-                         "fragment_charge_mask_error",
-                         "reduce_fragment_exchange", "make_single_amplitudes", "reduce_induction_source",
-                         "matrix_error", "single_gap_error", "trace_factors",
-                         "rhf_response_product", "response_dot", "response_precondition",
-                         "response_accumulate_exchange", "response_finish",
-                         "response_step", "response_direction", "response_metrics",
-                         "inverse_sqrt_weights", "scale_eigenvector_rows", "gather_indexed_matrix",
-                         "set_identity", "ibo_objective", "ibo_pair", "ibo_sweep", "ibo_sweep_finish",
-                         "ibo_fock_diagonal", "ibo_permutation", "ibo_charges", "ibo_population_error"):
-                self.functions[name] = self.rt(native(dr.cuModuleGetFunction,self.module,name.encode()))
-        except BaseException as error:
-            primary = error
-            raise
-        finally:
-            cleanup(primary, [lambda: self.rt(native(nv.nvrtcDestroyProgram,program))])
+    def _bind_kernels(self):
+        self._kernel_launcher, self.functions, self.cuda_kernels_sha256 = _bind_compiled_kernels()
 
     def launch(self, name, grid, threads, arguments):
         self.check()
-        owned=getattr(self,"identity_owner",None) is not None
+        if name not in self.functions:
+            raise KeyError(f"Unknown compiled SAPT CUDA kernel: {name!r}")
+        arguments = tuple(arguments)
+        grid, threads, stream = int(grid), int(threads), int(self.stream)
+        packed = [
+            (_ARG_KIND_POINTER, _argument_pointer(self, value) if value is not None else 0)
+            if isinstance(value, DeviceArray) or value is None
+            else (_ARG_KIND_INT32, int(value))
+            if isinstance(value, bool)
+            else (_ARG_KIND_INT64, operator.index(value))
+            for value in arguments
+        ]
         try:
-            if owned:
-                arguments=tuple(arguments)
-                function=self.functions[name]
-                grid,threads,stream=int(grid),int(threads),int(self.stream)
-            # Typed scalar holders MUST outlive cuLaunchKernel's parameter read.
-            holders = [ct.c_void_p(_argument_pointer(self,value) if value is not None else 0)
-                       if isinstance(value, DeviceArray) or value is None
-                       else ct.c_int(value) if isinstance(value, bool) else ct.c_longlong(value)
-                       for value in arguments]
-            parameters = (ct.c_void_p * len(holders))(
-                *[ct.cast(ct.pointer(value), ct.c_void_p) for value in holders])
-        except BaseException:
-            # A converter/iterator may revoke the proof AND throw. Validate
-            # before allowing caller/native cleanup to unwind. A healthy
-            # proof preserves the original ordinary input exception.
-            if owned:
-                _identity_guard(self)
-            raise
-        try:
-            if owned:
-                # Scalar coercion/generator iteration may execute Python code.
-                # Never enqueue with a proof, device, lifetime or address which
-                # changed while arguments were being assembled.
-                self.check()
-                for value,holder in zip(arguments,holders):
-                    if isinstance(value,DeviceArray) and holder.value != _argument_pointer(self,value):
-                        raise RuntimeError("Device argument address changed during packing")
-            self.rt(self.driver.cuLaunchKernel(
-                function if owned else self.functions[name], grid, 1, 1, threads, 1, 1, 0,
-                stream if owned else int(self.stream), ct.addressof(parameters), 0))
-            self.kernel_launches[name] = self.kernel_launches.get(name,0)+1
+            # Scalar coercion/generator iteration may execute Python code.
+            # Never enqueue with a device, lifetime or address that changed
+            # while arguments were being assembled.
+            self.check()
+            for value, (kind, packed_val) in zip(arguments, packed):
+                if isinstance(value, DeviceArray) and (
+                    kind != _ARG_KIND_POINTER or packed_val != _argument_pointer(self, value)
+                ):
+                    raise RuntimeError("Device argument address changed during packing")
+            self._kernel_launcher(name, grid, threads, stream, packed)
+            self.kernel_launches[name] = self.kernel_launches.get(name, 0) + 1
         except BaseException:
             self.failed = True
-            if owned:
-                _identity_guard(self)
             raise
 
-    def gemm_at_b(self, left, right):
+    def gemm_at_b(self, left, right, *, alpha=1.0, beta=0.0, out=None):
         """C-order[K,M]^T @ C-order[K,N], using column-major cuBLAS N×M."""
         self.check()
         if (len(left.shape) != 2 or len(right.shape) != 2
@@ -484,38 +550,46 @@ class CUDASession:
         kr, n = right.shape
         if k != kr or max(k, m, n) > 2**31-1 or left.order != "C" or right.order != "C":
             raise ValueError("Unsupported GEMM extent/layout")
-        out = self.empty((m, n))
-        alpha, beta = ct.c_double(1.0), ct.c_double(0.0)
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        beta_c = _validate_gemm_scalar(beta, "beta")
+        out = _validate_gemm_out(self, out, (m, n), left, right)
         self._blas("cublasDgemm_v2", self.handle, 0, 1, n, m, k,
-                   ct.byref(alpha), _argument_pointer(self,right), n, _argument_pointer(self,left), m,
-                   ct.byref(beta), _argument_pointer(self,out), n)
+                   ct.byref(alpha_c), _argument_pointer(self,right), n, _argument_pointer(self,left), m,
+                   ct.byref(beta_c), _argument_pointer(self,out), n)
         return out
 
-    def gemm(self, left, right):
-        """C-order[M,K] @ C-order[K,N], native FP64 and no host intermediates."""
+    def gemm(self, left, right, *, transpose_left=False, transpose_right=False,
+             alpha=1.0, beta=0.0, out=None):
+        """C-order op(left) @ op(right), native FP64 and no host intermediates."""
         self.check()
+        if type(transpose_left) is not bool or type(transpose_right) is not bool:
+            raise ValueError("GEMM transpose descriptors must be booleans")
         if (len(left.shape) != 2 or len(right.shape) != 2
                 or left.dtype != np.float64 or right.dtype != np.float64
                 or left.allocation.session is not self or right.allocation.session is not self):
             raise ValueError("GEMM needs FP64 arrays owned by this CUDA session")
-        m, k = left.shape
-        kr, n = right.shape
-        if k != kr or max(k,m,n) > 2**31-1 or left.order != "C" or right.order != "C":
+        lr, lc = left.shape
+        rr, rc = right.shape
+        m, k = (lc, lr) if transpose_left else (lr, lc)
+        kr, n = (rc, rr) if transpose_right else (rr, rc)
+        if k != kr or max(k, m, n, lc, rc) > 2**31-1 or left.order != "C" or right.order != "C":
             raise ValueError("Unsupported GEMM extent/layout")
-        out = self.empty((m,n))
-        alpha, beta = ct.c_double(1.0), ct.c_double(0.0)
-        self._blas("cublasDgemm_v2", self.handle, 0, 0, n, m, k,
-                   ct.byref(alpha), _argument_pointer(self,right), n, _argument_pointer(self,left), k,
-                   ct.byref(beta), _argument_pointer(self,out), n)
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        beta_c = _validate_gemm_scalar(beta, "beta")
+        out = _validate_gemm_out(self, out, (m, n), left, right)
+        self._blas("cublasDgemm_v2", self.handle, int(transpose_right), int(transpose_left), n, m, k,
+                   ct.byref(alpha_c), _argument_pointer(self,right), rc, _argument_pointer(self,left), lc,
+                   ct.byref(beta_c), _argument_pointer(self,out), n)
         return out
 
     def gemm_batched(self, left, right, *, transpose_left=False, transpose_right=False,
-                     out=None):
-        """FP64 C-order batched GEMM, with an optional rank-two broadcast.
+                     alpha=1.0, beta=0.0, out=None, left_cols=None, right_cols=None):
+        """FP64 C-order batched GEMM, with optional rank-two broadcast and column slices.
 
         Three-dimensional operands have one contiguous matrix per batch.
-        Rank-two operands broadcast with native cuBLAS stride zero. Transposes
-        are descriptors, never host/device matrix copies. Output is [B,M,N].
+        Rank-two operands broadcast with native cuBLAS stride zero. Optional
+        ``left_cols=(start, count)`` / ``right_cols=(start, count)`` slice the
+        last axis in place using the parent row stride as leading dimension.
         An optional nonaliasing output view enables bounded stream-ordered
         workspace reuse; beta=0 overwrites every output, including tail batches.
         """
@@ -532,15 +606,27 @@ class CUDASession:
         if lb is not None and rb is not None and lb != rb:
             raise ValueError("Batched GEMM batch extents differ")
         batches = lb if lb is not None else rb if rb is not None else 1
-        lr, lc = left.shape[-2:]
-        rr, rc = right.shape[-2:]
+        lr, ld_l = left.shape[-2:]
+        rr, ld_r = right.shape[-2:]
+        def _col_slice(cols, parent_width):
+            if cols is None:
+                return 0, parent_width
+            if (not isinstance(cols, (tuple, list)) or len(cols) != 2
+                    or any(type(x) is not int for x in cols)
+                    or cols[0] < 0 or cols[1] < 1 or cols[0] + cols[1] > parent_width):
+                raise ValueError("Invalid batched GEMM column slice")
+            return cols[0], cols[1]
+        lc0, lc = _col_slice(left_cols, ld_l)
+        rc0, rc = _col_slice(right_cols, ld_r)
         m, k = (lc, lr) if transpose_left else (lr, lc)
         kr, n = (rc, rr) if transpose_right else (rr, rc)
-        if k != kr or min(batches, m, n, k) < 1 or max(batches, m, n, k, lc, rc) > 2**31-1:
+        if k != kr or min(batches, m, n, k) < 1 or max(batches, m, n, k, ld_l, ld_r) > 2**31-1:
             raise ValueError("Unsupported batched GEMM extents")
-        ls, rs, cs = (lr*lc if lb is not None else 0), (rr*rc if rb is not None else 0), m*n
+        ls, rs, cs = (lr*ld_l if lb is not None else 0), (rr*ld_r if rb is not None else 0), m*n
         if max(ls, rs, cs)*batches > 2**63-1:
             raise ValueError("Batched GEMM stride exceeds the native ABI")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        beta_c = _validate_gemm_scalar(beta, "beta")
         shape = (batches, m, n)
         if out is None:
             out = self.empty(shape)
@@ -555,14 +641,239 @@ class CUDASession:
                         and out.offset < value.offset + value.nbytes
                         and value.offset < out.offset + out.nbytes):
                     raise ValueError("Batched GEMM output cannot overlap an input")
-        alpha, beta = ct.c_double(1.0), ct.c_double(0.0)
         # C-order C.T = op(right).T @ op(left).T: reverse operands/dimensions.
         self._blas("cublasDgemmStridedBatched", self.handle,
                    int(transpose_right), int(transpose_left), n, m, k,
-                   ct.byref(alpha), _argument_pointer(self,right), rc, rs,
-                   _argument_pointer(self,left), lc, ls,
-                   ct.byref(beta), _argument_pointer(self,out), n, cs, batches)
+                   ct.byref(alpha_c), _argument_pointer(self,right) + 8*rc0, ld_r, rs,
+                   _argument_pointer(self,left) + 8*lc0, ld_l, ls,
+                   ct.byref(beta_c), _argument_pointer(self,out), n, cs, batches)
         return out
+
+    def zero_fill(self, target):
+        """Stream-ordered zero-fill of an owned contiguous device view."""
+        self.check()
+        if not isinstance(target, DeviceArray) or target.allocation.session is not self:
+            raise ValueError("Zero-fill requires an array owned by this CUDA session")
+        ptr = _argument_pointer(self, target)
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemsetAsync(ptr, 0, target.nbytes, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return target
+
+    def copy_d2d(self, src, dst):
+        """Stream-ordered device-to-device copy between matching owned arrays."""
+        self.check()
+        if (not isinstance(src, DeviceArray) or not isinstance(dst, DeviceArray)
+                or src.allocation.session is not self or dst.allocation.session is not self
+                or src.shape != dst.shape or src.dtype != dst.dtype or src.order != dst.order):
+            raise ValueError("Device copy requires matching arrays owned by this CUDA session")
+        src_ptr = _argument_pointer(self, src)
+        dst_ptr = _argument_pointer(self, dst)
+        if src_ptr == dst_ptr:
+            return dst
+        if _ranges_overlap(src, dst):
+            raise ValueError("Device-to-device copy cannot partially overlap")
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemcpyAsync(
+                dst_ptr, src_ptr, src.nbytes,
+                self.runtime.cudaMemcpyKind.cudaMemcpyDeviceToDevice, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return dst
+
+    def copy_2d(self, src, dst, *, src_col=0, dst_col=0, rows=None, cols=None):
+        """Stream-ordered 2D column-window DMA copy between C-order 2D device arrays."""
+        self.check()
+        if (not isinstance(src, DeviceArray) or not isinstance(dst, DeviceArray)
+                or src.allocation.session is not self or dst.allocation.session is not self
+                or len(src.shape) != 2 or len(dst.shape) != 2
+                or src.dtype != dst.dtype or src.order != "C" or dst.order != "C"):
+            raise ValueError("2D device copy requires owned C-order rank-two arrays of matching dtype")
+        src_rows, src_stride = src.shape
+        dst_rows, dst_stride = dst.shape
+        rows = src_rows if rows is None else rows
+        cols = src_stride - src_col if cols is None else cols
+        if (any(type(v) is not int for v in (src_col, dst_col, rows, cols))
+                or src_col < 0 or dst_col < 0 or rows < 1 or cols < 1
+                or rows > src_rows or rows > dst_rows
+                or src_col + cols > src_stride or dst_col + cols > dst_stride):
+            raise ValueError("Invalid 2D device copy window")
+        src_ptr = _argument_pointer(self, src)
+        dst_ptr = _argument_pointer(self, dst)
+        if _ranges_overlap(src, dst):
+            raise ValueError("2D device copy cannot overlap")
+        itemsize = src.dtype.itemsize
+        try:
+            self.check()
+            self.rt(self.runtime.cudaMemcpy2DAsync(
+                dst_ptr + dst_col * itemsize, dst_stride * itemsize,
+                src_ptr + src_col * itemsize, src_stride * itemsize,
+                cols * itemsize, rows,
+                self.runtime.cudaMemcpyKind.cudaMemcpyDeviceToDevice, self.stream))
+        except BaseException:
+            self.failed = True
+            raise
+        return dst
+
+    def transpose_window(self, value, *, start=0, cols=None, out=None):
+        """Transpose C-order 2D column slice value[:, start:start+cols] via cublasDgeam."""
+        self.check()
+        val_ptr = _require_fp64_c(self, value, "Transpose window")
+        if len(value.shape) != 2:
+            raise ValueError("Transpose window requires a rank-two array")
+        rows, stride = value.shape
+        cols = stride - start if cols is None else cols
+        if (type(start) is not int or type(cols) is not int
+                or start < 0 or cols < 1 or start + cols > stride
+                or max(rows, cols, stride) > 2**31 - 1):
+            raise ValueError("Invalid transpose window extent")
+        shape = (cols, rows)
+        if out is None:
+            out = self.empty(shape)
+        else:
+            _require_fp64_c(self, out, "Transpose window output")
+            if out.shape != shape:
+                raise ValueError("Transpose window output shape mismatch")
+            if _ranges_overlap(value, out):
+                raise ValueError("Transpose window output cannot overlap input")
+        out_ptr = _argument_pointer(self, out)
+        # C-order submatrix [rows, cols] with row stride `stride` is col-major
+        # [cols, rows] with lda=stride. Output C-order [cols, rows] is col-major
+        # [rows, cols] with ldc=rows, so C = 1.0 * A^T + 0.0 * A^T.
+        # Pass initialized A for B (with transb=T, ldb=stride >= cols) so beta=0
+        # never references uninitialized output memory.
+        alpha_c = ct.c_double(1.0)
+        beta_c = ct.c_double(0.0)
+        src_ptr = val_ptr + 8 * start
+        self._blas("cublasDgeam", self.handle, 1, 1, rows, cols,
+                   ct.byref(alpha_c), src_ptr, stride,
+                   ct.byref(beta_c), src_ptr, stride,
+                   out_ptr, rows)
+        return out
+
+    def geam(self, left, right, *, alpha=1.0, beta=1.0, out=None):
+        """Elementwise C-order FP64 linear combination: out = alpha*left + beta*right."""
+        self.check()
+        left_ptr = _require_fp64_c(self, left, "GEAM left")
+        right_ptr = _require_fp64_c(self, right, "GEAM right")
+        if left.shape != right.shape:
+            raise ValueError("GEAM inputs require matching shapes")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        beta_c = _validate_gemm_scalar(beta, "beta")
+        m = left.shape[-1] if len(left.shape) >= 2 else left.size
+        n = left.size // m
+        if max(m, n) > 2**31 - 1:
+            raise ValueError("Unsupported GEAM extent")
+        if out is None:
+            out = self.empty(left.shape)
+        else:
+            out_ptr = _require_fp64_c(self, out, "GEAM output")
+            if out.shape != left.shape:
+                raise ValueError("GEAM output shape mismatch")
+            for value, ptr in ((left, left_ptr), (right, right_ptr)):
+                if _ranges_overlap(out, value) and not (out_ptr == ptr and out.nbytes == value.nbytes):
+                    raise ValueError("GEAM output cannot partially overlap an input")
+        out_ptr = _argument_pointer(self, out)
+        self._blas("cublasDgeam", self.handle, 0, 0, m, n,
+                   ct.byref(alpha_c), left_ptr, m,
+                   ct.byref(beta_c), right_ptr, m,
+                   out_ptr, m)
+        return out
+
+    def scatter_add(self, value, output, row0, col0, *, weight=1.0):
+        """Add weight * value[r, c] into C-order output[row0:row0+r, col0:col0+c] via cublasDgeam."""
+        self.check()
+        val_ptr = _require_fp64_c(self, value, "Scatter input")
+        out_ptr = _require_fp64_c(self, output, "Scatter output")
+        if len(value.shape) != 2 or len(output.shape) != 2:
+            raise ValueError("Scatter-add requires rank-two arrays")
+        r, c = value.shape
+        out_rows, stride = output.shape
+        if (type(row0) is not int or type(col0) is not int
+                or row0 < 0 or col0 < 0 or row0 + r > out_rows or col0 + c > stride
+                or max(r, c, stride) > 2**31 - 1):
+            raise ValueError("Invalid scatter-add placement or extent")
+        if _ranges_overlap(value, output):
+            raise ValueError("Scatter-add input cannot overlap output")
+        alpha_c = _validate_gemm_scalar(weight, "weight")
+        beta_c = ct.c_double(1.0)
+        dst_ptr = out_ptr + 8 * (row0 * stride + col0)
+        # C-order [r, c] is col-major [c, r] with lda=c; destination submatrix
+        # has col-major shape [c, r] with ldb=ldc=stride.
+        self._blas("cublasDgeam", self.handle, 0, 0, c, r,
+                   ct.byref(alpha_c), val_ptr, c,
+                   ct.byref(beta_c), dst_ptr, stride,
+                   dst_ptr, stride)
+        return output
+
+    def scale_rows(self, matrix, weights, *, out=None):
+        """Row-scale C-order 2D matrix[i, j] *= weights[i] via cublasDdgmm."""
+        self.check()
+        mat_ptr = _require_fp64_c(self, matrix, "Scale-rows matrix")
+        w_ptr = _require_fp64_c(self, weights, "Scale-rows weights")
+        if len(matrix.shape) != 2 or len(weights.shape) != 1 or weights.shape[0] != matrix.shape[0]:
+            raise ValueError("Scale-rows requires 2D matrix and matching 1D row weights")
+        rows, cols = matrix.shape
+        if max(rows, cols) > 2**31 - 1:
+            raise ValueError("Unsupported scale-rows extent")
+        if out is None:
+            out = self.empty(matrix.shape)
+        else:
+            out_ptr = _require_fp64_c(self, out, "Scale-rows output")
+            if out.shape != matrix.shape:
+                raise ValueError("Scale-rows output shape mismatch")
+            if _ranges_overlap(out, weights):
+                raise ValueError("Scale-rows output cannot overlap weights")
+            if _ranges_overlap(out, matrix) and not (out_ptr == mat_ptr and out.nbytes == matrix.nbytes):
+                raise ValueError("Scale-rows output cannot partially overlap matrix")
+        out_ptr = _argument_pointer(self, out)
+        # C-order [rows, cols] is col-major A[m=cols, n=rows] (lda=cols).
+        # Scaling C rows == scaling col-major columns => C = A * diag(x) (CUBLAS_SIDE_RIGHT=1).
+        self._blas("cublasDdgmm", self.handle, 1, cols, rows,
+                   mat_ptr, cols, w_ptr, 1, out_ptr, cols)
+        return out
+
+    def dot(self, left, right):
+        """FP64 inner product via cublasDdot_v2 (returns host float)."""
+        self.check()
+        left_ptr = _require_fp64_c(self, left, "Dot left")
+        right_ptr = _require_fp64_c(self, right, "Dot right")
+        if left.shape != right.shape or left.size > 2**31 - 1:
+            raise ValueError("Dot requires matching bounded FP64 arrays")
+        result = ct.c_double()
+        self._blas("cublasDdot_v2", self.handle, left.size,
+                   left_ptr, 1, right_ptr, 1, ct.byref(result))
+        return float(result.value)
+
+    def scal(self, target, alpha):
+        """In-place FP64 scaling target *= alpha via cublasDscal_v2."""
+        self.check()
+        ptr = _require_fp64_c(self, target, "Scal target")
+        if target.size > 2**31 - 1:
+            raise ValueError("Unsupported scal extent")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        self._blas("cublasDscal_v2", self.handle, target.size,
+                   ct.byref(alpha_c), ptr, 1)
+        return target
+
+    def axpy(self, x, y, *, alpha=1.0):
+        """In-place FP64 y += alpha * x via cublasDaxpy_v2."""
+        self.check()
+        x_ptr = _require_fp64_c(self, x, "AXPY x")
+        y_ptr = _require_fp64_c(self, y, "AXPY y")
+        if x.shape != y.shape or x.size > 2**31 - 1:
+            raise ValueError("AXPY requires matching bounded FP64 arrays")
+        if _ranges_overlap(x, y) and not (x_ptr == y_ptr and x.nbytes == y.nbytes):
+            raise ValueError("AXPY operands cannot partially overlap")
+        alpha_c = _validate_gemm_scalar(alpha, "alpha")
+        self._blas("cublasDaxpy_v2", self.handle, x.size,
+                   ct.byref(alpha_c), x_ptr, 1, y_ptr, 1)
+        return y
 
     def close(self):
         if self.cleanup_complete:
@@ -588,28 +899,16 @@ class CUDASession:
         actions = [allocation.free for allocation in reversed(self.allocations)]
         if self.handle is not None:
             def destroy_handle():
-                _identity_guard(self)
                 self._blas("cublasDestroy_v2",self.handle)
                 self.handle=None
-                _identity_guard(self)
             actions.append(destroy_handle)
-        if self.module is not None:
-            def destroy_module():
-                _identity_guard(self)
-                self.rt(self.driver.cuModuleUnload(self.module))
-                self.module=None
-                _identity_guard(self)
-            actions.append(destroy_module)
         if self.stream is not None:
             def destroy_stream():
-                _identity_guard(self)
                 self.rt(self.runtime.cudaStreamDestroy(self.stream))
                 self.stream=None
-                _identity_guard(self)
             actions.append(destroy_stream)
         try:
             cleanup(None, actions)
-            _identity_guard(self)
         except BaseException:
             self.failed=True
             raise

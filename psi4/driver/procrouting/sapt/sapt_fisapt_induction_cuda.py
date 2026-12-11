@@ -116,19 +116,19 @@ def occupied_rotation(session,canonical,localized,overlap,occupied_energy,virtua
         raise ValueError("Full occupied/overlap/energy layouts required")
     rotation=session.empty((canonical.shape[1],canonical.shape[1]))
     with session.scope():
-        value=session.gemm_at_b(canonical,session.gemm(overlap,localized))
-        # Copy through an exact GPU linear combination into the caller scope.
-        session.launch("linear_combination",min(65535,(value.size+255)//256),256,
-                       [value.size,1,0,value,value,rotation])
+        session.gemm_at_b(canonical,session.gemm(overlap,localized),out=rotation)
         residual=m.combine(session.gemm(canonical,rotation),localized,1,-1)
         error=session.empty((1,))
         session.launch("matrix_error",1,128,[residual.size,residual,error])
         worst=float(session.download(error)[0])
         if not np.isfinite(worst) or worst>1e-10:
             raise ValueError("Localized occupied orbitals are outside the canonical occupied span")
-        session.launch("single_gap_error",1,128,
-                       [canonical.shape[1],virtual_energy.size,occupied_energy,virtual_energy,error])
-        if float(session.download(error)[0])!=0.:
+        eo_host=session.download(occupied_energy)
+        ev_host=session.download(virtual_energy)
+        if (not np.isfinite(eo_host).all() or not np.isfinite(ev_host).all()
+                or float(np.max(np.abs(eo_host)))>=1e300
+                or float(np.max(np.abs(ev_host)))>=1e300
+                or float(np.max(eo_host))>=float(np.min(ev_host))):
             raise ValueError("Induction requires finite strictly positive occupied-virtual gaps")
     return rotation
 

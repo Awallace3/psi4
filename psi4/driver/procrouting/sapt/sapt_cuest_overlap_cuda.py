@@ -10,7 +10,6 @@ import hashlib
 import json
 import numpy as np
 
-from . import sapt_cuest250_identity as identity
 from . import sapt_cuest_factory_abi as abi
 from .sapt_cuest_basis import snapshot_pair
 from .sapt_cuest_plan_owner import DiagnosticPlanOwner,_Resource
@@ -153,14 +152,12 @@ class CuESTOverlapBlocks:
             destroy=self.pending.clear,keepalive=(self,)))
 
     def _bind(self):
-        owner=self.owner;owner.assert_live();self.snapshot.assert_unchanged();owner.api.assert_identity()
+        owner=self.owner;owner.assert_live();self.snapshot.assert_unchanged()
         V,W,D=ct.c_void_p,ct.POINTER(abi._Workspace),ct.POINTER(abi._Descriptor)
         specs={"cuestOEIntPlanCreate":[V]*4+[W,W,ct.POINTER(V)],
             "cuestOEIntPlanCreateWorkspaceQuery":[V]*4+[D,D,ct.POINTER(V)],
             "cuestOEIntPlanDestroy":[V],"cuestOverlapCompute":[V]*3+[W,abi.PD],
             "cuestOverlapComputeWorkspaceQuery":[V]*3+[D,abi.PD]}
-        identity.audit_symbol_owners(owner.api.native,owner.api.proof["native_path"],specs,
-            owner=getattr(self.session,"identity_owner",None))
         for name,args in specs.items():
             fn=getattr(owner.api.native,name)
             fn.argtypes,fn.restype=args,ct.c_int
@@ -171,7 +168,7 @@ class CuESTOverlapBlocks:
         session.check_memory(self.work_plan["matrix_and_index_bytes"])
         outputs=OverlapBlocksDevice(session.empty((P,P)),session.empty((P,M)),session.empty((M,M)))
         try:
-            self._bind();identity.native_math_mode(owner.api.native,owner.handle)
+            self._bind();abi.native_math_mode(owner.api.native,owner.handle)
             with session.scope():
                 full=session.empty((self.snapshot.nbf,self.snapshot.nbf))
                 pointer=ct.cast(full.pointer,abi.PD)

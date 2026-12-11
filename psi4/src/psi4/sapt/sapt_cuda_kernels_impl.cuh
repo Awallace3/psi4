@@ -1,40 +1,38 @@
-"""FP64 NVRTC source for the explicitly selected Python/cuEST CUDA backend.
+/*
+ * @BEGIN LICENSE
+ *
+ * Psi4: an open-source quantum chemistry software package
+ *
+ * Copyright (c) 2007-2026 The Psi4 Developers.
+ *
+ * The copyrights for code used from other parties are included in
+ * the corresponding files.
+ *
+ * This file is part of Psi4.
+ *
+ * Psi4 is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * Psi4 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Psi4; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * @END LICENSE
+ */
 
-No CUDA work occurs at import. No fast-math, denominator clamp or atomics.
-"""
+/* FP64 CUDA kernels for SAPT0 dispersion and FISAPT GPU workflows.
+ *
+ * Compiled AOT by nvcc with --fmad=false via sapt_cuda_kernels.cu.
+ * No fast-math, denominator clamp, or atomic floating-point reductions.
+ */
 
-CUDA_SOURCE = r'''
 extern "C" {
-// Native FISAPT exchange normalization or coupled-response delta-HF scaling.
-// Only final scalar inputs cross the host boundary; the ratio is computed here.
-__global__
-void fragment_scale_factor(long long kind, const double* inputs, const double* total,
-                           double* factor, double* error) {
-    if (blockIdx.x || threadIdx.x) return;
-    const double base=kind==0 ? total[0] : inputs[0]+inputs[1];
-    const double target=kind==0 ? inputs[0] : base+inputs[2];
-    double ratio=1.0;
-    const double largest=1.7976931348623157e308;
-    bool valid=base==base && target==target && fabs(base)<=largest &&
-               fabs(target)<=largest && base!=0.0;
-    if (valid) ratio=target/base;
-    valid=valid && ratio==ratio && fabs(ratio)<=largest;
-    factor[0]=ratio;
-    error[0]=valid ? 0.0 : 1.0;
-}
-
-__global__
-void apply_fragment_scale(long long count, const double* input, const double* factor,
-                          double* output) {
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<count; i+=(long long)blockDim.x*gridDim.x) output[i]=input[i]*factor[0];
-}
-
-__global__
-void set_identity(long long N, double* output) {
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<N*N; i+=(long long)blockDim.x*gridDim.x) output[i]=i/N==i%N ? 1.0 : 0.0;
-}
 
 __global__
 void ibo_objective(long long O, long long M, long long K, long long power,
@@ -56,7 +54,6 @@ void ibo_objective(long long O, long long M, long long K, long long power,
     if (threadIdx.x==0) stats[0]=pow(values[0],1.0/(double)power);
 }
 
-// One implementation for reference launches and fused ordered sweeps.
 // Every thread in the block must participate, including the final barrier.
 __device__ __forceinline__
 void ibo_pair_update(long long O, long long M, long long K, long long power,
@@ -100,23 +97,11 @@ void ibo_pair_update(long long O, long long M, long long K, long long power,
         rotation_rows[j*O+k]=cosine*xj-sine*xi;
     }
     // The next ordered pair can read any row just written by another thread.
-    // A kernel boundary supplied this ordering in the pairwise implementation.
     __syncthreads();
 }
 
-// Reference: EXACT ordered pair/DROT signs from local2.cc, one block per pair.
-__global__
-void ibo_pair(long long O, long long M, long long K, long long power,
-               long long i, long long j, const long long* atoms,
-               double* coordinates, double* rotation_rows, double* gradient2) {
-    __shared__ double aa[128], bb[128];
-    __shared__ double cosine, sine;
-    ibo_pair_update(O,M,K,power,i,j,atoms,coordinates,rotation_rows,gradient2,
-                    aa,bb,cosine,sine);
-}
-
-// A single resident block executes the SAME frozen-then-active ascending order.
-// No independent-pair approximation, reordering, atomics or additional buffers.
+// A single resident block executes the SAME frozen-then-active ascending order
+// as local2.cc. No independent-pair approximation, reordering, atomics or extra buffers.
 __global__
 void ibo_sweep(long long O, long long M, long long K, long long power,
                long long frozen, const long long* atoms,
@@ -131,14 +116,6 @@ void ibo_sweep(long long O, long long M, long long K, long long power,
             for (long long j=start; j<i; ++j)
                 ibo_pair_update(O,M,K,power,i,j,atoms,coordinates,rotation_rows,gradient2,
                                 aa,bb,cosine,sine);
-    }
-}
-
-__global__
-void ibo_sweep_finish(const double* convergence, double* gradient2, double* stats) {
-    if (blockIdx.x==0 && threadIdx.x==0) {
-        stats[1]=sqrt(gradient2[0]);stats[2]=stats[1]<convergence[0] ? 1.0 : 0.0;
-        gradient2[0]=0.0;
     }
 }
 
@@ -253,44 +230,6 @@ void inverse_sqrt_weights(long long N, const double* eigenvalues, const double* 
     }
 }
 
-// cuSOLVER writes column-major eigenvectors. Viewed as C-order this is V.T;
-// scale its rows, then V diag(weights) V.T = gemm_at_b(V.T,scaled_V.T).
-__global__
-void scale_eigenvector_rows(long long N, const double* transpose_vectors,
-                            const double* weights, double* output) {
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<N*N; i+=(long long)blockDim.x*gridDim.x)
-        output[i]=weights[i/N]*transpose_vectors[i];
-}
-
-// Positive singlet RHF H+ = gap + 4J - K - K^T in canonical MO coordinates.
-// This bounded reference kernel fuses both distinct exchange contractions.
-__global__
-void rhf_response_product(long long Q, long long O, long long V,
-                          const double* ov, const double* oo, const double* vv,
-                          const double* trial, const double* eo, const double* ev,
-                          const double* coulomb, double* output) {
-    __shared__ double sums[128];
-    for (long long ia=blockIdx.x; ia<O*V; ia+=gridDim.x) {
-        const long long i=ia/V, a=ia%V;
-        double value=0.0;
-        for (long long qjb=threadIdx.x; qjb<Q*O*V; qjb+=blockDim.x) {
-            const long long b=qjb%V, j=(qjb/V)%O, q=qjb/(V*O);
-            value+=(oo[(q*O+i)*O+j]*vv[(q*V+a)*V+b]
-                    +ov[(q*O+i)*V+b]*ov[(q*O+j)*V+a])*trial[j*V+b];
-        }
-        sums[threadIdx.x]=value;
-        __syncthreads();
-        for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
-            if (threadIdx.x<stride) sums[threadIdx.x]+=sums[threadIdx.x+stride];
-            __syncthreads();
-        }
-        if (threadIdx.x==0)
-            output[ia]=(ev[a]-eo[i])*trial[ia]+4.0*coulomb[ia]-sums[0];
-        __syncthreads();
-    }
-}
-
 // Each batched GEMM produced [Qblock,O,V]. Retain both exchange terms and
 // accumulate Q in deterministic order; no atomics or intermediate download.
 __global__
@@ -316,60 +255,11 @@ void response_finish(long long O, long long V,
 }
 
 __global__
-void response_dot(long long count, const double* left, const double* right, double* output) {
-    __shared__ double sums[128];
-    double value=0.0;
-    for (long long i=threadIdx.x; i<count; i+=blockDim.x) value+=left[i]*right[i];
-    sums[threadIdx.x]=value;
-    __syncthreads();
-    for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
-        if (threadIdx.x<stride) sums[threadIdx.x]+=sums[threadIdx.x+stride];
-        __syncthreads();
-    }
-    if (threadIdx.x==0) output[0]=sums[0];
-}
-
-__global__
 void response_precondition(long long O, long long V, const double* eo,
                            const double* ev, const double* residual, double* output) {
     for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
          i<O*V; i+=(long long)blockDim.x*gridDim.x)
         output[i]=residual[i]/(ev[i%V]-eo[i/V]);
-}
-
-__global__
-void response_step(long long count, const double* rho, const double* curvature,
-                    const double* direction, const double* product,
-                    double* solution, double* residual) {
-    const double alpha=rho[0]/curvature[0];
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<count; i+=(long long)blockDim.x*gridDim.x) {
-        solution[i]+=alpha*direction[i];
-        residual[i]-=alpha*product[i];
-    }
-}
-
-__global__
-void response_direction(long long count, const double* rho_new, const double* rho_old,
-                         const double* z, double* direction) {
-    const double beta=rho_new[0]/rho_old[0];
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<count; i+=(long long)blockDim.x*gridDim.x)
-        direction[i]=z[i]+beta*direction[i];
-}
-
-// Convergence numerics stay on GPU. Host reads only these three scalar controls.
-__global__
-void response_metrics(const double* residual2, const double* rhs2,
-                       const double* tolerance, double* metrics) {
-    if (blockIdx.x==0 && threadIdx.x==0) {
-        const double r=sqrt(residual2[0]), b=sqrt(rhs2[0]);
-        double threshold=tolerance[1]*b;
-        if (threshold<tolerance[0]) threshold=tolerance[0];
-        metrics[0]=r;
-        metrics[1]=b>0.0 ? r/b : r;
-        metrics[2]=r<=threshold ? 1.0 : 0.0;
-    }
 }
 
 // The generalized density is Cprime*Cocc.T; no spin factor or re-whitening.
@@ -389,45 +279,6 @@ void trace_factors(long long Q, long long O, const double* factors, double* outp
         if (threadIdx.x==0) output[q]=sums[0];
         __syncthreads();
     }
-}
-
-__global__
-void matrix_error(long long count, const double* input, double* output) {
-    __shared__ double worst[128];
-    double value=0.0;
-    for (long long i=threadIdx.x; i<count; i+=blockDim.x) {
-        double v=input[i];
-        if (v<0.0) v=-v;
-        if (!(v<1.e300)) v=1.e300;
-        if (v>value) value=v;
-    }
-    worst[threadIdx.x]=value;
-    __syncthreads();
-    for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
-        if (threadIdx.x<stride && worst[threadIdx.x+stride]>worst[threadIdx.x])
-            worst[threadIdx.x]=worst[threadIdx.x+stride];
-        __syncthreads();
-    }
-    if (threadIdx.x==0) output[0]=worst[0];
-}
-
-__global__
-void single_gap_error(long long O, long long V, const double* occupied,
-                      const double* virtuals, double* output) {
-    __shared__ double bad[128];
-    double value=0.0;
-    for (long long i=threadIdx.x; i<O*V; i+=blockDim.x) {
-        const double o=occupied[i/V], v=virtuals[i%V];
-        if (!(o>-1.e300 && o<1.e300 && v>-1.e300 && v<1.e300 && o<v)) value=1.0;
-    }
-    bad[threadIdx.x]=value;
-    __syncthreads();
-    for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
-        if (threadIdx.x<stride && bad[threadIdx.x+stride]>bad[threadIdx.x])
-            bad[threadIdx.x]=bad[threadIdx.x+stride];
-        __syncthreads();
-    }
-    if (threadIdx.x==0) output[0]=bad[0];
 }
 
 __global__
@@ -503,34 +354,6 @@ void diagonal_factors(long long Q, long long O, const double* input, double* out
     }
 }
 
-// Each output slot has exactly one writer. Different calls use one stream.
-__global__
-void scatter_matrix(long long rows, long long cols, long long stride,
-                    long long row0, long long col0, long long weight,
-                    const double* input, double* output) {
-    for (long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i<rows*cols; i+=(long long)blockDim.x*gridDim.x)
-        output[(row0+i/cols)*stride+col0+i%cols]+=(double)weight*input[i];
-}
-
-// Both sides use the full dimer atom index, including zero-charge ghost slots.
-// Authenticate host scheduling metadata against the actual resident charges.
-// Only this scalar control is downloaded; no electrostatic numerics leave GPU.
-__global__
-void fragment_charge_mask_error(long long N, const double* za, const double* zb,
-                                 const double* active, double* error) {
-    if (blockIdx.x || threadIdx.x) return;
-    double invalid=0.0;
-    const double largest=1.7976931348623157e308;
-    for (long long atom=0; atom<N; ++atom) {
-        const double a=za[atom],b=zb[atom];
-        if (!(a==a && b==b && fabs(a)<=largest && fabs(b)<=largest) ||
-            active[atom]!=(a!=0.0 ? 1.0 : 0.0) ||
-            active[N+atom]!=(b!=0.0 ? 1.0 : 0.0)) invalid=1.0;
-    }
-    error[0]=invalid;
-}
-
 // Distinct coincident charged centers deliberately produce Inf, never a clamp.
 __global__
 void fragment_nuclear(long long N, const double* xyz,
@@ -563,29 +386,19 @@ void reduce_values(long long count, const double* input, double* output) {
     if (threadIdx.x==0) output[0]=sums[0];
 }
 
-// C-order [r,a,s,b] <-> [r,s,b,a], for occupied-only LO rotations.
-__global__
-void permute_occupied_a(long long R, long long A, long long S, long long B,
-                       int reverse, const double* input, double* output) {
-    for (long long i = (long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i < R*A*S*B; i += (long long)blockDim.x*gridDim.x) {
-        const long long b=i%B, s=(i/B)%S, a=(i/(B*S))%A, r=i/(B*S*A);
-        const long long j=((r*S+s)*B+b)*A+a;
-        if (reverse) output[i]=input[j];
-        else output[j]=input[i];
-    }
-}
-
 // Denominators are diagonal in canonical orbitals, NOT localized orbitals.
 __global__
 void make_amplitudes(long long A, long long B, long long R, long long S,
                      long long r0, long long s0,
                      const double* ea, const double* eb, const double* er,
                      const double* es, const double* V, double* T) {
+    const long long total = R*A*S*B;
     for (long long i = (long long)blockIdx.x*blockDim.x+threadIdx.x;
-         i < R*A*S*B; i += (long long)blockDim.x*gridDim.x) {
-        const long long b=i%B, s=(i/B)%S, a=(i/(B*S))%A, r=i/(B*S*A);
-        T[i]=V[i]/(ea[a]+eb[b]-er[r0+r]-es[s0+s]);
+         i < total; i += (long long)blockDim.x*gridDim.x) {
+        const long long q1 = i / B, b = i - q1 * B;
+        const long long q2 = q1 / S, s = q1 - q2 * S;
+        const long long r = q2 / A, a = q2 - r * A;
+        T[i] = V[i] / (ea[a] + eb[b] - er[r0 + r] - es[s0 + s]);
     }
 }
 
@@ -609,83 +422,51 @@ void rotation_error(long long N, const double* gram, double* error) {
     if (threadIdx.x==0) error[0]=worst[0];
 }
 
+// Coalesced warp-over-b reduction (TB=32 on GPU, TB=1 on CPU serial shim).
+// Zero atomics; deterministic accumulation across R*S.
 __global__
 void reduce_localized_dispersion(long long A, long long B, long long R, long long S,
                                 const double* T, const double* V, const double* X,
                                 const double* W, double* disp, double* exch) {
-    __shared__ double ds[128];
-    __shared__ double xs[128];
-    for (long long pair=blockIdx.x; pair<A*B; pair+=gridDim.x) {
-        const long long a=pair/B, b=pair%B;
-        double d=0.0, x=0.0;
-        for (long long rs=threadIdx.x; rs<R*S; rs+=blockDim.x) {
-            const long long r=rs/S, s=rs%S;
-            const long long i=(r*A+a)*(S*B)+s*B+b;
-            const long long j=(s*A+a)*(R*B)+r*B+b;
-            d+=4.0*T[i]*V[i];
-            x-=2.0*T[i]*(X[i]+W[j]);
+    __shared__ double ds[256];
+    __shared__ double xs[256];
+    const int TB = (blockDim.x >= 32) ? 32 : 1;
+    const int TY = blockDim.x / TB;
+    const int tx = threadIdx.x % TB;
+    const int ty = threadIdx.x / TB;
+    const long long b_tiles = (B + TB - 1) / TB;
+    const long long SB = S * B;
+    const long long RB = R * B;
+    const long long RS = R * S;
+    for (long long tile = blockIdx.x; tile < A * b_tiles; tile += gridDim.x) {
+        const long long a = tile / b_tiles;
+        const long long b = (tile - a * b_tiles) * TB + tx;
+        double d = 0.0, x = 0.0;
+        if (b < B) {
+            for (long long rs = ty; rs < RS; rs += TY) {
+                const long long r = rs / S, s = rs - r * S;
+                const long long i = (r * A + a) * SB + s * B + b;
+                const long long j = (s * A + a) * RB + r * B + b;
+                const double t = T[i];
+                d += 4.0 * t * V[i];
+                x -= 2.0 * t * (X[i] + W[j]);
+            }
         }
-        ds[threadIdx.x]=d; xs[threadIdx.x]=x;
+        ds[ty * TB + tx] = d;
+        xs[ty * TB + tx] = x;
         __syncthreads();
-        for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
-            if (threadIdx.x<stride) {
-                ds[threadIdx.x]+=ds[threadIdx.x+stride];
-                xs[threadIdx.x]+=xs[threadIdx.x+stride];
+        for (int stride = TY / 2; stride > 0; stride /= 2) {
+            if (ty < stride) {
+                ds[ty * TB + tx] += ds[(ty + stride) * TB + tx];
+                xs[ty * TB + tx] += xs[(ty + stride) * TB + tx];
             }
             __syncthreads();
         }
-        if (threadIdx.x==0) { disp[pair]+=ds[0]; exch[pair]+=xs[0]; }
-        __syncthreads();
-    }
-}
-
-// Copy a column window, optionally transposed, without staging on the host.
-__global__
-void matrix_window(long long rows, long long stride, long long start,
-                   long long columns, int transpose,
-                   const double* input, double* output) {
-    for (long long i = (long long)blockIdx.x*blockDim.x + threadIdx.x;
-         i < rows*columns; i += (long long)blockDim.x*gridDim.x) {
-        const long long row = i/columns, col = i%columns;
-        output[transpose ? col*rows+row : i] = input[row*stride+start+col];
-    }
-}
-
-__global__
-void linear_combination(long long count, long long alpha, long long beta,
-                        const double* left, const double* right, double* output) {
-    for (long long i = (long long)blockIdx.x*blockDim.x + threadIdx.x;
-         i < count; i += (long long)blockDim.x*gridDim.x) {
-        output[i] = (double)alpha*left[i] + (double)beta*right[i];
-    }
-}
-
-// Final global signed components, not a host NumPy sum. Launch one 128-thread
-// block; downloads are reporting only. No atomics or cross-block race.
-__global__
-void reduce_components(long long count, const double* disp, const double* exch,
-                       double* components) {
-    __shared__ double ds[128];
-    __shared__ double xs[128];
-    double d = 0.0, x = 0.0;
-    for (long long i = threadIdx.x; i < count; i += blockDim.x) {
-        d += disp[i];
-        x += exch[i];
-    }
-    ds[threadIdx.x] = d;
-    xs[threadIdx.x] = x;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x/2; stride; stride /= 2) {
-        if (threadIdx.x < stride) {
-            ds[threadIdx.x] += ds[threadIdx.x+stride];
-            xs[threadIdx.x] += xs[threadIdx.x+stride];
+        if (ty == 0 && b < B) {
+            disp[a * B + b] += ds[tx];
+            exch[a * B + b] += xs[tx];
         }
         __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        components[0] = ds[0];
-        components[1] = xs[0];
-        components[2] = ds[0]+xs[0];
     }
 }
 
@@ -722,8 +503,88 @@ void pack_factors(long long Q, long long V, long long O, int fortran_order,
     }
 }
 
-// One block owns an occupied pair. r/s block launches are ordered on one stream.
-// V,X are C-order[(r,a),(s,b)], W is C-order[(s,a),(r,b)].
+__global__
+void matrix_error(long long count, const double* input, double* output) {
+    __shared__ double worst[128];
+    double value=0.0;
+    for (long long i=threadIdx.x; i<count; i+=blockDim.x) {
+        double v=input[i];
+        if (v<0.0) v=-v;
+        if (!(v<1.e300)) v=1.e300;
+        if (v>value) value=v;
+    }
+    worst[threadIdx.x]=value;
+    __syncthreads();
+    for (unsigned int stride=blockDim.x/2; stride; stride/=2) {
+        if (threadIdx.x<stride && worst[threadIdx.x+stride]>worst[threadIdx.x])
+            worst[threadIdx.x]=worst[threadIdx.x+stride];
+        __syncthreads();
+    }
+    if (threadIdx.x==0) output[0]=worst[0];
+}
+
+// Transpose an occupied-first factor slice [Q, O_total, V_total] -> [Q, V_count, O_count]
+// with integer sign (+1 or -1) directly into a packed target view.
+__global__
+void transpose_factor_slab(long long Q, long long O_total, long long O_start, long long O_count,
+                           long long V_total, long long V_start, long long V_count,
+                           long long sign, const double* input, double* output) {
+    const long long total = Q * V_count * O_count;
+    const double scale = (double)sign;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long long)blockDim.x * gridDim.x) {
+        const long long q1 = idx / O_count, o = idx - q1 * O_count;
+        const long long q = q1 / V_count, v = q1 - q * V_count;
+        output[idx] = scale * input[(q * O_total + (O_start + o)) * V_total + (V_start + v)];
+    }
+}
+
+// Write the two rank-one correction rows (2Q and 2Q+1) of packed[2Q+2, V_count*O].
+__global__
+void pack_factor_tails(long long Q, long long V_total, long long V_start, long long V_count,
+                       long long O, const double* tail1, const double* tail2, double* packed) {
+    const long long cols = V_count * O;
+    const long long base = 2 * Q * cols;
+    const long long total = 2 * cols;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long long)blockDim.x * gridDim.x) {
+        const long long which = idx / cols, col = idx - which * cols;
+        const long long v = col / O, o = col - v * O;
+        packed[base + idx] = (which == 0 ? tail1 : tail2)[o * V_total + (V_start + v)];
+    }
+}
+
+// Final global signed components, not a host NumPy sum. Launch one 128-thread
+// block; downloads are reporting only. No atomics or cross-block race.
+__global__
+void reduce_components(long long count, const double* disp, const double* exch,
+                       double* components) {
+    __shared__ double ds[128];
+    __shared__ double xs[128];
+    double d = 0.0, x = 0.0;
+    for (long long i = threadIdx.x; i < count; i += blockDim.x) {
+        d += disp[i];
+        x += exch[i];
+    }
+    ds[threadIdx.x] = d;
+    xs[threadIdx.x] = x;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x/2; stride; stride /= 2) {
+        if (threadIdx.x < stride) {
+            ds[threadIdx.x] += ds[threadIdx.x+stride];
+            xs[threadIdx.x] += xs[threadIdx.x+stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        components[0] = ds[0];
+        components[1] = xs[0];
+        components[2] = ds[0]+xs[0];
+    }
+}
+
+// Coalesced warp-over-b reduction (TB=32 on GPU, TB=1 on CPU serial shim).
+// V,X are C-order[(r,a),(s,b)], W is C-order[(s,a),(r,b)]. Zero atomics.
 __global__
 void reduce_dispersion(long long A, long long B, long long R, long long S,
                        long long r0, long long s0,
@@ -731,35 +592,48 @@ void reduce_dispersion(long long A, long long B, long long R, long long S,
                        const double* er, const double* es,
                        const double* V, const double* X, const double* W,
                        double* disp, double* exch) {
-    __shared__ double ds[128];
-    __shared__ double xs[128];
-    for (long long pair = blockIdx.x; pair < A*B; pair += gridDim.x) {
-        const long long a = pair/B, b = pair%B;
+    __shared__ double ds[256];
+    __shared__ double xs[256];
+    const int TB = (blockDim.x >= 32) ? 32 : 1;
+    const int TY = blockDim.x / TB;
+    const int tx = threadIdx.x % TB;
+    const int ty = threadIdx.x / TB;
+    const long long b_tiles = (B + TB - 1) / TB;
+    const long long SB = S * B;
+    const long long RB = R * B;
+    const long long RS = R * S;
+    for (long long tile = blockIdx.x; tile < A * b_tiles; tile += gridDim.x) {
+        const long long a = tile / b_tiles;
+        const long long b = (tile - a * b_tiles) * TB + tx;
         double d = 0.0, x = 0.0;
-        for (long long rs = threadIdx.x; rs < R*S; rs += blockDim.x) {
-            const long long r = rs/S, s = rs%S;
-            const long long i = (r*A+a)*(S*B) + s*B+b;
-            const long long j = (s*A+a)*(R*B) + r*B+b;
-            const double t = V[i]/(ea[a]+eb[b]-er[r0+r]-es[s0+s]);
-            d += 4.0*t*V[i];
-            x -= 2.0*t*(X[i]+W[j]);
+        if (b < B) {
+            const double eab = ea[a] + eb[b];
+            for (long long rs = ty; rs < RS; rs += TY) {
+                const long long r = rs / S, s = rs - r * S;
+                const long long i = (r * A + a) * SB + s * B + b;
+                const long long j = (s * A + a) * RB + r * B + b;
+                const double v = V[i];
+                const double t = v / (eab - er[r0 + r] - es[s0 + s]);
+                d += 4.0 * t * v;
+                x -= 2.0 * t * (X[i] + W[j]);
+            }
         }
-        ds[threadIdx.x] = d;
-        xs[threadIdx.x] = x;
+        ds[ty * TB + tx] = d;
+        xs[ty * TB + tx] = x;
         __syncthreads();
-        for (unsigned int stride = blockDim.x/2; stride; stride /= 2) {
-            if (threadIdx.x < stride) {
-                ds[threadIdx.x] += ds[threadIdx.x+stride];
-                xs[threadIdx.x] += xs[threadIdx.x+stride];
+        for (int stride = TY / 2; stride > 0; stride /= 2) {
+            if (ty < stride) {
+                ds[ty * TB + tx] += ds[(ty + stride) * TB + tx];
+                xs[ty * TB + tx] += xs[(ty + stride) * TB + tx];
             }
             __syncthreads();
         }
-        if (threadIdx.x == 0) {
-            disp[pair] += ds[0];
-            exch[pair] += xs[0];
+        if (ty == 0 && b < B) {
+            disp[a * B + b] += ds[tx];
+            exch[a * B + b] += xs[tx];
         }
         __syncthreads();
     }
 }
-}
-'''
+
+}  // extern "C"

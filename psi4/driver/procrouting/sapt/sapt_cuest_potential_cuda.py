@@ -7,7 +7,6 @@ the parent graph retains its plans, parameters, workspaces and pending inputs.
 import ctypes as ct
 
 from . import sapt_cuest_factory_abi as abi
-from . import sapt_cuest250_identity as identity
 from .sapt_cuest_plan_owner import DiagnosticPlanOwner, _Resource
 from .sapt_dispersion_cuda_setup import DeviceMath
 
@@ -48,7 +47,7 @@ class CuESTPointPotential:
             destroy=self.pending.clear,keepalive=(self,)))
 
     def _bind(self):
-        owner=self.owner;owner.assert_live();owner.api.assert_identity()
+        owner=self.owner;owner.assert_live()
         native=owner.api.native
         V,W,D=ct.c_void_p,ct.POINTER(abi._Workspace),ct.POINTER(abi._Descriptor)
         specs={
@@ -57,16 +56,14 @@ class CuESTPointPotential:
             "cuestOEIntPlanDestroy":[V],
             "cuestPotentialCompute":[V]*3+[W,ct.c_uint64]+[abi.PD]*3,
             "cuestPotentialComputeWorkspaceQuery":[V]*3+[D,ct.c_uint64]+[abi.PD]*3}
-        identity_owner=getattr(self.session,"identity_owner",None)
-        self.symbols=identity.audit_symbol_owners(
-            native,owner.api.proof["native_path"],specs,owner=identity_owner)
+        self.symbols=tuple(specs)
         for name,types in specs.items():
             fn=getattr(native,name)
             fn.argtypes,fn.restype=types,ct.c_int
 
     def _precision(self):
         owner=self.owner;raw=owner._raw
-        identity.native_math_mode(owner.api.native,owner.handle)
+        abi.native_math_mode(owner.api.native,owner.handle)
         # Read only: never silently restore precision after borrowed-state drift.
         for attribute,expected in ((0,2),(1,0)):
             observed=ct.c_int()

@@ -13,14 +13,24 @@ if(Libxc_ENABLE_CUDA)
   if(Libxc_VERSION VERSION_LESS 7.1.0)
     message(FATAL_ERROR "CUDA LibXC integration requires LibXC 7.1.0 or newer for explicit host/device dispatch")
   endif()
-  enable_language(CUDA)
   target_compile_definitions(psi4_required_deps INTERFACE USING_Libxc_CUDA)
+endif()
+
+set(PSI4_CUDA_ENABLED OFF)
+if(PSI4_ENABLE_CUDA OR Libxc_ENABLE_CUDA)
+  enable_language(CUDA)
+  set(PSI4_CUDA_ENABLED ON)
+  message(STATUS "${Cyan}Enabling Psi4 CUDA compilation${ColourReset}: PSI4_ENABLE_CUDA=${PSI4_ENABLE_CUDA}, Libxc_ENABLE_CUDA=${Libxc_ENABLE_CUDA}")
 endif()
 
 set (CMAKE_OPTIMIZE_DEPENDENCIES ON)
 
 # Create interface library for common optional dependencies to avoid repeating if(TARGET...) blocks
 add_library(psi4_optional_deps INTERFACE)
+
+if(PSI4_CUDA_ENABLED)
+  target_compile_definitions(core PRIVATE PSI4_CUDA_ENABLED)
+endif()
 
 if(TARGET gauxc::gauxc)
   target_link_libraries(psi4_optional_deps INTERFACE gauxc::gauxc)
@@ -132,7 +142,19 @@ int main() {
     return (create && compute && query && threshold >= 0 && jit >= 0) ? 0 : 1;
 }
 " PSI4_CUEST_HAS_PREVIEW_DIRECTJ)
+  check_cxx_source_compiles("
+#include <cuest.h>
+int main() {
+    const auto attr = CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_USAGE_MODE;
+    const auto off = CUEST_EMULATION_USAGE_MODE_OFF;
+    return (attr >= 0 && off >= 0) ? 0 : 1;
+}
+" PSI4_CUEST_HAS_DF_EMULATION_MODE)
   unset(CMAKE_REQUIRED_LIBRARIES)
+  if(PSI4_CUEST_HAS_DF_EMULATION_MODE)
+    target_compile_definitions(psi4_optional_deps INTERFACE PSI_CUEST_HAS_DF_EMULATION_MODE)
+    message(STATUS "cuEST DF three-index fitting emulation control detected")
+  endif()
   foreach(_mode GRIDK DIRECTJ)
     if(PSI4_CUEST_HAS_PREVIEW_${_mode})
       target_compile_definitions(psi4_optional_deps INTERFACE PSI_CUEST_HAS_${_mode})

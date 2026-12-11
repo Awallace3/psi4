@@ -27,6 +27,7 @@
  */
 
 #include "wrapper.h"
+#include "sapt_cuda_kernels.h"
 #include "psi4/libmints/molecule.h"
 
 #include "psi4/libsapt_solver/sapt0.h"
@@ -101,5 +102,25 @@ PsiReturnType sapt(SharedWavefunction Dimer, SharedWavefunction MonomerA, Shared
 
     return Success;
 }
+
+#ifndef PSI4_CUDA_ENABLED
+namespace cuda_kernels {
+
+const std::vector<std::string>& kernel_names() {
+    static const std::vector<std::string> empty;
+    return empty;
 }
+
+std::string source_sha256() { return {}; }
+
+void launch(const std::string& name, unsigned int, unsigned int, std::uintptr_t,
+            const std::vector<KernelArg>&) {
+    throw PSIEXCEPTION("Psi4 was built without compiled CUDA SAPT kernels (kernel '" + name +
+                       "'); rebuild with -DPSI4_ENABLE_CUDA=ON");
 }
+
+}  // namespace cuda_kernels
+#endif
+
+}  // namespace sapt
+}  // namespace psi

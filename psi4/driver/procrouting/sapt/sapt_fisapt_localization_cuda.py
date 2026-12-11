@@ -5,6 +5,7 @@ literal permutation orientation. Initial IAO construction is a separate native
 overlap/cuSOLVER module. Only scalar convergence/validation is downloaded.
 """
 from dataclasses import dataclass
+import math
 import numpy as np
 from .sapt_dispersion_cuda_setup import DeviceMath
 from .sapt_fisapt_cuda import validate_rotations
@@ -52,7 +53,7 @@ def jacobi_localize_device(session,coordinates,energies,atom_indices,*,nfrozen=0
             or type(convergence) not in (float,int) or not np.isfinite(convergence) or convergence<0
             or type(max_iterations) is not int or not 1<=max_iterations<=1000
             or type(require_converged) is not bool
-            or sweep_algorithm not in ("fused","pairwise")):
+            or sweep_algorithm!="fused"):
         raise ValueError("Full occupied IAO coordinates, contiguous int64 atom rows and explicit IBO policy required")
     O,M=coordinates.shape;K=int(atoms.max())+1
     pair_count=nfrozen*(nfrozen-1)//2+(O-nfrozen)*(O-nfrozen-1)//2
@@ -65,7 +66,7 @@ def jacobi_localize_device(session,coordinates,energies,atom_indices,*,nfrozen=0
     plan={"peak_increment_bytes":peak_bytes,"pair_updates_per_sweep":pair_count,
           "maximum_pair_updates":pair_count*max_iterations,"pair_update_budget":max_pair_updates,
           "sweep_algorithm":sweep_algorithm,
-          "pair_kernel_launches_per_sweep":1 if sweep_algorithm=="fused" else pair_count}
+          "pair_kernel_launches_per_sweep":1}
     output_u,output_f=session.empty((O,O)),session.empty((O,O))
     output_b,output_q=session.empty((O,M)),session.empty((K,O))
     output_p=session.empty((O,O))
@@ -77,28 +78,24 @@ def jacobi_localize_device(session,coordinates,energies,atom_indices,*,nfrozen=0
             if float(session.download(error)[0])>=1e300:
                 raise ValueError("IBO coordinates/energies must be finite and bounded")
         labels=session.upload_indices(atoms)
-        policy=session.upload(np.array([convergence],dtype=np.float64))
-        rows=m.combine(coordinates,coordinates,1,0)
-        rotation=session.empty((O,O))
-        session.launch("set_identity",min(65535,(O*O+255)//256),256,[O,rotation])
-        gradient=session.empty((1,),zero=True);stats=session.empty((3,))
+        rows=session.copy_d2d(coordinates,session.empty(coordinates.shape))
+        rotation=session.upload(np.eye(O,dtype=np.float64))
+        stats=session.empty((2,),zero=True)
+        objective_buf=stats.view((1,))
+        gradient_buf=stats.view((1,),offset=8)
         for iteration in range(1,max_iterations+1):
-            session.launch("ibo_objective",1,128,[O,M,K,power,labels,rows,stats])
+            session.launch("ibo_objective",1,128,[O,M,K,power,labels,rows,objective_buf])
             # Native ordered trajectory: frozen block first, active block next,
             # ascending i then j. Stream metadata rather than storing O² pairs.
-            if sweep_algorithm=="fused":
-                session.launch("ibo_sweep",1,128,[O,M,K,power,nfrozen,labels,rows,rotation,gradient])
-            else:
-                for start,stop in ((0,nfrozen),(nfrozen,O)):
-                    for i in range(start,stop):
-                        for j in range(start,i):
-                            session.launch("ibo_pair",1,128,[O,M,K,power,i,j,labels,rows,rotation,gradient])
-            session.launch("ibo_sweep_finish",1,1,[policy,gradient,stats])
+            session.launch("ibo_sweep",1,128,[O,M,K,power,nfrozen,labels,rows,rotation,gradient_buf])
             values=session.download(stats)
-            if not np.isfinite(values).all():raise RuntimeError("Nonfinite IBO objective/gradient")
-            history.append({"iteration":iteration,"objective":float(values[0]),"gradient":float(values[1])})
-            converged=bool(values[2]==1.)
+            if not np.isfinite(values).all() or values[1]<0.0:
+                raise RuntimeError("Nonfinite IBO objective/gradient")
+            grad=math.sqrt(float(values[1]))
+            history.append({"iteration":iteration,"objective":float(values[0]),"gradient":grad})
+            converged=bool(grad<convergence)
             if converged:break
+            session.zero_fill(gradient_buf)
         if require_converged and not converged:
             raise RuntimeError("IBO Jacobi did not converge within its declared sweep limit")
         diagonal=session.empty((O,))
@@ -107,13 +104,11 @@ def jacobi_localize_device(session,coordinates,energies,atom_indices,*,nfrozen=0
         session.launch("ibo_permutation",min(65535,(O+255)//256),256,[O,nfrozen,diagonal,permutation])
         u=session.gemm(m.window(rotation,transpose=True),permutation)
         b=session.gemm_at_b(permutation,rows)
-        weighted=session.empty((O,O))
-        session.launch("scale_eigenvector_rows",min(65535,(O*O+255)//256),256,[O,u,energies,weighted])
+        weighted=session.scale_rows(u,energies)
         f=session.gemm_at_b(u,weighted)
         session.launch("ibo_charges",min(65535,(K*O+255)//256),256,[O,M,K,labels,b,output_q])
         for value,output in ((u,output_u),(f,output_f),(b,output_b),(permutation,output_p)):
-            session.launch("linear_combination",min(65535,(value.size+255)//256),256,
-                           [value.size,1,0,value,value,output])
+            session.copy_d2d(value,output)
     return JacobiDevice(output_u,output_f,output_q,output_b,output_p,converged,len(history),
                         tuple(history),nfrozen,plan)
 

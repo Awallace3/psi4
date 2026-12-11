@@ -74,7 +74,7 @@ class NativeCPUResponse:
         self.gap=ev[None,:]-eo[:,None]
         if np.any(self.gap<=0):raise ValueError("Independent CPU response requires positive gaps")
         self.core,self.co,self.cv=core,co.copy(),cv.copy()
-        self.jk=core.JK.build(primary,auxiliary,jk_type="DF")
+        self.jk=core.JK.build(primary,auxiliary,jk_type="DF",do_wK=False,memory=memory_doubles)
         self.closed=False;self.calls=0
         self.jk.set_memory(memory_doubles)
         self.jk.initialize()

@@ -165,3 +165,7 @@ AGENTS.md
 profile.txt
 fsapt
 tmp/
+
+# Local cuEST / disp0 / F-SAPT validation and benchmark harnesses
+devtools/disp0/
+devtools/fsapt_integration/

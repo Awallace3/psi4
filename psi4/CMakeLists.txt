@@ -275,6 +275,11 @@ if(Libxc_ENABLE_CUDA)
     set_target_properties(Libxc::xc PROPERTIES SYSTEM FALSE)
 endif()
 
+option(PSI4_ENABLE_CUDA "Enables CUDA language compilation for Psi4 CUDA kernels (also triggered automatically when Libxc_ENABLE_CUDA is active)" OFF)
+if(PSI4_ENABLE_CUDA OR Libxc_ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
+
 if(APPLE)
     set(PRE_LIBRARY_OPTION -Wl,-all_load)
 elseif(UNIX)
@@ -345,10 +350,6 @@ if(WIN32)
 endif()
 
     # <<<  install lib/  >>>
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../psi4_runtime_support
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}${PYMOD_INSTALL_LIBDIR}
-        FILES_MATCHING PATTERN "*.py")
-
 if(NOT ENABLE_CYTHONIZE)
     install(DIRECTORY driver
             DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}${PYMOD_INSTALL_LIBDIR}/psi4
