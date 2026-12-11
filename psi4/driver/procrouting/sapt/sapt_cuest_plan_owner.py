@@ -30,21 +30,13 @@ class _Resource:
 
 def _cleanup_admission(api):
     # Cleanup is allowed after API/session execution is invalidated, but never
-    # in a fork, on another device, or through an unadmitted mapped library.
-    owner = getattr(api.session,"identity_owner",None)
-    if owner is not None:
-        owner.check_live()
+    # in a fork or on another CUDA device.
     if api.pid != os.getpid():
         raise RuntimeError("Native cleanup belongs to another process")
-    options = {"owner":owner} if owner is not None else {}
-    maps = abi.audit_factory_maps(api.native,api.proof,api.manifest,**options)
-    if maps["cuda_mapped_sha256"].get(api.session.blas_path) != api.session.blas_sha256:
-        raise RuntimeError("Native cleanup CUDA closure differs from the session")
     current = api.session.rt(api.session.runtime.cudaGetDevice())
     if current != api.session.device:
         raise RuntimeError("Native cleanup requires the original current CUDA device")
     api.session.synchronize_device()
-    api.maps = maps
 
 
 class DiagnosticPlanOwner:
@@ -138,15 +130,10 @@ class DiagnosticPlanOwner:
             raise RuntimeError("Diagnostic native plan construction is incomplete")
         return self._raw(self._plan).value
 
-    def _new_native(self, label, create, destroy, keepalive=(), *, audit_identity=True):
+    def _new_native(self, label, create, destroy, keepalive=()):
         # Aggregate shell calls by role rather than growing one row per shell.
         phase = label.split(" shell",1)[0]+" shells" if " shell" in label else label
-        if audit_identity:
-            with self.timings.measure(phase+".admission"):
-                self._check_construction()
-                self.api.assert_identity()
-        else:
-            self._check_construction()
+        self._check_construction()
         resource = _Resource(label,handle=ct.c_void_p(),keepalive=tuple(keepalive))
         resource.destroy = lambda:destroy(resource.handle)
         self.resources.append(resource)  # Retain the output slot BEFORE the call.
@@ -180,8 +167,7 @@ class DiagnosticPlanOwner:
         return self._new_native(
             f"parameters{kind}",
             lambda out:native.cuestParametersCreate(kind,out),
-            lambda handle:native.cuestParametersDestroy(kind,handle),
-            audit_identity=False)
+            lambda handle:native.cuestParametersDestroy(kind,handle))
 
     def _workspace(self, label, descriptor, temporary, *, return_resource=False):
         self._check_construction()
@@ -212,11 +198,8 @@ class DiagnosticPlanOwner:
         resource.keepalive += (workspace,)
         return (resource, workspace) if return_resource else workspace
 
-    def _workspace_object(self, label, query, create, destroy, keepalive=(), *, audit_identity=True):
-        with self.timings.measure(label+".query_admission"):
-            self._check_construction()
-            if audit_identity:
-                self.api.assert_identity()
+    def _workspace_object(self, label, query, create, destroy, keepalive=()):
+        self._check_construction()
         persistent,temporary = abi._Descriptor(),abi._Descriptor()
         with self.timings.measure(label+".workspace_query"):
             self.api.status(label+" workspace query",query(ct.byref(persistent),ct.byref(temporary)))
@@ -225,7 +208,7 @@ class DiagnosticPlanOwner:
             t_res, t = self._workspace(label+" creation temporary",temporary,True,return_resource=True)
         created = self._new_native(
             label,lambda out:create(ct.byref(p),ct.byref(t),out),
-            destroy,(*keepalive,p),audit_identity=False)
+            destroy,(*keepalive,p))
         # _new_native synchronized the device after native creation completed;
         # release creation-only temporary workspace immediately so large plans
         # do not hold tens of GiB of finished scratch across downstream work.
@@ -241,12 +224,7 @@ class DiagnosticPlanOwner:
 
     def _basis(self, snapshot, shell_parameters, basis_parameters):
         native,context = self.api.native,self._raw(self._context)
-        # Fresh map/symbol admission precedes the shell batch and runs again
-        # immediately afterward inside _workspace_object; each shell call still
-        # verifies live session/owner/device/pid/scope state in O(1).
-        with self.timings.measure(f"{snapshot.role} shells.admission"):
-            self._check_construction()
-            self.api.assert_identity()
+        self._check_construction()
         shells = []
         for shell in snapshot.shells:
             exps = np.asarray(shell.exponents,dtype=np.float64)
@@ -258,8 +236,7 @@ class DiagnosticPlanOwner:
                     context,int(s.pure),s.am,len(s.exponents),
                     e.ctypes.data_as(abi.PD),c.ctypes.data_as(abi.PD),
                     self._raw(shell_parameters),out),
-                native.cuestAOShellDestroy,(exps,coefficients),
-                audit_identity=False))
+                native.cuestAOShellDestroy,(exps,coefficients)))
         counts = (ct.c_uint64*snapshot.ncenter)(*snapshot.shells_per_center)
         handles = (ct.c_void_p*len(shells))(*(self._raw(s).value for s in shells))
         args = (context,snapshot.ncenter,counts,handles,self._raw(basis_parameters))
@@ -267,8 +244,7 @@ class DiagnosticPlanOwner:
             snapshot.role+" basis",
             lambda p,t:native.cuestAOBasisCreateWorkspaceQuery(*args,p,t,None),
             lambda p,t,out:native.cuestAOBasisCreate(*args,p,t,out),
-            native.cuestAOBasisDestroy,(counts,handles,snapshot),
-            audit_identity=False)
+            native.cuestAOBasisDestroy,(counts,handles,snapshot))
         expected = ((0,ct.c_int32,int(snapshot.shells[0].pure)),
                     (1,ct.c_int32,int(not snapshot.shells[0].pure)),
                     (2,ct.c_int32,0),(3,ct.c_uint64,snapshot.ncenter),
@@ -302,11 +278,8 @@ class DiagnosticPlanOwner:
                     jit_compile_threads=self.jit_compile_threads)
             self._context = self._new_native(
                 "context",lambda out:native.cuestCreate(self._raw(hp),out),native.cuestDestroy)
-            with self.timings.measure("context_identity_and_fp64"):
-                self.api.assert_identity()  # Include any lazy constructor-loaded libraries.
-                self.version = abi.identity.native_version(
-                    native,self._raw(self._context).value,
-                    expected=abi.identity.expected_sdk_version(self.api.proof))
+            with self.timings.measure("context_version_and_fp64"):
+                self.version = abi.native_version(native, self._raw(self._context).value)
                 self.math_mode = self.api.set_owned_context_fp64(self._raw(self._context).value,handle_pid=self.pid)
             sp,bp = self._parameters(1),self._parameters(2)
             with self.timings.measure("primary_basis_total"):
@@ -321,11 +294,11 @@ class DiagnosticPlanOwner:
                 "primary pair list",
                 lambda p,t:native.cuestAOPairListCreateWorkspaceQuery(*pair_args,p,t,None),
                 lambda p,t,out:native.cuestAOPairListCreate(*pair_args,p,t,out),
-                native.cuestAOPairListDestroy,(xyz,),
-                audit_identity=False)
+                native.cuestAOPairListDestroy,(xyz,))
             dp = self._parameters(5)
             with self.timings.measure("plan_configuration"):
-                self.plan_parameters = self.api.configure_df_plan_parameters(self._raw(dp).value)
+                self.plan_parameters = self.api.configure_df_plan_parameters(
+                    self._raw(dp).value, version=self.version)
             plan_args = (self._raw(self._context),self._raw(self._primary),
                          self._raw(self._auxiliary),self._raw(self._pairs),self._raw(dp))
             self._plan = self._workspace_object(
@@ -333,9 +306,8 @@ class DiagnosticPlanOwner:
                 lambda p,t:native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args,p,t,None),
                 lambda p,t,out:native.cuestDFIntPlanCreate(*plan_args,p,t,out),
                 native.cuestDFIntPlanDestroy)
-            with self.timings.measure("final_synchronize_and_identity"):
+            with self.timings.measure("final_synchronize"):
                 self.session.synchronize_device()
-                self.api.assert_identity()
             self.built = True
             return self
         except BaseException:

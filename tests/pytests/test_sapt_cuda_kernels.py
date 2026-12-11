@@ -63,11 +63,23 @@ def test_sapt_cuda_kernels_source_and_registry_in_sync():
     assert "atomicAdd" not in cuh_text
 
 
-def test_python_runtime_has_no_nvrtc_or_inline_kernel_strings():
+def test_python_runtime_has_no_nvrtc_or_sealed_elf_scaffolding():
     runtime_text = (SAPT_PY_DIR / "sapt_cuda_runtime.py").read_text()
-    for forbidden in ("_compile_unit", "_compile_extra", "_NVRTC_PTX_CACHE", "nvrtcCreateProgram", "cuModuleLoadData"):
+    for forbidden in (
+        "_compile_unit",
+        "_compile_extra",
+        "_NVRTC_PTX_CACHE",
+        "nvrtcCreateProgram",
+        "cuModuleLoadData",
+        "identity_owner",
+        "sapt_cuest_owned_runtime",
+    ):
         assert forbidden not in runtime_text
     assert not (SAPT_PY_DIR / "sapt_dispersion_cuda_kernels.py").exists()
+    assert not (SAPT_PY_DIR / "sapt_cuest250_identity.py").exists()
+    assert not (SAPT_PY_DIR / "sapt_cuest_owned_runtime.py").exists()
+    assert not (SAPT_PY_DIR / "sapt_cuest_sealed_runtime.py").exists()
+    assert not (REPO_ROOT / "psi4_runtime_support").exists()
 
 
 def test_cmake_enables_cuda_from_either_psi4_enable_cuda_or_libxc():
@@ -85,7 +97,7 @@ def test_cmake_enables_cuda_from_either_psi4_enable_cuda_or_libxc():
 def test_session_launch_packs_tagged_args_and_guards_ownership():
     runtime = _load_runtime()
 
-    def make_session(*, owned=True):
+    def make_session():
         session = runtime.CUDASession.__new__(runtime.CUDASession)
         session.closed = session.failed = False
         session.device = 0
@@ -93,7 +105,6 @@ def test_session_launch_packs_tagged_args_and_guards_ownership():
         session.functions = frozenset({"pack_factors"})
         session.kernel_launches = {}
         session._kernel_launcher = Mock()
-        session.identity_owner = types.SimpleNamespace(check_live=Mock()) if owned else None
         session.runtime = types.SimpleNamespace(cudaGetDevice=Mock(return_value=(0, 0)))
 
         def array(shape, ptr):
@@ -102,7 +113,7 @@ def test_session_launch_packs_tagged_args_and_guards_ownership():
 
         return session, array
 
-    session, array = make_session(owned=True)
+    session, array = make_session()
     left, right = array((2,), 1000), array((2,), 2000)
     session.launch("pack_factors", 2, 128, [-1, left, right, None, True, False])
     session._kernel_launcher.assert_called_once_with(
@@ -120,7 +131,7 @@ def test_session_launch_packs_tagged_args_and_guards_ownership():
     assert not session.failed
 
     # Re-entrant mutation of DeviceArray offset during scalar coercion is rejected.
-    session2, array2 = make_session(owned=True)
+    session2, array2 = make_session()
     arr = array2((2,), 4000)
 
     class MutateOffset:
@@ -160,7 +171,6 @@ def test_session_cublas_and_dma_helpers():
     session.stream = 11
     session.handle = 99
     session.blas_calls = {}
-    session.identity_owner = types.SimpleNamespace(check_live=Mock())
     session.blas = types.SimpleNamespace(
         cublasDgeam=make_blas_fn("cublasDgeam"),
         cublasDdgmm=make_blas_fn("cublasDdgmm"),
@@ -244,6 +254,32 @@ def test_session_cublas_and_dma_helpers():
         "cublasDscal_v2": 1,
         "cublasDaxpy_v2": 1,
     }
+
+
+def test_cuest_factory_abi_version_dispatch_without_sha256():
+    _load_runtime()
+    abi = importlib.import_module("_test_sapt_cuda_runtime_pkg.sapt_cuest_factory_abi")
+
+    def fake_native(ver, math_mode=1):
+        def getter(val):
+            def fn(handle, out_ptr):
+                out_ptr._obj.value = val
+                return 0
+            return fn
+        return types.SimpleNamespace(
+            cuestGetMajorVersion=getter(ver[0]),
+            cuestGetMinorVersion=getter(ver[1]),
+            cuestGetPatchVersion=getter(ver[2]),
+            cuestGetMathMode=getter(math_mode),
+        )
+
+    assert abi.native_version(fake_native((0, 3, 0)), 1234) == (0, 3, 0)
+    assert abi.native_version(fake_native((0, 2, 50)), 1234) == (0, 2, 50)
+    with pytest.raises(RuntimeError, match=">= 0.2.50"):
+        abi.native_version(fake_native((0, 2, 0)), 1234)
+    assert abi.native_math_mode(fake_native((0, 3, 0), 1), 1234) == 1
+    with pytest.raises(RuntimeError, match="FP64 math mode 1"):
+        abi.native_math_mode(fake_native((0, 3, 0), 0), 1234)
 
 
 def test_bind_compiled_kernels_reports_missing_cuda_build(monkeypatch):

@@ -7,10 +7,11 @@ an explicit lifetime.
 """
 from contextlib import contextmanager
 import ctypes as ct
-import hashlib
 import math
 import operator
+import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -45,53 +46,83 @@ def _bind_compiled_kernels():
     return core.launch_sapt_cuda_kernel, names, core.sapt_cuda_kernels_sha256()
 
 
-def _identity_guard(session):
-    owner = getattr(session,"identity_owner",None)
-    if owner is not None:
-        owner.check_live()
-
-
 def _argument_pointer(session, value):
-    """Pure address packing, NOT an identity/context admission.
-
-    Owned native entrypoints validate the complete proof/device again AFTER
-    packing and before enqueue. Do not call DeviceArray.pointer recursively
-    for every operand in that same operation. The public property and legacy
-    adapter retain their existing full checks.
-    """
-    if getattr(session,"identity_owner",None) is None:
-        return value.pointer
-    if not isinstance(value,DeviceArray) or value.allocation.session is not session:
+    """Validate ownership/lifetime and return the raw device pointer."""
+    if not isinstance(value, DeviceArray) or value.allocation.session is not session:
         raise ValueError("Native argument must belong to this CUDA session")
     if value.allocation.freed:
         raise RuntimeError("Device allocation lifetime has ended")
-    return value.allocation.pointer+value.offset
+    return value.allocation.pointer + value.offset
 
 
-def library(path, sha256, *, owner=None):
-    """Bind a filesystem locator at setup; execution uses the retained image.
+def default_cuda_search_dirs(*extra):
+    """Ordered candidate directories for locating CUDA/cuEST shared libraries."""
+    candidates = []
+    for item in extra:
+        if item is not None:
+            candidates.append(Path(item))
+    for entry in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if entry:
+            candidates.append(Path(entry))
+    prefix = Path(sys.prefix)
+    candidates.extend([
+        prefix / "targets" / "x86_64-linux" / "lib",
+        prefix / "lib",
+    ])
+    seen = set()
+    result = []
+    for path in candidates:
+        key = str(path)
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            result.append(path)
+    return tuple(result)
 
-    CUDA manifests may contain SDK-locator symlinks. Sealed owners are keyed
-    by canonical admitted sources, not those mutable locator strings. Resolve
-    here at the cold binding seam, never in kernel/live checks or the sealed
-    owner's direct snapshot API.
-    """
-    if owner is not None:
-        owner.check_live()
+
+def load_library(path_or_names, *, search_dirs=()):
+    """Load a native shared library from an explicit path or candidate SONAMEs."""
+    if isinstance(path_or_names, (str, Path)):
+        candidate = Path(path_or_names)
+        if candidate.is_file():
+            resolved = str(candidate.resolve(strict=True))
+            return ct.CDLL(resolved), resolved
+        names = (str(path_or_names),)
+    else:
+        names = tuple(str(name) for name in path_or_names)
+    if not names:
+        raise ValueError("At least one shared-library path or SONAME is required")
+
+    errors = []
+    for directory in search_dirs:
+        base = Path(directory)
+        if not base.is_dir():
+            continue
+        for name in names:
+            direct = base / name
+            if direct.is_file():
+                resolved = str(direct.resolve(strict=True))
+                try:
+                    return ct.CDLL(resolved), resolved
+                except OSError as error:
+                    errors.append(f"{resolved}: {error}")
+        for name in names:
+            if name.endswith(".so"):
+                for match in sorted(base.glob(name + ".*")):
+                    if match.is_file():
+                        resolved = str(match.resolve(strict=True))
+                        try:
+                            return ct.CDLL(resolved), resolved
+                        except OSError as error:
+                            errors.append(f"{resolved}: {error}")
+
+    for name in names:
         try:
-            canonical = str(Path(path).resolve(strict=True))
-        except BaseException:
-            owner.check_live()
-            raise
-        return owner.load_library(canonical,sha256)
-    path = Path(path).resolve(strict=True)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024**2), b""):
-            digest.update(block)
-    if not path.is_absolute() or digest.hexdigest() != sha256:
-        raise RuntimeError("Native CUDA library identity does not match explicit admission")
-    return ct.CDLL(str(path)), str(path)
+            return ct.CDLL(name), name
+        except OSError as error:
+            errors.append(f"{name}: {error}")
+
+    detail = "; ".join(errors[:4])
+    raise RuntimeError(f"Could not load shared library {names!r}: {detail}")
 
 
 def cleanup(primary, actions):
@@ -181,13 +212,9 @@ class _Allocation:
     def free(self):
         if not self.freed:
             try:
-                _identity_guard(self.session)
                 self.session.rt(self.session.runtime.cudaFree(self.pointer))
-                # Preserve the observed successful free even if subsequent
-                # immutable-runtime validation fails. Never free it twice.
                 self.freed = True
                 self.session.live_bytes -= self.nbytes
-                _identity_guard(self.session)
             except BaseException:
                 self.session.failed = True
                 raise
@@ -196,10 +223,10 @@ class _Allocation:
 class CUDASession:
     """One existing CUDA runtime context, one owned stream/BLAS handle, and AOT kernels.
 
-    The caller supplies exact cuBLAS path/hash. Compiled SAPT dispersion/FISAPT
-    CUDA kernels are bound lazily from psi4.core (psi4/src/psi4/sapt/).
+    Uses standard dynamic loading for cuBLAS (explicit path or SONAME search)
+    and AOT-compiled SAPT dispersion/FISAPT CUDA kernels from psi4.core.
     """
-    def __init__(self, *, cublas_library, cublas_sha256, memory_limit_bytes=None,
+    def __init__(self, *, cublas_library=None, memory_limit_bytes=None,
                  native_persistent_bytes=0, expected_cudart=None):
         try:
             from cuda.bindings import runtime
@@ -225,12 +252,13 @@ class CUDASession:
         self.cuda_kernels_sha256 = ""
         self.blas_calls = {}
         self.kernel_launches = {}
-        from .sapt_cuest_owned_runtime import owner_for_session
-        self.identity_owner = owner_for_session()
-        options = {"owner":self.identity_owner} if self.identity_owner is not None else {}
-        self.blas, self.blas_path = library(cublas_library, cublas_sha256,**options)
-        self.blas_sha256 = cublas_sha256
-        _identity_guard(self)
+        if cublas_library is not None:
+            self.blas, self.blas_path = load_library(cublas_library)
+        else:
+            self.blas, self.blas_path = load_library(
+                ("libcublas.so.13", "libcublas.so.12", "libcublas.so"),
+                search_dirs=default_cuda_search_dirs(),
+            )
         self.device = self.rt(runtime.cudaGetDevice())
         cudart_version = self.rt(runtime.cudaRuntimeGetVersion())
         if self.rt(runtime.cudaGetDeviceCount()) < 1 or cudart_version <= 0:
@@ -240,7 +268,6 @@ class CUDASession:
                 f"CUDA runtime version {cudart_version} differs from expected {expected_cudart}"
             )
         try:
-            _identity_guard(self)
             self.stream = self.rt(runtime.cudaStreamCreate())
             # Runtime stream creation establishes its primary context. Never
             # create, switch or release another driver's context.
@@ -251,7 +278,6 @@ class CUDASession:
             self.arch = f"sm_{major}{minor}"
             self._setup_blas()
             self._bind_kernels()
-            _identity_guard(self)
         except BaseException as error:
             self.failed = True
             cleanup(error, [self.close])
@@ -267,10 +293,8 @@ class CUDASession:
     def check(self):
         if self.closed or self.failed:
             raise RuntimeError("Closed/invalidated CUDA session or changed device; no retry")
-        _identity_guard(self)
         if self.rt(self.runtime.cudaGetDevice()) != self.device:
             raise RuntimeError("Closed/invalidated CUDA session or changed device; no retry")
-        _identity_guard(self)
 
     def check_memory(self, requested):
         self.check()
@@ -362,18 +386,14 @@ class CUDASession:
 
     def synchronize(self):
         try:
-            _identity_guard(self)
             self.rt(self.runtime.cudaStreamSynchronize(self.stream))
-            _identity_guard(self)
         except BaseException:
             self.failed = True
             raise
 
     def synchronize_device(self):
         try:
-            _identity_guard(self)
             self.rt(self.runtime.cudaDeviceSynchronize())
-            _identity_guard(self)
         except BaseException:
             self.failed = True
             raise
@@ -478,62 +498,45 @@ class CUDASession:
         self._blas("cublasSetAtomicsMode", handle, 0)    # No atomic algorithm.
 
     def _blas(self, name, *args):
-        if (getattr(self,"identity_owner",None) is not None
-                and name in _BLAS_COMPUTE_SEAMS):
-            # Operands were packed without recursive native admission. Check
-            # the full proof AND current device at the actual compute seam.
+        if name in _BLAS_COMPUTE_SEAMS:
             self.check()
-        else:
-            _identity_guard(self)
         status = getattr(self.blas, name)(*args)
         if status != 0:
             self.failed = True
             raise RuntimeError(f"{name} failed: {status}")
-        self.blas_calls[name] = self.blas_calls.get(name,0)+1
+        self.blas_calls[name] = self.blas_calls.get(name, 0) + 1
 
     def _bind_kernels(self):
         self._kernel_launcher, self.functions, self.cuda_kernels_sha256 = _bind_compiled_kernels()
 
     def launch(self, name, grid, threads, arguments):
         self.check()
-        owned = getattr(self, "identity_owner", None) is not None
+        if name not in self.functions:
+            raise KeyError(f"Unknown compiled SAPT CUDA kernel: {name!r}")
+        arguments = tuple(arguments)
+        grid, threads, stream = int(grid), int(threads), int(self.stream)
+        packed = [
+            (_ARG_KIND_POINTER, _argument_pointer(self, value) if value is not None else 0)
+            if isinstance(value, DeviceArray) or value is None
+            else (_ARG_KIND_INT32, int(value))
+            if isinstance(value, bool)
+            else (_ARG_KIND_INT64, operator.index(value))
+            for value in arguments
+        ]
         try:
-            if name not in self.functions:
-                raise KeyError(f"Unknown compiled SAPT CUDA kernel: {name!r}")
-            arguments = tuple(arguments)
-            grid, threads, stream = int(grid), int(threads), int(self.stream)
-            packed = [
-                (_ARG_KIND_POINTER, _argument_pointer(self, value) if value is not None else 0)
-                if isinstance(value, DeviceArray) or value is None
-                else (_ARG_KIND_INT32, int(value))
-                if isinstance(value, bool)
-                else (_ARG_KIND_INT64, operator.index(value))
-                for value in arguments
-            ]
-        except BaseException:
-            # A converter/iterator may revoke the proof AND throw. Validate
-            # before allowing caller/native cleanup to unwind. A healthy
-            # proof preserves the original ordinary input exception.
-            if owned:
-                _identity_guard(self)
-            raise
-        try:
-            if owned:
-                # Scalar coercion/generator iteration may execute Python code.
-                # Never enqueue with a proof, device, lifetime or address which
-                # changed while arguments were being assembled.
-                self.check()
-                for value, (kind, packed_val) in zip(arguments, packed):
-                    if isinstance(value, DeviceArray) and (
-                        kind != _ARG_KIND_POINTER or packed_val != _argument_pointer(self, value)
-                    ):
-                        raise RuntimeError("Device argument address changed during packing")
+            # Scalar coercion/generator iteration may execute Python code.
+            # Never enqueue with a device, lifetime or address that changed
+            # while arguments were being assembled.
+            self.check()
+            for value, (kind, packed_val) in zip(arguments, packed):
+                if isinstance(value, DeviceArray) and (
+                    kind != _ARG_KIND_POINTER or packed_val != _argument_pointer(self, value)
+                ):
+                    raise RuntimeError("Device argument address changed during packing")
             self._kernel_launcher(name, grid, threads, stream, packed)
             self.kernel_launches[name] = self.kernel_launches.get(name, 0) + 1
         except BaseException:
             self.failed = True
-            if owned:
-                _identity_guard(self)
             raise
 
     def gemm_at_b(self, left, right, *, alpha=1.0, beta=0.0, out=None):
@@ -896,21 +899,16 @@ class CUDASession:
         actions = [allocation.free for allocation in reversed(self.allocations)]
         if self.handle is not None:
             def destroy_handle():
-                _identity_guard(self)
                 self._blas("cublasDestroy_v2",self.handle)
                 self.handle=None
-                _identity_guard(self)
             actions.append(destroy_handle)
         if self.stream is not None:
             def destroy_stream():
-                _identity_guard(self)
                 self.rt(self.runtime.cudaStreamDestroy(self.stream))
                 self.stream=None
-                _identity_guard(self)
             actions.append(destroy_stream)
         try:
             cleanup(None, actions)
-            _identity_guard(self)
         except BaseException:
             self.failed=True
             raise

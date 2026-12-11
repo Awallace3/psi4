@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 
-from . import sapt_cuest250_identity as identity
 from .sapt_cuest_plan_owner import DiagnosticPlanOwner
-from .sapt_cuda_runtime import library
+from .sapt_cuda_runtime import default_cuda_search_dirs, load_library
 from .sapt_dispersion_cuda_setup import DeviceMath
 
 
@@ -44,7 +43,7 @@ def reconstruct_inverse_sqrt(session,transpose_vectors,eigenvalues,*,condition=1
 
 class CuSolverSymmetricPower:
     """Native handle lives in the parent's reverse-order owned resource graph."""
-    def __init__(self,owner,*,workspace_limit_bytes=128*1024**2,max_dimension=None):
+    def __init__(self,owner,*,cusolver_library=None,workspace_limit_bytes=128*1024**2,max_dimension=None):
         if not isinstance(owner,DiagnosticPlanOwner):
             raise TypeError("An explicit admitted native plan owner is required")
         owner._check_construction();owner.assert_live()
@@ -54,11 +53,13 @@ class CuSolverSymmetricPower:
             raise ValueError("Bounded positive cuSOLVER workspace/dimension required")
         self.owner,self.session=owner,owner.session
         self.workspace_limit_bytes,self.max_dimension=workspace_limit_bytes,max_dimension
-        records=[r for r in owner.api.manifest["components"] if Path(r["path"]).name.startswith("libcusolver.so.")]
-        if len(records)!=1:raise ValueError("One explicit frozen cuSOLVER DSO required")
-        identity_owner=getattr(self.session,"identity_owner",None)
-        options={"owner":identity_owner} if identity_owner is not None else {}
-        self.native,self.path=library(records[0]["path"],records[0]["sha256"],**options)
+        if cusolver_library is not None:
+            self.native,self.path=load_library(cusolver_library)
+        else:
+            blas_dir=Path(self.session.blas_path).parent if Path(self.session.blas_path).is_file() else None
+            self.native,self.path=load_library(
+                ("libcusolver.so.12","libcusolver.so.11","libcusolver.so"),
+                search_dirs=default_cuda_search_dirs(blas_dir))
         self._bind()
         self.handle=owner._new_native("FP64 symmetric cuSOLVER handle",
                                      self.native.cusolverDnCreate,self.native.cusolverDnDestroy,
@@ -70,13 +71,11 @@ class CuSolverSymmetricPower:
             owner._invalidate();raise
 
     def _bind(self):
-        self.owner.api.assert_identity()
+        self.owner.api.check()
         V,I,D=ct.c_void_p,ct.c_int,ct.POINTER(ct.c_double)
         specs={"cusolverDnCreate":[ct.POINTER(V)],"cusolverDnDestroy":[V],"cusolverDnSetStream":[V,V],
             "cusolverDnDsyevd_bufferSize":[V,I,I,I,D,I,D,ct.POINTER(I)],
             "cusolverDnDsyevd":[V,I,I,I,D,I,D,D,I,ct.POINTER(I)]}
-        identity.audit_symbol_owners(self.native,self.path,specs,
-            owner=getattr(self.session,"identity_owner",None))
         for name,args in specs.items():
             fn=getattr(self.native,name)
             fn.argtypes,fn.restype=args,I
