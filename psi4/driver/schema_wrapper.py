@@ -59,7 +59,7 @@ from psi4.extras import exit_printing, addons
 from psi4.header import print_header
 from psi4.metadata import __version__
 
-from . import driver, p4util
+from . import driver, p4util, qcdb
 
 pp = pprint.PrettyPrinter(width=120, compact=True, indent=1)
 
@@ -612,6 +612,145 @@ def run_json(json_data: Dict[str, Any], clean: bool = True) -> Dict[str, Any]:
     raise p4util.UpgradeHelper("psi4.schema_wrapper.run_json", "psi4.schema_wrapper.run_qcschema", 1.11, f" Replace the function and update the schema layout.")
 
 
+_MIXED_ANION_BASIS_ALIASES = {
+    "anion-svpd": ("def2-sv(p)", "def2-svpd"),
+    "anion-def2-svpd": ("def2-sv(p)", "def2-svpd"),
+}
+
+_AUX_BASIS_KEYWORDS = frozenset({
+    "df_basis_scf",
+    "df_basis_mp2",
+    "df_basis_cc",
+    "df_basis_sapt",
+    "df_basis_elst",
+    "df_basis_sad",
+})
+
+
+def _resolve_mixed_anion_basis(basis_name: Any):
+    """Map mixed anion-aug basis names (e.g. 'anion-aug-cc-pvdz') to (base, aug)."""
+    if not isinstance(basis_name, str) or not basis_name.strip():
+        return None
+    low = basis_name.strip().lower()
+    if low in _MIXED_ANION_BASIS_ALIASES:
+        return _MIXED_ANION_BASIS_ALIASES[low]
+    if low.startswith("anion-aug-"):
+        base = low[len("anion-aug-"):]
+        if not base:
+            raise p4util.ValidationError(f"Invalid mixed basis name: '{basis_name}'")
+        return (base, f"aug-{base}")
+    return None
+
+
+def _pop_keyword_ci(keywords: Dict[str, Any], target: str):
+    """Pop *target* from *keywords* case-insensitively; return None if absent."""
+    low = target.lower()
+    matches = [k for k in list(keywords.keys()) if k.lower() == low]
+    if not matches:
+        return None
+    val = keywords.pop(matches[0])
+    for k in matches[1:]:
+        keywords.pop(k)
+    return val
+
+
+def _setup_mixed_anion_basis(json_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Configure per-atom mixed anion-aug basis sets from QCSchema 'aug_atoms'.
+
+    Pops the optional 'aug_atoms' keyword (list of 0-based atom indices) before
+    Psi4 option validation. When model.basis (or an explicit df_basis_* keyword)
+    names an 'anion-aug-*' / 'anion-svpd' mixed basis, registers dynamic
+    qcdb.basishorde entries and labels the selected atoms with '_an' in-memory
+    so SADGuess, symmetry detection, and libmints keep augmented and compact
+    atoms of the same element distinct. Returns prior basishorde entries for
+    cleanup in a finally block.
+    """
+    spec_data = json_data["specification"]
+    keywords = spec_data.get("keywords", {})
+    aug_atoms = _pop_keyword_ci(keywords, "aug_atoms")
+
+    mixed_targets: Dict[str, tuple] = {}
+    orb_basis = spec_data["model"].get("basis")
+    orb_pair = _resolve_mixed_anion_basis(orb_basis)
+    if orb_pair is not None:
+        mixed_targets[orb_basis.strip().upper()] = orb_pair
+
+    for k, v in keywords.items():
+        if k.lower() in _AUX_BASIS_KEYWORDS:
+            aux_pair = _resolve_mixed_anion_basis(v)
+            if aux_pair is not None:
+                mixed_targets[v.strip().upper()] = aux_pair
+
+    if not mixed_targets:
+        return {}
+
+    if aug_atoms is None:
+        raise p4util.ValidationError(
+            f"Mixed basis '{orb_basis}' requires keyword 'aug_atoms' "
+            f"(list of 0-based atom indices; pass [] for none)."
+        )
+    if not isinstance(aug_atoms, (list, tuple)):
+        raise p4util.ValidationError(
+            f"Keyword 'aug_atoms' must be a list of 0-based atom indices, got {type(aug_atoms).__name__}."
+        )
+
+    mol_block = json_data["molecule"]
+    natom = len(mol_block["symbols"])
+    norm_indices = []
+    for idx in aug_atoms:
+        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+            raise p4util.ValidationError(f"Invalid atom index in 'aug_atoms': {idx!r}")
+        i = int(idx)
+        if i < 0 or i >= natom:
+            raise p4util.ValidationError(
+                f"Atom index {i} in 'aug_atoms' out of range for molecule with {natom} atoms."
+            )
+        norm_indices.append(i)
+    norm_indices = sorted(set(norm_indices))
+
+    if norm_indices:
+        raw_labels = mol_block.get("atom_labels")
+        labels = list(raw_labels) if raw_labels is not None else [""] * natom
+        if len(labels) != natom:
+            labels = [""] * natom
+        for idx in norm_indices:
+            lbl = str(labels[idx] or "")
+            if not lbl.lower().endswith("_an"):
+                labels[idx] = f"{lbl}_an"
+        mol_block["atom_labels"] = labels
+
+    horde = qcdb.libmintsbasisset.basishorde
+    sentinel = object()
+    saved: Dict[str, Any] = {}
+    for horde_key, (base_basis, aug_basis) in mixed_targets.items():
+        saved[horde_key] = horde.get(horde_key, sentinel)
+
+        def _make_spec(base_b: str, aug_b: str, indices: list, key_name: str):
+            def _mixed_basis(mol, role):
+                mol.set_basis_all_atoms(base_b, role=role)
+                for atom_idx in indices:
+                    mol.set_basis_by_number(atom_idx, aug_b, role=role)
+                return {}
+            _mixed_basis.__name__ = "basisspec_psi4_yo__" + key_name.lower().replace("-", "")
+            return _mixed_basis
+
+        horde[horde_key] = _make_spec(base_basis, aug_basis, norm_indices, horde_key)
+
+    return {"sentinel": sentinel, "entries": saved}
+
+
+def _restore_mixed_anion_basis(saved_state: Dict[str, Any]) -> None:
+    if not saved_state:
+        return
+    horde = qcdb.libmintsbasisset.basishorde
+    sentinel = saved_state["sentinel"]
+    for horde_key, prev in saved_state["entries"].items():
+        if prev is sentinel:
+            horde.pop(horde_key, None)
+        else:
+            horde[horde_key] = prev
+
+
 def run_json_qcschema(json_data, clean, json_serialization, keep_wfn=False):
     """
     An implementation of the QC JSON Schema (molssi-qc-schema.readthedocs.io/en/latest/index.html#) implementation in Psi4.
@@ -644,6 +783,14 @@ def run_json_qcschema(json_data, clean, json_serialization, keep_wfn=False):
     if json_data.get("nthreads", False) is not False:
         core.set_num_threads(json_data["nthreads"], quiet=True)
 
+    saved_mixed_basis = _setup_mixed_anion_basis(json_data)
+    try:
+        return _run_json_qcschema_body(json_data, input_data, clean, json_serialization, keep_wfn=keep_wfn)
+    finally:
+        _restore_mixed_anion_basis(saved_mixed_basis)
+
+
+def _run_json_qcschema_body(json_data, input_data, clean, json_serialization, keep_wfn=False):
     # Build molecule
     if "schema_name" in json_data["molecule"]:
         molschemus = json_data["molecule"]  # dtype >=2
