@@ -1,13 +1,15 @@
 """Experimental CuPy-free Python SAPT0: cuEST + three cuBLAS GEMMs + CUDA."""
 from contextlib import nullcontext as _nullcontext
-import hashlib
 import time
 
 import numpy as np
 
 from .sapt_cuda_runtime import DeviceArray
-from .sapt_dispersion_cuda_kernels import CUDA_SOURCE
 from .sapt_dispersion_device_common import coefficient_pairs, validate_inputs
+
+
+def _cuda_kernels_sha256(session):
+    return getattr(session, "cuda_kernels_sha256", "")
 
 
 def _factor_batch(session, provider, pairs, *, device=False):
@@ -108,7 +110,7 @@ def blocked_dispersion(provider, spaces, corrections, energies, *, block_size=24
             "blocked_execution_seconds": time.perf_counter()-started,
             "owned_peak_device_bytes_session_lifetime": session.peak_live_bytes,
             "declared_native_persistent_bytes": session.native_bytes,
-            "cuda_source_sha256": hashlib.sha256(CUDA_SOURCE.encode()).hexdigest(),
+            "cuda_source_sha256": _cuda_kernels_sha256(session),
             "actual_gpu_execution_verified": False,
             "scope": "CuPy-free Python/cuEST/cuBLAS plus FP64 packing/reduction kernels; "
                      "excludes upstream orbital setup and borrowed-plan creation/cleanup",
@@ -616,7 +618,7 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
             "blocked_execution_seconds": total_wall,
             "owned_peak_device_bytes_session_lifetime": session.peak_live_bytes,
             "declared_native_persistent_bytes": session.native_bytes,
-            "cuda_source_sha256": hashlib.sha256(CUDA_SOURCE.encode()).hexdigest(),
+            "cuda_source_sha256": _cuda_kernels_sha256(session),
             "actual_gpu_execution_verified": False,
             "scope": "Occupied-first factorized device DFMO and zero-sync GPU contractions/reductions; "
                      "excludes raw HF upload/setup and plan creation/cleanup",
@@ -792,7 +794,7 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
             "blocked_execution_seconds":time.perf_counter()-started,
             "owned_peak_device_bytes_session_lifetime":session.peak_live_bytes,
             "declared_native_persistent_bytes":session.native_bytes,
-            "cuda_source_sha256":hashlib.sha256(CUDA_SOURCE.encode()).hexdigest(),
+            "cuda_source_sha256":_cuda_kernels_sha256(session),
             "actual_gpu_execution_verified":False,
             "scope":"Device-input DFMO and GPU packing/contractions/pair/global reductions; "
                     "excludes raw HF upload/setup and plan creation/cleanup",

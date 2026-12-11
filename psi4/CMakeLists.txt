@@ -275,6 +275,11 @@ if(Libxc_ENABLE_CUDA)
     set_target_properties(Libxc::xc PROPERTIES SYSTEM FALSE)
 endif()
 
+option(PSI4_ENABLE_CUDA "Enables CUDA language compilation for Psi4 CUDA kernels (also triggered automatically when Libxc_ENABLE_CUDA is active)" OFF)
+if(PSI4_ENABLE_CUDA OR Libxc_ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
+
 if(APPLE)
     set(PRE_LIBRARY_OPTION -Wl,-all_load)
 elseif(UNIX)

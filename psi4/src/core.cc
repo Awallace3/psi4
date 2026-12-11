@@ -29,8 +29,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: LGPL-3.0-only
 
+#include <cstdint>
 #include <cstdio>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <iostream>
@@ -61,6 +63,7 @@
 #include "psi4/libscf_solver/hf.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/fisapt/fisapt.h"
+#include "psi4/sapt/sapt_cuda_kernels.h"
 
 #include "python_data_type.h"
 
@@ -410,6 +413,37 @@ double py_psi_sapt(SharedWavefunction Dimer, SharedWavefunction MonomerA, Shared
         return Process::environment.globals["SAPT ENERGY"];
     } else
         return 0.0;
+}
+
+void py_psi_launch_sapt_cuda_kernel(const std::string& name, std::int64_t grid_x, std::int64_t block_x,
+                                    std::uint64_t stream_ptr, const py::sequence& raw_args) {
+    if (grid_x <= 0 || grid_x > static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max()) ||
+        block_x <= 0 || block_x > static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max())) {
+        throw PSIEXCEPTION("SAPT CUDA kernel launch requires positive 32-bit grid_x and block_x");
+    }
+    std::vector<sapt::cuda_kernels::KernelArg> args;
+    args.reserve(py::len(raw_args));
+    for (const auto& item : raw_args) {
+        if (!py::isinstance<py::sequence>(item) || py::isinstance<py::str>(item) || py::isinstance<py::bytes>(item)) {
+            throw PSIEXCEPTION("Each SAPT CUDA kernel argument must be a (kind, value) pair");
+        }
+        auto pair = py::reinterpret_borrow<py::sequence>(item);
+        if (py::len(pair) != 2) {
+            throw PSIEXCEPTION("Each SAPT CUDA kernel argument must be a (kind, value) pair");
+        }
+        const int kind = pair[0].cast<int>();
+        if (kind == static_cast<int>(sapt::cuda_kernels::KernelArg::Kind::Pointer)) {
+            args.push_back(sapt::cuda_kernels::KernelArg::pointer(pair[1].cast<std::uint64_t>()));
+        } else if (kind == static_cast<int>(sapt::cuda_kernels::KernelArg::Kind::Int64)) {
+            args.push_back(sapt::cuda_kernels::KernelArg::int64(pair[1].cast<std::int64_t>()));
+        } else if (kind == static_cast<int>(sapt::cuda_kernels::KernelArg::Kind::Int32)) {
+            args.push_back(sapt::cuda_kernels::KernelArg::int32(pair[1].cast<int>()));
+        } else {
+            throw PSIEXCEPTION("Unknown SAPT CUDA kernel argument kind: " + std::to_string(kind));
+        }
+    }
+    sapt::cuda_kernels::launch(name, static_cast<unsigned int>(grid_x), static_cast<unsigned int>(block_x),
+                               static_cast<std::uintptr_t>(stream_ptr), args);
 }
 
 void py_psi_cctransort(SharedWavefunction ref_wfn) {
@@ -1432,6 +1466,15 @@ PYBIND11_MODULE(core, core) {
     core.def("mrcc_load_densities", py_psi_mrcc_load_densities,
              "Reads in the density matrices from Kallay's MRCC code.");
     core.def("sapt", py_psi_sapt, "dimer_wfn"_a, "monoa_wfn"_a, "monob_wfn"_a, "Runs the symmetry adapted perturbation theory code.");
+    core.def("built_with_cuda", &sapt::cuda_kernels::built_with_cuda,
+             "Returns whether Psi4 was compiled with CUDA kernel support (PSI4_ENABLE_CUDA or Libxc_ENABLE_CUDA).");
+    core.def("sapt_cuda_kernel_names", &sapt::cuda_kernels::kernel_names,
+             "Returns the names of AOT-compiled SAPT dispersion/FISAPT CUDA kernels.");
+    core.def("sapt_cuda_kernels_sha256", &sapt::cuda_kernels::source_sha256,
+             "Returns the build-time SHA-256 hex digest of sapt_cuda_kernels_impl.cuh.");
+    core.def("launch_sapt_cuda_kernel", &py_psi_launch_sapt_cuda_kernel,
+             "name"_a, "grid_x"_a, "block_x"_a, "stream"_a, "args"_a,
+             "Launch an AOT-compiled SAPT dispersion/FISAPT CUDA kernel on the given CUDA stream.");
     core.def("psimrcc", py_psi_psimrcc, "Runs the multireference coupled cluster code.");
     core.def("cctransort", py_psi_cctransort, "ref_wfn"_a,
              "Runs cctransort that transforms and reorders integrals for use in the coupled cluster codes.");

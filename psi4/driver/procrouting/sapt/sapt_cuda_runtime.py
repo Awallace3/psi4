@@ -1,25 +1,38 @@
-"""Lazy, explicit CUDA ownership/NVRTC/cuBLAS transport for SAPT0 Python.
+"""Lazy, explicit CUDA ownership/cuBLAS transport for SAPT0/FISAPT Python.
 
-Requires cuda-bindings, not CuPy. No context reset, global GPU handles, import-time
-CUDA calls, allocation retry or CPU fallback. A session is an explicit lifetime.
+Uses AOT-compiled SAPT CUDA kernels from psi4.core (psi4/src/psi4/sapt/) and
+cuda-bindings runtime, not CuPy or runtime NVRTC. No context reset, global GPU
+handles, import-time CUDA calls, allocation retry or CPU fallback. A session is
+an explicit lifetime.
 """
 from contextlib import contextmanager
 import ctypes as ct
 import hashlib
 import math
+import operator
 from pathlib import Path
 
 import numpy as np
 
-from .sapt_dispersion_cuda_kernels import (
-    CORE_CUDA_SOURCE, CORE_KERNEL_NAMES, CUDA_SOURCE,
-    EXTRA_CUDA_SOURCE, EXTRA_KERNEL_NAMES,
-)
+# Tagged argument kinds matching psi::sapt::cuda_kernels::KernelArg::Kind.
+_ARG_KIND_POINTER = 0
+_ARG_KIND_INT64 = 1
+_ARG_KIND_INT32 = 2
 
-# Immutable content-derived in-process PTX cache, never written to disk and
-# never caching CUDA module/context handles or skipping NVRTC version/identity checks.
-_NVRTC_PTX_CACHE = {}
-_EXTRA_KERNEL_SET = frozenset(EXTRA_KERNEL_NAMES)
+
+def _bind_compiled_kernels():
+    """Lazily resolve the AOT-compiled SAPT CUDA kernel launcher from psi4.core."""
+    from psi4 import core
+
+    if not getattr(core, "built_with_cuda", lambda: False)():
+        raise RuntimeError(
+            "Psi4 was built without compiled SAPT CUDA kernels; "
+            "rebuild with -DPSI4_ENABLE_CUDA=ON"
+        )
+    names = frozenset(core.sapt_cuda_kernel_names())
+    if not names:
+        raise RuntimeError("No compiled SAPT CUDA kernels were exported by psi4.core")
+    return core.launch_sapt_cuda_kernel, names, core.sapt_cuda_kernels_sha256()
 
 
 def _identity_guard(session):
@@ -160,15 +173,15 @@ class _Allocation:
 
 
 class CUDASession:
-    """One existing CUDA runtime context, one owned stream/BLAS handle/module.
+    """One existing CUDA runtime context, one owned stream/BLAS handle, and AOT kernels.
 
-    The caller supplies exact cuBLAS path/hash. CUDA runtime/NVRTC13.3 checks
-    are ABI/preparation evidence only, not numerical/device-execution proof.
+    The caller supplies exact cuBLAS path/hash. Compiled SAPT dispersion/FISAPT
+    CUDA kernels are bound lazily from psi4.core (psi4/src/psi4/sapt/).
     """
     def __init__(self, *, cublas_library, cublas_sha256, memory_limit_bytes=None,
-                 native_persistent_bytes=0, expected_cudart=13030):
+                 native_persistent_bytes=0, expected_cudart=None):
         try:
-            from cuda.bindings import runtime, driver, nvrtc
+            from cuda.bindings import runtime
         except ImportError as error:
             raise RuntimeError("Optional cuda-bindings is required; CuPy is not used") from error
         if (isinstance(memory_limit_bytes, bool)
@@ -178,7 +191,7 @@ class CUDASession:
                 or not isinstance(native_persistent_bytes, int)
                 or native_persistent_bytes < 0):
             raise ValueError("Explicit live-buffer/native allocation budgets required")
-        self.runtime, self.driver, self.nvrtc = runtime, driver, nvrtc
+        self.runtime = runtime
         self.allocations = []
         self.native_owners = []
         self.scope_depth = 0
@@ -186,8 +199,9 @@ class CUDASession:
         self.limit, self.native_bytes = memory_limit_bytes, native_persistent_bytes
         self.failed = self.closed = False
         self.cleanup_complete = False
-        self.stream = self.handle = self.module = self._extra_module = None
-        self.functions = {}
+        self.stream = self.handle = self._kernel_launcher = None
+        self.functions = frozenset()
+        self.cuda_kernels_sha256 = ""
         self.blas_calls = {}
         self.kernel_launches = {}
         from .sapt_cuest_owned_runtime import owner_for_session
@@ -197,8 +211,13 @@ class CUDASession:
         self.blas_sha256 = cublas_sha256
         _identity_guard(self)
         self.device = self.rt(runtime.cudaGetDevice())
-        if self.rt(runtime.cudaGetDeviceCount()) < 1 or self.rt(runtime.cudaRuntimeGetVersion()) != expected_cudart:
-            raise RuntimeError("An actual NVIDIA device and the pinned CUDA runtime are required")
+        cudart_version = self.rt(runtime.cudaRuntimeGetVersion())
+        if self.rt(runtime.cudaGetDeviceCount()) < 1 or cudart_version <= 0:
+            raise RuntimeError("An actual NVIDIA device and CUDA runtime are required")
+        if expected_cudart is not None and cudart_version != expected_cudart:
+            raise RuntimeError(
+                f"CUDA runtime version {cudart_version} differs from expected {expected_cudart}"
+            )
         try:
             _identity_guard(self)
             self.stream = self.rt(runtime.cudaStreamCreate())
@@ -208,10 +227,9 @@ class CUDASession:
                 runtime.cudaDeviceAttr.cudaDevAttrComputeCapabilityMajor, self.device))
             minor = self.rt(runtime.cudaDeviceGetAttribute(
                 runtime.cudaDeviceAttr.cudaDevAttrComputeCapabilityMinor, self.device))
-            self.arch = f"compute_{major}{minor}"
-            self._cubin_arch = f"sm_{major}{minor}"
+            self.arch = f"sm_{major}{minor}"
             self._setup_blas()
-            self._compile()
+            self._bind_kernels()
             _identity_guard(self)
         except BaseException as error:
             self.failed = True
@@ -434,98 +452,25 @@ class CUDASession:
             raise RuntimeError(f"{name} failed: {status}")
         self.blas_calls[name] = self.blas_calls.get(name,0)+1
 
-    def _compile_unit(self, source, unit_name, kernel_names):
-        nv, dr = self.nvrtc, self.driver
-        def native(function, *args):
-            _identity_guard(self)
-            return function(*args)
-        major, minor = self.rt(native(nv.nvrtcVersion))
-        if (major, minor) != (13, 3):
-            raise RuntimeError("NVRTC differs from explicitly selected CUDA13.3")
-        cubin_arch = getattr(self, "_cubin_arch", None)
-        use_cubin = bool(
-            cubin_arch
-            and hasattr(nv, "nvrtcGetCUBINSize")
-            and hasattr(nv, "nvrtcGetCUBIN")
-        )
-        target_arch = cubin_arch if use_cubin else self.arch
-        options = [b"--std=c++14", b"--fmad=false", f"--gpu-architecture={target_arch}".encode()]
-        self.options = options
-        source_bytes = source.encode()
-        cache_key = (hashlib.sha256(source_bytes).hexdigest(), (major, minor), tuple(options), use_cubin)
-        cached = _NVRTC_PTX_CACHE.get(cache_key)
-        if cached is None:
-            program = self.rt(native(nv.nvrtcCreateProgram,
-                source_bytes, unit_name, 0, None, None))
-            primary = None
-            try:
-                status = native(nv.nvrtcCompileProgram, program, len(options), options)
-                if int(status[0]) != 0:
-                    length = self.rt(native(nv.nvrtcGetProgramLogSize, program))
-                    if length > 1024**2:
-                        raise RuntimeError("NVRTC error log exceeds bounded capture")
-                    log = bytearray(length)
-                    self.rt(native(nv.nvrtcGetProgramLog, program, log))
-                    raise RuntimeError("NVRTC compilation failed: " + bytes(log).decode(errors="replace"))
-                if use_cubin:
-                    size = self.rt(native(nv.nvrtcGetCUBINSize, program))
-                    if not 0 < size <= 16 * 1024**2:
-                        raise RuntimeError("Invalid/oversized NVRTC CUBIN")
-                    image = bytearray(size)
-                    self.rt(native(nv.nvrtcGetCUBIN, program, image))
-                else:
-                    size = self.rt(native(nv.nvrtcGetPTXSize, program))
-                    if not 0 < size <= 16 * 1024**2:
-                        raise RuntimeError("Invalid/oversized NVRTC PTX")
-                    image = bytearray(size)
-                    self.rt(native(nv.nvrtcGetPTX, program, image))
-                ptx_bytes = bytes(image)
-                ptx_sha256 = hashlib.sha256(ptx_bytes).hexdigest()
-                if len(_NVRTC_PTX_CACHE) >= 16:
-                    _NVRTC_PTX_CACHE.clear()
-                _NVRTC_PTX_CACHE[cache_key] = (ptx_bytes, ptx_sha256)
-            except BaseException as error:
-                primary = error
-                raise
-            finally:
-                cleanup(primary, [lambda: self.rt(native(nv.nvrtcDestroyProgram, program))])
-        else:
-            ptx_bytes, ptx_sha256 = cached
-        module = self.rt(native(dr.cuModuleLoadData, ptx_bytes))
-        try:
-            for name in kernel_names:
-                self.functions[name] = self.rt(native(dr.cuModuleGetFunction, module, name.encode()))
-        except BaseException as error:
-            cleanup(error, [lambda: self.rt(native(dr.cuModuleUnload, module))])
-            raise
-        return module, ptx_sha256
-
-    def _compile(self):
-        self.module, self.ptx_sha256 = self._compile_unit(
-            CORE_CUDA_SOURCE, b"sapt0_blocks.cu", CORE_KERNEL_NAMES)
-
-    def _compile_extra(self):
-        if getattr(self, "_extra_module", None) is None:
-            self._extra_module, self.extra_ptx_sha256 = self._compile_unit(
-                EXTRA_CUDA_SOURCE, b"sapt0_fisapt.cu", EXTRA_KERNEL_NAMES)
+    def _bind_kernels(self):
+        self._kernel_launcher, self.functions, self.cuda_kernels_sha256 = _bind_compiled_kernels()
 
     def launch(self, name, grid, threads, arguments):
         self.check()
-        if name not in self.functions and name in _EXTRA_KERNEL_SET:
-            self._compile_extra()
-        owned=getattr(self,"identity_owner",None) is not None
+        owned = getattr(self, "identity_owner", None) is not None
         try:
-            if owned:
-                arguments=tuple(arguments)
-                function=self.functions[name]
-                grid,threads,stream=int(grid),int(threads),int(self.stream)
-            # Typed scalar holders MUST outlive cuLaunchKernel's parameter read.
-            holders = [ct.c_void_p(_argument_pointer(self,value) if value is not None else 0)
-                       if isinstance(value, DeviceArray) or value is None
-                       else ct.c_int(value) if isinstance(value, bool) else ct.c_longlong(value)
-                       for value in arguments]
-            parameters = (ct.c_void_p * len(holders))(
-                *[ct.cast(ct.pointer(value), ct.c_void_p) for value in holders])
+            if name not in self.functions:
+                raise KeyError(f"Unknown compiled SAPT CUDA kernel: {name!r}")
+            arguments = tuple(arguments)
+            grid, threads, stream = int(grid), int(threads), int(self.stream)
+            packed = [
+                (_ARG_KIND_POINTER, _argument_pointer(self, value) if value is not None else 0)
+                if isinstance(value, DeviceArray) or value is None
+                else (_ARG_KIND_INT32, int(value))
+                if isinstance(value, bool)
+                else (_ARG_KIND_INT64, operator.index(value))
+                for value in arguments
+            ]
         except BaseException:
             # A converter/iterator may revoke the proof AND throw. Validate
             # before allowing caller/native cleanup to unwind. A healthy
@@ -539,13 +484,13 @@ class CUDASession:
                 # Never enqueue with a proof, device, lifetime or address which
                 # changed while arguments were being assembled.
                 self.check()
-                for value,holder in zip(arguments,holders):
-                    if isinstance(value,DeviceArray) and holder.value != _argument_pointer(self,value):
+                for value, (kind, packed_val) in zip(arguments, packed):
+                    if isinstance(value, DeviceArray) and (
+                        kind != _ARG_KIND_POINTER or packed_val != _argument_pointer(self, value)
+                    ):
                         raise RuntimeError("Device argument address changed during packing")
-            self.rt(self.driver.cuLaunchKernel(
-                function if owned else self.functions[name], grid, 1, 1, threads, 1, 1, 0,
-                stream if owned else int(self.stream), ct.addressof(parameters), 0))
-            self.kernel_launches[name] = self.kernel_launches.get(name,0)+1
+            self._kernel_launcher(name, grid, threads, stream, packed)
+            self.kernel_launches[name] = self.kernel_launches.get(name, 0) + 1
         except BaseException:
             self.failed = True
             if owned:
@@ -691,20 +636,6 @@ class CUDASession:
                 self.handle=None
                 _identity_guard(self)
             actions.append(destroy_handle)
-        if getattr(self, "_extra_module", None) is not None:
-            def destroy_extra_module():
-                _identity_guard(self)
-                self.rt(self.driver.cuModuleUnload(self._extra_module))
-                self._extra_module=None
-                _identity_guard(self)
-            actions.append(destroy_extra_module)
-        if self.module is not None:
-            def destroy_module():
-                _identity_guard(self)
-                self.rt(self.driver.cuModuleUnload(self.module))
-                self.module=None
-                _identity_guard(self)
-            actions.append(destroy_module)
         if self.stream is not None:
             def destroy_stream():
                 _identity_guard(self)

@@ -1,9 +1,39 @@
-"""FP64 NVRTC source for the explicitly selected Python/cuEST CUDA backend.
+/*
+ * @BEGIN LICENSE
+ *
+ * Psi4: an open-source quantum chemistry software package
+ *
+ * Copyright (c) 2007-2026 The Psi4 Developers.
+ *
+ * The copyrights for code used from other parties are included in
+ * the corresponding files.
+ *
+ * This file is part of Psi4.
+ *
+ * Psi4 is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * Psi4 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Psi4; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * @END LICENSE
+ */
 
-No CUDA work occurs at import. No fast-math, denominator clamp or atomics.
-"""
+/* FP64 CUDA kernels for SAPT0 dispersion and FISAPT GPU workflows.
+ *
+ * Compiled AOT by nvcc with --fmad=false via sapt_cuda_kernels.cu.
+ * No fast-math, denominator clamp, or atomic floating-point reductions.
+ */
 
-_EXTRA_CUDA_BODY = r'''
+extern "C" {
+
 // Native FISAPT exchange normalization or coupled-response delta-HF scaling.
 // Only final scalar inputs cross the host boundary; the ratio is computed here.
 __global__
@@ -683,9 +713,7 @@ void pack_factors(long long Q, long long V, long long O, int fortran_order,
         packed[index] = value;
     }
 }
-'''
 
-_CORE_CUDA_BODY = r'''
 __global__
 void matrix_error(long long count, const double* input, double* output) {
     __shared__ double worst[128];
@@ -852,30 +880,5 @@ void reduce_dispersion(long long A, long long B, long long R, long long S,
         __syncthreads();
     }
 }
-'''
 
-CORE_KERNEL_NAMES = (
-    "matrix_error", "transpose_factor_slab", "pack_factor_tails",
-    "concat_columns", "matrix_window", "linear_combination",
-    "reduce_components", "reduce_dispersion",
-)
-
-EXTRA_KERNEL_NAMES = (
-    "fragment_scale_factor", "apply_fragment_scale",
-    "diagonal_factors", "scatter_matrix", "fragment_nuclear", "reduce_values",
-    "fragment_charge_mask_error", "reduce_fragment_exchange",
-    "make_single_amplitudes", "reduce_induction_source",
-    "single_gap_error", "trace_factors",
-    "rhf_response_product", "response_dot", "response_precondition",
-    "response_accumulate_exchange", "response_finish",
-    "response_step", "response_direction", "response_metrics",
-    "inverse_sqrt_weights", "scale_eigenvector_rows", "gather_indexed_matrix",
-    "set_identity", "ibo_objective", "ibo_pair", "ibo_sweep", "ibo_sweep_finish",
-    "ibo_fock_diagonal", "ibo_permutation", "ibo_charges", "ibo_population_error",
-    "permute_occupied_a", "make_amplitudes", "rotation_error",
-    "reduce_localized_dispersion", "fill_active_rotation", "pack_factors",
-)
-
-CORE_CUDA_SOURCE = 'extern "C" {\n' + _CORE_CUDA_BODY + '}\n'
-EXTRA_CUDA_SOURCE = 'extern "C" {\n' + _EXTRA_CUDA_BODY + '}\n'
-CUDA_SOURCE = 'extern "C" {\n' + _EXTRA_CUDA_BODY + _CORE_CUDA_BODY + '}\n'
+}  // extern "C"
