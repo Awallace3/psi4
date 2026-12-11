@@ -2069,6 +2069,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
     LccsdGpuBuf<double> d_T_n(std::max<size_t>(1, tot_tn_u), "LCCSD T_n");
     LccsdGpuBuf<double> d_Fkc(std::max<size_t>(1, tot_v1), "LCCSD Fkc");
     LccsdGpuBuf<double> d_Fkc_bare;
+    LccsdGpuBuf<double> d_Fia_diag;
     if (has_fkc_bare && tot_v1 > 0) {
         std::vector<double> h_fkc_bare(tot_v1, 0.0);
         const auto& fkc_bare_ref = *args.Fkc_bare;
@@ -2082,6 +2083,20 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         d_Fkc_bare.ensure(tot_v1, "LCCSD Fkc_bare");
         CHECK_CUDA(cudaMemcpyAsync(d_Fkc_bare.get(), h_fkc_bare.data(), tot_v1 * sizeof(double),
                                    cudaMemcpyHostToDevice, stream_handle));
+        if (tot_t1 > 0) {
+            std::vector<double> h_fia_diag(tot_t1, 0.0);
+            for (int i = 0; i < naocc; ++i) {
+                const int ii = args.i_j_to_ij[i][i];
+                const int np = args.n_pno[ii];
+                if (np > 0 && ii < static_cast<int>(fkc_bare_ref.size()) && fkc_bare_ref[ii]) {
+                    std::memcpy(h_fia_diag.data() + i_t1_off[i], fkc_bare_ref[ii]->pointer()[0],
+                                static_cast<size_t>(np) * sizeof(double));
+                }
+            }
+            d_Fia_diag.ensure(tot_t1, "LCCSD Fia_diag");
+            CHECK_CUDA(cudaMemcpyAsync(d_Fia_diag.get(), h_fia_diag.data(), tot_t1 * sizeof(double),
+                                       cudaMemcpyHostToDevice, stream_handle));
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
     LccsdGpuBuf<double> d_T_k_in_ik(std::max<size_t>(1, tot_v1), "LCCSD T_k_in_ik");
@@ -3725,6 +3740,12 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         e_prev = e_curr;
         e_curr = 0.0;
         e_weak = 0.0;
+        if (has_fkc_bare && tot_t1 > 0) {
+            double e_singles_fia = 0.0;
+            CHECK_CUBLAS(cublasDdot(cublas_handle, static_cast<int>(tot_t1),
+                                    d_Fia_diag.get(), 1, d_T1, 1, &e_singles_fia));
+            e_curr += 2.0 * e_singles_fia;
+        }
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             e_curr += h_epair[ij];
             if (pair_is_weak[ij]) e_weak += h_epair[ij];

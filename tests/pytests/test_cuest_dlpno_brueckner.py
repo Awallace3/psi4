@@ -397,3 +397,96 @@ def test_dlpno_bccdt_triples_fia_cpu_canonical():
 
     assert abs(e_on - e_canon) < 2.0e-4, f"CPU FIA=True error vs canon BCCD(T) too large: {e_on - e_canon}"
     assert (e_off - e_on) > 2.0e-3, f"Expected ~2.4 mEh CPU FIA shift on N2(1.5A), got {e_off - e_on}"
+
+
+@uusing("cuest")
+def test_cuest_dlpno_bccd_non_brillouin_mp2_singles_and_ccsd_fia():
+    """Verify ported PR #3539 non-Brillouin MP2 singles (Eq. 19/20) and CCSD 2*F_ia*T_ia (Eq. 22):
+    - Standard RHF DLPNO-CCSD reports MP2 SINGLES ENERGY == 0.0
+    - Brueckner O3 reports nonzero MP2 SINGLES ENERGY with MP2 CORR == SINGLES + DOUBLES
+    - brueckner_maxiter=1 (nonzero F_ia AND nonzero T_1) verifies GPU vs CPU parity on 2*F_ia*T_ia
+      as well as non-Brillouin MP2 singles and singles PNO truncation error."""
+    _, scf_wfn = _run_scf(_O3, "cc-pvdz", use_cuest=False)
+
+    # 1. Standard RHF: MP2 singles must be identically zero.
+    rhf_opts = {"dlpno_brueckner_orbs": False, "e_convergence": 1e-10, "r_convergence": 1e-9}
+    _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", extra_opts=rhf_opts)
+    compare_values(0.0, psi4.variable("MP2 SINGLES ENERGY"), 12, "RHF MP2 singles energy is zero")
+    compare_values(
+        psi4.variable("MP2 CORRELATION ENERGY"),
+        psi4.variable("MP2 DOUBLES ENERGY"),
+        12,
+        "RHF MP2 corr == doubles",
+    )
+
+    # 2. Unconverged Brueckner iter 1 (brueckner_maxiter=1): both F_ia and T_1 are large,
+    #    directly exercising 2*F_ia*T_ia in GPU/CPU LCCSD and MP2 singles in GPU/CPU PNO/LMP2.
+    iter1_opts = {
+        "brueckner_maxiter": 1,
+        "e_convergence": 1e-10,
+        "r_convergence": 1e-9,
+    }
+    cpu_1 = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=False, pno_conv="TIGHT", extra_opts=iter1_opts)
+    cpu_1_vars = {
+        k: psi4.variable(k)
+        for k in (
+            "MP2 CORRELATION ENERGY",
+            "MP2 SINGLES ENERGY",
+            "MP2 DOUBLES ENERGY",
+            "MP2 TOTAL ENERGY",
+            "DLPNO PNO TRUNCATION ERROR",
+        )
+    }
+    gpu_1 = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", extra_opts=iter1_opts)
+    gpu_1_vars = {
+        k: psi4.variable(k)
+        for k in (
+            "MP2 CORRELATION ENERGY",
+            "MP2 SINGLES ENERGY",
+            "MP2 DOUBLES ENERGY",
+            "MP2 TOTAL ENERGY",
+            "DLPNO PNO TRUNCATION ERROR",
+        )
+    }
+
+    assert abs(cpu_1_vars["MP2 SINGLES ENERGY"]) > 1.0e-4, (
+        f"Expected sizable non-Brillouin MP2 singles on O3 iter 1, got {cpu_1_vars['MP2 SINGLES ENERGY']}"
+    )
+    compare_values(
+        cpu_1_vars["MP2 CORRELATION ENERGY"],
+        cpu_1_vars["MP2 SINGLES ENERGY"] + cpu_1_vars["MP2 DOUBLES ENERGY"],
+        10,
+        "CPU O3 iter1 MP2 corr == singles + doubles",
+    )
+    compare_values(
+        gpu_1_vars["MP2 CORRELATION ENERGY"],
+        gpu_1_vars["MP2 SINGLES ENERGY"] + gpu_1_vars["MP2 DOUBLES ENERGY"],
+        10,
+        "GPU O3 iter1 MP2 corr == singles + doubles",
+    )
+    for k in cpu_1_vars:
+        compare_values(cpu_1_vars[k], gpu_1_vars[k], 9, f"O3 iter1 GPU vs CPU {k}")
+    compare_values(cpu_1["ccsd"], gpu_1["ccsd"], 9, "O3 iter1 GPU vs CPU CCSD total (with 2*F_ia*T_ia)")
+
+    # 3. Converged Brueckner O3: MP2 singles/doubles decomposition and GPU vs CPU parity.
+    conv_opts = {"e_convergence": 1e-10, "r_convergence": 1e-9, "brueckner_orbs_r_convergence": 1e-6}
+    cpu_c = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=False, pno_conv="TIGHT", extra_opts=conv_opts)
+    cpu_c_mp2s = psi4.variable("MP2 SINGLES ENERGY")
+    cpu_c_mp2d = psi4.variable("MP2 DOUBLES ENERGY")
+    cpu_c_mp2c = psi4.variable("MP2 CORRELATION ENERGY")
+    cpu_c_dpno = psi4.variable("DLPNO PNO TRUNCATION ERROR")
+
+    gpu_c = _run_dlpno_bcc(scf_wfn, "dlpno-ccsd", "cc-pvdz", use_cuest=True, pno_conv="TIGHT", extra_opts=conv_opts)
+    gpu_c_mp2s = psi4.variable("MP2 SINGLES ENERGY")
+    gpu_c_mp2d = psi4.variable("MP2 DOUBLES ENERGY")
+    gpu_c_mp2c = psi4.variable("MP2 CORRELATION ENERGY")
+    gpu_c_dpno = psi4.variable("DLPNO PNO TRUNCATION ERROR")
+
+    assert abs(cpu_c_mp2s) > 1.0e-4, f"Expected nonzero converged O3 MP2 singles, got {cpu_c_mp2s}"
+    compare_values(cpu_c_mp2c, cpu_c_mp2s + cpu_c_mp2d, 10, "CPU converged O3 MP2 decomposition")
+    compare_values(gpu_c_mp2c, gpu_c_mp2s + gpu_c_mp2d, 10, "GPU converged O3 MP2 decomposition")
+    compare_values(cpu_c_mp2s, gpu_c_mp2s, 9, "Converged O3 GPU vs CPU MP2 singles")
+    compare_values(cpu_c_mp2d, gpu_c_mp2d, 9, "Converged O3 GPU vs CPU MP2 doubles")
+    compare_values(cpu_c_dpno, gpu_c_dpno, 9, "Converged O3 GPU vs CPU PNO truncation error")
+    compare_values(cpu_c["ccsd"], gpu_c["ccsd"], 9, "Converged O3 GPU vs CPU BCCD total")
+
