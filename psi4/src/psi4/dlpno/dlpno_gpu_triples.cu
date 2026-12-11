@@ -2539,8 +2539,13 @@ std::unique_ptr<DlpnoGpuTriplesState> init_triples_gpu_state(const DlpnoGpuTripl
     size_t free_bytes = 0;
     const size_t budget = triples_compute_gpu_budget(args.options, 0, &free_bytes);
 
-    const bool has_fia =
-        (args.F_lmo_pao != nullptr && args.F_lmo_pao->nrow() == st.naocc && args.F_lmo_pao->ncol() == st.nbf);
+    const bool has_fia = (args.F_lmo_pao != nullptr);
+    if (has_fia && (args.F_lmo_pao->nrow() != st.naocc || args.F_lmo_pao->ncol() != st.nbf)) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST Triples: F_lmo_pao shape mismatch (" << args.F_lmo_pao->nrow() << "x"
+            << args.F_lmo_pao->ncol() << "), expected (" << st.naocc << "x" << st.nbf << ").";
+        throw PSIEXCEPTION(msg.str());
+    }
     const size_t fia_el = has_fia ? (static_cast<size_t>(st.naocc) * st.nbf) : 0;
 
     const size_t core_bytes =

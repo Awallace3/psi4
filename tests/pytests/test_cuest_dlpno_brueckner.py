@@ -337,3 +337,63 @@ def test_cuest_dlpno_bccdt_triples_fia_canonical_and_toggle():
     # With f_ia=True, TIGHT DLPNO-BCCD(T) must closely match canonical BCCD(T); without it, error is ~2.4 mEh.
     assert abs(e_fia_gpu - e_canon) < 2.0e-4, f"f_ia=True error vs canon BCCD(T) too large: {e_fia_gpu - e_canon}"
     assert (e_nofia_gpu - e_fia_gpu) > 2.0e-3, f"Expected ~2.4 mEh f_ia shift on N2(1.5A), got {e_nofia_gpu - e_fia_gpu}"
+
+
+def test_dlpno_bccdt_triples_fia_cpu_canonical():
+    """CPU-only verification (runs without cuEST) that DLPNO_BRUECKNER_TRIPLES_FIA=True matches
+    canonical Psi4 bccd(t) and toggles cleanly against FIA=False on stretched N2 (1.5 A)."""
+    _reset()
+    mol = psi4.geometry(
+        """
+        0 1
+        N 0.0 0.0 0.0
+        N 0.0 0.0 1.5
+        symmetry c1
+        noreorient
+        nocom
+        """
+    )
+
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "freeze_core": True,
+            "scf_type": "pk",
+            "cc_type": "conv",
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-10,
+            "r_convergence": 1e-9,
+            "brueckner_orbs_r_convergence": 1e-7,
+            "bccd_maxiter": 60,
+        }
+    )
+    e_canon = psi4.energy("bccd(t)", molecule=mol)
+
+    base_cpu = {
+        "basis": "cc-pvdz",
+        "df_basis_scf": "aug-cc-pvtz-jkfit",
+        "df_basis_mp2": "aug-cc-pvtz-ri",
+        "df_basis_cc": "aug-cc-pvtz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "pno_convergence": "TIGHT",
+        "t0_approximation": False,
+        "e_convergence": 1e-10,
+        "d_convergence": 1e-10,
+        "r_convergence": 1e-9,
+        "use_cuest": False,
+        "dlpno_brueckner_orbs": True,
+        "brueckner_orbs_r_convergence": 1e-7,
+        "brueckner_maxiter": 60,
+    }
+
+    _reset()
+    psi4.set_options({**base_cpu, "dlpno_brueckner_triples_fia": True})
+    e_on = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    _reset()
+    psi4.set_options({**base_cpu, "dlpno_brueckner_triples_fia": False})
+    e_off = psi4.energy("dlpno-ccsd(t)", molecule=mol)
+
+    assert abs(e_on - e_canon) < 2.0e-4, f"CPU FIA=True error vs canon BCCD(T) too large: {e_on - e_canon}"
+    assert (e_off - e_on) > 2.0e-3, f"Expected ~2.4 mEh CPU FIA shift on N2(1.5A), got {e_off - e_on}"
