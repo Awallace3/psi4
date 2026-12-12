@@ -36,12 +36,15 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include "cuESTSplit.h"
+#include <memory>
 #endif
 
 namespace psi {
 
 class BasisSet;
 class Options;
+class DFTGrid;
 
 #ifdef USING_cuEST
 
@@ -56,18 +59,10 @@ class PSI_API cuESTJK : public JK {
     uint64_t dfk_slices_;
     uint64_t dfk_moduli_;
 
-    bool initialized_;
-
-    cuestAOBasis_t cuest_primary_basis_;
-    cuestAOBasis_t cuest_auxiliary_basis_;
-    cuestAOPairList_t cuest_pair_list_;
-    cuestDFIntPlan_t cuest_df_plan_;
-
-    cuestDFCoulombComputeParameters_t cuest_coulomb_compute_params_;
-    cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_;
-
-    cuestWorkspace_t* cuest_pair_list_ws_ptr_;
-    cuestWorkspace_t* cuest_dfint_plan_ws_ptr_;
+    std::shared_ptr<cuest_split::DFPlan> df_;
+    std::shared_ptr<cuest_split::Operation> coulomb_, grid_;
+    cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
+    bool gridk_ = false, directj_ = false;
 
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
@@ -76,11 +71,6 @@ class PSI_API cuESTJK : public JK {
     void compute_JK() override;
     void postiterations() override;
 
-    cuestAOBasis_t build_cuest_basis(std::shared_ptr<BasisSet> basis,
-                                     std::vector<cuestAOShell_t>& shells_out,
-                                     cuestWorkspace_t& persistent_ws);
-    void allocate_workspace(cuestWorkspaceDescriptor_t& desc, cuestWorkspace_t& ws);
-    void free_workspace(cuestWorkspace_t& ws);
     void destroy_cuest_objects();
 
    public:
@@ -99,7 +89,12 @@ class PSI_API cuESTJK : public JK {
     /// the long-range term.  See JK::exchange_is_prescaled().
     bool exchange_is_prescaled() const override { return true; }
 
-    cuestDFIntPlan_t cuest_df_plan() { return cuest_df_plan_; }
+    /// Is K built by numerical-grid exchange (CUEST_K_BUILD GRID) rather than DF?
+    bool uses_gridk() const { return gridk_; }
+    /// Is J built by integral-direct four-center Coulomb (CUEST_J_BUILD DIRECT) rather than DF?
+    bool uses_directj() const { return directj_; }
+
+    cuestDFIntPlan_t cuest_df_plan() { return df_ ? df_->plan : nullptr; }
 };
 
 #endif // USING_cuEST

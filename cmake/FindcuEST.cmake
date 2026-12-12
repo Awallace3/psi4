@@ -66,17 +66,28 @@ find_library(cuEST_STATIC_LIBRARY
   PATH_SUFFIXES ${_cuEST_LIB_SUFFIXES}
 )
 
-# ---- found? ----
-# Treat the package as found if we have headers and at least one library.
+# The NVIDIA SDK publishes its API version in cuest.h. Read the header we
+# will compile against (not the CUDA version or the package build suffix).
+unset(cuEST_VERSION)
+if(EXISTS "${cuEST_INCLUDE_DIR}/cuest.h")
+  foreach(_part MAJOR MINOR PATCH)
+    file(STRINGS "${cuEST_INCLUDE_DIR}/cuest.h" _line
+      REGEX "^#[ \t]*define[ \t]+CUEST_VER_${_part}[ \t]+[0-9]+")
+    string(REGEX MATCH "[0-9]+" _cuEST_${_part} "${_line}")
+  endforeach()
+  if(NOT "${_cuEST_MAJOR}" STREQUAL "" AND NOT "${_cuEST_MINOR}" STREQUAL "" AND NOT "${_cuEST_PATCH}" STREQUAL "")
+    set(cuEST_VERSION "${_cuEST_MAJOR}.${_cuEST_MINOR}.${_cuEST_PATCH}")
+  endif()
+endif()
+set(_cuEST_lib "${cuEST_LIBRARY}")
+if(NOT _cuEST_lib)
+  set(_cuEST_lib "${cuEST_STATIC_LIBRARY}")
+endif()
 find_package_handle_standard_args(cuEST
-  REQUIRED_VARS cuEST_INCLUDE_DIR
+  REQUIRED_VARS cuEST_INCLUDE_DIR _cuEST_lib cuEST_VERSION
+  VERSION_VAR cuEST_VERSION
   HANDLE_COMPONENTS
 )
-
-set(cuEST_FOUND FALSE)
-if(cuEST_INCLUDE_DIR AND (cuEST_LIBRARY OR cuEST_STATIC_LIBRARY))
-  set(cuEST_FOUND TRUE)
-endif()
 
 mark_as_advanced(cuEST_INCLUDE_DIR cuEST_LIBRARY cuEST_STATIC_LIBRARY)
 
@@ -102,4 +113,3 @@ if(cuEST_FOUND)
     endif()
   endif()
 endif()
-

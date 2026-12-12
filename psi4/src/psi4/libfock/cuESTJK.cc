@@ -35,6 +35,7 @@
 
 #include "cuESTCommon.h"
 
+#include "psi4/libfock/cubature.h"
 #include "psi4/libmints/molecule.h"
 #include "psi4/libmints/matrix.h"
 #include "psi4/libmints/integral.h"
@@ -43,7 +44,9 @@
 #include "psi4/liboptions/liboptions.h"
 #include "psi4/psi4-dec.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -55,36 +58,13 @@ extern cublasHandle_t cublas_handle;
 
 namespace psi {
 
+static bool uses_overlap_fit(const std::string& k_build) {
+    return k_build == "GRID" || k_build == "GRID_FIT";
+}
+
 cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
-    : JK(primary),
-      options_(options),
-      auxiliary_(auxiliary),
-      condition_(1.0E-12),
-      pq_threshold_(1.0E-14),
-      cuest_primary_basis_(nullptr),
-      cuest_auxiliary_basis_(nullptr),
-      cuest_pair_list_(nullptr),
-      cuest_df_plan_(nullptr),
-      cuest_coulomb_compute_params_(nullptr),
-      cuest_exchange_compute_params_(nullptr),
-      initialized_(false) 
-{
+    : JK(primary), options_(options), auxiliary_(auxiliary) {
     cuest_common::ensure_cuest_initialized();
-
-    // cuEST's density-fitting integral plan requires a spherical-harmonic
-    // auxiliary basis; the orbital (primary) basis may be Cartesian. Without
-    // this check, a Cartesian aux basis fails deep inside cuEST with an
-    // opaque "status code" error out of preiterations()/cuestDFIntPlan*.
-    if (!auxiliary->has_puream()) {
-        throw PSIEXCEPTION("cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
-                           "the auxiliary basis set '" + auxiliary->name() +
-                           "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
-                           "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
-                           "the orbital (primary) basis may remain Cartesian.");
-    }
-
-    cuest_primary_basis_ = primary->cuest_basis();
-    cuest_auxiliary_basis_ = auxiliary->cuest_basis();
 
     condition_ = options.get_double("DF_FITTING_CONDITION");
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
@@ -92,135 +72,111 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
     dfk_moduli_ = options.get_int("CUEST_DFK_MODULI");
 }
 
-cuESTJK::~cuESTJK() {
-    destroy_cuest_objects();
+cuest_split::DFPlan::~DFPlan() {
+    if (params) cuestParametersDestroy(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, params);
+    if (plan) cuestDFIntPlanDestroy(plan);
+    cuest_common::freeWorkspace(workspace);
 }
 
-void cuESTJK::preiterations()
-{
-    auto mol = primary_->molecule();
-    size_t natom = mol->natom();
-
-    cuestWorkspaceDescriptor_t* persistentWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    cuestWorkspaceDescriptor_t* temporaryWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-
-    // AO Pair List
-    cuestAOPairListParameters_t pair_params;
-    CHECK_CUEST(cuestParametersCreate(CUEST_AOPAIRLIST_PARAMETERS, reinterpret_cast<void**>(&pair_params)));
-
-    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_,
-        static_cast<uint64_t>(natom), mol->geometry().pointer()[0], pq_threshold_, pair_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
-
-    cuest_pair_list_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
-    cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-    CHECK_CUEST(cuestAOPairListCreate(cuest_handle, cuest_primary_basis_,
-        static_cast<uint64_t>(natom), mol->geometry().pointer()[0], pq_threshold_, pair_params, cuest_pair_list_ws_ptr_, temporaryPairListWorkspace, &cuest_pair_list_));
-
-    cuest_common::freeWorkspace(temporaryPairListWorkspace);
-    CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
-
-    // DF Int Plan List
+std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
+                                                          std::shared_ptr<BasisSet> auxiliary, Exchange exchange) {
+    auto df = std::make_shared<DFPlan>();
+    df->pairs = pairs;
+    df->auxiliary = auxiliary;
+    if (!auxiliary || auxiliary->name() == "(Empty Basis Set)")
+        throw PSIEXCEPTION("cuEST DF requires an auxiliary basis.");
+    // Only a tasked DF builder needs a spherical-harmonic auxiliary basis.
+    if (!auxiliary->has_puream()) {
+        throw PSIEXCEPTION(
+            "cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
+            "the auxiliary basis set '" +
+            auxiliary->name() +
+            "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
+            "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
+            "the orbital (primary) basis may remain Cartesian.");
+    }
+    auto primary_basis = pairs->primary->cuest_basis();
+    auto auxiliary_basis = auxiliary->cuest_basis();
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
     cuestDFIntPlanParameters_t dfint_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
-    
+
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
-    double exchange_fraction = omega_alpha_;
-    double lrc_exchange_fraction = omega_beta_;
-    double lr_exchange_omega = omega_;
+    double exchange_fraction = exchange.alpha;
+    double lrc_exchange_fraction = exchange.beta;
+    double lr_exchange_omega = exchange.omega;
 
-    //Set omega params if applicable 
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFINTPLAN_PARAMETERS, 
-        dfint_params,
-        CUEST_DFINTPLAN_PARAMETERS_EXCHANGE_FRACTION,
-        &exchange_fraction,
-        sizeof(double)));
+    // Set omega params if applicable
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_EXCHANGE_FRACTION, &exchange_fraction,
+                                         sizeof(double)));
 
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFINTPLAN_PARAMETERS, 
-        dfint_params,
-        CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION,
-        &lrc_exchange_fraction,
-        sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION, &lrc_exchange_fraction,
+                                         sizeof(double)));
 
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFINTPLAN_PARAMETERS, 
-        dfint_params,
-        CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA,
-        &lr_exchange_omega,
-        sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &lr_exchange_omega,
+                                         sizeof(double)));
 
-    CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle,
-        cuest_primary_basis_, cuest_auxiliary_basis_, cuest_pair_list_,
-        dfint_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
+    CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, primary_basis, auxiliary_basis, pairs->list,
+                                                   dfint_params, &persistent, &temporary, nullptr));
 
-    cuest_dfint_plan_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);;
-    cuestWorkspace_t* temporaryDFIntPlanWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);;
+    df->workspace = cuest_common::allocateWorkspace(&persistent);
+    cuestWorkspace_t* temporaryDFIntPlanWorkspace = cuest_common::allocateWorkspace(&temporary);
 
-    CHECK_CUEST(cuestDFIntPlanCreate(cuest_handle,
-        cuest_primary_basis_, cuest_auxiliary_basis_, cuest_pair_list_,
-        dfint_params, cuest_dfint_plan_ws_ptr_, temporaryDFIntPlanWorkspace, &cuest_df_plan_));
+    CHECK_CUEST(cuestDFIntPlanCreate(cuest_handle, primary_basis, auxiliary_basis, pairs->list, dfint_params,
+                                     df->workspace, temporaryDFIntPlanWorkspace, &df->plan));
 
     cuest_common::freeWorkspace(temporaryDFIntPlanWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, dfint_params));
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&df->params)));
+    return df;
+}
 
-    free(persistentWorkspaceDescriptor);
-    free(temporaryWorkspaceDescriptor);
+void cuest_split::DFPlan::query(bool, cuestWorkspaceDescriptor_t* desc, const double* d, double* j) {
+    CHECK_CUEST(cuestDFCoulombComputeWorkspaceQuery(cuest_handle, plan, params, desc, d, j));
+}
 
-    // Create J/K parameters
-    CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&cuest_coulomb_compute_params_)));
-    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&cuest_exchange_compute_params_)));
+void cuest_split::DFPlan::compute(bool, cuestWorkspace_t* scratch, const double* d, double* j) {
+    CHECK_CUEST(cuestDFCoulombCompute(cuest_handle, plan, params, scratch, d, j));
+}
 
-    // Set J & K compute parameters
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
-        cuest_exchange_compute_params_,
-        CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_SLICE_COUNT,
-        &dfk_slices_,
-        sizeof(uint64_t)));
+cuESTJK::~cuESTJK() { destroy_cuest_objects(); }
 
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, 
-        cuest_exchange_compute_params_,
-        CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_MODULUS_COUNT,
-        &dfk_moduli_,
-        sizeof(uint64_t)));
+void cuESTJK::preiterations() {
+    gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
+    directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
+    auto pairs = cuest_split::make_pairs(primary_, pq_threshold_);
+    cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
+    if ((do_J_ && !directj_) || (do_K_ && !gridk_)) df_ = cuest_split::make_df(pairs, auxiliary_, exchange);
+    if (do_J_) coulomb_ = directj_ ? cuest_split::make_direct(pairs, options_) : df_;
+    if (do_K_ && gridk_)
+        grid_ = cuest_split::make_grid(pairs, options_, exchange, uses_overlap_fit(options_.get_str("CUEST_K_BUILD")),
+                                       print_);
+    if (do_K_ && !gridk_) {
+        CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                                          reinterpret_cast<void**>(&cuest_exchange_compute_params_)));
 
-    // Set global math mode, if CUEST_NATIVE_FP64_MATH_MODE, all forms of mixed precision emulation will be turned off
-    if (!options_.get_bool("CUEST_MIXED_PRECISION")) {
-        CHECK_CUEST(cuestSetMathMode(
-            cuest_handle,
-            CUEST_NATIVE_FP64_MATH_MODE
-        ));
+        // Set J & K compute parameters
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_exchange_compute_params_,
+            CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_SLICE_COUNT, &dfk_slices_, sizeof(uint64_t)));
+
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_exchange_compute_params_,
+            CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_MODULUS_COUNT, &dfk_moduli_, sizeof(uint64_t)));
     }
-
-    initialized_ = true;
+    cuest_split::configure_math(options_);
 }
 
 void cuESTJK::destroy_cuest_objects() {
-    if (cuest_df_plan_) {
-        CHECK_CUEST(cuestDFIntPlanDestroy(cuest_df_plan_));
-        cuest_df_plan_ = nullptr;
-    }
-    if (cuest_pair_list_) {
-        CHECK_CUEST(cuestAOPairListDestroy(cuest_pair_list_));
-        cuest_pair_list_ = nullptr;
-    }
-    if (cuest_pair_list_ws_ptr_) {
-        cuest_common::freeWorkspace(cuest_pair_list_ws_ptr_);
-        cuest_pair_list_ws_ptr_ = nullptr;
-    }
-    if (cuest_dfint_plan_ws_ptr_) {
-        cuest_common::freeWorkspace(cuest_dfint_plan_ws_ptr_);
-        cuest_dfint_plan_ws_ptr_ = nullptr;
-    }
-    if (cuest_coulomb_compute_params_) {
-        CHECK_CUEST(cuestParametersDestroy(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, cuest_coulomb_compute_params_));
-        cuest_coulomb_compute_params_ = nullptr;
-    }
+    grid_.reset();
+    coulomb_.reset();
+    df_.reset();
     if (cuest_exchange_compute_params_) {
-        CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_exchange_compute_params_));
+        CHECK_CUEST(
+            cuestParametersDestroy(CUEST_DFSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_exchange_compute_params_));
         cuest_exchange_compute_params_ = nullptr;
     }
 }
@@ -231,7 +187,12 @@ size_t cuESTJK::memory_estimate() {
 
 void cuESTJK::print_header() const {
     if (print_) {
-        outfile->Printf("  ==> cuESTJK: GPU-Accelerated Density-Fitted J/K Matrices <==\n\n");
+        const bool directj = options_.get_str("CUEST_J_BUILD") == "DIRECT";
+        const auto k_build = options_.get_str("CUEST_K_BUILD");
+        const bool gridk = k_build != "DF";
+        outfile->Printf("  ==> cuESTJK: GPU-Accelerated J/K Matrices <==\n\n");
+        outfile->Printf("    J algorithm:           %11s\n", (directj ? "Direct" : "DF"));
+        outfile->Printf("    K algorithm:           %11s\n", (uses_overlap_fit(k_build) ? "Grid (fit)" : gridk ? "Grid (raw)" : "DF"));
         outfile->Printf("    J tasked:              %11s\n", (do_J_ ? "Yes" : "No"));
         outfile->Printf("    K tasked:              %11s\n", (do_K_ ? "Yes" : "No"));
         outfile->Printf("    wK tasked:             %11s\n", (do_wK_ ? "Yes" : "No"));
@@ -239,11 +200,20 @@ void cuESTJK::print_header() const {
         outfile->Printf("    Omega:                 %11.3E\n", omega_);
         outfile->Printf("    Pseudoinverse cutoff:  %11.1E\n", condition_);
         outfile->Printf("    Threshold PQ:          %11.1E\n", pq_threshold_);
+        if (gridk) {
+            outfile->Printf("    Grid-K scratch budget: %8lld MB\n",
+                            static_cast<long long>(options_.get_int("CUEST_GRIDK_WORKSPACE_MB")));
+        }
         outfile->Printf("\n");
     }
 }
 
 void cuESTJK::compute_JK() {
+    if (gridk_) {
+        cuest_split::build(D_ao_, lr_symmetric_, do_J_ ? coulomb_.get() : nullptr, J_ao_,
+                           do_K_ ? grid_.get() : nullptr, K_ao_, bench_);
+        return;
+    }
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  
@@ -271,13 +241,7 @@ void cuESTJK::compute_JK() {
     size_t max_host = 0, max_device = 0;
  
     if (do_J_) {
-        CHECK_CUEST(cuestDFCoulombComputeWorkspaceQuery(
-            cuest_handle,
-            cuest_df_plan_,
-            cuest_coulomb_compute_params_,
-            j_temp_desc,
-            d_D,
-            d_J));
+        coulomb_->query(lr_symmetric_, j_temp_desc, d_D, d_J);
         max_host = std::max(max_host, j_temp_desc->hostBufferSizeInBytes);
         max_device = std::max(max_device, j_temp_desc->deviceBufferSizeInBytes);
     }
@@ -289,7 +253,7 @@ void cuESTJK::compute_JK() {
  
             CHECK_CUEST(cuestDFSymmetricExchangeComputeWorkspaceQuery(
                 cuest_handle,
-                cuest_df_plan_,
+                df_->plan,
                 cuest_exchange_compute_params_,
                 variableBufferSize,
                 k_temp_desc,
@@ -317,13 +281,7 @@ void cuESTJK::compute_JK() {
             auto tc0 = clock::now();
             cudaMemcpy(d_D, D_ao_[N]->get_pointer(), nbf2_bytes, cudaMemcpyHostToDevice);
             auto tc1 = clock::now();
-            CHECK_CUEST(cuestDFCoulombCompute(
-                cuest_handle,
-                cuest_df_plan_,
-                cuest_coulomb_compute_params_,
-                temporaryJKWorkspace,
-                d_D,
-                d_J));
+            coulomb_->compute(lr_symmetric_, temporaryJKWorkspace, d_D, d_J);
             cudaDeviceSynchronize();
             auto tc2 = clock::now();
             cudaMemcpy(J_ao_[N]->get_pointer(), d_J, nbf2_bytes, cudaMemcpyDeviceToHost);
@@ -358,7 +316,7 @@ void cuESTJK::compute_JK() {
  
                 CHECK_CUEST(cuestDFSymmetricExchangeCompute(
                     cuest_handle,
-                    cuest_df_plan_,
+                    df_->plan,
                     cuest_exchange_compute_params_,
                     variableBufferSize,
                     temporaryJKWorkspace,

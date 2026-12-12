@@ -76,13 +76,24 @@ JK::~JK() {}
 std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
                                  Options& options, std::string jk_type) {
 
-    // check if algorithm is composite
-    std::array<std::string, 3> composite_algos = { "DFDIRJ", "COSX", "LINK" };
-    bool is_composite = std::any_of(
-      composite_algos.cbegin(),
-      composite_algos.cend(),
-      [&](std::string composite_algo) { return jk_type.find(composite_algo) != std::string::npos; }
-    );
+    // Do not accept arbitrary mixtures of host and device components.
+    bool is_composite = jk_type == "DFDIRJ" || jk_type == "DFDIRJ+COSX" || jk_type == "DFDIRJ+LINK" ||
+                        jk_type == "DFDIRJ+SNLINK" || CompositeJK::is_cuest_type(jk_type);
+
+    // Validate before DF is normalized to MEM_DF/DISK_DF or CPU storage
+    // managers see a Direct-J kernel policy as a storage algorithm.
+    const auto subtype = options.get_str("SCF_SUBTYPE");
+    const bool jit = subtype == "JIT_ON" || subtype == "JIT_OFF";
+    bool cuest_direct = false;
+#ifdef USING_cuEST
+    const bool df_route = jk_type == "DF" || jk_type == "MEM_DF" || jk_type == "DISK_DF";
+    cuest_direct = options.get_bool("USE_CUEST") &&
+                   (jk_type == "DIRECTJ+GRIDK" || (df_route && options.get_str("CUEST_J_BUILD") == "DIRECT"));
+#endif
+    if (jit && !cuest_direct)
+        throw PSIEXCEPTION("SCF_SUBTYPE=" + subtype + " requires cuEST Direct-J with USE_CUEST=true.");
+    if ((cuest_direct || CompositeJK::is_cuest_type(jk_type)) && !jit && subtype != "AUTO")
+        throw PSIEXCEPTION("SCF_SUBTYPE=" + subtype + " is a CPU storage choice, not a cuEST kernel policy.");
 
     // exit calculation if density screening is selected for incompatible JK algo
     bool do_density_screen = options.get_str("SCREENING") == "DENSITY";
@@ -203,7 +214,7 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
 
     /// handle composite methods
     } else if (is_composite) {
-        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options);
+        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options, jk_type);
         // INTS_TOLERANCE handling in CompositeJK::common_init() to better account for behavior when SCREENING=NONE
 
         if (options["SCREENING"].has_changed()) jk->set_csam(options.get_str("SCREENING") == "CSAM");

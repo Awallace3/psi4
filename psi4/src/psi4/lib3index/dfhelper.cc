@@ -64,8 +64,12 @@ namespace psi {
 
 DFHelper::DFHelper(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> aux)
     : primary_(primary), aux_(aux) {
-    if(Process::environment.options["SCF_SUBTYPE"].has_changed()) {
-        subalgo_ = Process::environment.options.get_str("SCF_SUBTYPE");
+    auto& options = Process::environment.options;
+    const auto subtype = options.get_str("SCF_SUBTYPE");
+    // This helper is also built outside SCF. Do not interpret a Direct-J
+    // kernel policy from the reference calculation as DF storage policy.
+    if(options["SCF_SUBTYPE"].has_changed() && subtype != "JIT_ON" && subtype != "JIT_OFF") {
+        subalgo_ = subtype;
     }
     else {
         // Default to in-core for MemDF b/c out-of-core is so slow we don't want it to be hit w/o explicit user SCF_SUBTYPE.
