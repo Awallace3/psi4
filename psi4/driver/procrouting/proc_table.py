@@ -90,6 +90,7 @@ procedures = {
         'sf-sapt'       : sapt.run_sf_sapt,
         'sapt(dft)'     : sapt.run_sapt_dft,
         'sapt0'         : proc.run_sapt,
+        'sapt0-gd4(s)'  : proc.run_sapt,
         'ssapt0'        : proc.run_sapt,
         'sapt2'         : proc.run_sapt,
         'sapt2+'        : proc.run_sapt,
@@ -113,6 +114,7 @@ procedures = {
         'sapt2+(3)(ccd)-ct'  : proc.run_sapt_ct,
         'sapt2+3(ccd)-ct'    : proc.run_sapt_ct,
         'fisapt0'       : proc.run_fisapt,
+        'fisapt0-gd4(s)': proc.run_fisapt,
         'ccenergy'      : proc.run_ccenergy,  # full control over ccenergy
         'ccsd'          : proc.select_ccsd,
         'ccsd(t)'       : proc.select_ccsd_t_,
@@ -244,18 +246,15 @@ energy_only_methods += ['efp', 'cphf', 'tdhf', 'cis']
 
 # Catch all SAPT-D variants
 for key in functionals:
-    # Grab the available -Ds from HF, since that's what SAPT0-D calls
+    # Borrow the available dispersion spellings, not necessarily the HF parameters.
     if key.startswith('hf-d'):
         disp = key.split('-')[-1]
         procedures['energy']['sapt0-' + disp] = proc.run_sapt
         procedures['energy']['fisapt0-' + disp] = proc.run_fisapt
-        # -D4 should be handled inermolecularly (i) instead of supermolecularly
-        # (s) due to incorrect long-range behavior of -D4 from charge
-        # equlibration. However, we still want legacy support for (s) which was
-        # the default prior to v1.10
         if disp.startswith('d4'):
-            for suffix in ['(i)', '(s)']:
-                procedures['energy']['hf-' + disp + suffix] = proc.run_sapt
+            # ATM cannot be reduced to the fitted intermolecular two-body sum.
+            suffixes = ['(s)'] if disp.endswith('atm') else ['(i)', '(s)']
+            for suffix in suffixes:
                 procedures['energy']['sapt0-' + disp + suffix] = proc.run_sapt
                 procedures['energy']['fisapt0-' + disp + suffix] = proc.run_fisapt
 
