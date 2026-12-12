@@ -205,6 +205,7 @@ VBase::VBase(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisS
     common_init();
 }
 VBase::~VBase() {
+    for (const auto& worker : point_workers_) worker->set_cache_map(nullptr);
     // finalize() is not (and per the empty RV/UV overrides below, need not be)
     // virtually dispatched here -- it releases the cuEST GPU resources
     // (d_Coccs_AO_, cuest_xcint_plan_/_ws_ptr_, VV10 equivalents) that
@@ -341,6 +342,7 @@ void VBase::set_D(std::vector<SharedMatrix> Dvec) {
     }
 }
 void VBase::initialize() {
+    release_workspaces();
     // VBase is the only consumer of the GPU-resident cuEST grid (via DFTGrid::cuest_grid()), so it
     // is the only place that asks DFTGrid for one. Every other DFTGrid client integrates on the
     // host and gets a host grid, even when USE_CUEST is on.
@@ -428,10 +430,7 @@ void VBase::initialize() {
         return;
     }
 #endif
-    for (size_t i = 0; i < num_threads_; i++) {
-        // Need a functional worker per thread
-        functional_workers_.push_back(functional_->build_worker());
-    }
+    ensure_workspaces();
 #ifdef USING_BrianQC
     if (brianEnable and brianEnableDFT)
     {
@@ -932,6 +931,7 @@ std::vector<SharedMatrix> VBase::compute_fock_derivatives() {
 }
 void VBase::set_grac_shift(double grac_shift) {
     throw_if_cuest_unsupported("The GRAC asymptotic correction (DFT_GRAC_SHIFT)");
+    ensure_workspaces();
     // Well this is a flaw in my plan
     if (!grac_initialized_) {
         double grac_alpha = options_.get_double("DFT_GRAC_ALPHA");
@@ -947,9 +947,24 @@ void VBase::set_grac_shift(double grac_shift) {
             grac_x_func->set_alpha(1.0 - functional_->x_alpha());
         }
 
+        // Cencek & Szalewicz, JCP 139, 024104 (2013): STRETCH is their Sec. IV splice for a
+        // range-separated hybrid, which already decays as -1/r through the exact exchange.
+        const bool grac_stretch = options_.get_str("DFT_GRAC_SPLICE") == "STRETCH";
+        if (grac_stretch && !(functional_->is_x_lrc() &&
+                              std::fabs(functional_->x_alpha() + functional_->x_beta() - 1.0) < 1.0e-10)) {
+            throw PSIEXCEPTION(
+                "GRAC: DFT_GRAC_SPLICE STRETCH needs a range-separated hybrid with 100% long-range exact "
+                "exchange; any other functional would not decay as -1/r.");
+        }
+        // Their Eq. 17; only the LB94 splice damps the gradient term, so only it needs the Hessian.
+        const bool grac_hessian = options_.get_bool("DFT_GRAC_DENSITY_HESSIAN") && !grac_stretch &&
+                                  functional_->ansatz() >= 1;
+
         functional_->set_lock(false);
         functional_->set_grac_alpha(grac_alpha);
         functional_->set_grac_beta(grac_beta);
+        functional_->set_grac_density_hessian(grac_hessian);
+        functional_->set_grac_stretch(grac_stretch);
         functional_->set_grac_x_functional(grac_x_func);
         functional_->set_grac_c_functional(grac_c_func);
         functional_->allocate();
@@ -958,10 +973,15 @@ void VBase::set_grac_shift(double grac_shift) {
             functional_workers_[i]->set_lock(false);
             functional_workers_[i]->set_grac_alpha(grac_alpha);
             functional_workers_[i]->set_grac_beta(grac_beta);
+            functional_workers_[i]->set_grac_density_hessian(grac_hessian);
+            functional_workers_[i]->set_grac_stretch(grac_stretch);
             functional_workers_[i]->set_grac_x_functional(grac_x_func->build_worker());
             functional_workers_[i]->set_grac_c_functional(grac_c_func->build_worker());
             functional_workers_[i]->allocate();
             functional_workers_[i]->set_lock(true);
+        }
+        if (grac_hessian) {
+            for (auto& pworker : point_workers_) pworker->set_density_hessian(true);
         }
         grac_initialized_ = true;
     }
@@ -983,7 +1003,9 @@ void VBase::print_header() const {
 }
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
-void VBase::finalize() { grid_.reset();
+void VBase::finalize() {
+    release_workspaces();
+    grid_.reset();
 #ifdef USING_cuEST
     if (d_Coccs_AO_ != nullptr) {
         cudaFree(d_Coccs_AO_);
@@ -1007,44 +1029,132 @@ void VBase::finalize() { grid_.reset();
         cuest_vv10_xcint_ws_ptr_ = nullptr;
     }
 #endif
+    // The grid is a block list, i.e. many small allocations, so the same arena retention that
+    // hides a released collocation cache hides this too.
+    release_freed_memory();
+}
+std::shared_ptr<PointFunctions> VBase::make_point_worker() const {
+    throw PSIEXCEPTION("VBase: no point-worker implementation");
+}
+void VBase::ensure_workspaces() const {
+    if (!grid_) throw PSIEXCEPTION("VBase: initialize the grid before using workers");
+    if (point_workers_.size() == num_threads_ && functional_workers_.size() == num_threads_) return;
+
+    std::vector<std::shared_ptr<PointFunctions>> points;
+    std::vector<std::shared_ptr<SuperFunctional>> functionals;
+    for (size_t i = 0; i < num_threads_; ++i) {
+        auto point = make_point_worker();
+        point->set_cache_map(&cache_map_);
+        points.push_back(point);
+        functionals.push_back(functional_->build_worker());
+    }
+    point_workers_.swap(points);
+    functional_workers_.swap(functionals);
+}
+std::vector<std::shared_ptr<PointFunctions>> VBase::properties() const {
+    ensure_workspaces();
+    return point_workers_;
+}
+void VBase::clear_collocation_cache() {
+    const bool had_cache = !cache_map_.empty();
+    for (const auto& worker : point_workers_) worker->reset_basis_values();
+    cache_map_.clear();
+    cache_map_deriv_ = -1;
+    cache_claim_.set(0);
+    if (had_cache) release_freed_memory();
+}
+void VBase::release_workspaces() {
+    const bool had_workspaces = !point_workers_.empty() || !functional_workers_.empty();
+    // Exported workers may outlive this potential or its cache.
+    for (const auto& worker : point_workers_) worker->set_cache_map(nullptr);
+    point_workers_.clear();
+    functional_workers_.clear();
+    clear_collocation_cache();
+    if (had_workspaces) release_freed_memory();
 }
 void VBase::build_collocation_cache(size_t memory) {
     // No cuEST guard here, deliberately: this is called on every SCF init
-    // (scf_iterator.py), and it degrades safely under cuEST.  With an empty CPU
-    // grid, collocation_size() is 0 so stride clamps to 1, and the
-    // "stride > grid_->blocks().size()" early return below fires (1 > 0) before
-    // point_workers_ is ever indexed.  The result is simply an empty cache.
-    // Figure out many blocks to skip
-
-    size_t collocation_size = grid_->collocation_size();
-    if (functional_->ansatz() == 1) {
-        collocation_size *= 4;  // For gradients
+    // (scf_iterator.py), and it degrades safely under cuEST because an empty CPU
+    // grid returns immediately before ensure_workspaces() is called.
+    clear_collocation_cache();
+    if (memory == 0 || !grid_) {
+        return;
     }
-    if (functional_->ansatz() == 2) {
-        collocation_size *= 10;  // For gradients and Hessians
+    const auto& blocks = grid_->blocks();
+    const size_t nblock = blocks.size();
+    if (nblock == 0) {
+        return;
     }
+    ensure_workspaces();
 
-    // Figure out stride as closest whole number to amount we need
-    size_t stride = (size_t)(std::ceil(collocation_size / (double)memory));
-
-    // More memory than needed
-    if (stride == 0) {
-        stride = 1;
-    }
-    cache_map_.clear();
-
-    // Effectively zero blocks saved.
-    if (stride > grid_->blocks().size()) {
+    // Components actually stored per block (PHI, PHI_X, ... according to the points
+    // worker's derivative level), so the cost model below is the exact allocation rather
+    // than an ansatz-derived guess.
+    const size_t ncomp = point_workers_[0]->basis_values().size();
+    if (ncomp == 0) {
         return;
     }
 
+    auto block_cost = [&](size_t Q) { return ncomp * blocks[Q]->npoints() * blocks[Q]->local_nbf(); };
+
+    // Blocks span nearly two orders of magnitude in cost, so the cache has to be filled
+    // by cost and not by counting blocks.  Walk the grid in order and take blocks at a
+    // constant rate f = memory / total_cost with a fractional accumulator: that spreads
+    // the cached blocks uniformly for any real f, where the 1-in-stride sieve this
+    // replaces could only realize f = 1, 1/2, 1/3, ... and so threw away everything
+    // between two reachable fractions (a 12.94 GiB grant used to cache 6.46 GiB and
+    // discard the remaining 6.49 GiB).
+    size_t total_cost = 0;
+    for (size_t Q = 0; Q < nblock; Q++) {
+        total_cost += block_cost(Q);
+    }
+    const double rate = std::min(1.0, (double)memory / (double)total_cost);
+
+    std::vector<size_t> selected;
+    std::vector<size_t> deferred;
+    selected.reserve((size_t)(rate * nblock) + 1);
+    size_t claimed = 0;
+    double accumulator = 0.0;
+    for (size_t Q = 0; Q < nblock; Q++) {
+        accumulator += rate;
+        if (accumulator < 1.0) {
+            deferred.push_back(Q);
+            continue;
+        }
+        accumulator -= 1.0;
+        const size_t cost = block_cost(Q);
+        if (claimed + cost <= memory) {
+            selected.push_back(Q);
+            claimed += cost;
+        } else {
+            deferred.push_back(Q);
+        }
+    }
+
+    // The rate is set by the mean block cost, so a run of cheaper-than-average blocks
+    // leaves memory unspent.  Give the remainder to the blocks that were passed over.
+    for (size_t Q : deferred) {
+        const size_t cost = block_cost(Q);
+        if (claimed + cost > memory) {
+            continue;
+        }
+        selected.push_back(Q);
+        claimed += cost;
+    }
+
+    if (selected.empty()) {
+        return;
+    }
+    std::sort(selected.begin(), selected.end());
+
     cache_map_deriv_ = point_workers_[0]->deriv();
     auto saved_size_rank = std::vector<size_t>(num_threads_, 0);
-    auto ncomputed_rank = std::vector<size_t>(num_threads_, 0);
 
-// Loop over the blocks
-#pragma omp parallel for schedule(guided) num_threads(num_threads_)
-    for (size_t Q = 0; Q < grid_->blocks().size(); Q += stride) {
+// Loop over the selected blocks.  Per-block cost varies by an order of magnitude and the
+// selection no longer has the periodic structure that made guided scheduling unbalanced,
+// so hand the blocks out dynamically.
+#pragma omp parallel for schedule(dynamic) num_threads(num_threads_)
+    for (size_t iblock = 0; iblock < selected.size(); iblock++) {
         // Get thread info
         int rank = 0;
 #ifdef _OPENMP
@@ -1052,7 +1162,7 @@ void VBase::build_collocation_cache(size_t memory) {
 #endif
 
         // Compute a collocation block
-        std::shared_ptr<BlockOPoints> block = grid_->blocks()[Q];
+        std::shared_ptr<BlockOPoints> block = blocks[selected[iblock]];
         std::shared_ptr<PointFunctions> pworker = point_workers_[rank];
         pworker->compute_functions(block);
 
@@ -1076,16 +1186,16 @@ void VBase::build_collocation_cache(size_t memory) {
 
             saved_size_rank[rank] += nrows * ncols;
         }
-        ncomputed_rank[rank]++;
 #pragma omp critical
         cache_map_[block->index()] = collocation_map;
     }
 
-    size_t saved_size = std::accumulate(saved_size_rank.begin(), saved_size_rank.end(), 0.0);
-    size_t ncomputed = std::accumulate(ncomputed_rank.begin(), ncomputed_rank.end(), 0.0);
+    size_t saved_size = std::accumulate(saved_size_rank.begin(), saved_size_rank.end(), (size_t)0);
+
+    cache_claim_.set(saved_size);
 
     double gib_saved = 8.0 * (double)saved_size / 1024.0 / 1024.0 / 1024.0;
-    double fraction = (double)ncomputed / grid_->blocks().size() * 100;
+    double fraction = (double)selected.size() / nblock * 100;
     if (print_) {
         outfile->Printf("  Cached %.1lf%% of DFT collocation blocks in %.3lf [GiB].\n\n", fraction, gib_saved);
     }
@@ -1171,6 +1281,7 @@ void VBase::prepare_vv10_cache(DFTGrid& nlgrid, SharedMatrix D,
     }
 }
 double VBase::vv10_nlc(SharedMatrix D, SharedMatrix ret) {
+    ensure_workspaces();
     timer_on("V: VV10");
     timer_on("Setup");
 
@@ -1250,6 +1361,7 @@ double VBase::vv10_nlc(SharedMatrix D, SharedMatrix ret) {
     return vv10_e;
 }
 SharedMatrix VBase::vv10_nlc_gradient(SharedMatrix D) {
+    ensure_workspaces();
     /* Not yet finished, missing several components*/
     throw PSIEXCEPTION("V: Cannot compute VV10 gradient contribution.");
 
@@ -1368,16 +1480,6 @@ SAP::SAP(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> 
 SAP::~SAP() {}
 void SAP::initialize() {
     VBase::initialize();
-    int max_points = grid_->max_points();
-    int max_functions = grid_->max_functions();
-    for (size_t i = 0; i < num_threads_; i++) {
-        // Need a points worker per thread
-        auto point_tmp = std::make_shared<SAPFunctions>(primary_, max_points, max_functions);
-        // This is like LDA
-        point_tmp->set_ansatz(0);
-        point_tmp->set_cache_map(&cache_map_);
-        point_workers_.push_back(point_tmp);
-    }
 
     // Initialize symmetry
     auto integral = std::make_shared<IntegralFactory>(primary_);
@@ -1385,6 +1487,11 @@ void SAP::initialize() {
     AO2USO_ = SharedMatrix(pet.aotoso());
     USO2AO_ = AO2USO_->transpose();
     nbf_ = AO2USO_->rowspi()[0];
+}
+std::shared_ptr<PointFunctions> SAP::make_point_worker() const {
+    auto worker = std::make_shared<SAPFunctions>(primary_, grid_->max_points(), grid_->max_functions());
+    worker->set_ansatz(0);
+    return worker;
 }
 void SAP::finalize() { VBase::finalize(); }
 void SAP::print_header() const {
@@ -1394,6 +1501,7 @@ void SAP::print_header() const {
 }
 void SAP::compute_V(std::vector<SharedMatrix> ret) {
     throw_if_cuest_unsupported("The SAP guess");
+    ensure_workspaces();
     timer_on("SAP: Form V");
 
     if (ret.size() != 1) {
@@ -1519,19 +1627,17 @@ RV::RV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> pr
 RV::~RV() {}
 void RV::initialize() {
     VBase::initialize();
-    int max_points = grid_->max_points();
-    int max_functions = grid_->max_functions();
-    for (size_t i = 0; i < num_threads_; i++) {
-        // Need a points worker per thread
-        auto point_tmp = std::make_shared<RKSFunctions>(primary_, max_points, max_functions);
-        point_tmp->set_ansatz(functional_->ansatz());
-        point_tmp->set_cache_map(&cache_map_);
-        point_workers_.push_back(point_tmp);
-    }
+}
+std::shared_ptr<PointFunctions> RV::make_point_worker() const {
+    auto worker = std::make_shared<RKSFunctions>(primary_, grid_->max_points(), grid_->max_functions());
+    worker->set_ansatz(functional_->ansatz());
+    if (D_AO_.size() == 1) worker->set_pointers(D_AO_[0]);
+    return worker;
 }
 void RV::finalize() { VBase::finalize(); }
 void RV::print_header() const { VBase::print_header(); }
 void RV::compute_V(std::vector<SharedMatrix> ret) {
+    ensure_workspaces();
     // => Validate object <=
     timer_on("RV: Form V");
     
@@ -2058,8 +2164,11 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
     int max_points = grid_->max_points();
 
     // Setup the pointers
+    const bool grac_hessian = functional_->needs_grac() && functional_->grac_density_hessian();
     for (size_t i = 0; i < num_threads_; i++) {
         point_workers_[i]->set_pointers(D_AO_[0]);
+        // Another routine may have lowered the derivative level since set_grac_shift.
+        if (grac_hessian && point_workers_[i]->deriv() < 2) point_workers_[i]->set_density_hessian(true);
     }
 
     // Per thread temporaries
@@ -2185,6 +2294,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 
 std::vector<SharedMatrix> RV::compute_fock_derivatives() {
     throw_if_cuest_unsupported("RKS Fock derivatives (compute_fock_derivatives)");
+    ensure_workspaces();
     timer_on("RV: Form Fx");
 
     int natoms = primary_->molecule()->natom();
@@ -2426,6 +2536,7 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
 
 void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret, bool singlet) {
     throw_if_cuest_unsupported("The RKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
+    ensure_workspaces();
     timer_on("RV: Form Vx");
 
     // => Validate object / inputs <=
@@ -2446,9 +2557,7 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
 
     // What local XC ansatz are we in?
     int ansatz = functional_->ansatz();
-    if (ansatz >= 2) {
-        throw PSIEXCEPTION("Vx: RKS does not support rotated V builds for MGGA's");
-    }
+    // Meta-GGA (ansatz >= 2) is now supported
 
     auto old_point_deriv = point_workers_[0]->deriv();
     auto old_func_deriv = functional_->deriv();
@@ -2477,6 +2586,7 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
     // Per [R]ank quantities
     std::vector<SharedMatrix> R_Vx_local, R_Dx_local;
     std::vector<std::shared_ptr<Vector>> R_rho_k, R_rho_k_x, R_rho_k_y, R_rho_k_z, R_gamma_k;
+    std::vector<std::shared_ptr<Vector>> R_tau_k;
     for (size_t i = 0; i < num_threads_; i++) {
         R_Vx_local.push_back(std::make_shared<Matrix>("Vx Temp", max_functions, max_functions));
         R_Dx_local.push_back(std::make_shared<Matrix>("Dk Temp", max_functions, max_functions));
@@ -2488,6 +2598,10 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             R_rho_k_y.push_back(std::make_shared<Vector>("RHO K Y Temp", max_points));
             R_rho_k_z.push_back(std::make_shared<Vector>("Rho K Z Temp", max_points));
             R_gamma_k.push_back(std::make_shared<Vector>("Gamma K Temp", max_points));
+        }
+
+        if (ansatz >= 2) {
+            R_tau_k.push_back(std::make_shared<Vector>("Tau K Temp", max_points));
         }
 
         functional_workers_[i]->set_deriv(2);
@@ -2567,18 +2681,21 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
         }
 
         // Meta
-        // Forget that!
-
+        double* tau_k = nullptr;
+        if (ansatz >= 2) {
+            tau_k = R_tau_k[rank]->pointer();
+        }
         // ==> Compute Vx contribution for each x <==
         for (size_t dindex = 0; dindex < Dx_vec.size(); dindex++) {
             auto Dxp = Dx_vec[dindex]->pointer();
 
             // ===> Build Rotated Densities <=== //
+            // Store Dk + Dk^T: T = φ Dk + φ Dk^T needs one GEMM instead of two.
             for (int ml = 0; ml < nlocal; ml++) {
                 int mg = function_map[ml];
                 for (int nl = 0; nl < nlocal; nl++) {
                     int ng = function_map[nl];
-                    Dx_localp[ml][nl] = Dxp[mg][ng];
+                    Dx_localp[ml][nl] = Dxp[mg][ng] + Dxp[ng][mg];
                 }
             }
 
@@ -2587,8 +2704,6 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             // T := einsum("pm, mn -> pn", φ, add_trans(Dk, (1, 0, 2)))
             parallel_timer_on("Derivative Properties", rank);
             C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dx_localp[0], max_functions, 0.0, Tp[0],
-                    max_functions);
-            C_DGEMM('N', 'T', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dx_localp[0], max_functions, 1.0, Tp[0],
                     max_functions);
 
             // ρk = einsum("mn, pm, pn -> pσ", Dk, φ, φ)
@@ -2611,6 +2726,31 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
                     gamma_k[P] *= 2;
                 }
             }
+
+            // ===> Compute tau_k for meta-GGA <=== //
+            // τk = 1/4 * Σ_i Σ_mn (Dk+Dk^T)_mn ∂ᵢφ_m ∂ᵢφ_n = 1/2 * dτ/dλ
+            //
+            // N.B. the leading 1/2 on the derivative is deliberate and matches rho_k and
+            // gamma_k above, both of which hold 1/2 d(.)/dλ rather than the full derivative.
+            // compute_Vx_full is defined to return 1/2 dV/dλ, so carrying the 1/2 on every
+            // perturbed density quantity keeps the LSDA/GGA/meta rows on one convention.
+            // Reuse Tp as scratch since rho_k and gamma_k are already extracted
+            if (ansatz >= 2) {
+                for (int P = 0; P < npoints; P++) tau_k[P] = 0.0;
+
+                double** phi_w[3] = {phi_x, phi_y, phi_z};
+                for (int i = 0; i < 3; i++) {
+                    // Tp = ∂ᵢφ · (Dk + Dk^T)
+                    C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi_w[i][0], coll_funcs,
+                            Dx_localp[0], max_functions, 0.0, Tp[0], max_functions);
+                    C_DGEMM('N', 'T', npoints, nlocal, nlocal, 1.0, phi_w[i][0], coll_funcs,
+                            Dx_localp[0], max_functions, 1.0, Tp[0], max_functions);
+                    // tau_k += 0.25 * ∂ᵢφ · Tp
+                    for (int P = 0; P < npoints; P++) {
+                        tau_k[P] += 0.25 * C_DDOT(nlocal, phi_w[i][P], 1, Tp[P], 1);
+                    }
+                }
+            }
             parallel_timer_off("Derivative Properties", rank);
 
             // ===> LSDA contribution <=== //
@@ -2618,11 +2758,20 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             // T := 1/2 einsum("p, p, pm, p -> pm", w, ---- f , ρk, φ)
             //                                         ∂ρ^2
             parallel_timer_on("V_XCd", rank);
+            // Meta-GGA pointers for LSDA extension
+            double* v2_rho_tau_p = nullptr;
+            if (ansatz >= 2) {
+                v2_rho_tau_p = vals["V_RHO_A_TAU_A"]->pointer();
+            }
             for (int P = 0; P < npoints; P++) {
                 std::fill(Tp[P], Tp[P] + nlocal, 0.0);
                 // Do a simple screen: ignore contributions where rho is too small.
                 if (rho_a[P] < v2_rho_cutoff_) continue;
                 C_DAXPY(nlocal, 0.5 * v2_rho2[P] * w[P] * rho_k[P], phi[P], 1, Tp[P], 1);
+                // Meta-GGA LSDA extension: + 0.5 * w * v2_rho_tau * tau_k * phi
+                if (ansatz >= 2) {
+                    C_DAXPY(nlocal, 0.5 * v2_rho_tau_p[P] * w[P] * tau_k[P], phi[P], 1, Tp[P], 1);
+                }
             }
 
             // ===> GGA contribution <=== //
@@ -2632,6 +2781,11 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
                 auto v2_gamma_gamma = vals["V_GAMMA_AA_GAMMA_AA"]->pointer();
                 auto v2_rho_gamma = vals["V_RHO_A_GAMMA_AA"]->pointer();
                 double tmp_val = 0.0, v2_val = 0.0;
+                // Meta-GGA pointer for GGA extension
+                double* v2_gamma_tau_p = nullptr;
+                if (ansatz >= 2) {
+                    v2_gamma_tau_p = vals["V_GAMMA_AA_TAU_A"]->pointer();
+                }
 
                 // There are lots of GGA terms.
                 for (int P = 0; P < npoints; P++) {
@@ -2654,6 +2808,10 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
                     
                     // Define Γk terms in 3 intermediate
                     v2_val = (v2_rho_gamma[P] * rho_k[P] + v2_gamma_gamma[P] * gamma_k[P]);
+                    // Meta-GGA GGA extension: add v2_gamma_tau * tau_k
+                    if (ansatz >= 2) {
+                        v2_val += v2_gamma_tau_p[P] * tau_k[P];
+                    }
 
                     //                                      ∂
                     // temp2 = einsum("p, p, xp -> xpσ", w, -- f, ∇ρk)
@@ -2676,10 +2834,44 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, Vx_localp[0],
                     max_functions);
 
+
             // ===> Add the adjoint to complete the LDA and GGA contributions  <===
             for (int m = 0; m < nlocal; m++) {
                 for (int n = 0; n <= m; n++) {
                     Vx_localp[m][n] = Vx_localp[n][m] = Vx_localp[m][n] + Vx_localp[n][m];
+                }
+            }
+
+            // ===> Meta-GGA contribution: τ W-type block <=== //
+            // Vx += 1/2 Σ_i ∂ᵢφᵀ · [w * v2_tau_val * ∂ᵢφ]
+            // where v2_tau_val = v2_rho_tau * rho_k + v2_gamma_tau * gamma_k + v2_tau_tau * tau_k
+            //
+            // N.B. this block MUST come after the adjoint above. ∂ᵢφ_m ∂ᵢφ_n is already
+            // symmetric in (m, n), so running it through the adjoint would double it.
+            // dft_integrators::rks_integrator places its τ term after its own adjoint for the
+            // same reason; compute_V and this routine therefore agree term by term.
+            //
+            // The leading 1/2 matches the 1/2 carried by the ρ-row terms: V_TAU_A is stored
+            // as 1/2 ∂f/∂τ (LibXCfunctional.cc) while the second derivatives from xc_mgga_fxc
+            // are stored bare, so d(V_TAU_A)/dλ = 1/2 (f_τρ dρ + f_τγ dγ + f_ττ dτ)
+            //                                     = (f_τρ ρk + f_τγ γk + f_ττ τk),
+            // and Vx returns 1/2 dV/dλ.
+            if (ansatz >= 2) {
+                auto v2_rho_tau = vals["V_RHO_A_TAU_A"]->pointer();
+                auto v2_gamma_tau = vals["V_GAMMA_AA_TAU_A"]->pointer();
+                auto v2_tau_tau = vals["V_TAU_A_TAU_A"]->pointer();
+
+                double** phi_w[3] = {phi_x, phi_y, phi_z};
+                for (int idir = 0; idir < 3; idir++) {
+                    for (int P = 0; P < npoints; P++) {
+                        std::fill(Tp[P], Tp[P] + nlocal, 0.0);
+                        if (rho_a[P] < v2_rho_cutoff_) continue;
+                        double v2_tau_val = v2_rho_tau[P] * rho_k[P] + v2_gamma_tau[P] * gamma_k[P] + v2_tau_tau[P] * tau_k[P];
+                        C_DAXPY(nlocal, 0.5 * w[P] * v2_tau_val, phi_w[idir][P], 1, Tp[P], 1);
+                    }
+                    // Accumulate ∂ᵢφᵀ · T into Vx_local (beta=1.0 to add to existing)
+                    C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_w[idir][0], coll_funcs,
+                            Tp[0], max_functions, 1.0, Vx_localp[0], max_functions);
                 }
             }
 
@@ -2718,6 +2910,7 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
     timer_off("RV: Form Vx");
 }
 SharedMatrix RV::compute_gradient() {
+    ensure_workspaces();
     // => Validation <= //
     if ((D_AO_.size() != 1)) throw PSIEXCEPTION("V: RKS should have only one D Matrix");
 
@@ -3350,6 +3543,7 @@ SharedMatrix RV::compute_gradient() {
 
 SharedMatrix RV::compute_hessian() {
     throw_if_cuest_unsupported("The RKS analytic XC Hessian");
+    ensure_workspaces();
     // => Validation <=
     if (functional_->is_gga() || functional_->is_meta())
         throw PSIEXCEPTION("Hessians for GGA and meta GGA functionals are not yet implemented.");
@@ -3839,19 +4033,17 @@ UV::UV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> pr
 UV::~UV() {}
 void UV::initialize() {
     VBase::initialize();
-    int max_points = grid_->max_points();
-    int max_functions = grid_->max_functions();
-    for (size_t i = 0; i < num_threads_; i++) {
-        // Need a points worker per thread
-        std::shared_ptr<PointFunctions> point_tmp = std::make_shared<UKSFunctions>(primary_, max_points, max_functions);
-        point_tmp->set_ansatz(functional_->ansatz());
-        point_tmp->set_cache_map(&cache_map_);
-        point_workers_.push_back(point_tmp);
-    }
+}
+std::shared_ptr<PointFunctions> UV::make_point_worker() const {
+    auto worker = std::make_shared<UKSFunctions>(primary_, grid_->max_points(), grid_->max_functions());
+    worker->set_ansatz(functional_->ansatz());
+    if (D_AO_.size() == 2) worker->set_pointers(D_AO_[0], D_AO_[1]);
+    return worker;
 }
 void UV::finalize() { VBase::finalize(); }
 void UV::print_header() const { VBase::print_header(); }
 void UV::compute_V(std::vector<SharedMatrix> ret) {
+    ensure_workspaces();
     // => Validate object <=
     timer_on("UV: Form V");
     if ((D_AO_.size() != 2) || (ret.size() != 2)) {
@@ -4814,6 +5006,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 }
 std::vector<SharedMatrix> UV::compute_fock_derivatives() {
     throw_if_cuest_unsupported("UKS Fock derivatives (compute_fock_derivatives)");
+    ensure_workspaces();
     timer_on("UV: Form Fx");
 
     int natoms = primary_->molecule()->natom();
@@ -5124,6 +5317,7 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
 }
 void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret) {
     throw_if_cuest_unsupported("The UKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
+    ensure_workspaces();
     timer_on("UV: Form Vx");
 
     // => Validate object / inputs <=
@@ -5637,6 +5831,7 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
     timer_off("UV: Form Vx");
 }
 SharedMatrix UV::compute_gradient() {
+    ensure_workspaces();
     // => Validation <= //
     if ((D_AO_.size() != 2)) throw PSIEXCEPTION("gradient: UKS should have two D Matrices");
     // Build the target gradient Matrix
@@ -6676,6 +6871,7 @@ SharedMatrix UV::compute_gradient() {
 }
 SharedMatrix UV::compute_hessian() {
     throw_if_cuest_unsupported("The UKS analytic XC Hessian");
+    ensure_workspaces();
     // => Validation <=
     if (functional_->is_gga() || functional_->is_meta())
         throw PSIEXCEPTION("Hessians for GGA and meta GGA functionals are not yet implemented.");

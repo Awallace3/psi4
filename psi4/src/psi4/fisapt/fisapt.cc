@@ -32,6 +32,7 @@
 #include <ctime>
 #include <functional>
 #include <set>
+#include "psi4/libscf_solver/rhf.h"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -43,6 +44,7 @@
 #include "psi4/libcubeprop/csg.h"
 #include "psi4/libdiis/diismanager.h"
 #include "psi4/libfock/jk.h"
+#include "psi4/libfunctional/superfunctional.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/extern.h"
 #include "psi4/libmints/factory.h"
@@ -187,7 +189,6 @@ void FISAPT::partition() {
     auto QF = std::make_shared<Matrix>("QF", 3, na);
     double** QFp = QF->pointer();
     double** Qp = matrices_["Qocc"]->pointer();
-
     for (int ind = 0; ind < indA.size(); ind++) {
         for (int a = 0; a < na; a++) {
             QFp[0][a] += Qp[indA[ind]][a];
@@ -290,7 +291,6 @@ void FISAPT::partition() {
     } else {
         throw PSIEXCEPTION("FISAPT: Unrecognized FISAPT_LINK_SELECTION option.");
     }
-
     outfile->Printf("    Total Link Bonds = %zu\n\n", link_orbs.size());
 
     if (link_orbs.size()) {
@@ -473,6 +473,7 @@ void FISAPT::partition() {
         QBvals.push_back(std::pair<double, int>(QFp[1][a], a));
     }
     std::sort(QBvals.begin(), QBvals.end(), std::greater<std::pair<double, int> >());
+
     for (int ind = 0; ind < RB2; ind++) {
         int a = QBvals[ind].second;
         orbsB.push_back(a);
@@ -507,9 +508,6 @@ void FISAPT::partition() {
     matrices_["LoccC"]->set_name("LoccC");
     matrices_["LoccL"]->set_name("LoccL");
 
-    // matrices_["LoccA"]->print();
-    // matrices_["LoccB"]->print();
-    // matrices_["LoccC"]->print();
 
     // => Summary <= //
 
@@ -558,6 +556,7 @@ void FISAPT::kinetic() {
     matrices_["T"] = std::make_shared<Matrix>("T", nm, nm);
     Tint->compute(matrices_["T"]);
 }
+
 
 void FISAPT::nuclear() {
     outfile->Printf("  ==> Nuclear Integrals <==\n\n");
@@ -676,144 +675,17 @@ void FISAPT::nuclear() {
         }
     }
 
-    // => External potential <= //
-
-    std::vector<std::shared_ptr<ExternalPotential>> pot_list;
-    std::vector<int> pot_ids;
-
-    // this is where any "external potential C" goes... any common potential felt by all subsystems
-
-    if (reference_->has_potential_variable("C")) {
-        
-        pot_list.push_back(reference_->potential_variable("C"));
-        pot_ids.push_back(2); // code 2 == C
-
-        if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY") == false && reference_->nirrep() != 1)
-            throw PSIEXCEPTION("SCF: External Fields are not consistent with symmetry. Set symmetry c1.");
-
-        std::shared_ptr<Matrix> V_extern = reference_->potential_variable("C")->computePotentialMatrix(primary_);
-
-        if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY")) {
-            // Attempt to apply symmetry. No error checking is performed.
-            std::shared_ptr<Matrix> V_extern_sym = reference_->matrix_factory()->create_shared_matrix("External Potential");
-            V_extern_sym->apply_symmetry(V_extern, reference_->aotoso());
-            V_extern = V_extern_sym;
-        }
-
-        if (reference_->get_print()) {
-            reference_->potential_variable("C")->set_print(reference_->get_print());
-            outfile->Printf("  External Potential C:\n");
-            reference_->potential_variable("C")->print();
-        }
-
-        if (reference_->get_print() > 3) V_extern->print();
-
-
-        // Save external potential to add to one-electron SCF potential
-        matrices_["VE"] = V_extern;
-
-    }
-
-    std::vector<std::string> subsystem_labels = {"A", "B"};
-    std::vector<int> potential_ids = {0, 1};
-
-    for (int i=0; i<2; i++) {
-        if (reference_->has_potential_variable(subsystem_labels[i])) {
-            
-            pot_list.push_back(reference_->potential_variable(subsystem_labels[i]));
-            pot_ids.push_back(potential_ids[i]);
-
-            if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY") == false && reference_->nirrep() != 1)
-                throw PSIEXCEPTION("SCF: External Fields are not consistent with symmetry. Set symmetry c1.");
-
-            std::shared_ptr<Matrix> V_extern = reference_->potential_variable(subsystem_labels[i])->computePotentialMatrix(primary_);
-
-            if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY")) {
-                // Attempt to apply symmetry. No error checking is performed.
-                std::shared_ptr<Matrix> V_extern_sym = reference_->matrix_factory()->create_shared_matrix("External Potential");
-                V_extern_sym->apply_symmetry(V_extern, reference_->aotoso());
-                V_extern = V_extern_sym;
-            }
-
-            if (reference_->get_print()) {
-                reference_->potential_variable(subsystem_labels[i])->set_print(reference_->get_print());
-                outfile->Printf("  External Potential " + subsystem_labels[i] + ":\n");
-                reference_->potential_variable(subsystem_labels[i])->print();
-            }
-            if (reference_->get_print() > 3) V_extern->print();
-
-            matrices_["V" + subsystem_labels[i]]->add(V_extern);
-            matrices_["V" + subsystem_labels[i] + "_extern"] = V_extern;
-        }
-    }
 
     // are there any external potentials? If so, we need all QM atoms to feel their effects in the nuclear 
     // repulsion energy.  
     // Apparently, we were using C full strength, but the others I think get scaled by 0.5 because Rob counts
     // A->B and B->A separately and adds them (see a few lines up this fn...maybe due to how FSAPT files are written) 
-
-    if (pot_list.size() > 0) { 
-
-        for (int A = 0; A < mol->nfragments(); A++) {
-            outfile->Printf("           Old Nuclear Repulsion %c: %24.16E [Eh]\n", 'A'+A, Enucsp[A][A]);
-        }
-
-        // First compute mol-extern interaction
-        // a maximum of 3 external potentials and 3 fragments
-        auto extern_mol_IE_mat = std::make_shared<Matrix>("extern_mol_IE", 3, 3);
-        auto extern_mol_IE_matp = extern_mol_IE_mat->pointer();
-
-        std::vector<int> none;
-        std::vector<int> frag_list(1);
-        double Enuc_extern;
-        char frag = '@'; // Next characters are 'A', 'B', 'C'
-        for (int p = 0; p < pot_list.size(); p++) {
-            for (int A = 0; A < mol->nfragments(); A++) {
-                frag++;
-                frag_list[0] = A;
-                auto mol_frag = mol->extract_subsets(frag_list, none);
-                Enuc_extern = pot_list[p]->computeNuclearEnergy(mol_frag);
-                Etot += Enuc_extern;
-
-                Enucsp[A][pot_ids[p]] += Enuc_extern * 0.5;
-                Enucsp[pot_ids[p]][A] += Enuc_extern * 0.5;
-
-                extern_mol_IE_matp[pot_ids[p]][A] = Enuc_extern;
-
-            } // end frag loop
-        } // end pot loop
-    
-        for (int A = 0; A < mol->nfragments(); A++) {
-            outfile->Printf("       Updated Nuclear Repulsion %c: %24.16E [Eh]\n", 'A'+A, Enucsp[A][A]);
-        }
-
-        outfile->Printf("\n");
-
-        matrices_["extern_mol_IE"] = extern_mol_IE_mat; // save interaction energy between external potential and molecule
-
-        // Now compute extern-extern interaction
-        // We store the interaction energy between the external potentials in A, B, and C.
-        auto extern_extern_IE_mat = std::make_shared<Matrix>("extern_extern_IE", 3, 3);
-        double** extern_extern_IE_matp = extern_extern_IE_mat->pointer();
-        double extern_extern_IE = 0.0;
-        for (int p1 = 0; p1 < pot_list.size(); p1++) {
-            for (int p2 = p1+1; p2 < pot_list.size(); p2++) {
-
-                double IE = pot_list[p1]->computeExternExternInteraction(pot_list[p2]);
-                // store half the interaction so that Eij + Eji = Etotal
-                extern_extern_IE_matp[pot_ids[p1]][pot_ids[p2]] = IE * 0.5;
-                extern_extern_IE_matp[pot_ids[p2]][pot_ids[p1]] = IE * 0.5;
-                extern_extern_IE += IE;
-
-                outfile->Printf("    Interaction Energy between External Potentials %c and %c: %24.16E [Eh]\n",
-                                'A'+pot_ids[p1], 'A'+pot_ids[p2], IE);
-            }
-        }
-
-        outfile->Printf("\n");
-        matrices_["extern_extern_IE"] = extern_extern_IE_mat;
-
-    }
+    matrices_["Enucs"] = Enucs;
+    Etot += psi::sapt_nuclear_external_potential_matrix(
+        reference_,
+        matrices_,
+        options_
+    );
 
     // => Print <= //
 
@@ -1243,9 +1115,6 @@ void FISAPT::unify() {
         vectors_["ZA"] = ZA;
         vectors_["ZB"] = ZB;
         vectors_["ZC"] = ZC;
-        vectors_["ZA"]->print();
-        vectors_["ZB"]->print();
-        vectors_["ZC"]->print();
         for (int i = 0; i < nlink; i++) {
           link_orbs.push_back(0);
           for (int k = 0; k < nm; k++) {
@@ -2387,16 +2256,13 @@ void FISAPT::elst() {
     for (int k = 0; k < Elst10_terms.size(); k++) {
         Elst10 += Elst10_terms[k];
     }
-    // for (int k = 0; k < Elst10_terms.size(); k++) {
-    //    outfile->Printf("    Elst10,r (%1d)        = %18.12lf [Eh]\n",k+1,Elst10_terms[k]);
-    //}
 
     scalars_["Elst10,r"] = Elst10;
     outfile->Printf("    Elst10,r            = %18.12lf [Eh]\n", Elst10);
 
     // External potential interactions
     if (reference_->has_potential_variable("A") && reference_->has_potential_variable("B")) {
-        // Add the interaction between the external potenitals in A and B
+        // Add the interaction between the external potentials in A and B
         // Multiply by 2 to get the full A-B + B-A interaction energy
         scalars_["Extern-Extern"] = matrices_["extern_extern_IE"]->get(0, 1)*2.0; 
         outfile->Printf("    Extern-Extern       = %18.12lf [Eh]\n", scalars_["Extern-Extern"]);
@@ -4283,7 +4149,7 @@ std::shared_ptr<Matrix> FISAPT::build_exch_ind_pot_avg(std::map<std::string, std
 // Compute total dispersion contribution
 // This definition is NOT appropriate for the SAOn/SIAOn ISAPT variants, but it is not called in an ISAPT workflow (FISAPT::fdisp is).
 void FISAPT::disp(std::map<std::string, SharedMatrix> matrix_cache, std::map<std::string, SharedVector> vector_cache,
-                  bool do_print) {
+              bool do_print) {
     if (do_print) {
         outfile->Printf("  ==> Dispersion <==\n\n");
     }
@@ -5385,6 +5251,9 @@ void FISAPT::flocalize() {
         int nf = matrices_["Cfocc0A"]->colspi()[0];
         int na = matrices_["Caocc0A"]->colspi()[0];
         int nm = nf + na;
+        outfile->Printf("    Number of frozen core orbitals: %d\n", nf);
+        outfile->Printf("    Number of active occupied orbitals: %d\n", na);
+        outfile->Printf("    Total number of occupied orbitals: %d\n\n", nm);
 
         std::vector<int> ranges;
         ranges.push_back(0);
@@ -5768,8 +5637,15 @@ void FISAPT::felst() {
     }
 
 
-    // Prepare DFHelper object for the next module
+    // Prepare DFHelper object for the next module.  clear_spaces() drops the
+    // spaces and the transformation order but not the transformations
+    // themselves, so without this the next transform() would rebuild the order
+    // from the transformations registered here and recompute them against
+    // whatever spaces the next module binds to the same labels -- redundant
+    // work whose output is appended to, and then discarded from, the scratch
+    // file this pass already wrote.
     dfh_->clear_spaces();
+    dfh_->clear_transformations();
 
     // => Summation <= //
 
@@ -6005,8 +5881,21 @@ void FISAPT::fexch() {
         outfile->Printf("    Scaling F-SAPT Exch-Ind and Exch-Disp by %11.3E \n\n", sSAPT0_scale_);
     }
 
-    // Prepare DFHelper object for the next module
+    // Prepare DFHelper object for the next module.  clear_spaces() drops the
+    // spaces and the transformation order but not the transformations
+    // themselves, so without this the next transform() would rebuild the order
+    // from the transformations registered here and recompute them against
+    // whatever spaces the next module binds to the same labels -- redundant
+    // work whose output is appended to, and then discarded from, the scratch
+    // file this pass already wrote.
     dfh_->clear_spaces();
+    dfh_->clear_transformations();
+}
+
+void FISAPT::set_cpks_monomers(SharedWavefunction A, SharedWavefunction B) {
+    cpks_A_ = std::dynamic_pointer_cast<scf::RHF>(A);
+    cpks_B_ = std::dynamic_pointer_cast<scf::RHF>(B);
+    if (!cpks_A_ || !cpks_B_) throw PSIEXCEPTION("F-SAPT coupled KS induction requires RHF/RKS monomers.");
 }
 
 // Compute fragment-fragment partitioning of induction contribution
@@ -6017,6 +5906,8 @@ void FISAPT::find() {
 
     bool ind_resp = options_.get_bool("FISAPT_FSAPT_IND_RESPONSE");
     bool ind_scale = options_.get_bool("FISAPT_FSAPT_IND_SCALE");
+    // Set by SAPT(DFT): solve with the monomer SCF Hessians instead of gap + 4J - K - K^T.
+    bool ind_xc = cpks_A_ != nullptr;
     std::string link_assignment = options_.get_str("FISAPT_LINK_ASSIGNMENT");
 
     // => Sizing <= //
@@ -6314,6 +6205,7 @@ void FISAPT::find() {
 
         K_O->transpose_this();
     }
+
     double** wATp = wAT->pointer();
     double** uATp = uAT->pointer();
     double** wBTp = wBT->pointer();
@@ -6502,6 +6394,7 @@ void FISAPT::find() {
 
     if (ind_resp) {
         outfile->Printf("  COUPLED INDUCTION (You asked for it!):\n\n");
+        if (ind_xc) outfile->Printf("    Response Hessian: monomer SCF (XC kernel included)\n\n");
 
         // ==> Coupled Targets <== //
 
@@ -6531,99 +6424,125 @@ void FISAPT::find() {
         double Indr_AB = 0.0;
         double Indr_BA = 0.0;
 
+        // => Source batching <= //
+
+        // All sources share one Hessian per monomer, so they are solved together and each
+        // H*p product (JK, and for KS the XC-kernel grid pass) covers the whole batch.
+        // Per source and monomer a product holds about 8 nso^2 doubles (D, J, K, K^T, Vx,
+        // C_right, temporaries); the batch may use a tenth of the memory budget.
+        int nC = std::max(nA + na1 + 1, nB + nb1 + 1); // add one for external potential
+        size_t nso_batch = primary_->nbf();
+        size_t per_source = 2 * 8 * nso_batch * nso_batch;
+        size_t nbatch = std::max<size_t>(1, std::min<size_t>((size_t)nC, (size_t)(0.1 * doubles_) / per_source));
+        if (options_.get_int("FISAPT_FSAPT_IND_BATCH") > 0)
+            nbatch = std::min<size_t>((size_t)nC, (size_t)options_.get_int("FISAPT_FSAPT_IND_BATCH"));
+        outfile->Printf("    Sources per batch: %zu of %d (%.1f MiB of product buffers)\n\n", nbatch, nC,
+                        nbatch * per_source * 8.0 / 1048576.0);
+
         // => JK Object <= //
 
         // TODO: Account for 2-index overhead in memory
-        auto nso = primary_->nbf();
-        auto jk_memory = (long int)doubles_;
-        jk_memory -= 24 * nso * nso;
-        jk_memory -= 4 * na * nso;
-        jk_memory -= 4 * nb * nso;
-        if (jk_memory < 0L) {
-            throw PSIEXCEPTION("Too little static memory for FISAPT::induction");
+        std::shared_ptr<JK> jk;
+        if (!ind_xc) {
+            auto nso = primary_->nbf();
+            auto jk_memory = (long int)doubles_;
+            jk_memory -= (long int)(nbatch * per_source);
+            jk_memory -= 24 * nso * nso;
+            jk_memory -= 4 * na * nso;
+            jk_memory -= 4 * nb * nso;
+            if (jk_memory < 0L) {
+                throw PSIEXCEPTION("Too little static memory for FISAPT::induction");
+            }
+
+            jk = JK::build_JK(primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, false, (size_t)jk_memory);
+
+            jk->set_memory((size_t)jk_memory);
+            jk->set_do_J(true);
+            jk->set_do_K(true);
+            jk->initialize();
+            jk->print_header();
         }
-
-        std::shared_ptr<JK> jk =
-            JK::build_JK(primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, false, (size_t)jk_memory);
-
-        jk->set_memory((size_t)jk_memory);
-        jk->set_do_J(true);
-        jk->set_do_K(true);
-        jk->initialize();
-        jk->print_header();
 
         // ==> Master Loop over perturbing atoms <== //
 
-        int nC = std::max(nA + na1 + 1, nB + nb1 + 1); // add one for external potential
+        auto cphf = std::make_shared<CPHF_FISAPT>();
+        cphf->delta_ = options_.get_double("CPHF_R_CONVERGENCE");
+        cphf->maxiter_ = options_.get_int("MAXITER");
+        cphf->jk_ = jk;
+        cphf->w_A_ = wB;  // Reversal of convention
+        cphf->w_B_ = wA;
+        cphf->Cocc_A_ = Cocc_A;
+        cphf->Cvir_A_ = Cvir_A;
+        cphf->Cocc_B_ = Cocc_B;
+        cphf->Cvir_B_ = Cvir_B;
+        cphf->eps_occ_A_ = eps_occ_A;
+        cphf->eps_vir_A_ = eps_vir_A;
+        cphf->eps_occ_B_ = eps_occ_B;
+        cphf->eps_vir_B_ = eps_vir_B;
+        if (ind_xc) {
+            cphf->monomer_A_ = cpks_A_;
+            cphf->monomer_B_ = cpks_B_;
+        }
 
-        for (size_t C = 0; C < nC; C++) {
-            if (C < nB + nb1) dfh_->fill_tensor("WBar", wB, {C, C + 1});
-            if (C < nA + na1) dfh_->fill_tensor("WAbs", wB, {C, C + 1});
-
-            outfile->Printf("    Responses for (A <- Source B = %3zu) and (B <- Source A = %3zu)\n\n",
-                            (C < nB + nb1 ? C : nB + nb1), (C < nA + na1 ? C : nA + na1));
-
-            auto cphf = std::make_shared<CPHF_FISAPT>();
-
-            // Effective constructor
-            cphf->delta_ = options_.get_double("CPHF_R_CONVERGENCE");
-            cphf->maxiter_ = options_.get_int("MAXITER");
-            cphf->jk_ = jk;
-
-            cphf->w_A_ = wB;  // Reversal of convention
-            cphf->Cocc_A_ = Cocc_A;
-            cphf->Cvir_A_ = Cvir_A;
-            cphf->eps_occ_A_ = eps_occ_A;
-            cphf->eps_vir_A_ = eps_vir_A;
-
-            cphf->w_B_ = wA;  // Reversal of convention
-            cphf->Cocc_B_ = Cocc_B;
-            cphf->Cvir_B_ = Cvir_B;
-            cphf->eps_occ_B_ = eps_occ_B;
-            cphf->eps_vir_B_ = eps_vir_B;
-
-            // Gogo CPKS
-            cphf->compute_cphf();
-
-            xA = cphf->x_A_;
-            xB = cphf->x_B_;
-
-            xA->scale(-1.0);
-            xB->scale(-1.0);
-
-            if (C < nB + nb1 + 1) {
-                // Backtransform the amplitude to LO
-                std::shared_ptr<Matrix> x2A = linalg::doublet(Uocc_A, xA, true, false);
-                double** x2Ap = x2A->pointer();
-
-                // Zip up the Ind20 contributions
-                for (int a = 0; a < na; a++) {
-                    double Jval = 2.0 * C_DDOT(nr, x2Ap[a], 1, wBTp[a], 1);
-                    double Kval = 2.0 * C_DDOT(nr, x2Ap[a], 1, uBTp[a], 1);
-                    Ind20r_AB_termsp[a][C] = Jval;
-                    Ind20r_AB += Jval;
-                    ExchInd20r_AB_termsp[a][C] = Kval;
-                    ExchInd20r_AB += Kval;
-                    Indr_AB_termsp[a][C] = Jval + Kval;
-                    Indr_AB += Jval + Kval;
-                }
+        for (size_t C0 = 0; C0 < (size_t)nC; C0 += nbatch) {
+            size_t C1 = std::min((size_t)nC, C0 + nbatch);
+            // Sources past one side's range (including the external slot) are zero.
+            cphf->w_A_batch_.clear();
+            cphf->w_B_batch_.clear();
+            for (size_t C = C0; C < C1; C++) {
+                auto wBc = std::make_shared<Matrix>("wB", na, nr);
+                auto wAc = std::make_shared<Matrix>("wA", nb, ns);
+                if (C < nB + nb1 + 1) dfh_->fill_tensor("WBar", wBc, {C, C + 1});
+                if (C < nA + na1 + 1) dfh_->fill_tensor("WAbs", wAc, {C, C + 1});
+                cphf->w_A_batch_.push_back(wBc);  // Reversal of convention
+                cphf->w_B_batch_.push_back(wAc);
             }
 
-            if (C < nA + na1 + 1) {
-                // Backtransform the amplitude to LO
-                std::shared_ptr<Matrix> x2B = linalg::doublet(Uocc_B, xB, true, false);
-                double** x2Bp = x2B->pointer();
+            outfile->Printf("    Responses for sources %3zu-%3zu (A <- B, B <- A)\n\n", C0, C1 - 1);
 
-                // Zip up the Ind20 contributions
-                for (int b = 0; b < nb; b++) {
-                    double Jval = 2.0 * C_DDOT(ns, x2Bp[b], 1, wATp[b], 1);
-                    double Kval = 2.0 * C_DDOT(ns, x2Bp[b], 1, uATp[b], 1);
-                    Ind20r_BA_termsp[C][b] = Jval;
-                    Ind20r_BA += Jval;
-                    ExchInd20r_BA_termsp[C][b] = Kval;
-                    ExchInd20r_BA += Kval;
-                    Indr_BA_termsp[C][b] = Jval + Kval;
-                    Indr_BA += Jval + Kval;
+            cphf->compute_cphf_batch();
+
+            for (size_t C = C0; C < C1; C++) {
+                xA = cphf->x_A_batch_[C - C0];
+                xB = cphf->x_B_batch_[C - C0];
+                // PCG solves H x = w; the induced amplitudes are -x.
+                xA->scale(-1.0);
+                xB->scale(-1.0);
+
+                if (C < nB + nb1 + 1) {
+                    // Backtransform the amplitude to LO
+                    std::shared_ptr<Matrix> x2A = linalg::doublet(Uocc_A, xA, true, false);
+                    double** x2Ap = x2A->pointer();
+
+                    // Zip up the Ind20 contributions
+                    for (int a = 0; a < na; a++) {
+                        double Jval = 2.0 * C_DDOT(nr, x2Ap[a], 1, wBTp[a], 1);
+                        double Kval = 2.0 * C_DDOT(nr, x2Ap[a], 1, uBTp[a], 1);
+                        Ind20r_AB_termsp[a][C] = Jval;
+                        Ind20r_AB += Jval;
+                        ExchInd20r_AB_termsp[a][C] = Kval;
+                        ExchInd20r_AB += Kval;
+                        Indr_AB_termsp[a][C] = Jval + Kval;
+                        Indr_AB += Jval + Kval;
+                    }
+                }
+
+                if (C < nA + na1 + 1) {
+                    // Backtransform the amplitude to LO
+                    std::shared_ptr<Matrix> x2B = linalg::doublet(Uocc_B, xB, true, false);
+                    double** x2Bp = x2B->pointer();
+
+                    // Zip up the Ind20 contributions
+                    for (int b = 0; b < nb; b++) {
+                        double Jval = 2.0 * C_DDOT(ns, x2Bp[b], 1, wATp[b], 1);
+                        double Kval = 2.0 * C_DDOT(ns, x2Bp[b], 1, uATp[b], 1);
+                        Ind20r_BA_termsp[C][b] = Jval;
+                        Ind20r_BA += Jval;
+                        ExchInd20r_BA_termsp[C][b] = Kval;
+                        ExchInd20r_BA += Kval;
+                        Indr_BA_termsp[C][b] = Jval + Kval;
+                        Indr_BA += Jval + Kval;
+                    }
                 }
             }
         }
@@ -6642,6 +6561,17 @@ void FISAPT::find() {
         // fflush(outfile);
 
         Ind = Ind20r + ExchInd20r;
+        if (ind_xc) {
+            // The sources must sum to the SAPT(DFT) coupled induction. A mismatch means this solve
+            // used a different kernel than the canonical one (e.g. kernel options toggled only
+            // around the canonical solve), and the fragments would partition some other quantity.
+            double ref = scalars_["Ind20,r"] + scalars_["Exch-Ind20,r"];
+            if (std::fabs(Ind - ref) > std::max(1.0e-5 * std::fabs(ref), 1.0e-9)) {
+                throw PSIEXCEPTION("F-SAPT coupled KS induction (" + std::to_string(Ind) +
+                                   " Eh) does not sum to the SAPT(DFT) induction (" + std::to_string(ref) +
+                                   " Eh); the response kernels differ.");
+            }
+        }
         Ind_AB_terms = Indr_AB_terms;
         Ind_BA_terms = Indr_BA_terms;
     }
@@ -6650,9 +6580,14 @@ void FISAPT::find() {
 
     if (ind_scale) {
         double dHF = 0.0;
-        if (scalars_["HF"] != 0.0) {
+        // When coming from SAPT(DFT), we want a dHF from SAPT0 terms, so check it this scalar, 'SAPT0 dHF' exists, and if not, compute, but log that we're doing so.
+        if (scalars_.find("SAPT0 dHF") != scalars_.end()) {
+            dHF = scalars_["SAPT0 dHF"];
+            outfile->Printf("    Using SAPT0 dHF for induction scaling: %11.3E [Eh]\n", dHF);
+        } else if (scalars_["HF"] != 0.0) {
             dHF = scalars_["HF"] - scalars_["Elst10,r"] - scalars_["Exch10"] - scalars_["Ind20,r"] -
                   scalars_["Exch-Ind20,r"];
+            outfile->Printf("    No provided dHF correction found; using (HF - Elst10,r - Exch10 - Ind20,r - Exch-Ind20,r) for induction scaling: %11.3E [Eh]\n", dHF);
         }
         double IndHF = scalars_["Ind20,r"] + scalars_["Exch-Ind20,r"] + dHF;
         double IndSAPT0 = scalars_["Ind20,r"] + scalars_["Exch-Ind20,r"];
@@ -6838,6 +6773,13 @@ void FISAPT::fdisp() {
 
     bool parperp = options_.get_bool("FISAPT_EXCH_PARPERP");
 
+    // The blocked kernel covers everything but the extra parallel/perpendicular
+    // link-orbital term, which stays on the pair loop.
+    bool blocked = options_.get_str("FISAPT_FDISP_ALGORITHM") == "BLOCKED" &&
+                   !(na1 != na && parperp);
+
+    timer_on("F-SAPT Disp Setup");
+
     std::shared_ptr<Matrix> Caocc_A = matrices_["Caocc0A"];
     std::shared_ptr<Matrix> Caocc_B = matrices_["Caocc0B"];
     std::shared_ptr<Matrix> Cavir_A = matrices_["Cvir0A"];
@@ -6926,6 +6868,7 @@ void FISAPT::fdisp() {
     std::shared_ptr<Matrix> Sbr = linalg::triplet(Caocc_B, S, Cavir_A, true, false, false);
 
     std::shared_ptr<Matrix> Qbr(Jbr->clone());
+
     Qbr->zero();
     Qbr->add(Jbr);
     Qbr->add(Kbr);
@@ -7023,6 +6966,7 @@ void FISAPT::fdisp() {
     dfh->add_space("s3", Cs[9]);
     dfh->add_space("a4", Cs[10]);
     dfh->add_space("b4", Cs[11]);
+
 
     dfh->add_transformation("Aar", "r", "a");
     dfh->add_transformation("Abs", "s", "b");
@@ -7125,25 +7069,45 @@ void FISAPT::fdisp() {
     // => Blocking ... figure out how big a tensor slice to handle at a time <= //
 
     long int overhead = 0L;
-    overhead += 5L * nT * na * nb; // Tab, Vab, T2ab, V2ab, and Iab work arrays below
     if ((link_assignment == "SAO0" || link_assignment == "SAO1" || link_assignment == "SAO2" || link_assignment == "SIAO0" || link_assignment == "SIAO1" || link_assignment == "SIAO2") && parperp) {
         overhead += 4L * na * ns + 4L * nb * nr + 4L * na * nr + 4L * nb * ns; // Sas, Sbr, sBar, sAbs, Qas, Qbr, Qar, Qbs
     }
     else {
         overhead += 2L * na * ns + 2L * nb * nr + 2L * na * nr + 2L * nb * ns; // Sas, Sbr, sBar, sAbs, Qas, Qbr, Qar, Qbs
     }
-    // the next few matrices allocated here don't take too much room (but might if large numbers of threads)
-    overhead += 2L * na * nb * (nT + 1); // E_disp20 and E_exch_disp20 thread work and final matrices
-    overhead += 1L * sna * snb * (nT + 1); // sE_exch_disp20 thread work and final matrices
     overhead += 1L * (nA + nfa + na) * (nB + nfb + nb); // Disp_AB
     overhead += 1L * (snA + snfa + sna) * (snB + snfb + snb); // sDisp_AB
     // account for a few of the smaller matrices already defined, but not exhaustively
     overhead += 12L * nn * nn; // D, V, J, K, P, and C matrices for A and B (neglecting C)
+
+    // Edge, in virtual orbitals, of the blocked kernel's (r,s) compute block.  Its
+    // five work arrays are halved until they take at most a quarter of what is left,
+    // so a small memory budget shrinks the block rather than the DF blocking.
+    int blk_r = 1;
+    int blk_s = 1;
+    if (blocked) {
+        int edge = std::max(1, options_.get_int("FISAPT_FDISP_BLOCK"));
+        blk_r = std::min(edge, nr);
+        blk_s = std::min(edge, ns);
+        while ((blk_r > 1 || blk_s > 1) && 4L * 5L * blk_r * blk_s * na * nb > doubles_ - overhead) {
+            blk_r = std::max(1, blk_r / 2);
+            blk_s = std::max(1, blk_s / 2);
+        }
+        overhead += 5L * blk_r * blk_s * na * nb; // V, T, I, T2, V2 block work arrays below
+        overhead += 2L * na * nb + 1L * sna * snb; // E_disp20, E_exch_disp20, sE_exch_disp20
+        overhead += 2L * na * nr + 2L * nb * ns; // Qbr, Sbr, SAbs, Qbs transposed for the kernel
+    } else {
+        overhead += 5L * nT * na * nb; // Tab, Vab, T2ab, V2ab, and Iab work arrays below
+        // the next few matrices allocated here don't take too much room (but might if large numbers of threads)
+        overhead += 2L * na * nb * (nT + 1); // E_disp20 and E_exch_disp20 thread work and final matrices
+        overhead += 1L * sna * snb * (nT + 1); // sE_exch_disp20 thread work and final matrices
+    }
     long int rem = doubles_ - overhead;
 
     outfile->Printf("    %ld doubles - %ld overhead leaves %ld for dispersion\n", doubles_, overhead, rem);
     
     if (rem < 0L) {
+        timer_off("F-SAPT Disp Setup");
         throw PSIEXCEPTION("Too little static memory for DFTSAPT::mp2_terms");
     }
 
@@ -7161,6 +7125,7 @@ void FISAPT::fdisp() {
     int max_r = (max_r_l > nr ? nr : (int) max_r_l);
     int max_s = (max_s_l > ns ? ns : (int) max_s_l);
     if (max_r < 1 || max_s < 1) {
+        timer_off("F-SAPT Disp Setup");
         throw PSIEXCEPTION("Too little dynamic memory for DFTSAPT::mp2_terms");
     }
     int nrblocks = (nr / max_r);
@@ -7169,7 +7134,14 @@ void FISAPT::fdisp() {
     if (ns % max_s) nsblocks++;
     outfile->Printf("    Processing a single (r,s) pair requires %ld doubles\n", cost_r * 2L);
     outfile->Printf("    %d values of r processed in %d blocks of %d\n", nr, nrblocks, max_r);
-    outfile->Printf("    %d values of s processed in %d blocks of %d\n\n", ns, nsblocks, max_s);
+    outfile->Printf("    %d values of s processed in %d blocks of %d\n", ns, nsblocks, max_s);
+    if (blocked) {
+        // The compute block never exceeds the DF block that feeds it.
+        blk_r = std::min(blk_r, max_r);
+        blk_s = std::min(blk_s, max_s);
+        outfile->Printf("    (r,s) contracted in compute blocks of %d x %d\n", blk_r, blk_s);
+    }
+    outfile->Printf("\n");
 
     // => Tensor Slices <= //
 
@@ -7189,7 +7161,7 @@ void FISAPT::fdisp() {
     std::vector<std::shared_ptr<Matrix> > T2ab;
     std::vector<std::shared_ptr<Matrix> > V2ab;
     std::vector<std::shared_ptr<Matrix> > Iab;
-    for (int t = 0; t < nT; t++) {
+    for (int t = 0; t < (blocked ? 0 : nT); t++) {
         Tab.push_back(std::make_shared<Matrix>("Tab", na, nb));
         Vab.push_back(std::make_shared<Matrix>("Vab", na, nb));
         T2ab.push_back(std::make_shared<Matrix>("T2ab", na, nb));
@@ -7270,7 +7242,7 @@ void FISAPT::fdisp() {
     std::vector<std::shared_ptr<Matrix> > E_exch_disp20_threads;
     std::vector<std::shared_ptr<Matrix> > sE_exch_disp20_threads;
     std::vector<std::shared_ptr<Matrix> > par_E_exch_disp20_threads;
-    for (int t = 0; t < nT; t++) {
+    for (int t = 0; t < (blocked ? 0 : nT); t++) {
         E_disp20_threads.push_back(std::make_shared<Matrix>("E_disp20", na, nb));
         E_exch_disp20_threads.push_back(std::make_shared<Matrix>("E_exch_disp20", na, nb));
         sE_exch_disp20_threads.push_back(std::make_shared<Matrix>("sE_exch_disp20", sna, snb));
@@ -7286,6 +7258,14 @@ void FISAPT::fdisp() {
     if (options_.get_bool("SSAPT0_SCALE")) {
         scale = sSAPT0_scale_;
     }
+
+    // Energy targets of the blocked kernel; the pair loop accumulates into the per-thread
+    // matrices above instead.
+    auto E_disp20_blk = std::make_shared<Matrix>("E_disp20", blocked ? na : 0, blocked ? nb : 0);
+    auto E_exch_disp20_blk = std::make_shared<Matrix>("E_exch_disp20", blocked ? na : 0, blocked ? nb : 0);
+
+    timer_off("F-SAPT Disp Setup");
+    timer_on("F-SAPT Disp Compute");
 
     // ==> Master Loop <== //
 
@@ -7462,6 +7442,173 @@ void FISAPT::fdisp() {
             }
         }
     }
+    else if (blocked) {
+        // => Blocked (r,s) kernel <= //
+        //
+        // A single (r,s) pair does O(na nb nQ) work with na and nb in the tens, so the pair
+        // loop below spends most of its time in a dozen tiny single-threaded BLAS calls per
+        // pair.  Here a blk_r x blk_s block of pairs is held as one row-major matrix,
+        //
+        //     V[(r,a),(s,b)] = sum_Q Aar[(r,a),Q] Abs[(s,b),Q] ,
+        //
+        // which is how the DF slices already sit in memory, so each DF contraction becomes
+        // one large threaded GEMM over the block.  The (s,a) x (r,b) half of the
+        // exchange-dispersion kernel comes out of its GEMMs in that layout; it is permuted
+        // into the (r,a) x (s,b) one together with the rank-one V,J,K terms, so a block
+        // takes three MO -> LO transforms (T, V of Disp20, V of Exch-Disp20) where the
+        // pair loop takes four per pair.
+        const size_t blk_size = (size_t)blk_r * blk_s * na * nb;
+        // Uninitialized: every array is written in full before it is read, and leaving
+        // first touch to the threaded kernels spreads the pages over the sockets.
+        std::unique_ptr<double[]> Vw(new double[blk_size]);
+        std::unique_ptr<double[]> Tw(new double[blk_size]);
+        std::unique_ptr<double[]> Iw(new double[blk_size]);
+        std::unique_ptr<double[]> T2w(new double[blk_size]);
+        std::unique_ptr<double[]> V2w(new double[blk_size]);
+        double* V = Vw.get();
+        double* T = Tw.get();
+        double* I = Iw.get();
+        double* T2 = T2w.get();
+        double* V2 = V2w.get();
+
+        // The rank-one terms read Qbr, Sbr, SAbs and Qbs along b; transposed once here so
+        // those reads are contiguous.
+        SharedMatrix QbrT = Qbr->transpose();
+        SharedMatrix SbrT = Sbr->transpose();
+        SharedMatrix SAbsT = SAbs->transpose();
+        SharedMatrix QbsT = Qbs->transpose();
+        double** QbrTp = QbrT->pointer();
+        double** SbrTp = SbrT->pointer();
+        double** SAbsTp = SAbsT->pointer();
+        double** QbsTp = QbsT->pointer();
+
+        double** E_dispp = E_disp20_blk->pointer();
+        double** E_exchp = E_exch_disp20_blk->pointer();
+
+        // Y[(r,a),(s,b)] = sum_a'b' UA[a',a] X[(r,a'),(s,b')] UB[b',b], through I.  With b
+        // the fastest index, X is a (nrb na nsb) x nb matrix, so the b' contraction is a
+        // single GEMM; the a' contraction is one GEMM per r.
+        auto to_lo = [&](double* X, double* Y, int nrb, int nsb) {
+            int N = nsb * nb;
+            C_DGEMM('N', 'N', nrb * na * nsb, nb, nb, 1.0, X, nb, UBp[0], nb, 0.0, I, nb);
+            for (int r = 0; r < nrb; r++) {
+                C_DGEMM('T', 'N', na, N, na, 1.0, UAp[0], na, I + (size_t)r * na * N, N, 0.0, Y + (size_t)r * na * N,
+                        N);
+            }
+        };
+
+        // E[a][b] += c sum_rs T2[(r,a),(s,b)] V2[(r,a),(s,b)]; each thread owns rows of E.
+        auto accumulate = [&](double** E, double c, int nrb, int nsb) {
+            size_t N = (size_t)nsb * nb;
+#pragma omp parallel for schedule(static)
+            for (int a = 0; a < na; a++) {
+                double* Ea = E[a];
+                for (int r = 0; r < nrb; r++) {
+                    const double* t = T2 + ((size_t)r * na + a) * N;
+                    const double* v = V2 + ((size_t)r * na + a) * N;
+                    for (int s = 0; s < nsb; s++) {
+                        for (int b = 0; b < nb; b++) {
+                            Ea[b] += c * t[s * nb + b] * v[s * nb + b];
+                        }
+                    }
+                }
+            }
+        };
+
+        for (size_t rstart = 0; rstart < nr; rstart += max_r) {
+            size_t nrblock = (rstart + max_r >= nr ? nr - rstart : max_r);
+
+            dfh->fill_tensor("Aar", Aar, {rstart, rstart + nrblock});
+            dfh->fill_tensor("Far", Dar, {rstart, rstart + nrblock});
+            dfh->fill_tensor("Bbr", Bbr, {rstart, rstart + nrblock});
+            dfh->fill_tensor("Cbr", Cbr, {rstart, rstart + nrblock});
+
+            for (size_t sstart = 0; sstart < ns; sstart += max_s) {
+                size_t nsblock = (sstart + max_s >= ns ? ns - sstart : max_s);
+
+                dfh->fill_tensor("Abs", Abs, {sstart, sstart + nsblock});
+                dfh->fill_tensor("Fbs", Dbs, {sstart, sstart + nsblock});
+                dfh->fill_tensor("Bas", Bas, {sstart, sstart + nsblock});
+                dfh->fill_tensor("Cas", Cas, {sstart, sstart + nsblock});
+
+                for (int r0 = 0; r0 < (int)nrblock; r0 += blk_r) {
+                    int nrb = std::min(blk_r, (int)nrblock - r0);
+                    for (int s0 = 0; s0 < (int)nsblock; s0 += blk_s) {
+                        int nsb = std::min(blk_s, (int)nsblock - s0);
+                        int M = nrb * na;
+                        int N = nsb * nb;
+                        int Ms = nsb * na;
+                        int Nr = nrb * nb;
+                        // First (global) r and s of this compute block.
+                        int rg0 = (int)rstart + r0;
+                        int sg0 = (int)sstart + s0;
+
+                        // => Amplitudes, Disp20 <= //
+
+                        C_DGEMM('N', 'T', M, N, nQ, 1.0, Aarp[r0 * na], nQ, Absp[s0 * nb], nQ, 0.0, V, N);
+
+#pragma omp parallel for collapse(2) schedule(static)
+                        for (int r = 0; r < nrb; r++) {
+                            for (int a = 0; a < na; a++) {
+                                const double* v = V + ((size_t)r * na + a) * N;
+                                double* t = T + ((size_t)r * na + a) * N;
+                                double ear = eap[a] - erp[rg0 + r];
+                                for (int s = 0; s < nsb; s++) {
+                                    double ears = ear - esp[sg0 + s];
+                                    for (int b = 0; b < nb; b++) {
+                                        t[s * nb + b] = v[s * nb + b] / (ears + ebp[b]);
+                                    }
+                                }
+                            }
+                        }
+
+                        to_lo(T, T2, nrb, nsb);
+                        to_lo(V, V2, nrb, nsb);
+                        accumulate(E_dispp, 4.0, nrb, nsb);
+
+                        // => Exch-Disp20 <= //
+
+                        // (r,a) x (s,b) half: Aar.Fbs + Far.Abs
+                        C_DGEMM('N', 'T', M, N, nQ, 1.0, Aarp[r0 * na], nQ, Dbsp[s0 * nb], nQ, 0.0, V, N);
+                        C_DGEMM('N', 'T', M, N, nQ, 1.0, Darp[r0 * na], nQ, Absp[s0 * nb], nQ, 1.0, V, N);
+
+                        // (s,a) x (r,b) half: Bas.Bbr + Cas.Cbr, into T (spent once T2 is formed)
+                        double* W = T;
+                        C_DGEMM('N', 'T', Ms, Nr, nQ, 1.0, Basp[s0 * na], nQ, Bbrp[r0 * nb], nQ, 0.0, W, Nr);
+                        C_DGEMM('N', 'T', Ms, Nr, nQ, 1.0, Casp[s0 * na], nQ, Cbrp[r0 * nb], nQ, 1.0, W, Nr);
+
+                        // V += W permuted to (r,a) x (s,b), plus the rank-one V,J,K terms
+#pragma omp parallel for collapse(2) schedule(static)
+                        for (int r = 0; r < nrb; r++) {
+                            for (int a = 0; a < na; a++) {
+                                int rg = rg0 + r;
+                                double* v = V + ((size_t)r * na + a) * N;
+                                double qar = Qarp[a][rg];
+                                double sbar = SBarp[a][rg];
+                                const double* qbr = QbrTp[rg];
+                                const double* sbr = SbrTp[rg];
+                                for (int s = 0; s < nsb; s++) {
+                                    int sg = sg0 + s;
+                                    const double* w = W + ((size_t)s * na + a) * Nr + (size_t)r * nb;
+                                    double sas = Sasp[a][sg];
+                                    double qas = Qasp[a][sg];
+                                    const double* sabs = SAbsTp[sg];
+                                    const double* qbs = QbsTp[sg];
+                                    double* vs = v + (size_t)s * nb;
+                                    for (int b = 0; b < nb; b++) {
+                                        vs[b] += w[b] + sas * qbr[b] + qas * sbr[b] + qar * sabs[b] + sbar * qbs[b];
+                                    }
+                                }
+                            }
+                        }
+
+                        to_lo(V, V2, nrb, nsb);
+                        accumulate(E_exchp, -2.0, nrb, nsb);
+                    }
+                }
+            }
+        }
+    }
     else {
         for (size_t rstart = 0; rstart < nr; rstart += max_r) {
             size_t nrblock = (rstart + max_r >= nr ? nr - rstart : max_r);
@@ -7556,12 +7703,27 @@ void FISAPT::fdisp() {
         }
     }
 
+    timer_off("F-SAPT Disp Compute");
+
     auto E_disp20 = std::make_shared<Matrix>("E_disp20", na, nb);
     auto E_exch_disp20 = std::make_shared<Matrix>("E_exch_disp20", na, nb);
     double** E_disp20p = E_disp20->pointer();
     double** E_exch_disp20p = E_exch_disp20->pointer();
 
-    for (int t = 0; t < nT; t++) {
+    if (blocked) {
+        E_disp20->add(E_disp20_blk);
+        E_exch_disp20->add(E_exch_disp20_blk);
+        Disp20 = 0.0;
+        ExchDisp20 = 0.0;
+        for (int a = 0; a < na; a++) {
+            for (int b = 0; b < nb; b++) {
+                Disp20 += E_disp20p[a][b];
+                ExchDisp20 += E_exch_disp20p[a][b];
+            }
+        }
+        sExchDisp20 = scale * ExchDisp20;
+    }
+    for (int t = 0; t < (blocked ? 0 : nT); t++) {
         E_disp20->add(E_disp20_threads[t]);
         E_exch_disp20->add(E_exch_disp20_threads[t]);
     }
@@ -7862,143 +8024,120 @@ void FISAPTSCF::print_orbitals(const std::string& header, int start, std::shared
 CPHF_FISAPT::CPHF_FISAPT() {}
 CPHF_FISAPT::~CPHF_FISAPT() {}
 void CPHF_FISAPT::compute_cphf() {
-    // Allocate
-    x_A_ = std::shared_ptr<Matrix>(w_A_->clone());
-    x_B_ = std::shared_ptr<Matrix>(w_B_->clone());
-    x_A_->zero();
-    x_B_->zero();
+    w_A_batch_ = {w_A_};
+    w_B_batch_ = {w_B_};
+    compute_cphf_batch();
+    x_A_ = x_A_batch_[0];
+    x_B_ = x_B_batch_[0];
+}
 
-    std::shared_ptr<Matrix> r_A(w_A_->clone());
-    std::shared_ptr<Matrix> z_A(w_A_->clone());
-    std::shared_ptr<Matrix> p_A(w_A_->clone());
-    std::shared_ptr<Matrix> r_B(w_B_->clone());
-    std::shared_ptr<Matrix> z_B(w_B_->clone());
-    std::shared_ptr<Matrix> p_B(w_B_->clone());
+void CPHF_FISAPT::compute_cphf_batch() {
+    // Preconditioned CG, run independently for every (monomer, source) pair. Only the H*p
+    // products are shared: product() hands all active vectors of a monomer to one JK (and
+    // XC-kernel) call, so the 3-index and grid work is paid once per iteration, not per source.
+    struct Problem {
+        std::shared_ptr<Matrix> x, r, z, p;
+        double b2, res, zr_old;
+    };
+    auto setup = [&](const std::vector<std::shared_ptr<Matrix>>& w, std::shared_ptr<Vector> eo,
+                     std::shared_ptr<Vector> ev, std::vector<std::shared_ptr<Matrix>>& x) {
+        std::vector<Problem> probs;
+        x.clear();
+        for (const auto& wk : w) {
+            Problem pr;
+            pr.x = std::shared_ptr<Matrix>(wk->clone());
+            pr.x->zero();
+            pr.r = std::shared_ptr<Matrix>(wk->clone());
+            pr.z = std::shared_ptr<Matrix>(wk->clone());
+            pr.p = std::shared_ptr<Matrix>(wk->clone());
+            preconditioner(pr.r, pr.z, eo, ev);
+            pr.p->copy(pr.z);
+            pr.zr_old = pr.z->vector_dot(pr.r);
+            pr.b2 = sqrt(wk->vector_dot(wk));
+            // A zero source (past one side's range, or the external slot) has x = 0.
+            pr.res = (pr.b2 == 0.0 ? 0.0 : 1.0);
+            x.push_back(pr.x);
+            probs.push_back(pr);
+        }
+        return probs;
+    };
+    std::vector<Problem> PA = setup(w_A_batch_, eps_occ_A_, eps_vir_A_, x_A_batch_);
+    std::vector<Problem> PB = setup(w_B_batch_, eps_occ_B_, eps_vir_B_, x_B_batch_);
 
-    // Initialize (x_0 = 0)
-    r_A->copy(w_A_);
-    r_B->copy(w_B_);
-
-    preconditioner(r_A, z_A, eps_occ_A_, eps_vir_A_);
-    preconditioner(r_B, z_B, eps_occ_B_, eps_vir_B_);
-
-    // Uncoupled value
-    // outfile->Printf("(A<-B): %24.16E\n", -2.0 * z_A->vector_dot(w_A_));
-    // outfile->Printf("(B<-A): %24.16E\n", -2.0 * z_B->vector_dot(w_B_));
-
-    p_A->copy(z_A);
-    p_B->copy(z_B);
-
-    double zr_old_A = z_A->vector_dot(r_A);
-    double zr_old_B = z_B->vector_dot(r_B);
-
-    double r2A = 1.0;
-    double r2B = 1.0;
-
-    double b2A = sqrt(w_A_->vector_dot(w_A_));
-    double b2B = sqrt(w_B_->vector_dot(w_B_));
+    auto active = [&](const std::vector<Problem>& P) {
+        std::vector<size_t> idx;
+        for (size_t k = 0; k < P.size(); k++)
+            if (P[k].res > delta_) idx.push_back(k);
+        return idx;
+    };
+    if (active(PA).empty() && active(PB).empty()) return;
 
     outfile->Printf("  ==> CPHF Iterations <==\n\n");
-
     outfile->Printf("    Maxiter     = %11d\n", maxiter_);
     outfile->Printf("    Convergence = %11.3E\n", delta_);
+    outfile->Printf("    Sources     = %11zu\n", std::max(PA.size(), PB.size()));
     outfile->Printf("\n");
 
-    std::time_t start;
-    std::time_t stop;
+    std::time_t start = std::time(nullptr);
 
-    start = std::time(nullptr);
+    outfile->Printf("    ---------------------------------------------------------\n");
+    outfile->Printf("    %-4s %11s  %11s  %6s %6s %10s\n", "Iter", "Monomer A", "Monomer B", "act A", "act B", "Time [s]");
+    outfile->Printf("    ---------------------------------------------------------\n");
 
-    outfile->Printf("    -----------------------------------------\n");
-    outfile->Printf("    %-4s %11s  %11s  %10s\n", "Iter", "Monomer A", "Monomer B", "Time [s]");
-    outfile->Printf("    -----------------------------------------\n");
-    // fflush(outfile);
+    auto step = [&](std::vector<Problem>& P, const std::vector<size_t>& idx, const std::vector<std::shared_ptr<Matrix>>& S,
+                    const char* label) {
+        double worst = 0.0;
+        for (size_t n = 0; n < idx.size(); n++) {
+            Problem& pr = P[idx[n]];
+            double alpha = pr.r->vector_dot(pr.z) / pr.p->vector_dot(S[n]);
+            if (alpha < 0.0) throw PSIEXCEPTION(std::string("Monomer ") + label + ": A Matrix is not SPD");
+            size_t len = (size_t)pr.x->nrow() * pr.x->ncol();
+            C_DAXPY(len, alpha, pr.p->pointer()[0], 1, pr.x->pointer()[0], 1);
+            C_DAXPY(len, -alpha, S[n]->pointer()[0], 1, pr.r->pointer()[0], 1);
+            pr.res = sqrt(pr.r->vector_dot(pr.r)) / pr.b2;
+            worst = std::max(worst, pr.res);
+        }
+        return worst;
+    };
+    auto update = [&](std::vector<Problem>& P, const std::vector<size_t>& idx, std::shared_ptr<Vector> eo,
+                      std::shared_ptr<Vector> ev) {
+        for (size_t k : idx) {
+            Problem& pr = P[k];
+            if (pr.res <= delta_) continue;
+            preconditioner(pr.r, pr.z, eo, ev);
+            double zr_new = pr.z->vector_dot(pr.r);
+            double beta = zr_new / pr.zr_old;
+            pr.zr_old = zr_new;
+            size_t len = (size_t)pr.p->nrow() * pr.p->ncol();
+            C_DSCAL(len, beta, pr.p->pointer()[0], 1);
+            C_DAXPY(len, 1.0, pr.z->pointer()[0], 1, pr.p->pointer()[0], 1);
+        }
+    };
 
     int iter;
     for (iter = 0; iter < maxiter_; iter++) {
-        std::map<std::string, std::shared_ptr<Matrix> > b;
-        if (r2A > delta_) {
-            b["A"] = p_A;
-        }
-        if (r2B > delta_) {
-            b["B"] = p_B;
-        }
+        std::vector<size_t> iA = active(PA), iB = active(PB);
+        std::vector<std::shared_ptr<Matrix>> bA, bB, sA, sB;
+        for (size_t k : iA) bA.push_back(PA[k].p);
+        for (size_t k : iB) bB.push_back(PB[k].p);
 
-        std::map<std::string, std::shared_ptr<Matrix> > s = product(b);
+        product(bA, bB, sA, sB);
 
-        if (r2A > delta_) {
-            std::shared_ptr<Matrix> s_A = s["A"];
-            double alpha = r_A->vector_dot(z_A) / p_A->vector_dot(s_A);
-            if (alpha < 0.0) {
-                throw PSIEXCEPTION("Monomer A: A Matrix is not SPD");
-            }
-            size_t no = x_A_->nrow();
-            size_t nv = x_A_->ncol();
-            double** xp = x_A_->pointer();
-            double** rp = r_A->pointer();
-            double** pp = p_A->pointer();
-            double** sp = s_A->pointer();
-            C_DAXPY(no * nv, alpha, pp[0], 1, xp[0], 1);
-            C_DAXPY(no * nv, -alpha, sp[0], 1, rp[0], 1);
-            r2A = sqrt(C_DDOT(no * nv, rp[0], 1, rp[0], 1)) / b2A;
-        }
+        double rA = step(PA, iA, sA, "A");
+        double rB = step(PB, iB, sB, "B");
 
-        if (r2B > delta_) {
-            std::shared_ptr<Matrix> s_B = s["B"];
-            double alpha = r_B->vector_dot(z_B) / p_B->vector_dot(s_B);
-            if (alpha < 0.0) {
-                throw PSIEXCEPTION("Monomer B: A Matrix is not SPD");
-            }
-            int no = x_B_->nrow();
-            int nv = x_B_->ncol();
-            double** xp = x_B_->pointer();
-            double** rp = r_B->pointer();
-            double** pp = p_B->pointer();
-            double** sp = s_B->pointer();
-            C_DAXPY(no * nv, alpha, pp[0], 1, xp[0], 1);
-            C_DAXPY(no * nv, -alpha, sp[0], 1, rp[0], 1);
-            r2B = sqrt(C_DDOT(no * nv, rp[0], 1, rp[0], 1)) / b2B;
-        }
+        std::time_t stop = std::time(nullptr);
+        outfile->Printf("    %-4d %11.3E%1s %11.3E%1s %6zu %6zu %10ld\n", iter + 1, rA, (rA <= delta_ ? "*" : " "), rB,
+                        (rB <= delta_ ? "*" : " "), iA.size(), iB.size(), stop - start);
 
-        stop = std::time(nullptr);
-        outfile->Printf("    %-4d %11.3E%1s %11.3E%1s %10ld\n", iter + 1, r2A, (r2A < delta_ ? "*" : " "), r2B,
-                        (r2B < delta_ ? "*" : " "), stop - start);
-        // fflush(outfile);
+        if (active(PA).empty() && active(PB).empty()) break;
 
-        if (r2A <= delta_ && r2B <= delta_) {
-            break;
-        }
-
-        if (r2A > delta_) {
-            preconditioner(r_A, z_A, eps_occ_A_, eps_vir_A_);
-            double zr_new = z_A->vector_dot(r_A);
-            double beta = zr_new / zr_old_A;
-            zr_old_A = zr_new;
-            int no = x_A_->nrow();
-            int nv = x_A_->ncol();
-            double** pp = p_A->pointer();
-            double** zp = z_A->pointer();
-            C_DSCAL(no * nv, beta, pp[0], 1);
-            C_DAXPY(no * nv, 1.0, zp[0], 1, pp[0], 1);
-        }
-
-        if (r2B > delta_) {
-            preconditioner(r_B, z_B, eps_occ_B_, eps_vir_B_);
-            double zr_new = z_B->vector_dot(r_B);
-            double beta = zr_new / zr_old_B;
-            zr_old_B = zr_new;
-            int no = x_B_->nrow();
-            int nv = x_B_->ncol();
-            double** pp = p_B->pointer();
-            double** zp = z_B->pointer();
-            C_DSCAL(no * nv, beta, pp[0], 1);
-            C_DAXPY(no * nv, 1.0, zp[0], 1, pp[0], 1);
-        }
+        update(PA, iA, eps_occ_A_, eps_vir_A_);
+        update(PB, iB, eps_occ_B_, eps_vir_B_);
     }
 
-    outfile->Printf("    -----------------------------------------\n");
+    outfile->Printf("    ---------------------------------------------------------\n");
     outfile->Printf("\n");
-    // fflush(outfile);
 
     if (iter == maxiter_) throw PSIEXCEPTION("CPHF did not converge.");
 }
@@ -8021,86 +8160,274 @@ void CPHF_FISAPT::preconditioner(std::shared_ptr<Matrix> r, std::shared_ptr<Matr
     }
 }
 
-std::map<std::string, std::shared_ptr<Matrix> > CPHF_FISAPT::product(
-    std::map<std::string, std::shared_ptr<Matrix> > b) {
-    std::map<std::string, std::shared_ptr<Matrix> > s;
+void CPHF_FISAPT::product(const std::vector<std::shared_ptr<Matrix>>& bA,
+                          const std::vector<std::shared_ptr<Matrix>>& bB, std::vector<std::shared_ptr<Matrix>>& sA,
+                          std::vector<std::shared_ptr<Matrix>>& sB) {
+    sA.clear();
+    sB.clear();
 
-    bool do_A = b.count("A");
-    bool do_B = b.count("B");
+    if (monomer_A_) {
+        // The monomer SCF owns the full Hessian: gaps, J, exact-exchange fraction and XC kernel.
+        // cphf_Hx takes the whole list: one JK call and one grid pass for all vectors.
+        // SAPT(DFT) hands the monomers a JK with K on for the exchange terms; a pure functional's
+        // Hessian never reads K, so switch it off for the products (about a fifth of the PBE cost).
+        auto Hx = [](const std::shared_ptr<scf::HF>& wfn, const std::vector<SharedMatrix>& b) {
+            if (b.empty()) return std::vector<SharedMatrix>();
+            auto jk = wfn->jk();
+            const bool do_K = jk->get_do_K();
+            const bool skip_K = do_K && !wfn->functional()->is_x_hybrid();
+            if (skip_K) jk->set_do_K(false);
+            std::vector<SharedMatrix> s;
+            try {
+                s = wfn->cphf_Hx(b);
+            } catch (...) {
+                if (skip_K) jk->set_do_K(true);
+                throw;
+            }
+            if (skip_K) jk->set_do_K(true);
+            return s;
+        };
+        sA = Hx(monomer_A_, bA);
+        sB = Hx(monomer_B_, bB);
+        for (auto& m : sA) m->scale(-1.0);  // cphf_Hx returns -H x
+        for (auto& m : sB) m->scale(-1.0);
+        return;
+    }
 
     std::vector<SharedMatrix>& Cl = jk_->C_left();
     std::vector<SharedMatrix>& Cr = jk_->C_right();
     Cl.clear();
     Cr.clear();
-
-    if (do_A) {
+    for (const auto& b : bA) {
         Cl.push_back(Cocc_A_);
-        auto T = linalg::doublet(Cvir_A_, b["A"], false, true);
-        Cr.push_back(T);
+        Cr.push_back(linalg::doublet(Cvir_A_, b, false, true));
     }
-
-    if (do_B) {
+    for (const auto& b : bB) {
         Cl.push_back(Cocc_B_);
-        auto T = linalg::doublet(Cvir_B_, b["B"], false, true);
-        Cr.push_back(T);
+        Cr.push_back(linalg::doublet(Cvir_B_, b, false, true));
     }
+    if (Cl.empty()) return;
 
     jk_->compute();
 
     const std::vector<SharedMatrix>& J = jk_->J();
     const std::vector<SharedMatrix>& K = jk_->K();
 
-    int indA = 0;
-    int indB = (do_A ? 1 : 0);
-
-    if (do_A) {
-        std::shared_ptr<Matrix> Jv = J[indA];
-        std::shared_ptr<Matrix> Kv = K[indA];
+    auto finish = [](std::shared_ptr<Matrix> Jv, std::shared_ptr<Matrix> Kv, const std::shared_ptr<Matrix>& b,
+                     const std::shared_ptr<Matrix>& Cocc, const std::shared_ptr<Matrix>& Cvir,
+                     const std::shared_ptr<Vector>& eo, const std::shared_ptr<Vector>& ev) {
         Jv->scale(4.0);
         Jv->subtract(Kv);
         Jv->subtract(Kv->transpose());
+        auto S = linalg::triplet(Cocc, Jv, Cvir, true, false, false);
+        auto Sp = S->pointer();
+        auto bp = b->pointer();
+        auto op = eo->pointer();
+        auto vp = ev->pointer();
+        for (int i = 0; i < b->nrow(); i++)
+            for (int a = 0; a < b->ncol(); a++) Sp[i][a] += bp[i][a] * (vp[a] - op[i]);
+        return S;
+    };
+    for (size_t n = 0; n < bA.size(); n++)
+        sA.push_back(finish(J[n], K[n], bA[n], Cocc_A_, Cvir_A_, eps_occ_A_, eps_vir_A_));
+    for (size_t n = 0; n < bB.size(); n++)
+        sB.push_back(finish(J[bA.size() + n], K[bA.size() + n], bB[n], Cocc_B_, Cvir_B_, eps_occ_B_, eps_vir_B_));
+}
 
-        int no = b["A"]->nrow();
-        int nv = b["A"]->ncol();
-        int nso = Cvir_A_->nrow();
-        s["A"] = linalg::triplet(Cocc_A_, Jv, Cvir_A_, true, false, false);
-        auto Sp = s["A"]->pointer();
-
-        auto bp = b["A"]->pointer();
-        auto op = eps_occ_A_->pointer();
-        auto vp = eps_vir_A_->pointer();
-        for (int i = 0; i < no; i++) {
-            for (int a = 0; a < nv; a++) {
-                Sp[i][a] += bp[i][a] * (vp[a] - op[i]);
-            }
-        }
+// method for updating/setting matrices_, if key exists, update it, else create it
+void FISAPT::set_matrix(std::map<std::string, std::shared_ptr<Matrix>> update_matrices) {
+    for (const auto& pair : update_matrices) {
+        const std::string& key = pair.first;
+        const std::shared_ptr<Matrix>& matrix = pair.second;
+        // outfile->Printf(" Setting matrix %s\n", key.c_str());
+        matrices_[key] = matrix;
     }
+}
 
-    if (do_B) {
-        std::shared_ptr<Matrix> Jv = J[indB];
-        std::shared_ptr<Matrix> Kv = K[indB];
-        Jv->scale(4.0);
-        Jv->subtract(Kv);
-        Jv->subtract(Kv->transpose());
-
-        int no = b["B"]->nrow();
-        int nv = b["B"]->ncol();
-        s["B"] = linalg::triplet(Cocc_B_, Jv, Cvir_B_, true, false, false);
-        auto Sp = s["B"]->pointer();
-
-        auto bp = b["B"]->pointer();
-        auto op = eps_occ_B_->pointer();
-        auto vp = eps_vir_B_->pointer();
-        for (int i = 0; i < no; i++) {
-            for (int a = 0; a < nv; a++) {
-                Sp[i][a] += bp[i][a] * (vp[a] - op[i]);
-            }
-        }
+// method for updating/setting vector_, if key exists, update it, else create it
+void FISAPT::set_vector(std::map<std::string, std::shared_ptr<Vector>> update_vector) {
+    for (const auto& pair : update_vector) {
+        const std::string& key = pair.first;
+        const std::shared_ptr<Vector>& vec = pair.second;
+        // outfile->Printf(" Setting vector %s\n", key.c_str());
+        vectors_[key] = vec;
     }
+}
 
-    return s;
+// method for updating/setting scalars_, if key exists, update it, else create it
+void FISAPT::set_scalar(std::map<std::string, double> update_scalars) {
+    for (const auto& pair : update_scalars) {
+        const std::string& key = pair.first;
+        const double& val = pair.second;
+        // outfile->Printf(" Setting scalar %s\n", key.c_str());
+        scalars_[key] = val;
+    }
 }
 
 }  // Namespace fisapt
 
+double sapt_nuclear_external_potential_matrix(
+    std::shared_ptr<Wavefunction> reference_,
+    std::map<std::string, std::shared_ptr<Matrix>>& matrices_,
+    Options& options_
+) {
+    // => External potential <= //
+    // for every key in matrices_ print matrix name
+    double** Enucsp = matrices_["Enucs"]->pointer();
+
+    std::shared_ptr<BasisSet> primary_ = reference_->basisset();
+    std::shared_ptr<Molecule> mol = reference_->molecule();
+    std::vector<std::shared_ptr<ExternalPotential>> pot_list;
+    std::vector<int> pot_ids;
+    double Etot = 0.0;
+
+
+    // this is where any "external potential C" goes... any common potential felt by all subsystems
+
+    if (reference_->has_potential_variable("C")) {
+        pot_list.push_back(reference_->potential_variable("C"));
+        pot_ids.push_back(2); // code 2 == C
+
+        if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY") == false && reference_->nirrep() != 1)
+            throw PSIEXCEPTION("SCF: External Fields are not consistent with symmetry. Set symmetry c1.");
+
+        std::shared_ptr<Matrix> V_extern = reference_->potential_variable("C")->computePotentialMatrix(primary_);
+
+        if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY")) {
+            // Attempt to apply symmetry. No error checking is performed.
+            std::shared_ptr<Matrix> V_extern_sym = reference_->matrix_factory()->create_shared_matrix("External Potential");
+            V_extern_sym->apply_symmetry(V_extern, reference_->aotoso());
+            V_extern = V_extern_sym;
+        }
+
+        if (reference_->get_print()) {
+            reference_->potential_variable("C")->set_print(reference_->get_print());
+            outfile->Printf("  External Potential C:\n");
+            reference_->potential_variable("C")->print();
+        }
+
+        if (reference_->get_print() > 3) V_extern->print();
+
+
+        // Save external potential to add to one-electron SCF potential
+        matrices_["VE"] = V_extern;
+    }
+
+    std::vector<std::string> subsystem_labels = {"A", "B"};
+    std::vector<int> potential_ids = {0, 1};
+
+    for (int i=0; i<2; i++) {
+        if (reference_->has_potential_variable(subsystem_labels[i])) {
+            outfile->Printf("  External Potential %s:\n", subsystem_labels[i].c_str());
+            
+            pot_list.push_back(reference_->potential_variable(subsystem_labels[i]));
+            pot_ids.push_back(potential_ids[i]);
+
+            if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY") == false && reference_->nirrep() != 1)
+                throw PSIEXCEPTION("SCF: External Fields are not consistent with symmetry. Set symmetry c1.");
+
+            std::shared_ptr<Matrix> V_extern = reference_->potential_variable(subsystem_labels[i])->computePotentialMatrix(primary_);
+            // if (matrices_["V" + subsystem_labels[i]]) {
+            //     V_extern = matrices_["V" + subsystem_labels[i]];
+            // }
+            // V_extern->ncol()
+
+            if (options_.get_bool("EXTERNAL_POTENTIAL_SYMMETRY")) {
+                // Attempt to apply symmetry. No error checking is performed.
+                std::shared_ptr<Matrix> V_extern_sym = reference_->matrix_factory()->create_shared_matrix("External Potential");
+                V_extern_sym->apply_symmetry(V_extern, reference_->aotoso());
+                V_extern = V_extern_sym;
+            }
+
+            if (reference_->get_print()) {
+                reference_->potential_variable(subsystem_labels[i])->set_print(reference_->get_print());
+                outfile->Printf("  External Potential " + subsystem_labels[i] + ":\n");
+                reference_->potential_variable(subsystem_labels[i])->print();
+            }
+            if (reference_->get_print() > 3) V_extern->print();
+
+            matrices_["V" + subsystem_labels[i]]->add(V_extern);
+            matrices_["V" + subsystem_labels[i] + "_extern"] = V_extern;
+        } else{
+            outfile->Printf("  No External Potential %s\n", subsystem_labels[i].c_str());
+        }
+    }
+    // matrices_["VA"]->print();
+
+    // are there any external potentials? If so, we need all QM atoms to feel their effects in the nuclear 
+    // repulsion energy.  
+    // Apparently, we were using C full strength, but the others I think get scaled by 0.5 because Rob counts
+    // A->B and B->A separately and adds them (see a few lines up this fn...maybe due to how FSAPT files are written) 
+
+    if (pot_list.size() > 0) { 
+
+        for (int A = 0; A < mol->nfragments(); A++) {
+            outfile->Printf("           Old Nuclear Repulsion %c: %24.16E [Eh]\n", 'A'+A, Enucsp[A][A]);
+        }
+
+        // First compute mol-extern interaction
+        // a maximum of 3 external potentials and 3 fragments
+        auto extern_mol_IE_mat = std::make_shared<Matrix>("extern_mol_IE", 3, 3);
+        auto extern_mol_IE_matp = extern_mol_IE_mat->pointer();
+
+        std::vector<int> none;
+        std::vector<int> frag_list(1);
+        double Enuc_extern;
+        char frag = '@'; // Next characters are 'A', 'B', 'C'
+        for (int p = 0; p < pot_list.size(); p++) {
+            for (int A = 0; A < mol->nfragments(); A++) {
+                frag++;
+                frag_list[0] = A;
+                auto mol_frag = mol->extract_subsets(frag_list, none);
+                Enuc_extern = pot_list[p]->computeNuclearEnergy(mol_frag);
+                Etot += Enuc_extern;
+
+                Enucsp[A][pot_ids[p]] += Enuc_extern * 0.5;
+                Enucsp[pot_ids[p]][A] += Enuc_extern * 0.5;
+
+                extern_mol_IE_matp[pot_ids[p]][A] = Enuc_extern;
+
+            } // end frag loop
+        } // end pot loop
+
+        for (int A = 0; A < mol->nfragments(); A++) {
+            outfile->Printf("       Updated Nuclear Repulsion %c: %24.16E [Eh]\n", 'A'+A, Enucsp[A][A]);
+        }
+
+        outfile->Printf("\n");
+
+        matrices_["extern_mol_IE"] = extern_mol_IE_mat; // save interaction energy between external potential and molecule
+
+        // Now compute extern-extern interaction
+        // We store the interaction energy between the external potentials in A, B, and C.
+        auto extern_extern_IE_mat = std::make_shared<Matrix>("extern_extern_IE", 3, 3);
+        double** extern_extern_IE_matp = extern_extern_IE_mat->pointer();
+        double extern_extern_IE = 0.0;
+        for (int p1 = 0; p1 < pot_list.size(); p1++) {
+            for (int p2 = p1+1; p2 < pot_list.size(); p2++) {
+
+                double IE = pot_list[p1]->computeExternExternInteraction(pot_list[p2]);
+                // store half the interaction so that Eij + Eji = Etotal
+                extern_extern_IE_matp[pot_ids[p1]][pot_ids[p2]] = IE * 0.5;
+                extern_extern_IE_matp[pot_ids[p2]][pot_ids[p1]] = IE * 0.5;
+                extern_extern_IE += IE;
+
+                outfile->Printf("    Interaction Energy between External Potentials %c and %c: %24.16E [Eh]\n",
+                                'A'+pot_ids[p1], 'A'+pot_ids[p2], IE);
+            }
+        }
+
+        outfile->Printf("\n");
+        outfile->Printf("    Total Interaction Energy between External Potentials: %24.16E [Eh]\n", extern_extern_IE);
+        matrices_["extern_extern_IE"] = extern_extern_IE_mat;
+    }
+    // matrices_["VE"]->print();
+    // for (auto const& x : matrices_) {
+    //     std::string key = x.first;
+    //     std::shared_ptr<Matrix> matrix = x.second;
+    //     outfile->Printf("  Matrix %s\n", key.c_str());
+    // }
+    outfile->Printf("       Total Nuclear Repulsion: %24.16E [Eh]\n", Etot);
+    return Etot;
+}
 }  // Namespace psi

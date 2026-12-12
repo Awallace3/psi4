@@ -1244,11 +1244,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- Monomer A GRAC shift in Hartree. To automatically compute prior to
         SAPT(DFT), do NOT set this option but set |sapt__sapt_dft_grac_compute|
-        to "SINGLE" or "ITERATIVE" as described below. -*/
+        to "SINGLE" or "ITERATIVE" as described below. Set to ``-1`` (any value
+        <= -1) to run monomer A without a GRAC correction; the sentinel is
+        never passed to |scf__dft_grac_shift|, so the monomer DFT runs
+        unshifted and the reported shift is zero. -*/
         options.add_double("SAPT_DFT_GRAC_SHIFT_A", 0.0);
         /*- Monomer B GRAC shift in Hartree. To automatically compute prior to
         SAPT(DFT), do NOT set this option but set |sapt__sapt_dft_grac_compute|
-        to "SINGLE" or "ITERATIVE" as described below. -*/
+        to "SINGLE" or "ITERATIVE" as described below. Set to ``-1`` (any value
+        <= -1) to run monomer B without a GRAC correction; the sentinel is
+        never passed to |scf__dft_grac_shift|, so the monomer DFT runs
+        unshifted and the reported shift is zero. -*/
         options.add_double("SAPT_DFT_GRAC_SHIFT_B", 0.0);
         /*- SAPT_DFT_GRAC_COMPUTE will enable automatically computing GRAC
          shifts prior to running SAPT(DFT). Note that the user must not specify
@@ -1259,6 +1265,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
          the neutral/cation calculations. "ITERATIVE" will try 3 times to
          converge the cation before failing the SAPT(DFT) computation. -*/
         options.add_str("SAPT_DFT_GRAC_COMPUTE", "NONE", "NONE SINGLE ITERATIVE");
+    /*- Compute or echo monomer GRAC shifts and stop before SAPT energies.
+    Requires SINGLE or ITERATIVE and a non-HF functional. The returned dimer
+    wavefunction has CURRENT ENERGY zero, not an interaction energy. -*/
+    options.add_bool("SAPT_DFT_GRAC_SHIFT_ONLY", false);
+    /*- Include only each monomer's own A/B external potential in its GRAC
+    SCFs; C is always excluded. Charges needed in both the shift and the
+    environment may be repeated in A/B and C: a point/diffuse row exactly
+    equal to a C row is trimmed from A/B before that monomer's SCF, so it is
+    not counted twice. Rows shared between A and B are never trimmed, since
+    the dimer field must stay the sum of the monomer fields. -*/
+    options.add_bool("SAPT_DFT_GRAC_USE_EXT_POT", false);
         /*- To ensure that the GRAC shift is computed with a sufficiently large
           basis set, the user can specify a larger basis set for the GRAC
           calculation, which can be different from the basis set used for the
@@ -1266,8 +1283,43 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("SAPT_DFT_GRAC_BASIS", "AUTO");
         /*- Compute the Delta-HF correction? -*/
         options.add_bool("SAPT_DFT_DO_DHF", true);
+        /*- Induction treatment for SAPT(DFT). ``CPKS`` computes DFT response,
+        ``CPHF`` reuses the SAPT0 induction terms computed from HF orbitals
+        (adding the Delta-HF correction only when |sapt__sapt_dft_do_dhf| is
+        true), and ``NONE`` omits second-order induction. ``NONE`` is
+        unavailable with F-SAPT. -*/
+        options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
+        /*- Include the long-range exact exchange (x_beta wK) of a range-separated
+        functional in the coupled induction (CPKS) response kernel? False drops only
+        that term and keeps the functional's own short-range xc kernel and any global
+        x_alpha K. Intended for reproducing response codes without a range-separated
+        kernel. !expert -*/
+        options.add_bool("SAPT_DFT_IND_LR_EXCH_KERNEL", true);
+        /*- Include the long-range exact exchange of a range-separated functional in
+        the FDDS dispersion kernel? False uses (1 - x_alpha) full-range ALDA exchange
+        plus x_alpha K, with no erfc-attenuated LDA and no wK; for LC-wPBE (x_alpha = 0)
+        this is the pure ALDA kernel of Cencek & Szalewicz, JCP 139, 024104 (2013).
+        !expert -*/
+        options.add_bool("SAPT_DFT_DISP_LR_EXCH_KERNEL", true);
+        /*- Compute the Delta-DFT correction? -*/
+        options.add_bool("SAPT_DFT_DO_DDFT", false);
+        /*- Do SAPT(DFT) Dispersion? Might turn off if using Delte-DFT correction and SAPT_DFT_D4_IE -*/
+        options.add_bool("SAPT_DFT_DO_DISP", true);
+        /*- Compute -D3 dispersion in SAPT(DFT) for SAPT(DFT)-D3? !expert -*/
+        options.add_bool("SAPT_DFT_D3_IE", false);
+        /*- Compute -D4 dispersion in SAPT(DFT) for SAPT(DFT)-D4? !expert -*/
+        options.add_bool("SAPT_DFT_D4_IE", false);
+        /*- Specify if -D3/-D4 correction for SAPT(DFT)-D3/-D4 should be computed as
+         SAPT(DFT)-D3/-D4(I) for intermolecular or SAPT(DFT)-D3/-D4(S) for
+         supermolecular. Note, SAPT(DFT)-D4(S) operationally is identical to
+         SAPT0-D3 and SAPT0-D4; however, SAPT(DFT)-D4 performs better with
+         respect to high-level SAPT dispersion when computed intermolecularly
+         as SAPT(DFT)-D4(I). For SAPT(DFT)-D3, either -D3(I) or -D3(S) can
+         reliably be used. This will be set by SAPT(DFT) based on name of the method.
+          !expert -*/
+        options.add_str("SAPT_DFT_D_TYPE", "INTERMOLECULAR", "INTERMOLECULAR SUPERMOLECULAR GD3_SUPERMOLECULAR GD4_SUPERMOLECULAR");
         /*- Scheme for approximating exchange-dispersion for SAPT-DFT.
         Previous to Nov 2022, default was ``FIXED`` with Hesselmann value.
         ``NONE`` Use unscaled ``Exch-Disp2,u`` .
@@ -1288,6 +1340,34 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("SAPT_FDDS_V2_RHO_CUTOFF", 1.e-6);
         /*- Which MP2 Exch-Disp module to use? !expert -*/
         options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT");
+        /*- DFHelper storage algorithm for the FDDS dispersion three-index
+        transformations.  STORE keeps the AO integrals in the Schwarz-screened
+        sparse layout and folds the fitting metric into them before the MO
+        transform, so no unscreened AO block is ever held and no pre-metric
+        copy of a transformed tensor is ever written.  DIRECT and DIRECT_IAQ
+        are the older paths, which write every transformed tensor twice and,
+        for DIRECT_IAQ, store the AO integrals densely.  LEGACY reproduces the
+        pre-screening choice exactly: DIRECT for the first round of a hybrid
+        functional, DIRECT_IAQ otherwise.  AUTO picks STORE. !expert -*/
+        options.add_str("SAPT_FDDS_DISP_DF_ALGORITHM", "AUTO", "AUTO STORE DIRECT DIRECT_IAQ LEGACY");
+        /*- Transform the hybrid FDDS dispersion second-round integrals one
+        monomer at a time.  QR, X and Y consume monomer A's (aa|R), (ar|R) and
+        (rr|R) and release them before monomer B's are ever read, so doing both
+        monomers in one pass only makes the two sets share scratch -- on a
+        protein-sized dimer (rr|R) and (ss|R) alone are 283 and 322 GiB.  The
+        split costs one extra AO integral build and metric fold. !expert -*/
+        options.add_bool("SAPT_FDDS_DISP_SPLIT_MONOMERS", true);
+        /*- Where the STORE path of FDDS dispersion keeps its Schwarz-screened
+        three-index AO integrals.  INCORE holds them in memory, which is the
+        whole of STORE's memory increase over LEGACY; OUT_OF_CORE writes them to
+        scratch and reads them back per transformation, which keeps memory at the
+        LEGACY level; AUTO holds them in memory when they fit the dispersion
+        budget and writes them to scratch otherwise.  Ignored by DIRECT,
+        DIRECT_IAQ and LEGACY, which do not store the AO integrals. !expert -*/
+        options.add_str("SAPT_FDDS_DISP_AO_STORAGE", "AUTO", "AUTO INCORE OUT_OF_CORE");
+        /*- Run F-SAPT partitioning on SAPT(DFT)? ``FISAPT`` computes the
+         fragment terms with an FISAPT object (C++ side). -*/
+        options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE FISAPT");
         /*- Interior option to clean up printing !expert -*/
         options.add_bool("SAPT_QUIET", false);
     }
@@ -1336,14 +1416,29 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("FISAPT_DO_FSAPT", true);
         /*- Do F-SAPT Dispersion? -*/
         options.add_bool("FISAPT_DO_FSAPT_DISP", true);
+        /*- Algorithm for the F-SAPT dispersion partition. BLOCKED contracts blocks of
+            (r,s) virtual-orbital pairs as single large matrix products; PAIR is the
+            original one-pair-at-a-time loop. The parallel/perpendicular link-orbital
+            term (|fisapt__fisapt_exch_parperp| with SAOn/SIAOn links) always uses PAIR. !expert -*/
+        options.add_str("FISAPT_FDISP_ALGORITHM", "BLOCKED", "BLOCKED PAIR");
+        /*- Edge, in virtual orbitals, of the (r,s) block the BLOCKED F-SAPT dispersion
+            contracts at once. Its five work arrays take 5 * edge^2 * na * nb doubles;
+            the edge is halved as needed to fit in the memory budget. !expert -*/
+        options.add_int("FISAPT_FDISP_BLOCK", 48);
         /*- Filepath (case sensitive) to drop F-SAPT data within input file directory. To avoid files being written, set to 'none'. -*/
         options.add_str_i("FISAPT_FSAPT_FILEPATH", "fsapt/"); 
         /*- Do F-SAPT exchange scaling? (ratio of S^\infty to S^2) -*/
         options.add_bool("FISAPT_FSAPT_EXCH_SCALE", true);
         /*- Do F-SAPT induction scaling? (ratio of HF induction to F-SAPT induction) -*/
         options.add_bool("FISAPT_FSAPT_IND_SCALE", true);
-        /*- Do F-SAPT coupled response? (not recommended) -*/
+        /*- Do F-SAPT coupled response? In SAPT(DFT) with SAPT_DFT_INDUCTION_TYPE=CPKS this
+        uses each monomer's SCF Hessian (exact exchange and XC kernel included), so the
+        fragments sum to the SAPT(DFT) induction. -*/
         options.add_bool("FISAPT_FSAPT_IND_RESPONSE", false);
+        /*- Number of F-SAPT coupled-induction sources solved together. Each batch shares one
+        Hessian product (JK and, for KS, XC kernel) per iteration. 0 picks the largest batch
+        whose product buffers fit in a tenth of the memory; 1 solves one source at a time. -*/
+        options.add_int("FISAPT_FSAPT_IND_BATCH", 0);
         /*- Do sSAPT0 exchange-scaling with F-SAPT -*/
         options.add_bool("SSAPT0_SCALE", false);
         /*- Filepath (case sensitive) to drop sSAPT0 exchange-scaling F-SAPT data within input file directory. -*/
@@ -1946,6 +2041,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("DFT_GRAC_X_FUNC", "XC_GGA_X_LB");
         /*- The gradient regularized asymptotic correction functional corr form. !expert -*/
         options.add_str("DFT_GRAC_C_FUNC", "XC_LDA_C_VWN");
+        /*- Include the switching-function gradient term of the GRAC potential matrix elements (Eq. 17 of
+        Cencek and Szalewicz, J. Chem. Phys. 139, 024104 (2013)). The gradient-dependent switch makes
+        the damped GGA term carry an extra
+        :math:`-2\,\partial F/\partial\gamma\,\nabla\rho\cdot\nabla f` that needs the density Hessian.
+        Off by default, which reproduces the historical Psi4 (and pre-2.9.0 ORCA) potential. !expert -*/
+        options.add_bool("DFT_GRAC_DENSITY_HESSIAN", false);
+        /*- How the GRAC asymptotic potential is spliced in. ``ASYMPTOTIC`` switches to LB94 exchange
+        (scaled by the missing long-range exact exchange) plus VWN correlation. ``STRETCH`` keeps the
+        bulk potential everywhere and only removes the shift where the switch is on, the Sec. IV splice
+        of Cencek and Szalewicz for range-separated hybrids with 100% long-range exact exchange. !expert -*/
+        options.add_str("DFT_GRAC_SPLICE", "ASYMPTOTIC", "ASYMPTOTIC STRETCH");
         /*- Number of spherical points (A :ref:`Lebedev Points <table:lebedevorder>` number). -*/
         options.add_int("DFT_SPHERICAL_POINTS", 302);
         /*- Number of radial points. -*/

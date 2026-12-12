@@ -42,6 +42,7 @@ namespace psi {
 class JK;
 class BasisSet;
 class DFHelper;
+namespace scf { class HF; }
 
 namespace fisapt {
 
@@ -56,6 +57,9 @@ class FISAPT {
     /// Reference wavefunction
     std::shared_ptr<Wavefunction> reference_;
 
+    /// Monomer SCFs whose Hessians drive coupled F-SAPT induction (SAPT(DFT)); null for the HF product
+    std::shared_ptr<scf::HF> cpks_A_, cpks_B_;
+
     /// Orbital Basis Set (full molecule)
     std::shared_ptr<BasisSet> primary_;
     std::shared_ptr<BasisSet> df_basis_scf_;
@@ -66,17 +70,17 @@ class FISAPT {
     /// Map of scalars
     std::map<std::string, double> scalars_;
     /// Map of vectors
-    std::map<std::string, std::shared_ptr<Vector> > vectors_;
+    std::map<std::string, std::shared_ptr<Vector>> vectors_;
     /// Map of matrices
-    std::map<std::string, std::shared_ptr<Matrix> > matrices_;
+    std::map<std::string, std::shared_ptr<Matrix>> matrices_;
 
     // Build the ExchInd20 potential in the monomer A ov space
-    std::shared_ptr<Matrix> build_exch_ind_pot(std::map<std::string, std::shared_ptr<Matrix> >& vars);
-    std::shared_ptr<Matrix> build_exch_ind_pot_par(std::map<std::string, std::shared_ptr<Matrix> >& vars);
-    std::shared_ptr<Matrix> build_exch_ind_pot_perp(std::map<std::string, std::shared_ptr<Matrix> >& vars);
-    std::shared_ptr<Matrix> build_exch_ind_pot_avg(std::map<std::string, std::shared_ptr<Matrix> >& vars);
+    std::shared_ptr<Matrix> build_exch_ind_pot(std::map<std::string, std::shared_ptr<Matrix>>& vars);
+    std::shared_ptr<Matrix> build_exch_ind_pot_par(std::map<std::string, std::shared_ptr<Matrix>>& vars);
+    std::shared_ptr<Matrix> build_exch_ind_pot_perp(std::map<std::string, std::shared_ptr<Matrix>>& vars);
+    std::shared_ptr<Matrix> build_exch_ind_pot_avg(std::map<std::string, std::shared_ptr<Matrix>>& vars);
     // Build the Ind20 potential in the monomer A ov space
-    std::shared_ptr<Matrix> build_ind_pot(std::map<std::string, std::shared_ptr<Matrix> >& vars);
+    std::shared_ptr<Matrix> build_ind_pot(std::map<std::string, std::shared_ptr<Matrix>>& vars);
 
     // DFHelper object
     std::shared_ptr<DFHelper> dfh_;
@@ -143,6 +147,8 @@ class FISAPT {
     void fexch();
     /// Induction
     void find();
+    /// Solve coupled F-SAPT induction with these monomers' SCF Hessians
+    void set_cpks_monomers(SharedWavefunction A, SharedWavefunction B);
     /// Dispersion
     void fdisp();
     /// Output
@@ -165,12 +171,17 @@ class FISAPT {
     void disp(std::map<std::string, SharedMatrix> matrix_cache, std::map<std::string, SharedVector> vector_cache,
               bool do_print);
     void sinf_disp(std::map<std::string, SharedMatrix> matrix_cache, std::map<std::string, SharedVector> vector_cache,
-              bool do_print);
+                   bool do_print);
 
     /// Return arrays
     std::map<std::string, double>& scalars() { return scalars_; }
-    std::map<std::string, std::shared_ptr<Vector> >& vectors() { return vectors_; }
-    std::map<std::string, std::shared_ptr<Matrix> >& matrices() { return matrices_; }
+    std::map<std::string, std::shared_ptr<Vector>>& vectors() { return vectors_; }
+    std::map<std::string, std::shared_ptr<Matrix>>& matrices() { return matrices_; }
+
+   // Method for updating/setting matrices_
+    void set_matrix(std::map<std::string, std::shared_ptr<Matrix>>);
+    void set_vector(std::map<std::string, std::shared_ptr<Vector>>);
+    void set_scalar(std::map<std::string, double>);
 };
 
 class FISAPTSCF {
@@ -184,9 +195,9 @@ class FISAPTSCF {
     /// Map of scalars
     std::map<std::string, double> scalars_;
     /// Map of vectors
-    std::map<std::string, std::shared_ptr<Vector> > vectors_;
+    std::map<std::string, std::shared_ptr<Vector>> vectors_;
     /// Map of matrices
-    std::map<std::string, std::shared_ptr<Matrix> > matrices_;
+    std::map<std::string, std::shared_ptr<Matrix>> matrices_;
 
     /// Print orbitals
     void print_orbitals(const std::string& header, int start, std::shared_ptr<Vector> eps);
@@ -206,8 +217,8 @@ class FISAPTSCF {
     void compute_energy();
 
     std::map<std::string, double>& scalars() { return scalars_; }
-    std::map<std::string, std::shared_ptr<Vector> >& vectors() { return vectors_; }
-    std::map<std::string, std::shared_ptr<Matrix> >& matrices() { return matrices_; }
+    std::map<std::string, std::shared_ptr<Vector>>& vectors() { return vectors_; }
+    std::map<std::string, std::shared_ptr<Matrix>>& matrices() { return matrices_; }
 };
 
 class CPHF_FISAPT {
@@ -222,6 +233,9 @@ class CPHF_FISAPT {
     int maxiter_;
     // JK Object
     std::shared_ptr<JK> jk_;
+
+    // Monomer SCFs for the full response Hessian; null uses the gap + 4J - K - K^T product
+    std::shared_ptr<scf::HF> monomer_A_, monomer_B_;
 
     // => Monomer A Problem <= //
 
@@ -253,8 +267,17 @@ class CPHF_FISAPT {
     // Active vir orbital eigenvalues of B
     std::shared_ptr<Vector> eps_vir_B_;
 
-    // Form the s = Ab product for the provided vectors b (may or may not need more iterations)
-    std::map<std::string, std::shared_ptr<Matrix> > product(std::map<std::string, std::shared_ptr<Matrix> > b);
+    // => Batched problems (compute_cphf_batch) <= //
+
+    // Perturbations applied to A and B, one per source; any number, zero matrices allowed
+    std::vector<std::shared_ptr<Matrix>> w_A_batch_, w_B_batch_;
+    // Responses, same order as the perturbations
+    std::vector<std::shared_ptr<Matrix>> x_A_batch_, x_B_batch_;
+
+    // Form s = H b for every vector in bA (monomer A) and bB (monomer B) with one JK
+    // (and one XC-kernel grid pass) per monomer
+    void product(const std::vector<std::shared_ptr<Matrix>>& bA, const std::vector<std::shared_ptr<Matrix>>& bB,
+                 std::vector<std::shared_ptr<Matrix>>& sA, std::vector<std::shared_ptr<Matrix>>& sB);
     // Apply the denominator from r into z
     void preconditioner(std::shared_ptr<Matrix> r, std::shared_ptr<Matrix> z, std::shared_ptr<Vector> o,
                         std::shared_ptr<Vector> v);
@@ -263,10 +286,21 @@ class CPHF_FISAPT {
     CPHF_FISAPT();
     virtual ~CPHF_FISAPT();
 
+    // Solve w_A_ / w_B_ into x_A_ / x_B_
     void compute_cphf();
+    // Solve every w_*_batch_ into x_*_batch_; each source runs its own PCG, products are shared
+    void compute_cphf_batch();
 };
 
 }  // Namespace fisapt
+
+
+double sapt_nuclear_external_potential_matrix(
+    std::shared_ptr<Wavefunction> reference_,
+    // std::shared_ptr<Matrix> Enucsp_matrix,
+    std::map<std::string, std::shared_ptr<Matrix>>& matrices_,
+    Options& options_
+);
 
 }  // Namespace psi
 
