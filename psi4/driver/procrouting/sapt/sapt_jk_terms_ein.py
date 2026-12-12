@@ -2604,14 +2604,13 @@ def _store_dispersion0_components(cache, disp, exch, nA, nB, nfa, nfb, na1, nb1)
     cache["Exch-Disp20,u"] = np.sum(E_exch_disp20.np)
 
 
-def dispersion0(cache, dimer_wfn, nfrozen_A=0, nfrozen_B=0, *, block_size=None, gpu=False,
-                do_print=True, _graph_device=None, _df_block_size=None, _kernel_callback=None):
+def dispersion0(cache, dimer_wfn, nfrozen_A=0, nfrozen_B=0, *, block_size=None,
+                do_print=True, _df_block_size=None, _kernel_callback=None):
     """Canonical SAPT0 dispersion using the blocked Python Einsums equations.
 
     No localization or fragment cache is required. The caller's cache is not
-    mutated. Both signed components are returned, in Hartree. ``gpu=True``
-    offloads eligible block contractions only; elementwise work/reductions
-    remain on the host. The native SAPT/FISAPT algorithms remain CPU oracles.
+    mutated. Both signed components are returned, in Hartree. The native
+    SAPT/FISAPT algorithms remain CPU oracles.
     """
     work = dict(cache)
     # A zero-dimensional call never executes a producer/graph. Do not inherit
@@ -2619,7 +2618,7 @@ def dispersion0(cache, dimer_wfn, nfrozen_A=0, nfrozen_B=0, *, block_size=None, 
     work.pop("Disp0 execution", None)
     fdisp0(work, {}, dimer_wfn, None, None, None, do_print,
            _canonical=True, _nfrozen=(nfrozen_A, nfrozen_B),
-           _block_size=block_size, _gpu=gpu, _graph_device=_graph_device,
+           _block_size=block_size,
            _df_block_size=_df_block_size, _kernel_callback=_kernel_callback)
     result = {key: work[key] for key in ("Disp20,u", "Exch-Disp20,u")}
     if "Disp0 execution" in work:
@@ -2646,8 +2645,6 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
     if ((fragment_mode!="NONE" if _localized is None else fragment_mode not in ("SAPTDFT","FISAPT"))
             or core.get_option("SAPT", "DO_DISP_EXCH_SINF")):
         raise NotImplementedError("CUDA fragment/F-SAPT and S-inf dispersion are unsupported")
-    if core.get_option("SAPT", "SAPT_DFT_EINSUMS_GPU"):
-        raise ValueError("Explicit CUDA and E2 GPU dispersion selections conflict")
     if not callable(provider_factory):
         raise TypeError("An explicit audited cuEST plan/provider factory is required")
     if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
@@ -2853,8 +2850,6 @@ def fdisp0(
     _canonical=False,
     _nfrozen=(0, 0),
     _block_size=None,
-    _gpu=False,
-    _graph_device=None,
     _df_block_size=None,
     _kernel_callback=None,
 ) -> dict:
@@ -2894,17 +2889,9 @@ def fdisp0(
         raise ValueError("Dispersion compute block edge must be positive")
     if _df_block_size is not None and _df_block_size < 1:
         raise ValueError("Dispersion DF test block cap must be positive")
-    if _gpu and not _canonical:
-        raise NotImplementedError("GPU fragment dispersion is not yet supported; use the explicit CPU fragment route")
     if _kernel_callback is not None and (
-            not _canonical or _gpu or _graph_device is not None or _df_block_size is not None):
-        raise ValueError("Canonical kernel callback conflicts with fragment/E2-GPU/DF-block selections")
-    use_graph = _gpu or _graph_device is not None
-    if use_graph:
-        from .sapt_dispersion_gpu import BlockContractions
-        contractions = BlockContractions(device="cuda" if _gpu else _graph_device)
-    else:
-        contractions = None
+            not _canonical or _df_block_size is not None):
+        raise ValueError("Canonical kernel callback conflicts with fragment/DF-block selections")
     if do_print:
         core.print_out("  ==> Python SAPT0 Dispersion <==\n\n" if _canonical
                        else "  ==> F-SAPT0 Dispersion <==\n\n")
@@ -3268,12 +3255,7 @@ def fdisp0(
     # Charge all four possible edge shapes and the graph input packs, not just
     # the main block. Shrink compute blocks before reducing DF staging.
     def compute_overhead(br, bs):
-        work_arrays = 8 if use_graph else 7
-        charge = 4 * work_arrays * br * bs * na * nb
-        if use_graph:
-            nk = 2 * nQ + 2
-            charge += 4 * ((nk + nQ) * (br * na + bs * nb) + nk * (bs * na + br * nb))
-        return charge
+        return 4 * 7 * br * bs * na * nb
 
     while (blk_r > 1 or blk_s > 1) and 4 * compute_overhead(blk_r, blk_s) > total_memory - overhead:
         blk_r, blk_s = max(1, blk_r // 2), max(1, blk_s // 2)
@@ -3454,7 +3436,7 @@ def fdisp0(
             # numpy's lazily faulted np.zeros did for the v1 port.  A zeroed
             # tensor is first touched by this thread alone, and the block's
             # GEMMs then all read from one socket's memory.
-            pool = _fdisp_pool(8 * ((7 if use_graph else 6) * M * N + Ms * Nr))
+            pool = _fdisp_pool(8 * (6 * M * N + Ms * Nr))
             b = dict(
                 V=_fdisp_carve(pool, [M, N], "Vrs"),
                 T=_fdisp_carve(pool, [M, N], "Trs"),
@@ -3464,9 +3446,6 @@ def fdisp0(
                 D=_fdisp_carve(pool, [M, N], "Drs"),
                 W2=_fdisp_carve(pool, [Ms, Nr], "W2sr"),
             )
-            if use_graph:
-                b["X2"] = _fdisp_carve(pool, [M, N], "X2rs")
-                b["X2v"] = b["X2"].reshape_view([na, nrb, nb, nsb])
             b["Dv"] = b["D"].reshape_view([na, nrb, nb, nsb])
             b["T2v"] = b["T2"].reshape_view([na, nrb, nb, nsb])
             b["V2v"] = b["V2"].reshape_view([na, nrb, nb, nsb])
@@ -3630,18 +3609,9 @@ def fdisp0(
 
                     # V2[(r,a),(s,b)] = sum_Q Aar[(r,a),Q] Abs[(s,b),Q], from the
                     # localized factors, so in the LO basis; V is its MO image.
-                    if contractions is not None:
-                        # Three independent DF products in one replay. The
-                        # GPU helper packs owning column-major inputs and uses
-                        # rank-2 einsum descriptors, never linalg.gemm.
-                        contractions.products(
-                            AFar[:, ra0:ra1], FAbs[:, sb0:sb1],
-                            BCas[:, sa0:sa1], BCbr[:, rb0:rb1],
-                            nQ, V2, b["X2"], W2)
-                    else:
-                        ein.linalg.gemm(1.0, AFar[0:nQ, ra0:ra1],
-                                        FAbs[nQ:2 * nQ, sb0:sb1], 0.0, V2,
-                                        trans_a=True)
+                    ein.linalg.gemm(1.0, AFar[0:nQ, ra0:ra1],
+                                    FAbs[nQ:2 * nQ, sb0:sb1], 0.0, V2,
+                                    trans_a=True)
                     if not _canonical:
                         _from_lo(b, "V2", "I", "V", nrb, nsb)
 
@@ -3666,11 +3636,10 @@ def fdisp0(
                     # (r,a) x (s,b) half: Aar.Fbs + Far.Abs + Qar.SAbs + SBar.Qbs,
                     # from the localized factors, so it lands in V2 already in
                     # the LO basis (see _localize_columns).
-                    if contractions is None:
-                        ein.linalg.gemm(1.0, AFar[:, ra0:ra1], FAbs[:, sb0:sb1],
-                                        0.0, V2, trans_a=True)
+                    ein.linalg.gemm(1.0, AFar[:, ra0:ra1], FAbs[:, sb0:sb1],
+                                    0.0, V2, trans_a=True)
                     ein.einsum("ab <- arbs ; arbs", E_exch_disp20_comp,
-                               b["T2v"], b["X2v"] if use_graph else b["V2v"],
+                               b["T2v"], b["V2v"],
                                c_pf=1.0, ab_pf=-2.0)
 
                     # (s,a) x (r,b) half: Bas.Bbr + Cas.Cbr + Sas.Qbr + Qas.Sbr.
@@ -3678,9 +3647,8 @@ def fdisp0(
                     # elementwise, so this half stays in its own layout and is
                     # reduced against T2 through a transposed index map rather
                     # than permuted into the (r,a) x (s,b) one.
-                    if contractions is None:
-                        ein.linalg.gemm(1.0, BCas[:, sa0:sa1], BCbr[:, rb0:rb1],
-                                        0.0, W2, trans_a=True)
+                    ein.linalg.gemm(1.0, BCas[:, sa0:sa1], BCbr[:, rb0:rb1],
+                                    0.0, W2, trans_a=True)
                     ein.einsum("ab <- arbs ; asbr", E_exch_disp20_comp,
                                b["T2v"], b["W2v"], c_pf=1.0, ab_pf=-2.0)
 
@@ -3688,14 +3656,6 @@ def fdisp0(
     # => Accumulate thread results <= //
     _store_dispersion0_components(cache, np.asarray(E_disp20_comp), np.asarray(E_exch_disp20_comp),
                                   nA, nB, nfa, nfb, na1, nb1)
-    if contractions is not None:
-        cache["Disp0 execution"] = contractions.report(time.perf_counter() - started)
-        cache["Disp0 execution"].update({
-            "df_block_extents": [max_r, max_s], "compute_block_extents": [blk_r, blk_s],
-            "cached_work_shapes": len(_bufs),
-            "staging_extents": [STAGE_R, STAGE_S],
-            "planned_overhead_doubles": overhead,
-        })
     # if do_print:
     #     core.print_out(f"    Disp20              = {Disp20 * 1000:.8f} [mEh]\n")
     #     core.print_out(f"    Exch-Disp20         = {ExchDisp20 * 1000:.8f} [mEh]\n")
