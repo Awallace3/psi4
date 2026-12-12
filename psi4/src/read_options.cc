@@ -1213,6 +1213,21 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
+        /*- Compute the Delta-DFT correction? -*/
+        options.add_bool("SAPT_DFT_DO_DDFT", false);
+        /*- Do SAPT(DFT) Dispersion? Might turn off if using Delte-DFT correction and SAPT_DFT_D4_IE -*/
+        options.add_bool("SAPT_DFT_DO_DISP", true);
+        /*- Compute -D3 dispersion in SAPT(DFT) for SAPT(DFT)-D3? !expert -*/
+        options.add_bool("SAPT_DFT_D3_IE", false);
+        /*- Compute -D4 dispersion in SAPT(DFT) for SAPT(DFT)-D4? !expert -*/
+        options.add_bool("SAPT_DFT_D4_IE", false);
+        /*- Specify if -D3/-D4 correction for SAPT(DFT)-D3/-D4 should be computed as
+         SAPT(DFT)-D3/-D4(I) for intermolecular or SAPT(DFT)-D3/-D4(S) for
+         supermolecular. The method name selects the summation rule and
+         corresponding damping record. With HF monomers, the D4 variants
+         use the same parameters as SAPT0-D4(I) and SAPT0-D4(S), respectively.
+          !expert -*/
+        options.add_str("SAPT_DFT_D_TYPE", "INTERMOLECULAR", "INTERMOLECULAR SUPERMOLECULAR GD3_SUPERMOLECULAR GD4_SUPERMOLECULAR");
         /*- Scheme for approximating exchange-dispersion for SAPT-DFT.
         Previous to Nov 2022, default was ``FIXED`` with Hesselmann value.
         ``NONE`` Use unscaled ``Exch-Disp2,u`` .
