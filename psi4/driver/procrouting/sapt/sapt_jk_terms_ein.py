@@ -2731,7 +2731,7 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,sca
     if type(factor_cache_bytes) is not int or factor_cache_bytes<0:
         raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
     from .sapt_cuest_basis import require_spherical_basis
-    from .sapt_fisapt_workflow_cuda import fragment_terms, HF_FIELDS
+    from .sapt_fisapt_cuda import fragment_terms, HF_FIELDS
     mol=dimer_wfn.molecule()
     # Molecule::get_fragments returns [first,last_exclusive) pairs, NOT atom lists.
     fragments=[list(range(first,last)) for first,last in mol.get_fragments()]
