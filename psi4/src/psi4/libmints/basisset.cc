@@ -50,7 +50,9 @@
 #include "coordentry.h"
 #include "psi4/libpsi4util/process.h"
 
+#include <array>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <stdexcept>
 #include <cstdio>
@@ -64,9 +66,28 @@ using namespace psi;
 
 bool BasisSet::initialized_shared_ = false;
 
-std::vector<Vector3> BasisSet::exp_ao[LIBINT_MAX_AM];
+// Cartesian exponent table for evaluating basis functions (compute_phi, multipole symmetry).
+// Independent of integral library AM; sized to cover libcint's max AM (l <= 15). ~20 KB.
+static constexpr int EXP_AO_MAX_AM = 15;
+std::vector<Vector3> BasisSet::exp_ao[EXP_AO_MAX_AM + 1];
+
+// Highest AM whose cart->pure coefficients solidharmonics.cc computes exactly: its uint64_t
+// intermediates overflow at l = 15 (checked against exact big-integer arithmetic).
+static constexpr int SPHERICAL_TRANSFORM_MAX_AM = 14;
 
 namespace {
+// Lazily built, thread-safe per-AM cache of cart->pure transforms for compute_phi,
+// so they aren't rebuilt for every shell at every grid point.
+const SphericalTransform &cached_spherical_transform(int am) {
+    static std::array<std::once_flag, SPHERICAL_TRANSFORM_MAX_AM + 1> flags;
+    static std::array<std::unique_ptr<SphericalTransform>, SPHERICAL_TRANSFORM_MAX_AM + 1> cache;
+    if (am < 0 || am > SPHERICAL_TRANSFORM_MAX_AM)
+        throw PSIEXCEPTION("cached_spherical_transform: pure (spherical) angular momentum " + std::to_string(am) +
+                           " exceeds the supported maximum of " + std::to_string(SPHERICAL_TRANSFORM_MAX_AM));
+    std::call_once(flags[am], [am] { cache[am] = std::make_unique<SphericalTransform>(am); });
+    return *cache[am];
+}
+
 bool has_ending(std::string const &fullString, std::string const &ending) {
     if (fullString.length() >= ending.length()) {
         return (0 == fullString.compare(fullString.length() - ending.length(), ending.length(), ending));
@@ -139,7 +160,7 @@ void BasisSet::initialize_singletons() {
     if (initialized_shared_ == true) return;
 
     // Populate the exp_ao arrays
-    for (int l = 0; l < LIBINT_MAX_AM; ++l) {
+    for (int l = 0; l <= EXP_AO_MAX_AM; ++l) {
         for (int i = 0; i <= l; ++i) {
             int x = l - i;
             for (int j = 0; j <= i; ++j) {
@@ -157,9 +178,13 @@ void BasisSet::initialize_singletons() {
 
 std::shared_ptr<Molecule> BasisSet::molecule() const { return molecule_; }
 
+int BasisSet::n_ecp_core_on_center(int A) const {
+    return (has_ECP() && center_to_ecp_nshell_[A] > 0) ? n_ecp_core(molecule_->label(A)) : 0;
+}
+
 int BasisSet::n_ecp_core() const {
     int ncoreelectrons = 0;
-    for (int A = 0; A < molecule_->natom(); A++) ncoreelectrons += n_ecp_core(molecule_->label(A));
+    for (int A = 0; A < molecule_->natom(); A++) ncoreelectrons += n_ecp_core_on_center(A);
     return ncoreelectrons;
 }
 
@@ -389,7 +414,7 @@ void BasisSet::print_summary(std::string out) const {
 
             int first_shell = center_to_ecp_shell_[A];
             int n_shell = center_to_ecp_nshell_[A];
-            int ncoreelectrons = n_ecp_core(molecule_->label(A));
+            int ncoreelectrons = n_ecp_core_on_center(A);
             printer->Printf("%2d   ", ncoreelectrons);
 
             if (ncoreelectrons) {
@@ -454,7 +479,7 @@ void BasisSet::print_detail(std::string out) const {
 
         for (int uA = 0; uA < molecule_->nunique(); uA++) {
             const int A = molecule_->unique(uA);
-            if (n_ecp_core(molecule_->label(A))) {
+            if (n_ecp_core_on_center(A)) {
                 int first_shell = center_to_ecp_shell_[A];
                 int n_shell = center_to_ecp_nshell_[A];
                 int shellam = 0;
@@ -463,7 +488,7 @@ void BasisSet::print_detail(std::string out) const {
                                                                               : shellam;
                 printer->Printf("   %2s %3d\n", molecule_->symbol(A).c_str(), A + 1);
                 printer->Printf("   %2s-ECP  %d %3d\n", molecule_->symbol(A).c_str(), shellam,
-                                n_ecp_core(molecule_->label(A)));
+                                n_ecp_core_on_center(A));
 
                 for (int Q = 0; Q < n_shell; Q++) ecp_shells_[Q + first_shell].print(out);
 
@@ -706,8 +731,8 @@ BasisSet::BasisSet(const std::string &basistype, SharedMolecule mol,
             nao_ += shell.ncartesian();
             nbf_ += shell.nfunction();
         }
-        // ECP information
-        if (!ecp_shell_map.empty()) {
+        // ECP information; ghost atoms carry no ECP, even when a real atom shares their label
+        if (!ecp_shell_map.empty() && atom->Z() > 0) {
             std::vector<ShellInfo> &ecpshells = ecp_shell_map[basis][label];
             for (size_t i = 0; i < ecpshells.size(); ++i) {
                 const ShellInfo &ecpshell = ecpshells[i];
@@ -833,12 +858,16 @@ BasisSet::BasisSet(const std::string &basistype, SharedMolecule mol,
             const std::shared_ptr<CoordEntry> &atom = molecule_->atom_entry(n);
             std::string basis = atom->basisset(basistype);
             std::string label = atom->label();                                 // symbol --> label
+            center_to_ecp_shell_[n] = ecp_shell_count;
+            if (atom->Z() == 0) {
+                center_to_ecp_nshell_[n] = 0;
+                continue;
+            }
             std::vector<ShellInfo> &ecp_shells = ecp_shell_map[basis][label];  // symbol --> label
             int ustart = ecp_primitive_start[basis][label];                    // symbol --> label
             int uend = ecp_primitive_end[basis][label];                        // symbol --> label
             int n_ecp_shells = ecp_shells.size();
             center_to_ecp_nshell_[n] = n_ecp_shells;
-            center_to_ecp_shell_[n] = ecp_shell_count;
             int atom_nprim = 0;
             for (int i = 0; i < n_ecp_shells; ++i) {
                 const ShellInfo &thisshell = ecp_shells[i];
@@ -1223,7 +1252,7 @@ void BasisSet::compute_phi(double *phi_ao, double x, double y, double z) {
         for (int np = 0; np < nprim; np++) cexpr += c[np] * exp(-a[np] * rr);
 
         if (puream_) {
-            const auto s_transform = SphericalTransform(am);
+            const SphericalTransform &s_transform = cached_spherical_transform(am);
             std::vector<double> cart_buffer(INT_NCART(am), 0.0);
 
             for (int l = 0; l < INT_NCART(am); l++) {
