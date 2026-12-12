@@ -1229,6 +1229,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         true), and ``NONE`` omits second-order induction. ``NONE`` is
         unavailable with F-SAPT. -*/
         options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
+        /*- Enables SAPT(DFT) to be run with Einsums v2 if available -*/
+        options.add_bool("SAPT_DFT_USE_EINSUMS", true);
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
         /*- Include the long-range exact exchange (x_beta wK) of a range-separated
