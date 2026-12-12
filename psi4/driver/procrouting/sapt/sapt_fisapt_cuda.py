@@ -26,8 +26,7 @@ from .sapt_cuest_integrals import (
     CuESTOverlapBlocks,
     CuESTPointPotential,
 )
-from .sapt_dispersion_cuda import blocked_device_dispersion
-from .sapt_dispersion_cuda_setup import DeviceMath, prepare_hf
+from .sapt_dispersion_cuda import DeviceMath, blocked_device_dispersion, prepare_hf
 from .sapt_fisapt_ibo_cuda import (
     CuSolverSymmetricPower,
     _rotations,

@@ -20,7 +20,7 @@ import numpy as np
 
 from .sapt_cuest_plan import DiagnosticPlanOwner
 from .sapt_cuda_runtime import default_cuda_search_dirs, load_library
-from .sapt_dispersion_cuda_setup import DeviceMath
+from .sapt_dispersion_cuda import DeviceMath
 
 
 # ---------------------------------------------------------------------------

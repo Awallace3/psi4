@@ -2677,8 +2677,7 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
                     or value.shape!=(size,size) or not np.isfinite(value).all()):
                 raise ValueError("Invalid raw active occupied localization rotation")
 
-    from .sapt_dispersion_cuda import blocked_device_dispersion
-    from .sapt_dispersion_cuda_setup import prepare_hf
+    from .sapt_dispersion_cuda import blocked_device_dispersion, prepare_hf
     from .sapt_cuest_integrals import CuESTDFMOProvider
     started = time.perf_counter()
     primary = dimer_wfn.basisset()

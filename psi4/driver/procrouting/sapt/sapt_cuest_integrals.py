@@ -35,7 +35,7 @@ from .sapt_cuest_plan import (
     require_spherical_basis,
     snapshot_pair,
 )
-from .sapt_dispersion_cuda_setup import DeviceMath
+from .sapt_dispersion_cuda import DeviceMath
 
 
 POLICY = {"operator": "coulomb", "exchange_fraction": 1.0, "lrc_exchange_fraction": 0.0,
