@@ -306,8 +306,7 @@ def df_mp2_einsums_dispersion(dimer_wfn, cache, nfrozen_A=0, nfrozen_B=0, do_pri
 
     result = dispersion0(
         cache, dimer_wfn, nfrozen_A, nfrozen_B, do_print=do_print,
-        block_size=core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK"),
-        gpu=core.get_option("SAPT", "SAPT_DFT_EINSUMS_GPU"))
+        block_size=core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK"))
     execution = result.pop("Disp0 execution", None)
     if do_print:
         for label in ("Disp20,u", "Exch-Disp20,u"):

@@ -1,18 +1,235 @@
-"""Experimental CuPy-free Python SAPT0: cuEST + three cuBLAS GEMMs + CUDA."""
+"""CuPy-free GPU SAPT0 dispersion: CUDA setup, cuEST DFMO, cuBLAS GEMMs, and kernels.
+
+Combines:
+- Owned CUDA numerical setup for canonical HF Disp20/Exch-Disp20
+  (DeviceMath, prepare_hf, finish_components, coefficient_pairs)
+- Occupied-first factorized and blocked device-input dispersion engines
+  (blocked_device_dispersion)
+
+Inputs are raw upstream HF matrices or device outputs of prepare_hf. NumPy is
+used only for host input validation/transport; all numerical setup, DFMO
+packing, contractions, and signed reductions execute on the GPU.
+"""
 from contextlib import nullcontext as _nullcontext
 import time
 
 import numpy as np
 
 from .sapt_cuda_runtime import DeviceArray
-from .sapt_dispersion_device_common import coefficient_pairs, validate_inputs
 
+
+# ---------------------------------------------------------------------------
+# Device matrix helpers and raw HF dispersion setup
+# ---------------------------------------------------------------------------
+
+class DeviceMath:
+    """Small dispersion-specific interface over owned C-order FP64 buffers."""
+
+    def __init__(self, session):
+        self.session = session
+
+    def require(self, value):
+        if (not isinstance(value, DeviceArray) or value.dtype != np.float64
+                or value.order != "C" or value.allocation.session is not self.session):
+            raise ValueError("Expected C-order FP64 buffer from this CUDA session")
+        # Check the lifetime even before building a view or allocating output.
+        value.pointer
+        return value
+
+    def window(self, value, start=0, columns=None, *, transpose=False):
+        self.require(value)
+        if len(value.shape) != 2:
+            raise ValueError("Matrix window requires a rank-two buffer")
+        rows, stride = value.shape
+        columns = stride - start if columns is None else columns
+        if (type(start) is not int or type(columns) is not int
+                or start < 0 or columns < 1 or start + columns > stride):
+            raise ValueError("Invalid matrix column window")
+        if transpose:
+            return self.session.transpose_window(value, start=start, cols=columns)
+        out = self.session.empty((rows, columns))
+        return self.session.copy_2d(value, out, src_col=start, rows=rows, cols=columns)
+
+    def combine(self, left, right, alpha=1, beta=1):
+        self.require(left)
+        self.require(right)
+        if (left.shape != right.shape or type(alpha) is not int or type(beta) is not int
+                or abs(alpha) > 4 or abs(beta) > 4):
+            raise ValueError("Dispersion combination requires matching shapes and small integer weights")
+        if alpha == 1 and beta == 0:
+            return self.session.copy_d2d(left, self.session.empty(left.shape))
+        if alpha == 0 and beta == 1:
+            return self.session.copy_d2d(right, self.session.empty(right.shape))
+        return self.session.geam(left, right, alpha=float(alpha), beta=float(beta))
+
+    def pack_coefficients(self, matrices):
+        """Concatenate transposed AO coefficient matrices on device for DFMO."""
+        matrices = tuple(matrices)
+        if not matrices:
+            raise ValueError("DFMO coefficient list cannot be empty")
+        for value in matrices:
+            self.require(value)
+            if len(value.shape) != 2 or value.shape[0] != matrices[0].shape[0]:
+                raise ValueError("DFMO coefficients require one common AO dimension")
+        nao = matrices[0].shape[0]
+        out = self.session.empty((sum(value.shape[1] for value in matrices), nao))
+        offset = 0
+        for value in matrices:
+            rows, columns = value.shape
+            target = out.view((columns, rows), offset=offset)
+            self.session.transpose_window(value, out=target)
+            offset += value.nbytes
+        return out
+
+    def product(self, *values):
+        if len(values) < 2:
+            raise ValueError("Matrix product requires at least two factors")
+        for value in values:
+            self.require(value)
+        out = values[0]
+        for value in values[1:]:
+            out = self.session.gemm(out, value)
+        return out
+
+    def terms(self, *terms):
+        """Sum (integer weight, device matrix) terms; no host arithmetic."""
+        if len(terms) < 2:
+            raise ValueError("Combination requires at least two terms")
+        (alpha, left), (beta, right), *rest = terms
+        out = self.combine(left, right, alpha, beta)
+        for beta, right in rest:
+            out = self.combine(out, right, 1, beta)
+        return out
+
+
+class _HFSpaces(dict):
+    """Twelve prepared AO spaces carrying borrowed device references for HF factorization."""
+    __slots__ = ("_hf_factorization",)
+
+
+def prepare_hf(session, matrices, energies, *, frozen_a=0, frozen_b=0):
+    """Upload raw HF inputs and form all twelve spaces/eight corrections on GPU.
+
+    Frozen indices are metadata. Input finite checks are validation, not a
+    numerical fallback. The caller supplies spherical basis admission separately.
+    """
+    square = ("S", "D_A", "P_A", "V_A", "J_A", "K_A",
+              "D_B", "P_B", "V_B", "J_B", "K_B", "K_O")
+    orbital = ("Cocc_A", "Cocc_B", "Cvir_A", "Cvir_B")
+    if set(matrices) != set(square + orbital) or set(energies) != {"a", "b", "r", "s"}:
+        raise ValueError("Complete raw HF matrices and four orbital energy arrays required")
+    if type(frozen_a) is not int or type(frozen_b) is not int or min(frozen_a, frozen_b) < 0:
+        raise ValueError("Frozen occupied counts must be nonnegative integers")
+    raw = {name: np.asarray(value) for name, value in matrices.items()}
+    first = raw["S"]
+    if first.ndim != 2 or first.shape[0] != first.shape[1] or first.shape[0] < 1:
+        raise ValueError("Nonempty square AO overlap required")
+    nao = first.shape[0]
+    for name, value in raw.items():
+        if (value.dtype != np.float64 or value.ndim != 2 or value.shape[0] != nao
+                or value.shape[1] < 1 or (name in square and value.shape[1] != nao)
+                or not np.isfinite(value).all()):
+            raise ValueError(f"Invalid native FP64 raw HF matrix {name}")
+    sizes = dict(zip(("a", "b", "r", "s"), (raw[name].shape[1] for name in orbital)))
+    if frozen_a >= sizes["a"] or frozen_b >= sizes["b"]:
+        raise ValueError("GPU setup requires nonempty active occupied spaces")
+    ehost = {name: np.asarray(value) for name, value in energies.items()}
+    for name, value in ehost.items():
+        if value.dtype != np.float64 or value.shape != (sizes[name],) or not np.isfinite(value).all():
+            raise ValueError(f"Invalid native FP64 raw HF energies {name}")
+    # Validation only: reject nonpositive monomer gaps, never clamp denominators.
+    if (np.max(ehost["a"][frozen_a:]) >= np.min(ehost["r"])
+            or np.max(ehost["b"][frozen_b:]) >= np.min(ehost["s"])):
+        raise ValueError("HF monomer occupied/virtual gaps must be positive")
+    m = DeviceMath(session)
+    d = {name: session.upload(value) for name, value in raw.items()}
+    a = m.window(d["Cocc_A"], frozen_a)
+    b = m.window(d["Cocc_B"], frozen_b)
+    r, s = d["Cvir_A"], d["Cvir_B"]
+    S, DA, DB = d["S"], d["D_A"], d["D_B"]
+    # Shared products preserve the canonical equations, including nonsymmetric
+    # K_O^T in Qbr. Density/projector conventions are inherited from upstream.
+    DAS, DBS = m.product(DA, S), m.product(DB, S)
+    DBr, DAs = m.product(DBS, r), m.product(DAS, s)
+    at, bt = m.window(a, transpose=True), m.window(b, transpose=True)
+    spaces = _HFSpaces({
+        "a": a, "b": b, "r": r, "s": s,
+        "r1": m.combine(DBr, r, 1, -1),
+        "s1": m.combine(DAs, s, 1, -1),
+        "a2": m.product(DBS, a),
+        "b2": m.product(DAS, b),
+        "r3": m.combine(DBr, m.product(DAS, DBr), 2, -2),
+        "s3": m.combine(DAs, m.product(DBS, DAs), 2, -2),
+        "a4": m.combine(m.product(DAS, DBS, a), a, -2, 0),
+        "b4": m.combine(m.product(DBS, DAS, b), b, -2, 0),
+    })
+    spaces._hf_factorization = {
+        "Cocc_A": d["Cocc_A"], "Cocc_B": d["Cocc_B"],
+        "S": S, "D_A": DA, "D_B": DB,
+        "frozen_a": frozen_a, "frozen_b": frozen_b,
+    }
+
+    def p(*values):
+        return m.product(*values)
+
+    corrections = {
+        "Qar": m.terms((4, p(at, d["J_B"], r)), (2, p(at, d["V_B"], r))),
+        "Qbs": m.terms((4, p(bt, d["J_A"], s)), (2, p(bt, d["V_A"], s))),
+        "Qas": m.terms(
+            (2, p(at, d["J_B"], s)), (-1, p(at, d["K_B"], s)), (1, p(at, d["K_O"], s)),
+            (-2, p(at, d["J_B"], DAs)), (-2, p(at, S, DB, d["J_A"], s)),
+            (-1, p(at, S, DB, d["V_A"], s)), (1, p(at, d["V_B"], d["P_A"], S, s))),
+        "Qbr": m.terms(
+            (2, p(bt, d["J_A"], r)), (-1, p(bt, d["K_A"], r)),
+            (1, p(bt, m.window(d["K_O"], transpose=True), r)),
+            (-2, p(bt, S, DA, d["J_B"], r)), (-2, p(bt, d["J_A"], DBr)),
+            (-1, p(bt, S, DA, d["V_B"], r)), (1, p(bt, d["V_A"], d["P_B"], S, r))),
+        "Sas": p(at, S, s), "Sbr": p(bt, S, r),
+        "SBar": p(at, S, DBr), "SAbs": p(bt, S, DAs),
+    }
+    # Raw energy upload/slicing is transport, not CPU dispersion arithmetic.
+    energy_device = {name: session.upload(value[start:]) for name, value, start in (
+        ("a", ehost["a"], frozen_a), ("b", ehost["b"], frozen_b),
+        ("r", ehost["r"], 0), ("s", ehost["s"], 0))}
+    return spaces, corrections, energy_device
+
+
+def finish_components(session, disp, exch):
+    """Return combined device pairs and three device global signed components."""
+    m = DeviceMath(session)
+    m.require(disp)
+    m.require(exch)
+    combined = m.combine(disp, exch)
+    scalars = session.empty((3,))
+    session.launch("reduce_components", 1, 128, [disp.size, disp, exch, scalars])
+    return combined, scalars
+
+
+def coefficient_pairs(session, spaces, side, start, columns):
+    """Device-only counterpart of the canonical five-pair DFMO slab contract."""
+    m = DeviceMath(session)
+    if side == "r":
+        r, r1, r3 = (m.window(spaces[name], start, columns) for name in ("r", "r1", "r3"))
+        return {"Aar": (r, spaces["a"]), "Bbr": (r1, spaces["b"]),
+                "Cbr": (r, spaces["b2"]), "Dar": (r3, spaces["a"]),
+                "Ear": (r, spaces["a4"])}
+    if side != "s":
+        raise ValueError("DFMO side must be r or s")
+    s, s1, s3 = (m.window(spaces[name], start, columns) for name in ("s", "s1", "s3"))
+    return {"Abs": (s, spaces["b"]), "Bas": (s1, spaces["a"]),
+            "Cas": (s, spaces["a2"]), "Dbs": (s3, spaces["b"]),
+            "Ebs": (s, spaces["b4"])}
+
+
+# ---------------------------------------------------------------------------
+# Device-input dispersion engines (factorized and blocked)
+# ---------------------------------------------------------------------------
 
 def _cuda_kernels_sha256(session):
     return getattr(session, "cuda_kernels_sha256", "")
 
 
-def _factor_batch(session, provider, pairs, *, device=False):
+def _factor_batch(session, provider, pairs, *, device=True):
     factors = provider.compute_device(pairs) if device else provider.compute(pairs)
     if set(factors) != set(pairs):
         raise ValueError("Incomplete DFMO batch")
@@ -35,88 +252,25 @@ def _pack(session, q, factors, first, second, extra_first, extra_second, tail1, 
             raise ValueError("Inconsistent combined DFMO factors")
     if tail1.shape != (occupied, virtual) or tail2.shape != tail1.shape:
         raise ValueError("Wrong rank-one correction shapes")
-    shape = (2*q+2, virtual*occupied)
+    shape = (2 * q + 2, virtual * occupied)
     if out is None:
         output = session.empty(shape)
     else:
-        if (not isinstance(out,DeviceArray) or out.shape!=shape or out.order!="C"
-                or out.dtype!=np.float64 or out.allocation.session is not session):
+        if (not isinstance(out, DeviceArray) or out.shape != shape or out.order != "C"
+                or out.dtype != np.float64 or out.allocation.session is not session):
             raise ValueError("Packed factor output needs an owned C-order FP64 extent")
         out.pointer
-        for value in (f,s,factors.get(extra_first),factors.get(extra_second),tail1,tail2):
+        for value in (f, s, factors.get(extra_first), factors.get(extra_second), tail1, tail2):
             if (value is not None and out.allocation is value.allocation
-                    and out.offset < value.offset+value.nbytes
-                    and value.offset < out.offset+out.nbytes):
+                    and out.offset < value.offset + value.nbytes
+                    and value.offset < out.offset + out.nbytes):
                 raise ValueError("Packed factor output cannot overlap an input")
         output = out
-    session.launch("pack_factors", min(65535, (output.size+255)//256), 256,
+    session.launch("pack_factors", min(65535, (output.size + 255) // 256), 256,
                    [q, virtual, occupied, f.order == "F",
                     f, factors.get(extra_first), s, factors.get(extra_second),
                     tail1, tail2, output])
     return output
-
-
-def blocked_dispersion(provider, spaces, corrections, energies, *, block_size=24):
-    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
-        raise ValueError("CUDA dispersion block_size must be a positive integer")
-    validate_inputs(spaces, corrections, energies)
-    session = provider.session
-    session.check()
-    if provider.nao != spaces["a"].shape[0]:
-        raise ValueError("Incompatible DFMO AO space")
-    started = time.perf_counter()
-    a, nr, b, ns = (energies[name].size for name in "arbs")
-    q, count = provider.naux, 0
-    with session.scope():
-        e = {name: session.upload(value) for name, value in energies.items()}
-        d = session.empty((a,b), zero=True)
-        x = session.empty((a,b), zero=True)
-        for r0 in range(0, nr, block_size):
-            rs = slice(r0, min(nr, r0+block_size))
-            R = rs.stop-rs.start
-            with session.scope():
-                rf = _factor_batch(session, provider, coefficient_pairs(spaces,"r",rs))
-                tails = {name: session.upload(corrections[name][:,rs])
-                         for name in ("Qar","SBar","Qbr","Sbr")}
-                af = _pack(session,q,rf,"Aar","Dar",None,"Ear",tails["Qar"],tails["SBar"])
-                cb = _pack(session,q,rf,"Bbr","Cbr",None,None,tails["Qbr"],tails["Sbr"])
-                for s0 in range(0, ns, block_size):
-                    ss = slice(s0,min(ns,s0+block_size))
-                    S = ss.stop-ss.start
-                    with session.scope():
-                        sf = _factor_batch(session, provider, coefficient_pairs(spaces,"s",ss))
-                        st = {name: session.upload(corrections[name][:,ss])
-                              for name in ("SAbs","Qbs","Sas","Qas")}
-                        fa = _pack(session,q,sf,"Dbs","Abs","Ebs",None,st["SAbs"],st["Qbs"])
-                        bc = _pack(session,q,sf,"Bas","Cas",None,None,st["Sas"],st["Qas"])
-                        v = session.gemm_at_b(af.view((q,R*a)),
-                                             fa.view((q,S*b),offset=q*S*b*8))
-                        direct = session.gemm_at_b(af,fa)
-                        crossed = session.gemm_at_b(bc,cb)
-                        session.launch("reduce_dispersion",min(65535,a*b),128,
-                                       [a,b,R,S,r0,s0,e["a"],e["b"],e["r"],e["s"],
-                                        v,direct,crossed,d,x])
-                        count += 1
-        d_host, x_host = session.download(d), session.download(x)
-    if not np.isfinite(d_host).all() or not np.isfinite(x_host).all():
-        raise FloatingPointError("Nonfinite signed CUDA dispersion components")
-    producer_report = provider.report()
-    return {
-        "Disp20,u": float(d_host.sum()), "Exch-Disp20,u": float(x_host.sum()),
-        "Disp20 occupied pairs": d_host, "Exch-Disp20 occupied pairs": x_host,
-        "Disp0 execution": {
-            "backend": "CUDA_CUEST_EXPERIMENTAL", "compute_blocks": count,
-            "block_size": block_size,
-            "blocked_execution_seconds": time.perf_counter()-started,
-            "owned_peak_device_bytes_session_lifetime": session.peak_live_bytes,
-            "declared_native_persistent_bytes": session.native_bytes,
-            "cuda_source_sha256": _cuda_kernels_sha256(session),
-            "actual_gpu_execution_verified": False,
-            "scope": "CuPy-free Python/cuEST/cuBLAS plus FP64 packing/reduction kernels; "
-                     "excludes upstream orbital setup and borrowed-plan creation/cleanup",
-            "producer": producer_report,
-        },
-    }
 
 
 def _grid(count):
@@ -141,7 +295,7 @@ def _available_device_bytes(session):
 
 
 def _dfmo_call(session, provider, pairs, *, variable_bytes=None):
-    from .sapt_cuest_dfmo_cuda import CuESTDFMOProvider
+    from .sapt_cuest_integrals import CuESTDFMOProvider
     if (variable_bytes is not None and isinstance(provider, CuESTDFMOProvider)
             and variable_bytes != provider.variable_bytes):
         factors = provider.compute_device(pairs, variable_bytes=variable_bytes)
@@ -193,9 +347,11 @@ def _hf_idempotent(session, m, hf, a_space, b_space, nao):
 
 def _choose_tile_extents(nr, ns, a, b, q, block_size, localized, avail_bytes):
     n_4idx = 5 if localized else 3
+
     def tile_bytes(R, S):
         packed = (2 * q + 2) * (R + S) * (a + b) + (q * (R * a + S * b) if localized else 0)
         return 8 * (n_4idx * R * a * S * b + packed)
+
     # Target ~5120 GEMM rows/cols to saturate H200 FP64 Tensor Cores, bounded by memory.
     target_r = min(nr, max(block_size, (5120 + a - 1) // a))
     target_s = min(ns, max(block_size, (5120 + b - 1) // b))
@@ -313,7 +469,6 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
     strided-batched reconstruction, pre-localized X/W factors, zero per-block
     allocations/synchronizations, and coalesced warp reductions.
     """
-    from .sapt_dispersion_cuda_setup import finish_components
     from .sapt_fisapt_cuda import localized_dispersion_block
 
     session = provider.session
@@ -534,7 +689,6 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
             dfmo_calls += 1
             F_aO, F_bO = oo_factors["aO"], oo_factors["bO"]
             allocated_raw = bytes_oo + R_df_plan * per_r + S_df_plan * per_s
-            from .sapt_dispersion_cuda_setup import DeviceMath
             m = DeviceMath(session)
             n_r_slabs = (nr + R_df_plan - 1) // R_df_plan
             # If all S fits in one slab alongside one R slab, reuse S across all R slabs.
@@ -641,8 +795,6 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
     Plain synthetic space dictionaries or ``algorithm="blocked"`` retain the
     general blocked packed-S path with pre-allocated zero-sync contraction buffers.
     """
-    from .sapt_dispersion_cuda_setup import DeviceMath, coefficient_pairs as device_pairs
-    from .sapt_dispersion_cuda_setup import finish_components
     if type(block_size) is not int or block_size < 1:
         raise ValueError("CUDA dispersion block_size must be a positive integer")
     if type(factor_cache_bytes) is not int or factor_cache_bytes < 0:
@@ -657,29 +809,30 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
         m.require(value)
         if len(value.shape) != 1:
             raise ValueError("Device energies must be vectors")
-    a,nr,b,ns = (energies[name].size for name in "arbs")
-    sizes = {"a":a,"r":nr,"b":b,"s":ns}
-    needed = ("a","r","b","s","r1","s1","a2","b2","r3","s3","a4","b4")
-    shapes = {"Qar":("a","r"),"SBar":("a","r"),"Qbr":("b","r"),"Sbr":("b","r"),
-              "SAbs":("b","s"),"Qbs":("b","s"),"Sas":("a","s"),"Qas":("a","s")}
+    a, nr, b, ns = (energies[name].size for name in "arbs")
+    sizes = {"a": a, "r": nr, "b": b, "s": ns}
+    needed = ("a", "r", "b", "s", "r1", "s1", "a2", "b2", "r3", "s3", "a4", "b4")
+    shapes = {"Qar": ("a", "r"), "SBar": ("a", "r"), "Qbr": ("b", "r"), "Sbr": ("b", "r"),
+              "SAbs": ("b", "s"), "Qbs": ("b", "s"), "Sas": ("a", "s"), "Qas": ("a", "s")}
     if set(spaces) != set(needed) or set(corrections) != set(shapes):
         raise ValueError("Complete prepared device spaces/corrections required")
-    for name,value in spaces.items():
+    for name, value in spaces.items():
         m.require(value)
-        if value.shape != (provider.nao,sizes[name[0]]):
+        if value.shape != (provider.nao, sizes[name[0]]):
             raise ValueError("Incompatible prepared device AO coefficients")
-    for name,value in corrections.items():
+    for name, value in corrections.items():
         m.require(value)
         if value.shape != tuple(sizes[index] for index in shapes[name]):
             raise ValueError("Incompatible prepared device correction")
     if rotations is not None:
-        from .sapt_fisapt_cuda import validate_rotations,localized_dispersion_block
-        if not isinstance(rotations,(tuple,list)) or len(rotations)!=2:
+        from .sapt_fisapt_cuda import validate_rotations, localized_dispersion_block
+        if not isinstance(rotations, (tuple, list)) or len(rotations) != 2:
             raise ValueError("Two active occupied rotations required")
-        for rotation in rotations:m.require(rotation)
-        if rotations[0].shape!=(a,a) or rotations[1].shape!=(b,b):
+        for rotation in rotations:
+            m.require(rotation)
+        if rotations[0].shape != (a, a) or rotations[1].shape != (b, b):
             raise ValueError("Occupied rotation dimensions differ from active spaces")
-        validate_rotations(session,*rotations)
+        validate_rotations(session, *rotations)
     started = time.perf_counter()
     hf = getattr(spaces, "_hf_factorization", None)
     if algorithm != "blocked":
@@ -690,18 +843,19 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
                 factor_cache_bytes=factor_cache_bytes, started=started)
         if algorithm == "factorized":
             raise ValueError("Factorized GPU dispersion requires verified idempotent HF inputs from prepare_hf")
-    q,count = provider.naux,0
+    q, count = provider.naux, 0
     # Deterministic budget selection; a short tail may fit even if a full slab
     # does not. Do not allocate cache for a single R slab: there is no reuse.
-    layout={};cache_bytes=0
-    if nr>block_size and factor_cache_bytes:
-        for s0 in range(0,ns,block_size):
-            S=min(block_size,ns-s0)
-            size=8*(2*q+2)*S*(a+b)
-            if size<=factor_cache_bytes-cache_bytes:
-                layout[s0]=(S,cache_bytes)
-                cache_bytes+=size
-    r_batches=s_batches=cache_hits=0
+    layout = {}
+    cache_bytes = 0
+    if nr > block_size and factor_cache_bytes:
+        for s0 in range(0, ns, block_size):
+            S = min(block_size, ns - s0)
+            size = 8 * (2 * q + 2) * S * (a + b)
+            if size <= factor_cache_bytes - cache_bytes:
+                layout[s0] = (S, cache_bytes)
+                cache_bytes += size
+    r_batches = s_batches = cache_hits = 0
     max_r = min(block_size, nr)
     max_s = min(block_size, ns)
     max_4idx = max_r * a * max_s * b
@@ -710,12 +864,12 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
         # Allocate BEFORE nested R/S/native scopes, so their cleanup cannot
         # retire cache storage. Fill lazily on the first R pass in the original
         # native-call order; all later contractions keep that same R-major order.
-        storage=session.empty((cache_bytes//8,)) if cache_bytes else None
-        cached={}
-        for s0,(S,offset) in layout.items():
-            cached[s0]=(storage.view((2*q+2,S*b),offset=offset),
-                        storage.view((2*q+2,S*a),offset=offset+8*(2*q+2)*S*b))
-        d,x = session.empty((a,b),zero=True),session.empty((a,b),zero=True)
+        storage = session.empty((cache_bytes // 8,)) if cache_bytes else None
+        cached = {}
+        for s0, (S, offset) in layout.items():
+            cached[s0] = (storage.view((2 * q + 2, S * b), offset=offset),
+                          storage.view((2 * q + 2, S * a), offset=offset + 8 * (2 * q + 2) * S * b))
+        d, x = session.empty((a, b), zero=True), session.empty((a, b), zero=True)
         # Pre-allocate reusable contraction buffers ONCE outside R/S loops so
         # cache-hit blocks perform zero allocations and zero device syncs.
         v_buf = session.empty((max_4idx,))
@@ -723,80 +877,80 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
         w_buf = session.empty((max_4idx,))
         loc_ws = (tuple(session.empty((max_4idx,)) for _ in range(4))
                   if rotations is not None else None)
-        for r0 in range(0,nr,block_size):
-            R = min(block_size,nr-r0)
+        for r0 in range(0, nr, block_size):
+            R = min(block_size, nr - r0)
             with session.scope():
-                rf = _factor_batch(session,provider,device_pairs(session,spaces,"r",r0,R),device=True)
-                r_batches+=1
-                tails = {name:m.window(corrections[name],r0,R)
-                         for name in ("Qar","SBar","Qbr","Sbr")}
-                af = _pack(session,q,rf,"Aar","Dar",None,"Ear",tails["Qar"],tails["SBar"])
-                cb = _pack(session,q,rf,"Bbr","Cbr",None,None,tails["Qbr"],tails["Sbr"])
-                for s0 in range(0,ns,block_size):
-                    S = min(block_size,ns-s0)
-                    entry=cached.get(s0)
-                    if entry is None or r0==0:
+                rf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "r", r0, R), device=True)
+                r_batches += 1
+                tails = {name: m.window(corrections[name], r0, R)
+                         for name in ("Qar", "SBar", "Qbr", "Sbr")}
+                af = _pack(session, q, rf, "Aar", "Dar", None, "Ear", tails["Qar"], tails["SBar"])
+                cb = _pack(session, q, rf, "Bbr", "Cbr", None, None, tails["Qbr"], tails["Sbr"])
+                for s0 in range(0, ns, block_size):
+                    S = min(block_size, ns - s0)
+                    entry = cached.get(s0)
+                    if entry is None or r0 == 0:
                         with session.scope():
-                            sf = _factor_batch(session,provider,device_pairs(session,spaces,"s",s0,S),device=True)
-                            st = {name:m.window(corrections[name],s0,S)
-                                  for name in ("SAbs","Qbs","Sas","Qas")}
-                            fa = _pack(session,q,sf,"Dbs","Abs","Ebs",None,st["SAbs"],st["Qbs"],
+                            sf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "s", s0, S), device=True)
+                            st = {name: m.window(corrections[name], s0, S)
+                                  for name in ("SAbs", "Qbs", "Sas", "Qas")}
+                            fa = _pack(session, q, sf, "Dbs", "Abs", "Ebs", None, st["SAbs"], st["Qbs"],
                                        out=entry[0] if entry is not None else None)
-                            bc = _pack(session,q,sf,"Bas","Cas",None,None,st["Sas"],st["Qas"],
+                            bc = _pack(session, q, sf, "Bas", "Cas", None, None, st["Sas"], st["Qas"],
                                        out=entry[1] if entry is not None else None)
-                            s_batches+=1
-                            v = session.gemm_at_b(af.view((q,R*a)),fa.view((q,S*b),offset=q*S*b*8),
-                                                  out=v_buf.view((R*a,S*b)))
-                            direct = session.gemm_at_b(af,fa,out=x_buf.view((R*a,S*b)))
-                            crossed = session.gemm_at_b(bc,cb,out=w_buf.view((S*a,R*b)))
+                            s_batches += 1
+                            v = session.gemm_at_b(af.view((q, R * a)), fa.view((q, S * b), offset=q * S * b * 8),
+                                                  out=v_buf.view((R * a, S * b)))
+                            direct = session.gemm_at_b(af, fa, out=x_buf.view((R * a, S * b)))
+                            crossed = session.gemm_at_b(bc, cb, out=w_buf.view((S * a, R * b)))
                             if rotations is None:
-                                session.launch("reduce_dispersion",r_grid,256,
-                                               [a,b,R,S,r0,s0,energies["a"],energies["b"],
-                                                energies["r"],energies["s"],v,direct,crossed,d,x])
+                                session.launch("reduce_dispersion", r_grid, 256,
+                                               [a, b, R, S, r0, s0, energies["a"], energies["b"],
+                                                energies["r"], energies["s"], v, direct, crossed, d, x])
                             else:
-                                localized_dispersion_block(session,v,direct,crossed,energies,
-                                    *rotations,d,x,R=R,S=S,r0=r0,s0=s0,workspace=loc_ws)
+                                localized_dispersion_block(session, v, direct, crossed, energies,
+                                                           *rotations, d, x, R=R, S=S, r0=r0, s0=s0, workspace=loc_ws)
                     else:
-                        fa,bc=entry
-                        cache_hits+=1
-                        v = session.gemm_at_b(af.view((q,R*a)),fa.view((q,S*b),offset=q*S*b*8),
-                                              out=v_buf.view((R*a,S*b)))
-                        direct = session.gemm_at_b(af,fa,out=x_buf.view((R*a,S*b)))
-                        crossed = session.gemm_at_b(bc,cb,out=w_buf.view((S*a,R*b)))
+                        fa, bc = entry
+                        cache_hits += 1
+                        v = session.gemm_at_b(af.view((q, R * a)), fa.view((q, S * b), offset=q * S * b * 8),
+                                              out=v_buf.view((R * a, S * b)))
+                        direct = session.gemm_at_b(af, fa, out=x_buf.view((R * a, S * b)))
+                        crossed = session.gemm_at_b(bc, cb, out=w_buf.view((S * a, R * b)))
                         if rotations is None:
-                            session.launch("reduce_dispersion",r_grid,256,
-                                           [a,b,R,S,r0,s0,energies["a"],energies["b"],
-                                            energies["r"],energies["s"],v,direct,crossed,d,x])
+                            session.launch("reduce_dispersion", r_grid, 256,
+                                           [a, b, R, S, r0, s0, energies["a"], energies["b"],
+                                            energies["r"], energies["s"], v, direct, crossed, d, x])
                         else:
-                            localized_dispersion_block(session,v,direct,crossed,energies,
-                                *rotations,d,x,R=R,S=S,r0=r0,s0=s0,workspace=loc_ws)
+                            localized_dispersion_block(session, v, direct, crossed, energies,
+                                                       *rotations, d, x, R=R, S=S, r0=r0, s0=s0, workspace=loc_ws)
                     count += 1
-        combined,components = finish_components(session,d,x)
-        d_host,x_host = session.download(d),session.download(x)
-        combined_host,scalar_host = session.download(combined),session.download(components)
-    if any(not np.isfinite(value).all() for value in (d_host,x_host,combined_host,scalar_host)):
+        combined, components = finish_components(session, d, x)
+        d_host, x_host = session.download(d), session.download(x)
+        combined_host, scalar_host = session.download(combined), session.download(components)
+    if any(not np.isfinite(value).all() for value in (d_host, x_host, combined_host, scalar_host)):
         raise FloatingPointError("Nonfinite signed CUDA dispersion components")
     return {
-        "Disp20,u":float(scalar_host[0]), "Exch-Disp20,u":float(scalar_host[1]),
-        "Disp0,u":float(scalar_host[2]),
-        "Disp20 occupied pairs":d_host, "Exch-Disp20 occupied pairs":x_host,
-        "Disp0 occupied pairs":combined_host,
-        "Disp0 execution":{
-            "backend":("CUDA_CUEST_LOCALIZED_DEVICE_EXPERIMENTAL" if rotations is not None
-                       else "CUDA_CUEST_DEVICE_INPUT_EXPERIMENTAL"),
-            "occupied_representation":"localized" if rotations is not None else "canonical",
-            "compute_blocks":count,"block_size":block_size,
-            "factor_cache":{"policy":"PER_CALL_PACKED_S_SLABS_R_MAJOR",
-                "budget_bytes":factor_cache_bytes,"allocated_bytes":cache_bytes,
-                "cached_slabs":len(layout),"hits":cache_hits,
-                "r_factor_batches":r_batches,"s_factor_batches":s_batches},
-            "blocked_execution_seconds":time.perf_counter()-started,
-            "owned_peak_device_bytes_session_lifetime":session.peak_live_bytes,
-            "declared_native_persistent_bytes":session.native_bytes,
-            "cuda_source_sha256":_cuda_kernels_sha256(session),
-            "actual_gpu_execution_verified":False,
-            "scope":"Device-input DFMO and GPU packing/contractions/pair/global reductions; "
-                    "excludes raw HF upload/setup and plan creation/cleanup",
-            "producer":provider.report(),
+        "Disp20,u": float(scalar_host[0]), "Exch-Disp20,u": float(scalar_host[1]),
+        "Disp0,u": float(scalar_host[2]),
+        "Disp20 occupied pairs": d_host, "Exch-Disp20 occupied pairs": x_host,
+        "Disp0 occupied pairs": combined_host,
+        "Disp0 execution": {
+            "backend": ("CUDA_CUEST_LOCALIZED_DEVICE_EXPERIMENTAL" if rotations is not None
+                        else "CUDA_CUEST_DEVICE_INPUT_EXPERIMENTAL"),
+            "occupied_representation": "localized" if rotations is not None else "canonical",
+            "compute_blocks": count, "block_size": block_size,
+            "factor_cache": {"policy": "PER_CALL_PACKED_S_SLABS_R_MAJOR",
+                             "budget_bytes": factor_cache_bytes, "allocated_bytes": cache_bytes,
+                             "cached_slabs": len(layout), "hits": cache_hits,
+                             "r_factor_batches": r_batches, "s_factor_batches": s_batches},
+            "blocked_execution_seconds": time.perf_counter() - started,
+            "owned_peak_device_bytes_session_lifetime": session.peak_live_bytes,
+            "declared_native_persistent_bytes": session.native_bytes,
+            "cuda_source_sha256": _cuda_kernels_sha256(session),
+            "actual_gpu_execution_verified": False,
+            "scope": "Device-input DFMO and GPU packing/contractions/pair/global reductions; "
+                     "excludes raw HF upload/setup and plan creation/cleanup",
+            "producer": provider.report(),
         },
     }
