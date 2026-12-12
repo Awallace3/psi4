@@ -1042,9 +1042,8 @@ dispersion terms with the empirical D3 and D4 corrections developed by Grimme.
 :ref:`Grimme's dispersion corrections are discussed here. <sec:dftd3>`
 
 The corresponding method, termed SAPT0-D, thus relies on empirically fit
-parameters specific to SAPT0-D3/jun-cc-pVDZ or SAPT0-D4/aug-cc-pVDZ. While
-SAPT0-D can be used with any of the -D variants using default parameters
-optimized for Hartee--Fock interaction energies, we recommend using the refit
+parameters specific to SAPT0-D3/jun-cc-pVDZ or SAPT0-D4/aug-cc-pVDZ. Rather
+than parameters optimized for Hartree--Fock, we recommend using the refit
 parameters with Becke-Johnson damping, as described in [Schriber:2021:234107]_
 or [Wallace:2024:114115]_. While SAPT0-D3 and SAPT0-D4 do have minor damping
 function parameter adjustments with respect to basis set, the parameters are
@@ -1076,10 +1075,32 @@ computation using SAPT0-D may look like::
     energy('sapt0-d3') # tests an alternative damping scheme/parameterization
 
     set basis aug-cc-pvdz
-    energy('sapt0-d4bjeeqtwo') # runs the recommended -D4 dispersion correction
+    energy('sapt0-d4') # fitted intermolecular two-body correction
 
-Given the naturally pairwise-atomic nature of these empirical dispersion corrections,
-integration with existing FSAPT functionality is also available simply by calling
-``energy("fsapt0-d3mbj")`` or ``energy("fsapt0-d4bj2b")`` (alias to ``energy("fsapt0-d4bjeeqtwo")``). See :ref:`FSAPT
-<sec:fisapt>` documentation for more details on using FSAPT for functional
-group analyses.
+The D4 suffix selects **both** the damping parameters and the way atomic
+contributions are summed:
+
+* ``sapt0-d4`` (equivalently ``sapt0-d4(i)``, ``sapt0-d4bj2b`` or
+  ``sapt0-d4bjeeqtwo``) uses the intermolecular fit. Only cross-fragment
+  pairs from the dimer contribute. This avoids including changes to
+  intramonomer dispersion from charge equilibration at long range.
+* ``sapt0-d4(s)`` and ``sapt0-d4bj2b(s)`` use the supermolecular fit for
+  the main SAPT0-D4 results of [Wallace:2024:114115]_. Dispersion is
+  :math:`E_{AB}-E_A-E_B`, with charges and coefficients recalculated for
+  each monomer. Neither fitted model includes the three-body ATM term.
+  The supermolecular fit requires the explicit ``sapt0-d4(s)`` record in
+  QCEngine, which is not available in releases through 0.52.0.
+* ``SAPT0-GD4(S)`` (also ``sapt0-d4bjeeqatm`` or ``sapt0-d4bjeeqatm(s)``)
+  uses standard Grimme HF-D4(BJ) including ATM and supermolecular subtraction.
+  An explicit ATM suffix cannot be combined with ``(i)``.
+
+.. note::
+
+   Earlier releases used the Grimme correction for bare ``sapt0-d4``.
+   Use ``SAPT0-GD4(S)`` to reproduce that behavior. ``hf-d4`` remains a
+   Hartree--Fock calculation, not SAPT.
+
+The same suffixes apply to :ref:`F-SAPT <sec:fisapt>`, for example
+``energy("fisapt0-d4")`` or ``energy("FISAPT0-GD4(S)")``. The functional-group
+analysis sums only two-body cross-fragment pairs. Its dispersion sum therefore
+matches the intermolecular model but need not equal a supermolecular correction.
