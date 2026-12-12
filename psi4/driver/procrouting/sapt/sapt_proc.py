@@ -196,120 +196,24 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_functional = core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL")
     sapt_sup = build_superfunctional(sapt_dft_functional.lower(), True, npoints=1, deriv=1)[0]
     functional_needs_vv10 = sapt_sup.needs_vv10()
-    e_disp_param_name = None
     do_vv10 = False
-    supported_functionals_edisp = ["hf", "pbe0", "b3lyp"]
-
-    # SAPT_DFT_D4_IE and SAPT_DFT_D3_IE control whether to run -D3/-D4.
-    # Explicit user settings are honored for plain SAPT(DFT); method aliases
-    # below temporarily override them and the public wrapper restores them.
-    # Need to identify which flavor of -D we are using
-    if "-D4" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D4(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(S): -D4(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D4(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(I): -D4(I) for dispersion")
-            # D4(I) uses intermolecular atom-pair summation together with the
-            # SAPT functional's dedicated (I) damping-parameter record.
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D4" in name.upper():
-            core.print_out(r"DFT-D4(SAPT): $\Delta$-DFT+D4 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd4_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D4 must be specified as 'SAPT(DFT)-D4(S)' or "
-                "'SAPT(DFT)-D4(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-    elif "-D3" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D3(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(S): -D3(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D3(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(I): -D3(I) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D3" in name.upper():
-            core.print_out(r"DFT-D3(SAPT): $\Delta$-DFT+D3 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd3_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D3 must be specified as 'SAPT(DFT)-D3(S)' or "
-                "'SAPT(DFT)-D3(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-        # # Re-prepare options after local option changes
-        # core.prepare_options_for_module("SAPT")
+    # Method aliases set the decomposition and summation rule. The shared
+    # interaction helper selects the QCEngine record, including for HF monomers.
+    variants = {
+        "sapt(dft)-d3(i)": ("D3", "intermolecular"),
+        "sapt(dft)-d3(s)": ("D3", "supermolecular"),
+        "sapt(dft)-d4(i)": ("D4", "intermolecular"),
+        "sapt(dft)-d4(s)": ("D4", "supermolecular"),
+        "dft-d3(sapt)": ("D3", "gd3_supermolecular"),
+        "dft-d4(sapt)": ("D4", "gd4_supermolecular"),
+    }
+    if name.lower() in variants:
+        model, mode = variants[name.lower()]
+        core.set_global_option("SAPT_DFT_DO_DISP", False)
+        core.set_global_option("SAPT_DFT_D3_IE", model == "D3")
+        core.set_global_option("SAPT_DFT_D4_IE", model == "D4")
+        core.set_global_option("SAPT_DFT_DO_DDFT", name.lower().startswith("dft-"))
+        core.set_global_option("SAPT_DFT_D_TYPE", mode)
     elif "-VV10" in name.upper():
         core.print_out(r"DFT-VV10(SAPT): $\Delta$-DFT+VV10 for dispersion")
         core.set_global_option("SAPT_DFT_DO_DISP", 0)
@@ -942,7 +846,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd4_functional_name=e_disp_param_name,
+            dftd4_functional_name=sapt_dft_functional,
             d4_type=d4_type,
             data=data,
         )
@@ -964,7 +868,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd3_functional_name=e_disp_param_name,
+            dftd3_functional_name=sapt_dft_functional,
             d3_type=d3_type,
             data=data,
         )
