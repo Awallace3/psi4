@@ -1293,6 +1293,81 @@ no_com
             )
 
 
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@pytest.mark.parametrize(
+    "method, extra_opts",
+    [
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": True, "fisapt_fsapt_ind_response": False}),
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": False, "fisapt_fsapt_ind_response": True}),
+        (
+            "sapt(dft)-d4(i)",
+            {
+                "sapt_dft_functional": "PBE0",
+                "sapt_dft_grac_shift_a": 0.1307,
+                "sapt_dft_grac_shift_b": 0.1307,
+                "sapt_dft_do_dhf": False,
+                "fisapt_fsapt_ind_response": False,
+            },
+        ),
+    ],
+    ids=["hf-disp0", "hf-coupled-ind", "pbe0-d4i"],
+)
+def test_fsapt_einsums_matches_fisapt(method, extra_opts):
+    """Einsums v2 SAPTDFT F-SAPT route matches C++ FISAPT atom-pair matrices."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    if "-d4" in method:
+        pytest.importorskip("dftd4")
+
+    mol = psi4.geometry("""
+        0 1
+        O -0.702196054 -0.056060256  0.009942262
+        H -1.022193224  0.846775782 -0.011488714
+        H  0.257521062  0.042121496 -0.005218999
+        --
+        0 1
+        O  2.268880784  0.026340101 -0.000508029
+        H  2.645502399 -0.412039965  0.766632411
+        H  2.641145101 -0.449872874 -0.744894473
+        symmetry c1
+        units angstrom
+        no_reorient
+        no_com
+    """)
+    base = {
+        "basis": "cc-pvdz",
+        "scf_type": "df",
+        "freeze_core": True,
+        "fisapt_fsapt_filepath": "none",
+        "sapt_dft_use_einsums": True,
+        "orbital_optimizer_package": "internal",
+        **extra_opts,
+    }
+    results = {}
+    for route in ("FISAPT", "SAPTDFT"):
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.set_options({**base, "sapt_dft_do_fsapt": route})
+        energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+        grouped = psi4.fsapt_analysis(
+            source=wfn,
+            fragments_a={"WaterA": [1, 2, 3]},
+            fragments_b={"WaterB": [4, 5, 6]},
+            print_output=False,
+        )
+        results[route] = (energy, wfn, grouped)
+
+    ref_e, ref_wfn, ref_g = results["FISAPT"]
+    ein_e, ein_wfn, ein_g = results["SAPTDFT"]
+    assert compare_values(ref_e, ein_e, 7, f"{method} total energy")
+    for key in ("FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB", "FSAPT_INDBA_AB", "FSAPT_DISP_AB"):
+        np.testing.assert_allclose(ein_wfn.variable(key).np, ref_wfn.variable(key).np, atol=2e-6, rtol=1e-6, err_msg=key)
+    for col in ("Elst", "Exch", "IndAB", "IndBA", "Disp", "EDisp", "Total"):
+        np.testing.assert_allclose(ein_g[col], ref_g[col], atol=2e-4, rtol=1e-5, err_msg=col)
+
+
 if __name__ == "__main__":
     psi4.set_memory("220 GB")
     # psi4.set_num_threads(24)
