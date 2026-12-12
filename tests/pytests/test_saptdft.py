@@ -216,7 +216,10 @@ units bohr
     psi4.energy(method)
     vars = psi4.core.variables()
     DISP = vars["SAPT DISP ENERGY"]
-    assert compare_values(expected_disp, DISP, 8, f"{method} DISP")
+    if method == "DFT-D3(SAPT)":
+        # The SAPT dispersion group also includes delta DFT minus delta HF.
+        DISP -= vars["SAPT(DFT) DELTA DFT"] - vars["SAPT(DFT) DELTA HF"]
+    assert compare_values(expected_disp, DISP, 8, f"{method} D3 interaction")
 
 
 @pytest.mark.saptdft
