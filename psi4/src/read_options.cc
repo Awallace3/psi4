@@ -1206,11 +1206,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("SAPT_DFT_D4_IE", false);
         /*- Specify if -D3/-D4 correction for SAPT(DFT)-D3/-D4 should be computed as
          SAPT(DFT)-D3/-D4(I) for intermolecular or SAPT(DFT)-D3/-D4(S) for
-         supermolecular. Note, SAPT(DFT)-D4(S) operationally is identical to
-         SAPT0-D3 and SAPT0-D4; however, SAPT(DFT)-D4 performs better with
-         respect to high-level SAPT dispersion when computed intermolecularly
-         as SAPT(DFT)-D4(I). For SAPT(DFT)-D3, either -D3(I) or -D3(S) can
-         reliably be used. This will be set by SAPT(DFT) based on name of the method.
+         supermolecular. The method name selects the summation rule and
+         corresponding damping record. With HF monomers, the D4 variants
+         use the same parameters as SAPT0-D4(I) and SAPT0-D4(S), respectively.
           !expert -*/
         options.add_str("SAPT_DFT_D_TYPE", "INTERMOLECULAR", "INTERMOLECULAR SUPERMOLECULAR GD3_SUPERMOLECULAR GD4_SUPERMOLECULAR");
         /*- Scheme for approximating exchange-dispersion for SAPT-DFT.
