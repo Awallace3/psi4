@@ -1308,7 +1308,18 @@ no_com
 
 @pytest.mark.extern
 @pytest.mark.saptdft
-def test_fisapt0_sapthf_external_potential():
+@pytest.mark.parametrize(
+    "use_einsums",
+    [
+        pytest.param(True, id="einsums"),
+        pytest.param(False, id="non-einsums"),
+    ],
+)
+def test_fisapt0_sapthf_external_potential(use_einsums):
+    if use_einsums:
+        ein = pytest.importorskip("einsums")
+        if not hasattr(ein, "RuntimeTensorD"):
+            pytest.skip("Requires Einsums v2")
     mol = psi4.geometry(
         """
 0 1
@@ -1377,7 +1388,7 @@ no_com
 
     psi4.core.clean()
     psi4.core.clean_variables()
-    psi4.set_options(options)
+    psi4.set_options({**options, "SAPT_DFT_USE_EINSUMS": use_einsums})
 
     # Run the SAPT(HF) energy calculation
     psi4.energy(
@@ -1400,7 +1411,7 @@ no_com
             calculated_fisapt0_energies[k1],
             calculated_sapthf_energies[k1],
             7,
-            k1,
+            f"{k1} use_einsums={use_einsums}",
         )
 
     # Also check nuclear repulsion energy
@@ -1408,7 +1419,7 @@ no_com
         calculated_fisapt0_energies["Enuc"],
         calculated_sapthf_energies["Enuc"],
         8,
-        "Enuc",
+        f"Enuc use_einsums={use_einsums}",
     )
 
 
@@ -1644,14 +1655,20 @@ def test_saptdft_induction_routes(monkeypatch, induction_type, delta_hf, expecte
     psi4.set_options(options)
 
     calls = []
-    induction = sapt_proc.sapt_jk_terms.induction
 
-    def wrapped_induction(*args, **kwargs):
-        result = induction(*args, **kwargs)
-        calls.append(result)
-        return result
+    def _wrap(module):
+        original = module.induction
 
-    monkeypatch.setattr(sapt_proc.sapt_jk_terms, "induction", wrapped_induction)
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append(result)
+            return result
+
+        monkeypatch.setattr(module, "induction", wrapped)
+
+    _wrap(sapt_proc.sapt_jk_terms)
+    if getattr(sapt_proc, "sapt_jk_terms_ein", None) is not None:
+        _wrap(sapt_proc.sapt_jk_terms_ein)
     outfile = Path("pytest_output.dat")
     offset = len(outfile.read_bytes()) if outfile.exists() else 0
     energy, wfn = psi4.energy("sapt(dft)", molecule=mol, return_wfn=True)
@@ -1697,7 +1714,8 @@ def test_saptdft_induction_routes(monkeypatch, induction_type, delta_hf, expecte
     assert ("     HF   (Dimer)\n" in output) is (delta_hf or mode == "CPHF")
     assert ("SAPT(DFT): delta HF Dimer" in output) is delta_hf
     expected_elst_calls = 1 + int(delta_hf or mode == "CPHF")
-    assert output.count("==> E10 Electostatics <==") == expected_elst_calls
+    elst_banners = output.count("==> E10 Electostatics <==") + output.count("==> E10 Electrostatics <==")
+    assert elst_banners == expected_elst_calls
     if mode == "CPHF":
         assert "Induction (SAPT0)" in output
         assert ("delta HF,r (2)" in output) is delta_hf
@@ -1815,6 +1833,125 @@ def test_saptdft_induction_option_checks(monkeypatch, options, message):
     )
     with pytest.raises(psi4.ValidationError, match=message):
         psi4.energy("sapt(dft)", molecule=mol)
+
+
+@pytest.mark.saptdft
+def test_einsum_terms():
+    """Validate Einsums v2 canonical SAPT(DFT) terms against sapt-dft1 reference."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    Eref_nh = {
+        "SAPT ELST ENERGY": -0.22987897,  # mEh
+        "SAPT EXCH ENERGY": 0.59560159,  # mEh
+        "SAPT IND ENERGY": -0.00010341,  # mEh
+        "SAPT DISP ENERGY": 0.00000574,  # mEh
+        "CURRENT ENERGY": 0.36562495,  # mEh
+    }
+    mol = psi4.geometry("""
+  Ne
+  --
+  Ne 1 4.5
+  units bohr
+    """)
+    psi4.set_options(
+        {
+            "basis": "sto-3g",
+            "scf_type": "df",
+            "sapt_dft_grac_shift_a": 0.203293,
+            "sapt_dft_grac_shift_b": 0.203293,
+            "SAPT_DFT_DO_DHF": False,
+            "SAPT_DFT_DO_HYBRID": False,
+            "SAPT_DFT_USE_EINSUMS": True,
+            "SAPT_DFT_EXCH_DISP_SCALE_SCHEME": "None",
+            "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
+        }
+    )
+    psi4.energy("sapt(dft)", molecule=mol)
+    for k, v in Eref_nh.items():
+        assert compare_values(v, psi4.variable(k) * 1000, 7, "!hyb, xd=none, !dHF: " + k)
+
+
+@pytest.mark.saptdft
+@pytest.mark.parametrize(
+    "functional, extra_opts",
+    [
+        ("PBE0", {"sapt_dft_grac_shift_a": 0.203293, "sapt_dft_grac_shift_b": 0.203293, "sapt_dft_do_dhf": True}),
+        ("HF", {"do_ind_exch_sinf": True, "sapt_dft_do_dhf": False}),
+        ("LC-WPBE", {"sapt_dft_grac_shift_a": -1.0, "sapt_dft_grac_shift_b": -1.0, "sapt_dft_do_dhf": False}),
+    ],
+    ids=["pbe0-hybrid-dhf", "hf-sinf", "lrc-wb"],
+)
+def test_einsums_canonical_parity(functional, extra_opts):
+    """Einsums v2 canonical terms match the native matrix path to machine precision."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    mol = psi4.geometry("""
+  Ne
+  --
+  He 1 4.5
+  units bohr
+    """)
+    base = {
+        "basis": "cc-pvdz",
+        "scf_type": "df",
+        "sapt_dft_functional": functional,
+        "orbital_optimizer_package": "internal",
+        **extra_opts,
+    }
+    keys = [
+        "SAPT ELST ENERGY",
+        "SAPT EXCH ENERGY",
+        "SAPT IND ENERGY",
+        "SAPT DISP ENERGY",
+        "SAPT TOTAL ENERGY",
+    ]
+    results = {}
+    for use_ein in (False, True):
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.set_options({**base, "sapt_dft_use_einsums": use_ein})
+        psi4.energy("sapt(dft)", molecule=mol)
+        results[use_ein] = {k: psi4.variable(k) for k in keys}
+    for k in keys:
+        assert compare_values(results[False][k], results[True][k], 9, f"{functional} {k}")
+
+
+@pytest.mark.saptdft
+def test_chain_gemm_einsums():
+    """Unit test chain_gemm_einsums transpose, prefactor, intermediate, and tensor return paths."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    from psi4.driver.procrouting.sapt.sapt_jk_terms_ein import chain_gemm_einsums
+
+    rng = np.random.default_rng(42)
+    A = psi4.core.Matrix.from_array(rng.standard_normal((5, 4)))
+    B = psi4.core.Matrix.from_array(rng.standard_normal((6, 5)))
+    C = psi4.core.Matrix.from_array(rng.standard_normal((6, 3)))
+
+    ab_ref = 0.5 * (A.np.T @ B.np.T)
+    abc_ref = -2.0 * (ab_ref @ C.np)
+
+    ab_m, abc_m = chain_gemm_einsums(
+        [A, B, C],
+        transposes=["T", "T", "N"],
+        prefactors_AB=[0.5, -2.0],
+        return_tensors=[True, True],
+    )
+    assert isinstance(ab_m, psi4.core.Matrix) and isinstance(abc_m, psi4.core.Matrix)
+    np.testing.assert_allclose(ab_m.np, ab_ref, atol=1e-13, rtol=0)
+    np.testing.assert_allclose(abc_m.np, abc_ref, atol=1e-13, rtol=0)
+
+    abc_t = chain_gemm_einsums(
+        [A, B, C],
+        transposes=["T", "T", "N"],
+        prefactors_AB=[0.5, -2.0],
+        out="tensor",
+    )
+    assert isinstance(abc_t, ein.RuntimeTensorD)
+    np.testing.assert_allclose(np.asarray(abc_t), abc_ref, atol=1e-13, rtol=0)
 
 
 @pytest.mark.saptdft

@@ -60,6 +60,20 @@ from .sapt_util import (
 import qcelemental as qcel
 from ...p4util.exceptions import ConvergenceError
 
+try:
+    import einsums as ein
+
+    if hasattr(ein, "RuntimeTensorD"):
+        from . import sapt_jk_terms_ein
+
+        einsums_available = True
+    else:
+        sapt_jk_terms_ein = None
+        einsums_available = False
+except ImportError:
+    sapt_jk_terms_ein = None
+    einsums_available = False
+
 
 # Only export the run_ scripts
 __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
@@ -155,7 +169,8 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     do_fsapt = fsapt_type != "NONE"
     if induction_type == "NONE" and do_fsapt:
         raise ValidationError("F-SAPT requires induction; SAPT_DFT_INDUCTION_TYPE=NONE is unavailable.")
-    jk_terms = sapt_jk_terms
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
 
     # Alter default algorithm
     if not core.has_global_option_changed("SCF_TYPE"):
@@ -1560,7 +1575,8 @@ def sapt_dft(
         sapt_jk_B = _build_sapt_jk(omega_B)
 
     # Build SAPT cache
-    jk_terms = sapt_jk_terms
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
     sapt_mp2 = sapt_mp2_terms
     cache = jk_terms.build_sapt_jk_cache(
         dimer_wfn, wfn_A, wfn_B, sapt_jk, True, external_potentials
