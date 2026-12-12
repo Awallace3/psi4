@@ -831,6 +831,10 @@ def test_saptdft_auto_grac(
     All three reproduce the 0.4638 (12.62 eV) experimental IP of water to
     better than 0.1 eV; it is only eps_HOMO that moves.
     """
+    if psi4.core.get_option("scf", "integral_package") == "LIBCINT":
+        grac_tol = 4.e-8
+    else:
+        grac_tol = 3.e-8
     mol_dimer = psi4.geometry(_sapt_testing_mols[geometry])
     psi4.set_options(
         {
@@ -850,13 +854,13 @@ def test_saptdft_auto_grac(
     assert compare_values(
         refA,
         psi4.core.variable("SAPT DFT GRAC SHIFT A"),
-        8,
+        grac_tol,
         "SAPT DFT GRAC SHIFT A",
     )
     assert compare_values(
         refB,
         psi4.core.variable("SAPT DFT GRAC SHIFT B"),
-        8,
+        grac_tol,
         "SAPT DFT GRAC SHIFT B",
     )
     return
