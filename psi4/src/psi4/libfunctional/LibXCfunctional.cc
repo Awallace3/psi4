@@ -885,7 +885,10 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
                 std::vector<double> fv2_lapltau(npoints * 4);
                 std::vector<double> fv2_tau2(npoints * 3);
 
-                xc_mgga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), flapl.data(), ftau.data(),
+                // Laplacian input needed by LibXC but unused by Psi4 (zero-filled)
+                std::vector<double> fv2_lapl_in(npoints * 2, 0.0);
+
+                xc_mgga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fv2_lapl_in.data(), ftau.data(),
                             fv2_rho2.data(), fv2_rhosigma.data(), fv2_rholapl.data(), fv2_rhotau.data(),
                             fv2_sigma2.data(), fv2_sigmalapl.data(), fv2_sigmatau.data(),
                             fv2_lapl2.data(), fv2_lapltau.data(), fv2_tau2.data());
