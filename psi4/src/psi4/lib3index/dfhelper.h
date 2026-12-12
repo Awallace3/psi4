@@ -121,16 +121,7 @@ class PSI_API DFHelper {
     /// up memory for storing intermediates during metric contraction.
     void set_release_core_AO_before_metric(bool release) { release_core_AO_before_metric_ = release; }
 
-    /// Sets the flag to unlink each tensor's pre-metric scratch copy as soon as
-    /// the metric has been folded into it, instead of holding every one of them
-    /// until clear_all().  A disk-backed transform otherwise keeps two full
-    /// copies of every tensor on scratch, which doubles the disk a large job
-    /// needs.
-    ///
-    /// Off by default only to keep the extra unlink off callers that do not need
-    /// the space.  A caller that transforms the same name again must re-register
-    /// it with add_transformation() first -- which it should be doing anyway, so
-    /// that sizes_ describes the spaces actually being transformed.
+    /// Release pre-metric scratch after contracting a one-shot transformation.
     void set_release_pre_metric_tensors(bool release) { release_pre_metric_tensors_ = release; }
 
     ///
@@ -198,6 +189,14 @@ class PSI_API DFHelper {
     ///
     void set_omega(double omega) { omega_ = omega; }
     double get_omega() { return omega_; }
+
+    ///
+    /// Use erf(omega r12)/r12 integrals in the generic AO->MO transform path.
+    /// This is separate from the JK-style do_wK machinery and is intended for
+    /// tensor builds that need pure long-range exchange intermediates.
+    ///
+    void set_use_omega_eri(bool use_omega_eri) { use_omega_eri_ = use_omega_eri; }
+    bool get_use_omega_eri() { return use_omega_eri_; }
 
     ///
     /// sets the coefficient for (pq|rs) integrals
@@ -335,6 +334,12 @@ class PSI_API DFHelper {
     /// clears spaces and transformations
     void clear_all();
 
+    /// Drop one transformed tensor, its scratch files, and its cached plan entry.
+    void release_tensor(std::string name);
+
+    /// Release AO integrals. Call initialize() before transforming again.
+    void release_AO();
+
     /// get sizes, shapes of tensors
     size_t get_space_size(std::string key);
     size_t get_tensor_size(std::string key);
@@ -383,8 +388,9 @@ class PSI_API DFHelper {
     std::pair<size_t, size_t> info_;
     bool ordered_ = false;
     bool do_wK_ = false;
+    bool use_omega_eri_ = false;
     bool wcombine_ = false;
-    double omega_;
+    double omega_ = 0.0;
     double omega_alpha_;
     double omega_beta_;
     bool debug_ = false;
@@ -491,6 +497,20 @@ class PSI_API DFHelper {
 
     // => Coulomb metric handling <=
     std::vector<std::pair<double, std::string>> metric_keys_;
+    // A metric power of zero is the identity, not merely something cheap:
+    // Matrix::power() only applies its condition cutoff for negative powers,
+    // so every eigenvalue maps to 1.0 and J^0 = V V^T = 1.  Callers that ask
+    // for it want the bare three-index integrals, so the metric is never
+    // built and never contracted.
+    bool metric_is_identity() const { return mpower_ < 1e-13 && mpower_ > -1e-13; }
+    // DIRECT parks its transformed blocks in a pre-metric file and folds the
+    // metric in a second, name-by-name disk pass.  With an identity metric
+    // there is nothing to fold, so the blocks go straight to the final file
+    // and the pass is skipped: that is one fewer full copy of every
+    // transformed tensor on disk, and two fewer passes over it.  DIRECT_iaQ
+    // cannot take the shortcut because its pre-metric file is (Q,p,q) and the
+    // metric pass is also what transposes it into the requested layout.
+    bool needs_metric_pass() const { return direct_iaQ_ || (direct_ && !metric_is_identity()); }
     // Create J and write it to disk.
     void prepare_metric();
     // Create J and cache it in metrics_.

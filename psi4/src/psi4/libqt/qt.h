@@ -66,8 +66,8 @@ void reorder_qt(Dimension const& docc_in, Dimension const& socc_in, Dimension co
 PSI_API
 void reorder_qt_uhf(Dimension const& docc, Dimension const& socc, Dimension const& frozen_docc,
                     Dimension const& frozen_uocc, int* order_alpha, int* order_beta, Dimension const& orbspi);
-int ras_set3(int nirreps, int nmo, int* orbspi, int* docc, int* socc, int* frdocc, int* fruocc, int* restrdocc,
-             int* restruocc, int** ras_opi, int* core_guess, int* order, int ras_type, bool is_mcscf, Options& options);
+int ras_set(const Dimension& orbspi, Dimension& docc, Dimension& socc, Dimension& frdocc, Dimension& fruocc, Dimension& restrdocc,
+            Dimension& restruocc, std::vector<Dimension>& ras_opi, const Dimension& core_guess, int* order, int ras_type, bool is_mcscf, Options& options);
 void newmm_rking(double** A, int transa, double** B, int transb, double** C, int num_rows, int num_links, int num_cols,
                  double alpha, double beta);
 double dot_block(double** A, double** B, int rows, int cols, double alpha);
@@ -84,8 +84,6 @@ void parallel_timer_off(const std::string& key, int thread_rank);
 void start_skip_timers();
 void stop_skip_timers();
 void clean_timers();
-PSI_API
-std::map<std::string, std::map<std::string, double>> get_timer_dict();
 
 struct TimerRecord {
     std::string timer_id;
@@ -100,6 +98,8 @@ struct TimerRecord {
 };
 PSI_API
 std::vector<TimerRecord> get_timer_records();
+PSI_API
+std::map<std::string, std::map<std::string, double>> get_timer_dict();
 
 int cc_excited(const char* wfn);
 int cc_excited(std::string wfn);

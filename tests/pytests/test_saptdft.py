@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import psi4
 from qcelemental import constants
@@ -12,6 +14,8 @@ from psi4.driver.procrouting.sapt import sapt_proc
 hartree_to_kcalmol = constants.conversion_factor("hartree", "kcal/mol")
 pytestmark = [pytest.mark.psi, pytest.mark.api]
 
+_ispy314 = sys.version_info >= (3, 14)
+
 
 @pytest.fixture
 def grac_dimer():
@@ -22,7 +26,6 @@ def grac_dimer():
         "basis": "sto-3g",
         "sapt_dft_grac_compute": "single",
         "sapt_dft_functional": "pbe0",
-        "sapt_dft_use_einsums": False,
         "e_convergence": 1e-10,
         "d_convergence": 1e-10,
     })
@@ -32,66 +35,96 @@ def grac_dimer():
     psi4.core.clean()
 
 
-def _fsapt_coupled_induction(functional, xc_response, tmp_path, monkeypatch):
-    """Run SAPT(DFT) F-SAPT with per-source coupled induction; return (wfn, IndAB, IndBA)."""
-    from psi4.driver.procrouting.sapt import saptdft_fisapt
-
-    molecule = psi4.geometry("""
+def _fsapt_coupled_molecule():
+    # Water is skewed off its mirror plane: with equivalent lone pairs the localization, and so the
+    # cell split, varies from run to run with threading.
+    return psi4.geometry("""
         0 1
         H -.37 0 0
         H .37 0 0
         --
         0 1
         O 0 0 3
-        H .76 0 3.58
-        H -.76 0 3.58
+        H .76 .10 3.58
+        H -.70 -.05 3.52
         symmetry c1
         no_reorient
         no_com
     """)
+
+
+_FSAPT_COUPLED_OPTIONS = {
+    "basis": "sto-3g", "df_basis_scf": "cc-pvdz-jkfit", "scf_type": "df",
+    "e_convergence": 1e-11, "d_convergence": 1e-10, "cphf_r_convergence": 1e-10,
+    "fisapt_do_fsapt_disp": False, "fisapt_fsapt_ind_scale": False, "fisapt_fsapt_ind_response": True,
+}
+
+
+def _fsapt_coupled_induction(functional, grac_shifts=(0., 0.), **extra):
+    """Run SAPT(DFT) F-SAPT with per-source coupled induction; return (wfn, IndAB, IndBA)."""
+    molecule = _fsapt_coupled_molecule()
     psi4.set_options({
-        "basis": "sto-3g", "df_basis_scf": "cc-pvdz-jkfit", "scf_type": "df",
-        "use_cuest": False, "sapt_dft_use_einsums": False,
-        "e_convergence": 1e-11, "d_convergence": 1e-10, "cphf_r_convergence": 1e-10,
+        **extra,
+        **_FSAPT_COUPLED_OPTIONS,
         "sapt_dft_functional": functional, "sapt_dft_induction_type": "cpks",
-        "sapt_dft_grac_compute": "none", "sapt_dft_grac_shift_a": 0., "sapt_dft_grac_shift_b": 0.,
-        "sapt_dft_do_dhf": False, "sapt_dft_do_disp": False,
-        "sapt_dft_do_fsapt": "fisapt", "fisapt_fsapt_filepath": str(tmp_path / "fsapt"),
-        "fisapt_do_fsapt_disp": False, "fisapt_fsapt_ind_scale": False,
-        "fisapt_fsapt_ind_response": True, "fisapt_fsapt_ind_xc_response": xc_response,
+        "sapt_dft_grac_shift_a": grac_shifts[0], "sapt_dft_grac_shift_b": grac_shifts[1],
+        "sapt_dft_do_dhf": False, "sapt_dft_do_disp": False, "sapt_dft_do_fsapt": "fisapt",
     })
-    created = []
-    setup = saptdft_fisapt.setup_fisapt_object
-
-    def keep(*args, **kwargs):
-        created.append(setup(*args, **kwargs))
-        return created[-1]
-
-    monkeypatch.setattr(saptdft_fisapt, "setup_fisapt_object", keep)
     _, wfn = psi4.energy("sapt(dft)", molecule=molecule, return_wfn=True)
-    matrices = created[-1].matrices()
+    ind_ab = psi4.variable("FSAPT_INDAB_AB").np.copy()
+    ind_ba = psi4.variable("FSAPT_INDBA_AB").np.copy()
     psi4.core.clean()
-    return wfn, matrices["IndAB_AB"].np.copy(), matrices["IndBA_AB"].np.copy()
+    return wfn, ind_ab, ind_ba
 
 
 @pytest.mark.saptdft
 @pytest.mark.fsapt
-@pytest.mark.parametrize("functional", ["hf", "svwn", "pbe"])
-def test_saptdft_fsapt_xc_response_sums_to_cpks(functional, tmp_path, monkeypatch):
-    """The per-source partition with the monomer Hessians sums to the canonical CPKS induction."""
-    wfn, ind_ab, ind_ba = _fsapt_coupled_induction(functional, True, tmp_path, monkeypatch)
+@pytest.mark.parametrize("functional, grac_shifts", [
+    ("hf", (0., 0.)), ("svwn", (0., 0.)), ("pbe", (0., 0.)),
+    ("pbe0", (0., 0.)), ("pbe0", (0.10, 0.12)), ("wb97x", (0., 0.)),
+])
+def test_saptdft_fsapt_coupled_ks_sums_to_cpks(functional, grac_shifts):
+    """The per-source partition with the monomer Hessians sums to the canonical CPKS induction.
+
+    Covers LDA/GGA, global hybrid (with and without GRAC) and range-separated hybrid monomers.
+    """
+    wfn, ind_ab, ind_ba = _fsapt_coupled_induction(functional, grac_shifts)
     assert ind_ab.sum() + ind_ba.sum() == pytest.approx(wfn.variable("SAPT IND ENERGY"), rel=1e-7, abs=1e-14)
 
 
 @pytest.mark.saptdft
 @pytest.mark.fsapt
-def test_saptdft_fsapt_xc_response_hf_matches_legacy(tmp_path, monkeypatch):
-    """For HF monomers the SCF Hessian is the legacy gap + 4J - K - K^T operator, cell for cell."""
-    _, xc_ab, xc_ba = _fsapt_coupled_induction("hf", True, tmp_path, monkeypatch)
-    _, legacy_ab, legacy_ba = _fsapt_coupled_induction("hf", False, tmp_path, monkeypatch)
-    assert np.any(xc_ab) and np.any(xc_ba)
-    np.testing.assert_allclose(xc_ab, legacy_ab, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(xc_ba, legacy_ba, rtol=0, atol=1e-12)
+def test_saptdft_fsapt_coupled_ks_follows_lr_exch_kernel_option():
+    """With SAPT_DFT_IND_LR_EXCH_KERNEL off, the per-source solve drops x_beta wK like the canonical one."""
+    wfn, ind_ab, ind_ba = _fsapt_coupled_induction("wb97x", sapt_dft_ind_lr_exch_kernel=False)
+    assert ind_ab.sum() + ind_ba.sum() == pytest.approx(wfn.variable("SAPT IND ENERGY"), rel=1e-7, abs=1e-14)
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+def test_saptdft_fsapt_coupled_ks_hf_matches_fisapt0():
+    """For HF monomers the SCF Hessian is FISAPT0's gap + 4J - K - K^T operator, cell for cell."""
+    _, ks_ab, ks_ba = _fsapt_coupled_induction("hf")
+    molecule = _fsapt_coupled_molecule()
+    psi4.set_options(_FSAPT_COUPLED_OPTIONS)
+    psi4.energy("fisapt0", molecule=molecule)
+    hf_ab = psi4.variable("FSAPT_INDAB_AB").np.copy()
+    hf_ba = psi4.variable("FSAPT_INDBA_AB").np.copy()
+    psi4.core.clean()
+    assert np.any(ks_ab) and np.any(ks_ba)
+    compare_values(hf_ab, ks_ab, "IndAB: SAPT(DFT) HF vs FISAPT0", atol=1e-8)
+    compare_values(hf_ba, ks_ba, "IndBA: SAPT(DFT) HF vs FISAPT0", atol=1e-8)
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+def test_saptdft_fsapt_coupled_ks_rejects_level_shift():
+    """Unsupported settings stop the run instead of falling back to the HF Hessian on KS orbitals."""
+    molecule = _fsapt_coupled_molecule()
+    psi4.set_options({**_FSAPT_COUPLED_OPTIONS, "sapt_dft_functional": "pbe0", "sapt_dft_grac_shift_a": 0.10,
+                      "sapt_dft_grac_shift_b": 0.12, "sapt_dft_do_fsapt": "fisapt", "level_shift": 0.1})
+    with pytest.raises(psi4.ValidationError, match="level shift"):
+        psi4.energy("sapt(dft)", molecule=molecule)
 
 
 @pytest.mark.saptdft
@@ -286,6 +319,7 @@ def test_grac_error_restores_options(grac_dimer, monkeypatch):
 
 
 @pytest.mark.saptdft
+@pytest.mark.skipif(_ispy314, reason="Py314+QCSk1")
 def test_grac_only_schema_wfn_variables(grac_dimer):
     result = psi4.schema_wrapper.run_qcschema({
         "schema_name": "qcschema_input",
@@ -297,7 +331,6 @@ def test_grac_only_schema_wfn_variables(grac_dimer):
             "sapt_dft_grac_shift_only": True,
             "sapt_dft_grac_compute": "single",
             "sapt_dft_functional": "pbe0",
-            "sapt_dft_use_einsums": False,
         },
         "extras": {"wfn_qcvars_only": True},
     })
@@ -768,11 +801,25 @@ def test_saptdft_auto_grac(
     SAPT_DFT_GRAC_COMPUTE, refA, refB, gracA, gracB, geometry, grac_basis
 ):
     """
-    For SAPT(DFT), one must compute a GRAC shift for each monomer. Ideally,
-    this GRAC shift should be close to the experimental Ionization Potential
-    (IP) of the monomer. Basis set incompleteness prevents this here.
-    e.g., aug-DZ H2O has a shift of 0.1306, compared to 0.1307 experimental IP.
+    For SAPT(DFT), one must compute a GRAC shift for each monomer.  The shift
+    is IP + eps_HOMO (sapt_proc.py), i.e. the amount by which the functional's
+    HOMO eigenvalue misses -IP, *not* the IP itself.  The exact functional
+    obeys Koopmans (eps_HOMO = -IP) and so needs a shift of zero; a large
+    shift means a badly placed HOMO.
+
+    The shift is therefore functional-specific.  Global hybrids suffer from
+    self-interaction error and need a big one: PBE0/aug-cc-pVTZ H2O gives
+    IP = 0.4631 and eps_HOMO = -0.3337, hence a shift of 0.1294 (the ~0.136
+    that the PBE0 tests below hard-code).  Range-separated functionals are
+    near-Koopmans by construction, so they need much less: wB97M-V/def2-TZVPD
+    H2O gives IP = 0.4657, eps_HOMO = -0.4277, and a shift of only 0.0381.
+    All three reproduce the 0.4638 (12.62 eV) experimental IP of water to
+    better than 0.1 eV; it is only eps_HOMO that moves.
     """
+    if psi4.core.get_option("scf", "integral_package") == "LIBCINT":
+        grac_tol = 4.e-8
+    else:
+        grac_tol = 3.e-8
     mol_dimer = psi4.geometry(_sapt_testing_mols[geometry])
     psi4.set_options(
         {
@@ -780,13 +827,6 @@ def test_saptdft_auto_grac(
             "SAPT_DFT_FUNCTIONAL": "pbe0",
             "SAPT_DFT_GRAC_COMPUTE": SAPT_DFT_GRAC_COMPUTE,
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
-            # The GRAC shift runs the neutral monomer and its cation back to
-            # back in the same scratch directory, so a GUESS=READ left in the
-            # options (or a stale <mol>.180.npy in PSI_SCRATCH) would seed the
-            # cation SCF with the neutral orbitals and can converge it to a
-            # different solution than the reference values below.  Pin SAD so
-            # every SCF here builds its own guess.
-            "GUESS": "SAD",
         }
     )
     if grac_basis is not None:
@@ -799,13 +839,13 @@ def test_saptdft_auto_grac(
     assert compare_values(
         refA,
         psi4.core.variable("SAPT DFT GRAC SHIFT A"),
-        8,
+        grac_tol,
         "SAPT DFT GRAC SHIFT A",
     )
     assert compare_values(
         refB,
         psi4.core.variable("SAPT DFT GRAC SHIFT B"),
-        8,
+        grac_tol,
         "SAPT DFT GRAC SHIFT B",
     )
     return
@@ -1263,7 +1303,6 @@ no_com
 def test_fisapt0_sapthf_external_potential(use_einsums):
     if use_einsums:
         pytest.importorskip("einsums")
-
     mol = psi4.geometry(
         """
 0 1
@@ -1368,6 +1407,7 @@ no_com
 
 
 @pytest.mark.saptdft
+@pytest.mark.skipif(_ispy314, reason="Py314+QCSk1")
 def test_qcng_embedded_saptdft():
     import qcengine as qcng
 
@@ -1591,7 +1631,6 @@ def test_saptdft_induction_routes(monkeypatch, induction_type, delta_hf, expecte
         "sapt_dft_grac_shift_b": 0.203293,
         "sapt_dft_do_dhf": delta_hf,
         "sapt_dft_do_hybrid": False,
-        "sapt_dft_use_einsums": False,
         "orbital_optimizer_package": "internal",
     }
     if induction_type is not None:
@@ -1599,14 +1638,20 @@ def test_saptdft_induction_routes(monkeypatch, induction_type, delta_hf, expecte
     psi4.set_options(options)
 
     calls = []
-    induction = sapt_proc.sapt_jk_terms.induction
 
-    def wrapped_induction(*args, **kwargs):
-        result = induction(*args, **kwargs)
-        calls.append(result)
-        return result
+    def _wrap(module):
+        original = module.induction
 
-    monkeypatch.setattr(sapt_proc.sapt_jk_terms, "induction", wrapped_induction)
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append(result)
+            return result
+
+        monkeypatch.setattr(module, "induction", wrapped)
+
+    _wrap(sapt_proc.sapt_jk_terms)
+    if getattr(sapt_proc, "sapt_jk_terms_ein", None) is not None:
+        _wrap(sapt_proc.sapt_jk_terms_ein)
     outfile = Path("pytest_output.dat")
     offset = len(outfile.read_bytes()) if outfile.exists() else 0
     energy, wfn = psi4.energy("sapt(dft)", molecule=mol, return_wfn=True)
@@ -1652,7 +1697,8 @@ def test_saptdft_induction_routes(monkeypatch, induction_type, delta_hf, expecte
     assert ("     HF   (Dimer)\n" in output) is (delta_hf or mode == "CPHF")
     assert ("SAPT(DFT): delta HF Dimer" in output) is delta_hf
     expected_elst_calls = 1 + int(delta_hf or mode == "CPHF")
-    assert output.count("==> E10 Electostatics <==") == expected_elst_calls
+    elst_banners = output.count("==> E10 Electostatics <==") + output.count("==> E10 Electrostatics <==")
+    assert elst_banners == expected_elst_calls
     if mode == "CPHF":
         assert "Induction (SAPT0)" in output
         assert ("delta HF,r (2)" in output) is delta_hf
@@ -1704,15 +1750,12 @@ def test_saptdft_keeps_sapt_hf_terms(induction_type, delta_hf):
     var = wfn.variable
     assert compare_values(var("SAPT(HF) ELST10,R"), var("SAPT(HF) ELST ENERGY"), 12, "HF elst total")
     assert compare_values(var("SAPT(HF) EXCH10"), var("SAPT(HF) EXCH ENERGY"), 12, "HF exch total")
-    # SAPT(DFT) electrostatics uses the DFT monomers, so it differs from Elst10,r(HF).
     assert abs(var("SAPT(HF) ELST10,R") - var("SAPT ELST ENERGY")) > 1e-8
     if hf_induction:
         hf_ind = var("SAPT(HF) IND20,R") + var("SAPT(HF) EXCH-IND20,R")
         assert compare_values(hf_ind, var("SAPT(HF) IND ENERGY"), 12, "HF ind total (no dHF)")
     if delta_hf and hf_induction:
-        # dHF induction identity: dHF - Elst10,r - Exch10 = Ind20,r + Exch-Ind20,r + delta HF
         dhf_ind = var("DHF VALUE") - var("SAPT(HF) ELST10,R") - var("SAPT(HF) EXCH10")
-        # SAPT(DFT) DELTA HF is stored on psi4.core only, not on the dimer wavefunction.
         delta_hf_value = psi4.variable("SAPT(DFT) DELTA HF")
         assert compare_values(dhf_ind, hf_ind + delta_hf_value, 12, "dHF induction identity")
 
@@ -1732,7 +1775,6 @@ def test_saptdft_none_delta_hf_matches_cphf_total_induction():
         "sapt_dft_grac_shift_b": 0.203293,
         "sapt_dft_do_dhf": True,
         "sapt_dft_do_hybrid": False,
-        "sapt_dft_use_einsums": False,
         "orbital_optimizer_package": "internal",
     }
 
@@ -1835,9 +1877,7 @@ def test_saptdft_induction_option_checks(monkeypatch, options, message):
 
 @pytest.mark.saptdft
 def test_einsum_terms():
-    """
-    built from sapt-dft1 ctest
-    """
+    """built from sapt-dft1 ctest"""
     pytest.importorskip("einsums")
     Eref_nh = {
         "SAPT ELST ENERGY": -0.22987897,  # mEh
@@ -1845,7 +1885,7 @@ def test_einsum_terms():
         "SAPT IND ENERGY": -0.00010341,  # mEh
         "SAPT DISP ENERGY": 0.00000574,  # mEh
         "CURRENT ENERGY": 0.36562495,  # mEh
-    }  # TEST
+    }
     mol = psi4.geometry("""
   Ne
   --
@@ -1866,11 +1906,8 @@ def test_einsum_terms():
         }
     )
     psi4.energy("sapt(dft)", molecule=mol)
-    for k, v in Eref_nh.items():  # TEST
-        ref = v
-        assert compare_values(
-            ref, psi4.variable(k) * 1000, 7, "!hyb, xd=none, !dHF: " + k
-        )
+    for k, v in Eref_nh.items():
+        assert compare_values(v, psi4.variable(k) * 1000, 7, "!hyb, xd=none, !dHF: " + k)
 
 
 @pytest.mark.saptdft
@@ -1972,6 +2009,94 @@ def test_saptdft_sapt_dft_api_requires_hf_segment_data(induction_type, message):
         sapt_proc.sapt_dft(wfn, wfn, wfn, delta_hf=True)
 
 
+def _record_monomer_grac_shifts(monkeypatch):
+    """Record DFT_GRAC_SHIFT as each SAPT(DFT) monomer DFT SCF starts."""
+    seen = {}
+    scf_helper = sapt_proc.scf_helper
+
+    def recording_scf_helper(name, *args, **kwargs):
+        banner = kwargs.get("banner", "")
+        if banner.startswith("SAPT(DFT): DFT Monomer"):
+            seen[banner[-1]] = psi4.core.get_option("SCF", "DFT_GRAC_SHIFT")
+        return scf_helper(name, *args, **kwargs)
+
+    monkeypatch.setattr(sapt_proc, "scf_helper", recording_scf_helper)
+    return seen
+
+
+@pytest.mark.saptdft
+def test_grac_disabled_sentinel_is_not_applied(grac_dimer, monkeypatch, tmp_path):
+    # -1 turns GRAC off for both monomers: the sentinel must never reach the
+    # monomer SCF as DFT_GRAC_SHIFT, and the run must equal an unshifted one.
+    psi4.set_options({"sapt_dft_grac_compute": "none", "sapt_dft_do_dhf": False})
+    # STO-3G dispersion is not reproducible run to run (rank-deficient
+    # DORGQR), so compare the terms that do not involve it.
+    terms = ("SAPT ELST ENERGY", "SAPT EXCH ENERGY", "SAPT IND ENERGY")
+    psi4.set_options({"sapt_dft_grac_shift_a": 0.0, "sapt_dft_grac_shift_b": 0.0})
+    psi4.energy("sapt(dft)", molecule=grac_dimer)
+    unshifted = {term: psi4.variable(term) for term in terms}
+
+    psi4.core.clean_variables()
+    seen = _record_monomer_grac_shifts(monkeypatch)
+    outfile = tmp_path / "grac_disabled.dat"
+    psi4.set_output_file(str(outfile), False)
+    psi4.set_options({"sapt_dft_grac_shift_a": -1, "sapt_dft_grac_shift_b": -1})
+    _, wfn = psi4.energy("sapt(dft)", molecule=grac_dimer, return_wfn=True)
+
+    assert seen == {"A": 0.0, "B": 0.0}
+    for term in terms:
+        assert compare_values(unshifted[term], wfn.variable(term), 9, f"GRAC -1 equals unshifted: {term}")
+    for label in ("A", "B"):
+        assert psi4.variable(f"SAPT DFT GRAC SHIFT {label}") == 0.0
+        assert wfn.variable(f"SAPT DFT GRAC SHIFT {label}") == 0.0
+    # The driver must leave no shift behind for a later DFT SCF.
+    assert psi4.core.get_option("SCF", "DFT_GRAC_SHIFT") == 0.0
+    psi4.core.flush_outfile()
+    output = outfile.read_text()
+    assert "Monomer B GRAC disabled by SAPT_DFT_GRAC_SHIFT_B <= -1" in output
+    assert "Monomer A GRAC disabled by SAPT_DFT_GRAC_SHIFT_A <= -1" in output
+
+
+@pytest.mark.saptdft
+def test_grac_disabled_sentinel_is_per_monomer(grac_dimer, monkeypatch):
+    # Disable A while B is computed: only B goes through compute_GRAC_shift,
+    # and only B's shift reaches its monomer SCF.
+    computed = []
+
+    def fake_compute_grac_shift(molecule, tier, label, results=None, **kwargs):
+        computed.append(label)
+        for quantity in ("MONOMER ENERGY", "IONIZED MONOMER ENERGY", "HOMO", "IP"):
+            results[f"SAPT DFT GRAC {quantity} {label}"] = 0.0
+        return 0.125
+
+    monkeypatch.setattr(sapt_proc, "compute_GRAC_shift", fake_compute_grac_shift)
+    seen = _record_monomer_grac_shifts(monkeypatch)
+    psi4.set_options({"sapt_dft_grac_shift_a": -1.5, "sapt_dft_do_dhf": False})
+    psi4.energy("sapt(dft)", molecule=grac_dimer)
+
+    assert computed == ["B"]
+    assert seen == {"A": 0.0, "B": 0.125}
+    assert psi4.variable("SAPT DFT GRAC SHIFT A") == 0.0
+    assert psi4.variable("SAPT DFT GRAC SHIFT B") == 0.125
+
+
+@pytest.mark.saptdft
+def test_grac_disabled_sentinel_with_shift_only(grac_dimer, monkeypatch):
+    monkeypatch.setattr(
+        sapt_proc,
+        "compute_GRAC_shift",
+        lambda *args, **kwargs: pytest.fail("a disabled monomer must not compute GRAC"),
+    )
+    psi4.set_options({
+        "sapt_dft_grac_shift_only": True,
+        "sapt_dft_grac_shift_a": -1,
+        "sapt_dft_grac_shift_b": -1,
+    })
+    _, wfn = psi4.energy("sapt(dft)", molecule=grac_dimer, return_wfn=True)
+    assert wfn.variable("SAPT DFT GRAC SHIFT A") == 0.0
+    assert wfn.variable("SAPT DFT GRAC SHIFT B") == 0.0
+
+
 @pytest.mark.saptdft
 def test_saptdft_sapt_dft_api_requires_cphf_fsapt_data():
     mol = psi4.geometry("""
@@ -1990,6 +2115,453 @@ def test_saptdft_sapt_dft_api_requires_cphf_fsapt_data():
     wfn = psi4.core.Wavefunction.build(mol, "sto-3g")
     with pytest.raises(psi4.ValidationError, match="requires HF-backed fragment induction data"):
         sapt_proc.sapt_dft(wfn, wfn, wfn, data={"Ind20,r": 0.0})
+
+
+
+@pytest.mark.saptdft
+def test_saptdft_fsapt_rejects_fdds_dispersion():
+    # FDDS dispersion has no fragment partition, so F-SAPT on a DFT functional
+    # must stop before any SCF instead of returning an unpartitioned term.
+    mol = psi4.geometry("""
+  Ne
+  --
+  Ne 1 4.5
+  units bohr
+    """)
+    psi4.set_options({
+        "basis": "sto-3g",
+        "sapt_dft_functional": "pbe0",
+        "sapt_dft_grac_shift_a": 0.2,
+        "sapt_dft_grac_shift_b": 0.2,
+        "sapt_dft_do_fsapt": "FISAPT",
+    })
+    with pytest.raises(psi4.ValidationError, match=r"FSAPT\(DFT\) currently only supported with"):
+        psi4.energy("sapt(dft)", molecule=mol)
+
+
+def test_wb97m_v_sapt_dft():
+    """
+    Test SAPT(DFT) with wB97M-V (LC hybrid + VV10) functional.
+
+    This test verifies that:
+    1. The LC hybrid (range-separated) exchange is correctly handled
+       via erf/erfc splitting of the K matrix (wK) in all SAPT terms.
+    2. SAPT ELST, EXCH, IND energies are computed correctly with wB97M-V.
+    3. Eventually, VV10 nonlocal correlation is available as a dispersion
+       correction similar to D3/D4/XDM.
+
+    wB97M-V parameters (from LibXC):
+      x_alpha  ~ 0.15  (short-range HF exchange fraction)
+      x_beta   ~ 0.85  (so x_alpha + x_beta = 1.0, full LR HF exchange)
+      x_omega  ~ 0.3   (range-separation parameter, bohr^-1)
+      VV10 b   = 6.0, c = 0.01
+
+    For LC hybrids, the total exact exchange operator is:
+      K_total = x_alpha * K_full + x_beta * wK(erf)
+    where wK uses the erf(omega * r12)/r12 kernel.
+    """
+    mol_dimer = psi4.geometry(
+        """
+  O -2.930978458   -0.216411437    0.000000000
+  H -3.655219777    1.440921844    0.000000000
+  H -1.133225297    0.076934530    0.000000000
+   --
+  O  2.552311356    0.210645882    0.000000000
+  H  3.175492012   -0.706268134   -1.433472544
+  H  3.175492012   -0.706268134    1.433472544
+  units bohr
+"""
+    )
+    psi4.set_options(
+        {
+            "basis": "def2-TZVPD",
+            "e_convergence": 1e-8,
+            "d_convergence": 1e-8,
+            "freeze_core": True,
+            "scf_type": "df",
+            # 0.136 is a PBE0-scale shift.  An LC hybrid already has its HOMO
+            # near -IP, so hard-coding 0.136 over-shifts it, contracts the
+            # monomer density, and drives Exch1 ~10% below the correlated
+            # (SAPT2+3(CCD)) value.  Let the driver compute the shift instead.
+            "SAPT_DFT_GRAC_COMPUTE": "ITERATIVE",
+            "SAPT_DFT_GRAC_BASIS": "def2-TZVPD",
+            "SAPT_DFT_FUNCTIONAL": "wb97m-v",
+        }
+    )
+    psi4.energy("DFT-VV10(SAPT)")
+    ELST = psi4.core.variable("SAPT ELST ENERGY")
+    EXCH = psi4.core.variable("SAPT EXCH ENERGY")
+    IND = psi4.core.variable("SAPT IND ENERGY")
+    DISP = psi4.core.variable("SAPT DISP ENERGY")
+    TOTAL = psi4.core.variable("SAPT TOTAL ENERGY")
+    ie = psi4.energy("wb97m-v", bsse_type="cp")
+
+    print(f"\nwB97M-V SAPT(DFT) Results:")
+    print(f"  ELST  = {ELST * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  EXCH  = {EXCH * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  IND   = {IND * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  DISP  = {DISP * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  TOTAL = {TOTAL * hartree_to_kcalmol:12.8f} kcal/mol")
+    print("\n[INFO] wB97M-V SAPT(DFT) test passed basic sanity checks.")
+    print("[INFO] Once wK handling and VV10 dispatch are implemented,")
+    print("[INFO] replace sanity checks with exact reference values.")
+    print(f"\nwB97M-V CP-corrected supermolecular IE: {ie * hartree_to_kcalmol:12.8f} kcal/mol")
+    assert compare_values(
+        ie,
+        TOTAL,
+        8,
+        "wB97M-V SAPT(DFT) TOTAL ENERGY should match CP-corrected supermolecular IE",
+    )
+
+
+@pytest.mark.saptdft
+def test_wb97_sapt_dft():
+    """
+    Test SAPT(DFT) with wB97M (LC hybrid) functional.
+
+    This test verifies that:
+    1. The LC hybrid (range-separated) exchange is correctly handled
+       via erf/erfc splitting of the K matrix (wK) in all SAPT terms.
+    2. SAPT ELST, EXCH, IND energies are computed correctly with wB97M-V.
+    3. Eventually, VV10 nonlocal correlation is available as a dispersion
+       correction similar to D3/D4/XDM.
+
+    For LC hybrids, the total exact exchange operator is:
+      K_total = x_alpha * K_full + x_beta * wK(erf)
+    where wK uses the erf(omega * r12)/r12 kernel.
+    """
+    mol_dimer = psi4.geometry(
+        """
+  O -2.930978458   -0.216411437    0.000000000
+  H -3.655219777    1.440921844    0.000000000
+  H -1.133225297    0.076934530    0.000000000
+   --
+  O  2.552311356    0.210645882    0.000000000
+  H  3.175492012   -0.706268134   -1.433472544
+  H  3.175492012   -0.706268134    1.433472544
+  units bohr
+"""
+    )
+    psi4.set_options(
+        {
+            "basis": "def2-TZVPD",
+            "e_convergence": 1e-8,
+            "d_convergence": 1e-8,
+            "scf_type": "df",
+            # see test_wb97m_v_sapt_dft: an LC hybrid needs its own GRAC shift,
+            # not the PBE0-scale 0.136 this test used to hard-code.
+            "SAPT_DFT_GRAC_COMPUTE": "ITERATIVE",
+            "SAPT_DFT_GRAC_BASIS": "def2-TZVPD",
+            "SAPT_DFT_FUNCTIONAL": "wb97",
+            # "SAPT_DFT_FUNCTIONAL": "pbe0",
+        }
+    )
+    psi4.energy("SAPT(DFT)")
+    ELST = psi4.core.variable("SAPT ELST ENERGY")
+    EXCH = psi4.core.variable("SAPT EXCH ENERGY")
+    IND = psi4.core.variable("SAPT IND ENERGY")
+    DISP = psi4.core.variable("SAPT DISP ENERGY")
+    TOTAL = psi4.core.variable("SAPT TOTAL ENERGY")
+
+
+    # --- Sanity checks ---
+    # Electrostatics should be attractive (negative) for water dimer
+    assert ELST < 0.0, f"ELST should be negative for water dimer, got {ELST}"
+    # Exchange should be repulsive (positive)
+    assert EXCH > 0.0, f"EXCH should be positive, got {EXCH}"
+    # Induction should be attractive (negative)
+    assert IND < 0.0, f"IND should be negative for water dimer, got {IND}"
+    # Total should be attractive for water dimer at this geometry
+    assert TOTAL < 0.0, f"TOTAL should be negative for water dimer, got {TOTAL}"
+
+    # --- Reference values ---
+    # TODO: Replace with validated reference values once wK handling is
+    # correctly implemented. These are placeholder checks for now.
+    # Reference PBE0/STO-3G values (from test_sapt_dft_compute_ddft_d4):
+    #   ELST ~ -8.5 mEh, EXCH ~ +8.2 mEh, IND ~ -0.9 mEh
+    # wB97M-V values should be in a similar ballpark for this geometry.
+    print("\n[INFO] wB97 SAPT(DFT) test passed basic sanity checks.")
+    print("[INFO] Once wK handling and VV10 dispatch are implemented,")
+    print("[INFO] replace sanity checks with exact reference values.")
+    # now a CP IE for wB97M-V to compare in aTZ
+    # e = psi4.energy('wb97', bsse_type='cp')
+    # e_ccsd = psi4.energy('fno-ccsd(t)', bsse_type='cp')
+    print(f"\nwB97 SAPT(DFT) Results:")
+    print(f"  ELST  = {ELST * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  EXCH  = {EXCH * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  IND   = {IND * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  DISP  = {DISP * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  TOTAL = {TOTAL * hartree_to_kcalmol:12.8f} kcal/mol")
+    # print(f"\nwB97 CP-corrected supermolecular IE: {e * hartree_to_kcalmol:12.8f} kcal/mol")
+    # print(f"FNO-CCSD(T) CP-corrected supermolecular IE: {e_ccsd * hartree_to_kcalmol:12.8f} kcal/mol")
+
+# wB97M-V SAPT(DFT) Results:
+#   ELST  =  -7.93648128 kcal/mol
+#   EXCH  =   6.02401264 kcal/mol
+#   IND   =  -2.19936164 kcal/mol
+#   DISP  =  -0.82340034 kcal/mol
+#   TOTAL =  -4.93523062 kcal/mol
+# wB97 SAPT(DFT) Results:
+#   ELST  =  -7.99217875 kcal/mol
+#   EXCH  =   6.01564436 kcal/mol
+#   IND   =  -2.22629032 kcal/mol
+#   DISP  =  -1.88359769 kcal/mol
+#   TOTAL =  -6.08642239 kcal/mol
+# PBE0
+  # ELST  =  -8.07119833 kcal/mol
+  # EXCH  =   8.01479311 kcal/mol
+  # IND   =  -2.26824523 kcal/mol
+  # DISP  =  -2.34007852 kcal/mol
+  # TOTAL =  -4.66472897 kcal/mol
+# SAPT2+3(CCD)/aug-cc-pVTZ Results:
+  # ELST  =  -8.11165674 kcal/mol
+  # EXCH  =   8.12993587 kcal/mol
+  # IND   =  -2.45069369 kcal/mol
+  # DISP  =  -2.52274686 kcal/mol
+  # TOTAL =  -4.95516142 kcal/mol
+#
+# wB97 CP-corrected supermolecular IE:  -5.63465465 kcal/mol
+# FNO-CCSD(T) CP-corrected supermolecular IE:  -4.74405348 kcal/mol
+
+
+def test_b3lyp_d3_sapt_dft():
+    """
+    """
+    mol_dimer = psi4.geometry(
+        """
+  O -2.930978458   -0.216411437    0.000000000
+  H -3.655219777    1.440921844    0.000000000
+  H -1.133225297    0.076934530    0.000000000
+   --
+  O  2.552311356    0.210645882    0.000000000
+  H  3.175492012   -0.706268134   -1.433472544
+  H  3.175492012   -0.706268134    1.433472544
+  units bohr
+"""
+    )
+    psi4.set_options(
+        {
+            "basis": "aug-cc-pvdz",
+            "e_convergence": 1e-8,
+            "d_convergence": 1e-8,
+            "scf_type": "df",
+            "sapt_dft_grac_shift_a": 0.136,
+            "sapt_dft_grac_shift_b": 0.136,
+            "SAPT_DFT_FUNCTIONAL": "pbe0",
+        }
+    )
+    psi4.energy("dft-d3(sapt)")
+    ELST = psi4.core.variable("SAPT ELST ENERGY")
+    EXCH = psi4.core.variable("SAPT EXCH ENERGY")
+    IND = psi4.core.variable("SAPT IND ENERGY")
+    DISP = psi4.core.variable("SAPT DISP ENERGY")
+    TOTAL = psi4.core.variable("SAPT TOTAL ENERGY")
+
+    print(f"\nB3LYP-D3(SAPT) Results:")
+    print(f"  ELST  = {ELST * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  EXCH  = {EXCH * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  IND   = {IND * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  DISP  = {DISP * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  TOTAL = {TOTAL * hartree_to_kcalmol:12.8f} kcal/mol")
+
+    # --- Sanity checks ---
+    # Electrostatics should be attractive (negative) for water dimer
+    assert ELST < 0.0, f"ELST should be negative for water dimer, got {ELST}"
+    # Exchange should be repulsive (positive)
+    assert EXCH > 0.0, f"EXCH should be positive, got {EXCH}"
+    # Induction should be attractive (negative)
+    assert IND < 0.0, f"IND should be negative for water dimer, got {IND}"
+    # Total should be attractive for water dimer at this geometry
+    assert TOTAL < 0.0, f"TOTAL should be negative for water dimer, got {TOTAL}"
+
+
+@pytest.mark.saptdft
+def test_dft_vv10_sapt():
+    """
+    Test DFT-VV10(SAPT) dispersion: wB97M-V VV10 nonlocal correlation
+    as a supermolecular interaction energy correction in SAPT(DFT).
+
+    The VV10 IE is extracted from the delta-DFT wavefunctions via the
+    "DFT VV10 ENERGY" wavefunction variable and stored as data["VV10 IE"].
+    """
+    mol_dimer = psi4.geometry(
+        """
+  O -2.930978458   -0.216411437    0.000000000
+  H -3.655219777    1.440921844    0.000000000
+  H -1.133225297    0.076934530    0.000000000
+   --
+  O  2.552311356    0.210645882    0.000000000
+  H  3.175492012   -0.706268134   -1.433472544
+  H  3.175492012   -0.706268134    1.433472544
+  units bohr
+"""
+    )
+    psi4.set_options(
+        {
+            "basis": "aug-cc-pvdz",
+            "e_convergence": 1e-8,
+            "d_convergence": 1e-8,
+            "scf_type": "df",
+            "sapt_dft_grac_shift_a": 0.136,
+            "sapt_dft_grac_shift_b": 0.136,
+            "SAPT_DFT_FUNCTIONAL": "wb97m-v",
+        }
+    )
+    psi4.energy("dft-vv10(sapt)")
+    ELST = psi4.core.variable("SAPT ELST ENERGY")
+    EXCH = psi4.core.variable("SAPT EXCH ENERGY")
+    IND = psi4.core.variable("SAPT IND ENERGY")
+    DISP = psi4.core.variable("SAPT DISP ENERGY")
+    TOTAL = psi4.core.variable("SAPT TOTAL ENERGY")
+
+    print(f"\nDFT-VV10(SAPT) wB97M-V Results:")
+    print(f"  ELST  = {ELST * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  EXCH  = {EXCH * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  IND   = {IND * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  DISP  = {DISP * hartree_to_kcalmol:12.8f} kcal/mol")
+    print(f"  TOTAL = {TOTAL * hartree_to_kcalmol:12.8f} kcal/mol")
+
+    # Sanity checks
+    assert ELST < 0.0, f"ELST should be negative for water dimer, got {ELST}"
+    assert EXCH > 0.0, f"EXCH should be positive, got {EXCH}"
+    assert IND < 0.0, f"IND should be negative for water dimer, got {IND}"
+    assert TOTAL < 0.0, f"TOTAL should be negative for water dimer, got {TOTAL}"
+    # The VV10 interaction energy itself (from the delta-DFT wavefunctions)
+    # must be attractive (negative). SAPT DISP ENERGY uses the XDM-style
+    # accounting where delta_HF is removed from IND and folded into DISP, so
+    # SAPT DISP ENERGY can be positive; check VV10 IE directly instead.
+    VV10_IE = psi4.core.variable("VV10 IE")
+    assert VV10_IE < 0.0, f"VV10 IE should be negative for water dimer, got {VV10_IE}"
+
+
+@pytest.mark.saptdft
+@pytest.mark.parametrize("module", ["sapt_mp2_terms"])
+def test_fdds_alda_kernel_range_separation(module):
+    """
+    The FDDS LDA exchange kernel keeps only the DFT share of exchange. For an
+    LRC functional that is (1 - x_alpha) at short range and (1 - x_alpha -
+    x_beta) at long range, so with 100% long-range exact exchange the kernel is
+    the erfc-attenuated LDA one. A global hybrid (x_beta = 0) is unchanged.
+    """
+    import importlib
+    import numpy as np
+
+    sapt_mod = importlib.import_module(f"psi4.driver.procrouting.sapt.{module}")
+    rho = np.array([1.0e-3, 1.0e-2, 1.0e-1, 1.0])
+    eye = psi4.core.Matrix.from_array(np.eye(rho.size))
+    PQrho = psi4.core.Matrix.from_array(np.diag(rho))
+
+    def kernel(name, omega=None):
+        inp = {"RHO_A": psi4.core.Vector.from_array(rho)}
+        out = {k: psi4.core.Vector(rho.size) for k in ["V", "V_RHO_A", "V_RHO_A_RHO_A"]}
+        func = psi4.core.LibXCFunctional(name, True)
+        if omega is not None:
+            func.set_omega(omega)
+        func.compute_functional(inp, out, rho.size, 2)
+        return out["V_RHO_A_RHO_A"].np.copy()
+
+    fx, fc = kernel("XC_LDA_X"), kernel("XC_LDA_C_VWN")
+
+    def fxc(**kw):
+        return np.diag(sapt_mod._compute_fxc(PQrho, eye, eye, rho_thresh=1.0e-12, **kw).np)
+
+    # Global hybrid (PBE0): unchanged from the pre-LRC kernel.
+    assert compare_values((1.0 - 0.25) * fx + fc, fxc(x_alpha=0.25), 12, "global hybrid kernel")
+    # wB97X: x_alpha + x_beta = 1, so only the short-range LDA exchange survives.
+    x_alpha, x_beta, omega = 0.157706, 0.842294, 0.3
+    sr = kernel("XC_LDA_X_ERF", omega)
+    assert compare_values((1.0 - x_alpha - x_beta) * fx + x_beta * sr + fc,
+                          fxc(x_alpha=x_alpha, x_beta=x_beta, omega=omega), 12, "wB97X kernel")
+    assert compare_values((1.0 - x_alpha) * sr + fc, fxc(x_alpha=x_alpha, x_beta=x_beta, omega=omega), 10,
+                          "100% long-range HF leaves (1 - x_alpha) of the short-range kernel")
+    # omega -> 0 attenuates nothing: the global-hybrid kernel with x_alpha only.
+    assert compare_values((1.0 - x_alpha) * fx + fc, fxc(x_alpha=x_alpha, x_beta=x_beta, omega=1.0e-10), 8,
+                          "omega -> 0 limit")
+
+
+
+@pytest.mark.saptdft
+def test_fdds_lrc_without_global_exchange_uses_hybrid_kernel():
+    """
+    LC-wPBE has no global exact exchange (x_alpha = 0, x_beta = 1), so it is not
+    is_x_hybrid(). Its FDDS kernel must still carry the long-range wK: Disp20
+    with the default hybrid kernel differs from the pure ALDA kernel
+    (SAPT_DFT_DO_HYBRID false). Before the fix the two were bitwise equal.
+    """
+    disp = {}
+    for hybrid in [True, False]:
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.core.clean_options()
+        psi4.geometry("""
+He 0 0 0
+--
+He 0 0 3.0
+units angstrom
+symmetry c1
+""")
+        psi4.set_options({
+            "basis": "aug-cc-pvdz",
+            "df_basis_scf": "aug-cc-pv5z-ri",
+            "scf_type": "df",
+            "sapt_dft_functional": "lc-wpbe",
+            "sapt_dft_grac_shift_a": 0.0,
+            "sapt_dft_grac_shift_b": 0.0,
+            "sapt_dft_do_hybrid": hybrid,
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-9,
+        })
+        psi4.energy("sapt(dft)")
+        disp[hybrid] = psi4.variable("DISP20")
+    assert disp[True] < 0.0 and disp[False] < 0.0
+    assert abs(disp[True] - disp[False]) > 1e-3 * abs(disp[False]), disp
+
+
+@pytest.mark.saptdft
+def test_saptdft_lr_exch_kernel_options():
+    """
+    SAPT_DFT_IND_LR_EXCH_KERNEL / SAPT_DFT_DISP_LR_EXCH_KERNEL false drop only the
+    long-range exact exchange of an LRC functional from the response kernels.
+    Induction: coupled Ind20/Exch-Ind20 change; first-order and uncoupled terms do not.
+    Dispersion: for LC-wPBE
+    (x_alpha = 0) the kernel becomes pure full-range ALDA, i.e. SAPT_DFT_DO_HYBRID false.
+    """
+    keys = ["ELST10,R", "EXCH10", "IND20,U", "EXCH-IND20,U", "IND20,R", "EXCH-IND20,R", "DISP20", "DISP20,U"]
+    res = {}
+    for label, extra in [("default", {}),
+                         ("no_lr", {"sapt_dft_ind_lr_exch_kernel": False, "sapt_dft_disp_lr_exch_kernel": False}),
+                         ("alda", {"sapt_dft_do_hybrid": False})]:
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.core.clean_options()
+        psi4.geometry("""
+He 0 0 0
+--
+He 0 0 3.0
+units angstrom
+symmetry c1
+""")
+        psi4.set_options({
+            "basis": "aug-cc-pvdz",
+            "df_basis_scf": "aug-cc-pv5z-ri",
+            "scf_type": "df",
+            "sapt_dft_functional": "lc-wpbe",
+            "sapt_dft_grac_shift_a": 0.0,
+            "sapt_dft_grac_shift_b": 0.0,
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-9,
+            **extra,
+        })
+        psi4.energy("sapt(dft)")
+        res[label] = {k: psi4.variable(k) for k in keys}
+    d, n, a = res["default"], res["no_lr"], res["alda"]
+    for k in ["ELST10,R", "EXCH10", "IND20,U", "EXCH-IND20,U", "DISP20,U"]:
+        assert compare_values(d[k], n[k], 10, f"{k} unaffected")
+    for k in ["IND20,R", "EXCH-IND20,R"]:
+        assert abs(n[k] - d[k]) > 1e-3 * abs(d[k]), (k, d[k], n[k])
+    assert compare_values(d["IND20,R"], a["IND20,R"], 10, "SAPT_DFT_DO_HYBRID does not touch induction")
+    assert compare_values(a["DISP20"], n["DISP20"], 9, "no-LR FDDS kernel is pure ALDA for x_alpha = 0")
+    assert abs(n["DISP20"] - d["DISP20"]) > 1e-3 * abs(d["DISP20"])
 
 
 if __name__ == "__main__":

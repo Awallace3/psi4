@@ -133,7 +133,7 @@ def test_saptdft_cuest_d4i_covers_all_scf(tmp_path):
     """Both the delta-HF and the DFT segments must build cuESTJK objects."""
     _, text = _run_saptdft_d4i(True, tmp_path / "gpu.out")
 
-    banner = "==> cuESTJK: GPU-Accelerated Density-Fitted J/K Matrices <=="
+    banner = "==> cuESTJK: GPU-Accelerated J/K Matrices <=="
     n_cuest = text.count(banner)
 
     # The dimer HF SCF builds one J/K that both HF monomers reuse, and the DFT
@@ -211,7 +211,7 @@ def test_saptdft_cuest_d4i_grac_with_cpu_xc(tmp_path):
                                    f"cuEST (CPU XC) vs CPU: {key}")
 
     assert "cuESTJK" not in ref_text
-    assert "==> cuESTJK: GPU-Accelerated Density-Fitted J/K Matrices <==" in gpu_text
+    assert "==> cuESTJK: GPU-Accelerated J/K Matrices <==" in gpu_text
     assert "DiskDFJK: Density-Fitted J/K Matrices" not in gpu_text
     assert "MemDFJK: Density-Fitted J/K Matrices" not in gpu_text
 

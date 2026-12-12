@@ -765,11 +765,7 @@ def test_cuest_unsupported_route(route, expected, tmp_path):
 @uusing("cuda_cc8")
 @pytest.mark.parametrize("route", ["tdscf", "polarizability"])
 def test_cuest_response_route_matches_cpu(route):
-    """TDDFT and CPHF polarizabilities through the cuEST-grid compute_Vx agree with the CPU grid.
-
-    These were unsupported routes (a guard raised); a silent XC-free kernel would move the
-    excitation energies and polarizabilities far beyond the grid-to-grid tolerance used here.
-    """
+    """TDDFT and CPHF polarizabilities through the cuEST-grid compute_Vx agree with the CPU grid."""
     results = {}
     for gpu in (False, True):
         psi4.core.clean()
@@ -803,9 +799,199 @@ def test_cuest_response_route_matches_cpu(route):
         results[gpu] = np.array(values, dtype=float)
     cpu, gpu = results[False], results[True]
     assert cpu.size >= 4 and cpu.shape == gpu.shape
-    # Host grid vs cuEST grid differ only by quadrature details: excitation energies to
-    # ~1e-6 Eh, polarizabilities to ~1e-5 relative; the tolerances leave a decade of room.
     if route == "tdscf":
         np.testing.assert_allclose(gpu, cpu, atol=1.e-5, rtol=0)
     else:
         np.testing.assert_allclose(gpu, cpu, rtol=1.e-4, atol=1.e-4)
+
+
+# ===========================================================================
+# USE_CUEST must not rescale exact exchange unless the JK really is cuESTJK
+# ===========================================================================
+#
+# cuESTJK is built only for SCF_TYPE MEM_DF/DISK_DF (see JK::build_JK).  With
+# any other SCF_TYPE, USE_CUEST accelerates only the XC quadrature while J and
+# K come from an ordinary CPU JK.  RHF/UHF form_G and compute_E nonetheless
+# forced the exact-exchange coefficients alpha and beta to 1.0 whenever the
+# USE_CUEST *option* was set, because cuESTJK folds them into the K it returns.
+# Applied to a CPU JK's unscaled K that silently replaced B3LYP's 20% exact
+# exchange with 100%:
+#
+#   b3lyp/cc-pvdz water, scf_type direct, use_cuest true  ->  -83.7803465  (!)
+#                                         use_cuest false ->  -76.4203903
+#
+# and dropped the long-range term entirely for range-separated functionals.
+# Reproducible to 14 digits, so it looked like a converged answer.  The
+# decision is now keyed on JK::exchange_is_prescaled(), a property of the JK
+# object, rather than on the option.
+#
+# Reference energies from regular (non-cuEST) Psi4, same options as the test.
+
+__alpha_geoms = {
+    "rhf": """
+    0 1
+    symmetry c1
+    no_reorient
+    no_com
+    O
+    H  1  0.9584
+    H  1  0.9584  2  104.5
+    """,
+    "uhf": """
+    0 2
+    symmetry c1
+    no_reorient
+    no_com
+    O
+    H 1 0.97
+    """,
+}
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.parametrize("scf_type", ["direct", "pk"])
+@pytest.mark.parametrize("reference,methodname,ref_energy", [
+    pytest.param("rhf", "b3lyp", -76.42039031091404, id="rhf_b3lyp"),
+    pytest.param("rhf", "wb97x", -76.40038403602661, id="rhf_wb97x"),
+    pytest.param("uhf", "b3lyp", -75.73193367482514, id="uhf_b3lyp"),
+    pytest.param("uhf", "wb97x", -75.71135638745669, id="uhf_wb97x"),
+])
+def test_cuest_non_df_scf_type_keeps_hybrid_alpha(reference, methodname, ref_energy, scf_type):
+    """A hybrid/RSH under USE_CUEST with a non-DF SCF_TYPE must keep its own alpha/beta."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options({
+        'basis': 'cc-pvdz',
+        'scf_type': scf_type,
+        'reference': reference,
+        'e_convergence': 10,
+        'd_convergence': 8,
+        'maxiter': 200,
+        'use_cuest': True,
+    })
+
+    mol = psi4.geometry(__alpha_geoms[reference])
+    energy = psi4.energy(methodname, molecule=mol)
+
+    # 1e-5 covers the GPU XC quadrature difference (~1e-6 here); the bug this
+    # guards against was off by ~7 Eh, so the tolerance is not load-bearing.
+    assert compare_values(ref_energy, energy, 1e-5,
+                          f'{methodname} {reference} scf_type={scf_type} under cuEST')
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_grid_reports_its_size():
+    """A GPU-resident grid must report a real point count, not a bare zero."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options({
+        'basis': 'cc-pvdz',
+        'scf_type': 'df',
+        'df_basis_scf': 'def2-universal-JKFIT',
+        'dft_radial_points': 75,
+        'dft_spherical_points': 302,
+        'use_cuest': True,
+    })
+
+    mol = psi4.geometry(__alpha_geoms["rhf"])
+    psi4.energy('pbe', molecule=mol)
+
+    # 3 atoms * 75 radial * 302 angular, pre-screening.  The host grid prunes
+    # this down, so only a lower bound and the nominal value are checked.
+    npoints = psi4.variable('XC GRID TOTAL POINTS')
+    assert npoints == 3 * 75 * 302, (
+        f"cuEST grid reported {npoints} points; a GPU-resident grid used to "
+        f"report 0 here, which reads like a broken grid.")
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_zero_omega_ignores_nonzero_beta():
+    """Non-LRC SCF and omega=0 cuESTJK plans must not activate cuEST's LRC DF path.
+
+    Passing lrc_exchange_fraction != 0 with lrc_exchange_omega == 0 into cuEST
+    selects the LRC DF path, introducing non-deterministic Coulomb noise across
+    repeated evaluations of the same fixed plan and shifting J/K away from the
+    beta = 0 full-Coulomb plan.
+    """
+    psi4.core.clean()
+    psi4.core.clean_options()
+    benzene = psi4.geometry("""
+        0 1
+        C   1.3915   0.0000   0.0000
+        C   0.6958   1.2051   0.0000
+        C  -0.6958   1.2051   0.0000
+        C  -1.3915   0.0000   0.0000
+        C  -0.6958  -1.2051   0.0000
+        C   0.6958  -1.2051   0.0000
+        H   2.4755   0.0000   0.0000
+        H   1.2378   2.1438   0.0000
+        H  -1.2378   2.1438   0.0000
+        H  -2.4755   0.0000   0.0000
+        H  -1.2378  -2.1438   0.0000
+        H   1.2378  -2.1438   0.0000
+        units angstrom
+        symmetry c1
+        no_reorient
+        no_com
+    """)
+    psi4.set_options({
+        "basis": "cc-pvdz",
+        "df_basis_scf": "cc-pvdz-jkfit",
+        "scf_type": "df",
+        "puream": True,
+        "use_cuest": True,
+        "cuest_mixed_precision": False,
+        "save_jk": True,
+    })
+
+    # 1. Non-LRC SCF must have x_beta == 0 on the functional and initialize JK
+    #    with omega == 0 and omega_beta == 0.
+    _, wfn = psi4.energy("hf", molecule=benzene, return_wfn=True)
+    assert wfn.functional().x_beta() == 0.0
+    assert wfn.jk().name() == "cuESTJK"
+    assert wfn.jk().get_omega() == 0.0
+    assert wfn.jk().get_omega_beta() == 0.0
+
+    # 2. Even if a caller directly sets omega=0.0, beta=1.0 on cuESTJK, the
+    #    resulting DF plan must match the full-Coulomb beta=0.0 plan and give
+    #    deterministic Coulomb matrices across repeated compute() calls.
+    primary = wfn.basisset()
+    aux = wfn.get_basisset("DF_BASIS_SCF")
+    c_occ = psi4.core.Matrix.from_array(wfn.Ca_subset("AO", "OCC").np.copy())
+
+    def eval_cuest_jk(beta, repeats=4):
+        jk = psi4.core.JK.build_JK(primary, aux)
+        jk.set_do_J(True)
+        jk.set_do_K(True)
+        jk.set_do_wK(False)
+        jk.set_omega(0.0)
+        jk.set_omega_alpha(1.0)
+        jk.set_omega_beta(beta)
+        try:
+            jk.initialize()
+            js, ks = [], []
+            for _ in range(repeats):
+                jk.C_clear()
+                jk.C_left_add(c_occ)
+                jk.compute()
+                js.append(jk.J()[0].np.copy())
+                ks.append(jk.K()[0].np.copy())
+            return js, ks
+        finally:
+            jk.finalize()
+
+    j_beta0, k_beta0 = eval_cuest_jk(0.0)
+    j_beta1, k_beta1 = eval_cuest_jk(1.0)
+
+    # Full-Coulomb cuEST J is deterministic on a fixed plan; the LRC path
+    # triggered by (omega=0, beta=1) drifts by O(1e-13) on benzene.
+    for rep in range(1, len(j_beta1)):
+        np.testing.assert_array_equal(j_beta1[rep], j_beta1[0])
+    np.testing.assert_allclose(j_beta1[0], j_beta0[0], rtol=1.0e-12, atol=1.0e-11)
+    np.testing.assert_allclose(k_beta1[0], k_beta0[0], rtol=1.0e-12, atol=1.0e-11)

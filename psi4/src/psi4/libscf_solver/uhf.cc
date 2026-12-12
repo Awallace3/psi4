@@ -207,12 +207,12 @@ void UHF::form_G() {
     const std::vector<SharedMatrix>& wK = jk_->wK();
     J_->copy(J[0]);
     J_->add(J[1]);
-#ifdef USING_cuEST
-    const bool use_cuest = options_.get_bool("USE_CUEST");
-#else
-    const bool use_cuest = false;
-#endif
-    if (functional_->is_x_hybrid() || (use_cuest && functional_->is_x_lrc())) {
+    // cuESTJK returns a K that already carries the functional's alpha and beta
+    // (and the long-range term).  Keyed on the JK object, not on the USE_CUEST
+    // option: with a non-DF SCF_TYPE, USE_CUEST accelerates only the DFT
+    // quadrature and J/K come from an ordinary CPU JK that does need scaling.
+    const bool prescaled_K = jk_->exchange_is_prescaled();
+    if (functional_->is_x_hybrid() || (prescaled_K && functional_->is_x_lrc())) {
         Ka_ = K[0];
         Kb_ = K[1];
     }
@@ -234,14 +234,13 @@ void UHF::form_G() {
     }
 #endif
 
-#ifdef USING_cuEST
-    if (use_cuest) {
+    // cuEST constructs K & wK at the same time, so we must set them to 1.0 here as well
+    if (prescaled_K) {
         alpha = 1.0;
         beta = 1.0;
     }
-#endif
 
-    if ((functional_->is_x_hybrid() || (use_cuest && functional_->is_x_lrc())) &&
+    if ((functional_->is_x_hybrid() || (prescaled_K && functional_->is_x_lrc())) &&
         !(functional_->is_x_lrc() && jk_->get_wcombine())) {
         Ga_->axpy(-alpha, Ka_);
         Gb_->axpy(-alpha, Kb_);
@@ -250,7 +249,7 @@ void UHF::form_G() {
         Kb_->zero();
     }
 
-    if (functional_->is_x_lrc() && !use_cuest) { // if using cuEST, wK is encapsulated in K
+    if (functional_->is_x_lrc() && !prescaled_K) { // if using cuEST, wK is encapsulated in K
         if (jk_->get_wcombine()) {
             Ga_->axpy(-1.0, wKa_);
             Gb_->axpy(-1.0, wKb_);
@@ -283,7 +282,7 @@ void UHF::form_F() {
     }
 }
 
-void UHF::form_C(double shift) {
+void UHF::diagonalize_orbitals(double shift) {
     if (shift == 0.0) {
         diagonalize_F(Fa_, Ca_, epsilon_a_);
         diagonalize_F(Fb_, Cb_, epsilon_b_);
@@ -327,7 +326,6 @@ void UHF::form_C(double shift) {
             }
         }
     }
-    find_occupation();
     if (debug_) {
         Ca_->print("outfile");
         Cb_->print("outfile");
@@ -395,11 +393,11 @@ double UHF::compute_E() {
     double alpha = functional_->x_alpha();
     double beta = functional_->x_beta();
 
-#ifdef USING_cuEST
-    const bool use_cuest = options_.get_bool("USE_CUEST");
-#else
-    const bool use_cuest = false;
-#endif
+    // cuESTJK returns a K that already carries the functional's alpha and beta
+    // (and the long-range term).  Keyed on the JK object, not on the USE_CUEST
+    // option: with a non-DF SCF_TYPE, USE_CUEST accelerates only the DFT
+    // quadrature and J/K come from an ordinary CPU JK that does need scaling.
+    const bool prescaled_K = jk_->exchange_is_prescaled();
 
 #ifdef USING_BrianQC
     if (brianEnable and brianEnableDFT) {
@@ -409,20 +407,18 @@ double UHF::compute_E() {
     }
 #endif
 
-#ifdef USING_cuEST
     // cuEST constructs K & wK at the same time, so we must set them to 1.0 here as well
-    if (use_cuest) {
+    if (prescaled_K) {
         alpha = 1.0;
         beta = 1.0;
     }
-#endif
 
     double exchange_E = 0.0;
-    if (functional_->is_x_hybrid() || (use_cuest && functional_->is_x_lrc())) {
+    if (functional_->is_x_hybrid() || (prescaled_K && functional_->is_x_lrc())) {
         exchange_E -= alpha * Da_->vector_dot(Ka_);
         exchange_E -= alpha * Db_->vector_dot(Kb_);
     }
-    if (functional_->is_x_lrc() && !use_cuest) {
+    if (functional_->is_x_lrc() && !prescaled_K) {
         if (jk_->get_do_wK() && jk_->get_wcombine()) {
             exchange_E -= Da_->vector_dot(wKa_);
             exchange_E -= Db_->vector_dot(wKb_);
@@ -690,11 +686,13 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     }
 #endif
 
-    const bool combined_exchange = jk_->returns_combined_exchange();
+    // cuEST constructs K & wK at the same time; key on the JK object, not on
+    // the USE_CUEST option, and scale if SAPT lent a bare-K plan to a hybrid.
+    const bool prescaled_K = jk_->exchange_is_prescaled();
     const bool use_k = functional_->is_x_hybrid() ||
-                       (combined_exchange && functional_->is_x_lrc());
-    const bool use_wk = functional_->is_x_lrc() && !combined_exchange;
-    if (combined_exchange) {
+                       (prescaled_K && functional_->is_x_lrc());
+    const bool use_wk = functional_->is_x_lrc() && !prescaled_K;
+    if (prescaled_K) {
         alpha = cpscf::exchange_scale(*jk_, *functional_);
     }
 
@@ -1324,7 +1322,7 @@ void UHF::setup_potential() {
     }
 }
 
-void UHF::openorbital_scf() {
+bool UHF::openorbital_scf() {
 #ifndef USING_OpenOrbitalOptimizer
   throw PSIEXCEPTION("OpenOrbitalOptimizer support has not been enabled in this Psi4 build!\n");
 #else
@@ -1411,13 +1409,14 @@ void UHF::openorbital_scf() {
     }
 #endif
 
-#ifdef USING_cuEST
-    // cuEST constructs K & wK at the same time, so we must set them to 1.0 here as well
-    if (options_.get_bool("USE_CUEST")) {
+    // cuEST constructs K & wK at the same time, so we must set them to 1.0 here
+    // as well.  Keyed on the JK object, not on the USE_CUEST option: with a
+    // non-DF SCF_TYPE, USE_CUEST accelerates only the DFT quadrature and J/K
+    // come from an ordinary CPU JK that does need scaling.
+    if (jk_->exchange_is_prescaled()) {
         alpha = 1.0;
         beta = 1.0;
     }
-#endif
 
     std::vector<arma::mat> Vxca(nirrep_), Vxcb(nirrep_);
     if (functional_->needs_xc()) {
@@ -1597,6 +1596,9 @@ void UHF::openorbital_scf() {
     }
   };
 
+  // Set when the loop below stops for the handoff rather than for convergence, so the
+  // driver knows whether a second-order package still has work to do.
+  bool reached_handoff = false;
   std::function<bool(const std::map<std::string,std::any> &)> callback_convergence_function = [&](const std::map<std::string,std::any> & data) -> bool {
 
         double e_conv = options_.get_double("E_CONVERGENCE");
@@ -1604,11 +1606,29 @@ void UHF::openorbital_scf() {
         double e_delta = std::any_cast<double>(data.at("dE"));
         // Use AO-basis DIIS error instead of orthogonal-basis error from data.at("diis_error")
         double d_rms = ao_basis_diis_error;
-
+        // A converged SCF has nothing left to hand off, so settle that first. D_CONVERGENCE is
+        // tighter than SOSCF_START_CONVERGENCE, which means convergence always satisfies the
+        // handoff test below; checking the handoff first would shadow convergence entirely and
+        // spend two more J/K builds rediscovering it.
         bool converged = (fabs(e_delta) < e_conv) && (d_rms < d_conv);
         if (iteration_ == options_.get_int("MAXITER"))
             printf("%d = |%e| < %e && %e < %e\n", converged, e_delta, e_conv, d_rms, d_conv);
-        return converged;
+        if (converged) return true;
+
+        // When second-order iterations are to take over, OpenOrbitalOptimizer's job is only
+        // to reach the handoff point; stop there and let the driver hand off. The iteration
+        // the driver will run is two beyond iteration_: this one is not counted until the
+        // printing callback runs, and the driver takes one more first-order step before it
+        // looks. It has to fit inside MAXITER, or handing off would spend a J/K build the
+        // budget cannot pay for; carry on here instead and fail as an ordinary SCF would.
+        int handoff_iteration = iteration_ + 2;
+        if (options_.get_bool("SOSCF") && handoff_iteration >= options_.get_int("SOSCF_START") &&
+            handoff_iteration <= options_.get_int("MAXITER") &&
+            d_rms < options_.get_double("SOSCF_START_CONVERGENCE")) {
+            reached_handoff = true;
+            return true;
+        }
+        return false;
   };
 
   std::function<void(const std::map<std::string,std::any> &)> callback_function = [&](const std::map<std::string,std::any> & data) {
@@ -1621,6 +1641,13 @@ void UHF::openorbital_scf() {
     double dE = std::any_cast<double>(data.at("dE"));
     // show AO-basis error
     double Dnorm = ao_basis_diis_error;
+    // Keep what this row reports. The FAIL_ON_MAXITER throw happens before the solution is
+    // copied back, so this is the only record of the run that survives it. Recorded here
+    // rather than in the convergence callback, which tests the candidate for the row after
+    // this one: on the iteration that exhausts MAXITER that row is never printed, so its
+    // numbers would describe an iteration the table does not show.
+    ooo_final_energy_delta_ = dE;
+    ooo_final_d_rms_ = Dnorm;
     std::string step = std::any_cast<std::string>(data.at("step"));
 
     outfile->Printf("   @%s iter %3i: %20.14f   %12.5e   %-11.5e %s\n", reference.c_str(), iteration_, E, dE, Dnorm, step.c_str());
@@ -1640,8 +1667,16 @@ void UHF::openorbital_scf() {
   scfsolver.optimal_damping_threshold(options_.get_double("OOO_OPTIMAL_DAMPING_THRESHOLD"));
   scfsolver.initialize_with_orbitals(orbitals, occupations);
   scfsolver.run();
-  if(fail_on_maxiter and not scfsolver.converged())
-    throw PSIEXCEPTION("SCF did not converge and FAIL_ON_MAXITER is set to true.\n");
+  // converged() re-runs the convergence callback, and the handoff arm of that callback
+  // depends on iteration_, which the printing callback has since advanced. So ask the
+  // flag, not the solver, whether we stopped for the handoff. Report a real failure
+  // either way: the driver no longer runs an iteration of its own afterwards, so
+  // nothing downstream would otherwise notice.
+  if(not reached_handoff and not scfsolver.converged()) {
+    if(fail_on_maxiter)
+      throw PSIEXCEPTION("SCF did not converge and FAIL_ON_MAXITER is set to true.\n");
+    outfile->Printf("    OpenOrbitalOptimizer did not converge, but FAIL_ON_MAXITER is false.\n");
+  }
 
   // Update the orbitals with OOO's solution
   auto solution = scfsolver.get_solution();
@@ -1680,8 +1715,246 @@ void UHF::openorbital_scf() {
   form_G();
   // Compute the energy
   compute_E();
+
+  return reached_handoff;
 #endif
 }
+
+#ifdef USING_OpenTrustRegion
+std::pair<SharedMatrix, SharedMatrix> UHF::unpack(const OTR::c_real* matrix, const std::string name,
+                                                  const Dimension occpi_a, const Dimension virpi_a,
+                                                  const Dimension occpi_b, const Dimension virpi_b) {
+    // create shared matrix
+    auto shared_matrix_a = std::make_shared<Matrix>(name + "_a", occpi_a, virpi_a);
+    auto shared_matrix_b = std::make_shared<Matrix>(name + "_b", occpi_b, virpi_b);
+
+    // loop over irreps
+    for (size_t h = 0, counter = 0; h < nirrep_; h++) {
+        // skip if dimensions are zero
+        if (occpi_a[h] && virpi_a[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto block = shared_matrix_a->pointer(h);
+
+            // copy matrix to shared matrix
+            for (size_t i = 0; i < occpi_a[h]; i++) {
+                for (size_t a = 0; a < virpi_a[h]; a++) {
+                    block[i][a] = matrix[counter++];
+                }
+            }
+        }
+
+        // skip if dimensions are zero
+        if (occpi_b[h] && virpi_b[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto block = shared_matrix_b->pointer(h);
+
+            // copy matrix to shared matrix
+            for (size_t i = 0; i < occpi_b[h]; i++) {
+                for (size_t a = 0; a < virpi_b[h]; a++) {
+                    block[i][a] = matrix[counter++];
+                }
+            }
+        }
+    }
+
+    return {shared_matrix_a, shared_matrix_b};
+}
+
+OTR::c_int UHF::otr_obj_func(const OTR::c_real* kappa, OTR::c_real* func) {
+    // get occupied and virtual dimensions per spin type and irrep
+    auto occpi_a = nalphapi_;
+    auto occpi_b = nbetapi_;
+    auto virpi_a = nmopi_ - nalphapi_;
+    auto virpi_b = nmopi_ - nbetapi_;
+
+    // unpack kappa
+    auto [kappa_shared_a, kappa_shared_b] = unpack(kappa, "kappa", occpi_a, virpi_a, occpi_b, virpi_b);
+
+    // save density matrix and other quantities
+    auto Ca_save = std::make_shared<Matrix>(Ca_);
+    auto Cb_save = std::make_shared<Matrix>(Cb_);
+    auto Da_save = std::make_shared<Matrix>(Da_);
+    auto Db_save = std::make_shared<Matrix>(Db_);
+    auto Ga_save = std::make_shared<Matrix>(Ga_);
+    auto Gb_save = std::make_shared<Matrix>(Gb_);
+    auto Va_save = std::make_shared<Matrix>(Va_);
+    auto Vb_save = std::make_shared<Matrix>(Vb_);
+    auto J_save = std::make_shared<Matrix>(J_);
+    auto Ka_save = std::make_shared<Matrix>(Ka_);
+    auto Kb_save = std::make_shared<Matrix>(Kb_);
+    auto wKa_save = std::make_shared<Matrix>(wKa_);
+    auto wKb_save = std::make_shared<Matrix>(wKb_);
+
+    // apply orbital rotation
+    rotate_orbitals(Ca_, kappa_shared_a);
+    rotate_orbitals(Cb_, kappa_shared_b);
+
+    // form density matrix
+    form_D();
+
+    // form two-electron contribution to Fock matrix (also forms Coulomb and exchange contributions separately)
+    form_G();
+
+    // compute energy
+    *func = compute_E();
+
+    // get back previous quantities
+    Ca_->copy(Ca_save);
+    Cb_->copy(Cb_save);
+    Da_->copy(Da_save);
+    Db_->copy(Db_save);
+    Ga_->copy(Ga_save);
+    Gb_->copy(Gb_save);
+    Va_->copy(Va_save);
+    Vb_->copy(Vb_save);
+    J_->copy(J_save);
+    Ka_->copy(Ka_save);
+    Kb_->copy(Kb_save);
+    wKa_->copy(wKa_save);
+    wKb_->copy(wKb_save);
+    if (functional_->needs_xc()) {
+        potential_->set_D({Da_, Db_});
+    }
+
+    return 0;
+}
+
+OTR::c_int UHF::otr_hess_x(const OTR::c_real* x, OTR::c_real* hess_x) {
+    // get doubly occupied and virtual dimensions per irrep
+    auto occpi_a = nalphapi_;
+    auto occpi_b = nbetapi_;
+    auto virpi_a = nmopi_ - nalphapi_;
+    auto virpi_b = nmopi_ - nbetapi_;
+
+    // unpack x
+    auto [x_shared_a, x_shared_b] = unpack(x, "x", occpi_a, virpi_a, occpi_b, virpi_b);
+
+    // apply Hessian linear transformation
+    auto hess_x_shared = cphf_Hx({x_shared_a, x_shared_b});
+
+    // loop over irreps
+    for (size_t h = 0, counter = 0; h < nirrep_; h++) {
+        // Skip if dimensions are zero. Safe here (unlike ROHF): each spin block holds occpi*virpi
+        // parameters and carries its own guard, so a guard fires exactly when its block would write nothing.
+        if (occpi_a[h] && virpi_a[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto hess_x_irrep = hess_x_shared[0]->pointer(h);
+
+            // copy shared matrix to Hessian linear transformation
+            for (size_t i = 0; i < occpi_a[h]; i++) {
+                for (size_t a = 0; a < virpi_a[h]; a++) {
+                    hess_x[counter++] = -2 * hess_x_irrep[i][a];
+                }
+            }
+        }
+
+        // skip if dimensions are zero
+        if (occpi_b[h] && virpi_b[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto hess_x_irrep = hess_x_shared[1]->pointer(h);
+
+            // copy shared matrix to Hessian linear transformation, factor 2 to account
+            // for redundant parameters
+            for (size_t i = 0; i < occpi_b[h]; i++) {
+                for (size_t a = 0; a < virpi_b[h]; a++) {
+                    hess_x[counter++] = -2 * hess_x_irrep[i][a];
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+OTR::c_int UHF::otr_update_orbs(const OTR::c_real* kappa, OTR::c_real* func, OTR::c_real* grad,
+                                OTR::c_real* h_diag, OTR::hess_x_fp* hess_x_fp) {
+    // get occupied and virtual dimensions per spin type and irrep
+    auto occpi_a = nalphapi_;
+    auto occpi_b = nbetapi_;
+    auto virpi_a = nmopi_ - nalphapi_;
+    auto virpi_b = nmopi_ - nbetapi_;
+
+    // unpack kappa
+    auto [kappa_shared_a, kappa_shared_b] = unpack(kappa, "kappa", occpi_a, virpi_a, occpi_b, virpi_b);
+
+    // apply orbital rotation
+    rotate_orbitals(Ca_, kappa_shared_a);
+    rotate_orbitals(Cb_, kappa_shared_b);
+
+    // form density matrix
+    form_D();
+
+    // form two-electron contribution to Fock matrix (also forms Coulomb and exchange contributions separately)
+    form_G();
+
+    // compute energy
+    *func = compute_E();
+
+    // form Fock matrix
+    form_F();
+
+    // compute Fock matrix
+    auto fock_a = linalg::triplet(Ca_, Fa_, Ca_, true, false, false);
+    auto fock_b = linalg::triplet(Cb_, Fb_, Cb_, true, false, false);
+
+    // loop over irreps
+    for (size_t h = 0, counter = 0; h < nirrep_; h++) {
+        // skip if dimensions are zero
+        if (occpi_a[h] && virpi_a[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto fp = fock_a->pointer(h);
+
+            // construct gradient and Hessian diagonal, factor 2 to account for
+            // redundant parameters
+            for (size_t i = 0; i < occpi_a[h]; i++) {
+                for (size_t a = occpi_a[h]; a < nmopi_[h]; a++) {
+                    grad[counter] = 2 * fp[i][a];
+                    h_diag[counter++] = 2 * (-fp[i][i] + fp[a][a]);
+                }
+            }
+        }
+
+        // skip if dimensions are zero
+        if (occpi_b[h] && virpi_b[h]) {
+            // get the pointer to the memory block for this irrep in shared matrix
+            auto fp = fock_b->pointer(h);
+
+            // construct gradient and Hessian diagonal, factor 2 to account for
+            // redundant parameters
+            for (size_t i = 0; i < occpi_b[h]; i++) {
+                for (size_t a = occpi_b[h]; a < nmopi_[h]; a++) {
+                    grad[counter] = 2 * fp[i][a];
+                    h_diag[counter++] = 2 * (-fp[i][i] + fp[a][a]);
+                }
+            }
+        }
+    }
+
+    // set pointer
+    *hess_x_fp = otr_hess_x_wrapper;
+
+    return 0;
+}
+
+int UHF::otr_n_param() {
+    Dimension nparampi_a = nalphapi_;
+    Dimension nparampi_b = nbetapi_;
+    for (size_t i = 0, maxi = nalphapi_.n(); i < maxi; ++i) nparampi_a[i] *= (nmopi_ - nalphapi_)[i];
+    for (size_t i = 0, maxi = nbetapi_.n(); i < maxi; ++i) nparampi_b[i] *= (nmopi_ - nbetapi_)[i];
+
+    return (nparampi_a + nparampi_b).sum();
+}
+
+double UHF::otr_orbital_gradient() {
+    // as _UHF_orbital_gradient in the Python driver
+    auto gradient_a = form_FDSmSDF(Fa_, Da_);
+    auto gradient_b = form_FDSmSDF(Fb_, Db_);
+    if (options_.get_bool("DIIS_RMS_ERROR")) {
+        return std::sqrt(0.5 * (std::pow(gradient_a->rms(), 2) + std::pow(gradient_b->rms(), 2)));
+    }
+    return std::max(gradient_a->absmax(), gradient_b->absmax());
+}
+#endif
 
 }  // namespace scf
 }  // namespace psi

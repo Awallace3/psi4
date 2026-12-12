@@ -30,6 +30,9 @@
     \defgroup PSI4
 */
 
+#include <cstdlib>
+#include <string>
+
 #include "psi4/physconst.h"
 #include "psi4/psi4-dec.h"
 #include "psi4/psifiles.h"
@@ -161,9 +164,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
     /*- Psi4 dies if energy does not converge. !expert -*/
     options.add_bool("DIE_IF_NOT_CONVERGED", true);
-    /*- Integral package to use. If compiled with Simint support, change this option to use them; LibInt2 is used
-       otherwise. -*/
-    options.add_str("INTEGRAL_PACKAGE", "LIBINT2", "LIBINT2 SIMINT");
+    /*- Integral package to use for two-electron integrals. LIBINT2 computes them all. SIMINT computes the
+       non-derivative Coulomb integrals, and Libint2 the derivative, range-separated, and other integrals. LIBCINT
+       (experimental) computes the Coulomb and range-separated erf/erfc integrals, 4-center and density-fitted, with
+       first and second derivatives, and Libint2 the others (e.g., Yukawa and F12). Each package's angular momentum
+       limit applies. Requesting SIMINT or LIBCINT when it is not compiled in is an error. -*/
+    options.add_str("INTEGRAL_PACKAGE", "LIBINT2", "LIBINT2 SIMINT LIBCINT");
 #ifdef USING_BrianQC
     /*- Whether to enable using the BrianQC GPU module -*/
     options.add_bool("BRIANQC_ENABLE", false);
@@ -171,160 +177,104 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
     /*- Whether |globals__use_cuest| also uses cuEST for the density-fitted
-    atomic J/K builds in SAD, SADNO, and Huckel guesses. Requires a spherical
-    SAD fitting basis and positive integral tolerance. Non-DF
-    |scf__sad_scf_type| choices retain the CPU direct builder. Explicit CPU
-    screening modes other than SCHWARZ, a custom DF fitting condition, and
-    Cartesian fitting functions retain CPU atomic J/K. Set false to compare
-    CPU atomic guesses with GPU molecular
-    SCF; tiny atoms may be faster on CPU because of GPU setup/transfer costs.
-    No effect unless |globals__use_cuest| is true. -*/
+    atomic J/K builds in SAD, SADNO, and Huckel guesses. No effect unless
+    |globals__use_cuest| is true. -*/
     options.add_bool("CUEST_SAD", true);
     /*- Whether |globals__use_cuest| also routes the DFT exchange-correlation
-    quadrature through cuEST.  When false, cuEST still builds the density-fitted
-    J/K matrices -- the dominant cost -- while the XC grid, its CPU blocking, and
-    the per-thread functional workers are built as usual.  When true, the grid and
-    the potential integration run on the GPU, and the LibXC functional itself is
-    evaluated on the device if Psi4 was built against a CUDA-enabled LibXC and on
-    the host otherwise.  Restricted GRAC asymptotic corrections
-    (|scf__dft_grac_shift|), including the SAPT(DFT) monomer SCFs, are supported
-    with either setting.  The LDA/GGA XC response kernel used by CPHF/CPKS and
-    TDDFT (RKS singlet and triplet, UKS) also runs on the cuEST grid when the
-    linked cuEST provides a nonsymmetric XC density.  GRAC analytic gradients,
-    meta-GGA and VV10 response kernels, Fock derivatives, analytic XC Hessians,
-    and the SAP guess have no cuEST implementation and raise rather than falling
-    back, so set this false to run them alongside cuEST J/K.  DFT with OpenOrbitalOptimizer
-    also rejects cuEST XC; use the internal orbital optimizer or set this false.
-    No effect unless
-    |globals__use_cuest| is true. -*/
+    quadrature through cuEST. When false, cuEST still builds the density-fitted
+    J/K matrices while the XC grid and functional workers run on the CPU.
+    No effect unless |globals__use_cuest| is true. -*/
     options.add_bool("CUEST_XC", true);
     /*- Enable detailed XC profiling: individual cuEST API calls, workspace
     allocation, transfers, CUDA XC kernels, and per-component LibXC evaluation.
-    Device regions synchronize at each boundary to measure completed work, not
-    launch latency. This diagnostic mode perturbs execution and must be disabled
-    for production speed comparisons. Host LibXC timers are per-thread timings,
-    not additive elapsed wall times. Also profiles LibXC in CPU-only builds. -*/
+    Diagnostic mode only; disable for production speed comparisons. -*/
     options.add_bool("CUEST_XC_TIMING", false);
     /*- Diagnostic: evaluate the XC response kernel's functional derivatives with host
-    LibXC on the cuEST grid even when Psi4 was built against a CUDA-enabled LibXC.
-    Both routes contract on the same grid, so this isolates the derivative evaluation.
-    Has no effect in a build without CUDA LibXC, which always uses host LibXC. -*/
+    LibXC on the cuEST grid even when built against a CUDA-enabled LibXC. -*/
     options.add_bool("CUEST_XC_RESPONSE_HOST_LIBXC", false);
     /*- Device variable-buffer budget (MB, 10^6 bytes) handed to cuEST for each XC response
-    density and potential call on the cuEST grid. cuEST sizes its temporary workspace from it,
-    and the response keeps that workspace until the potential is finalized, so this bounds the
-    response's extra GPU memory. -*/
+    density and potential call on the cuEST grid. -*/
     options.add_int("CUEST_XC_RESPONSE_BUDGET_MB", 2000);
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries).
-    False forces native FP64; true restores cuEST's default math mode, which permits
-    emulation but may select native FP64 for a particular operation. -*/
+    False forces native FP64; true restores cuEST's default math mode. -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
     /*- Use an integral-direct density-fitting plan for energy calculations on cuEST 0.3+.
-        Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric
-        exchange. Saves device memory when the screened three-index AO cache would
-        exceed the device capacity. Requires host-driven CPHF/CPKS. -*/
+    Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric exchange.
+    Requires host-driven CPHF/CPKS. -*/
     options.add_bool("CUEST_DF_INTEGRAL_DIRECT", false);
-    /*- Use numerical grid-based exchange (Grid-K) instead of density-fitted
-    exchange in cuEST J/K builds, including nonsymmetric SAPT and CPHF/CPKS
-    densities. Coulomb remains density-fitted (DF-J + Grid-K). The exchange
-    grid uses the DFT grid options, independently of |globals__cuest_xc|.
-    Grid-K is a quadrature approximation: converge the grid for the desired
-    energy and response accuracy. Requires a cuEST library providing the
-    symmetric and nonsymmetric Grid-K APIs (included in cuEST 0.2.50).
-    Analytic exchange gradients are not implemented for this mode.
-    No effect unless a cuEST J/K builder is selected. -*/
-    options.add_bool("CUEST_GRIDK", false);
-    /*- Use cuEST integral-direct four-center Coulomb (J) instead of DF-J.
-    Combine with |globals__cuest_gridk| for Direct-J + Grid-K, including
-    nonsymmetric CPHF/CPKS response densities. Without Grid-K, exchange
-    remains density-fitted. Direct-J + Grid-K does not construct a DF
-    integral plan or GPU auxiliary basis. The existing JK factory still
-    accepts an auxiliary basis, but it is unused by that combination.
-    Requires cuEST's direct Coulomb API (included in 0.2.50).
-    Uses the SDK JIT default unless |globals__cuest_directj_jit| is set,
-    and |globals__ints_tolerance| screening.
-    Analytic Coulomb gradients are not implemented for this mode.
-    No effect unless a cuEST J/K builder is selected. -*/
-    options.add_bool("CUEST_DIRECTJ", false);
-    /*- Direct-J kernel selection. DEFAULT preserves the linked SDK's choice
-        (JIT on CUDA 13+, ahead-of-time kernels otherwise in cuEST 0.2.50).
-        ON and OFF explicitly select JIT or ahead-of-time kernels for validation
-        and tuning. ON requires a supporting CUDA toolkit/SDK; errors are not
-        silently converted to another mode. Does not enable Direct-J or change
-        its screening/precision. !expert -*/
-    options.add_str("CUEST_DIRECTJ_JIT", "DEFAULT", "DEFAULT ON OFF");
-    /*- Variable Grid-K device scratch budget in decimal MB, shared by ordinary
-        JK builds and device CPHF/CPKS. Must be positive. Smaller values permit
-        more internal tiling and may increase compute cost; they do not change the
-        grid, screening, precision, or exchange operator. This is NOT a total
-        device-memory cap: fixed SDK overhead, Direct-J scratch, plans, AO
-        matrices, and XC/solver buffers are additional. Does not limit DF-K
-        or enable Grid-K. Use 8000 to reproduce the former 8 GB variable budget.
-        The SDK may reject budgets below its minimum required workspace.
-        The default favors bounded memory over a large scratch allocation.
-        !expert -*/
-    options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
     /*- Keep SCF DIIS history and projected error/Gram/extrapolation work on
-        the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
-        optimization, with DIIS_MAX_VECS between 1 and 128. Retains Psi4's conditioned small host coefficient solve
-        and A/EDIIS blending. This does not make the rest of SCF device-resident:
-        current host F/D are uploaded, and extrapolated F is downloaded once.
-        Unsupported requested modes fail rather than silently using host DIIS.
-        !expert -*/
+    the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
+    optimization, with DIIS_MAX_VECS between 1 and 128. !expert -*/
     options.add_bool("CUEST_DIIS", false);
     /*- Maximum explicit device-array storage for cuEST DIIS history and workspaces,
-        in decimal MB. Actual allocation follows matrix dimensions and
-        DIIS_MAX_VECS, not this entire limit. Effective history is reduced to
-        fit this limit and 90 percent of currently free device memory; at least
-        two entries (or one if explicitly requested) must fit. This is not a
-        total SCF memory cap; CUDA/cuBLAS internal allocations, JK, XC and
-        diagonalization need extra memory.
-        Requested/effective capacity and allocation are reported. !expert -*/
+    in decimal MB. !expert -*/
     options.add_int("CUEST_DIIS_MAX_MEMORY_MB", 32000);
     /*- Select the separate device-resident conjugate-gradient CPHF/CPKS solver.
     Iterates, preconditioning, reductions, AO/MO Hessian products and XC response
-    contractions remain on device. Only setup, final solutions and small convergence
-    summaries cross the bus. Fixed XC reference derivatives are prepared once during
-    setup (host LibXC is supported) and retained on device throughout the iteration.
-    Requires cuEST J/K, CUDA NVRTC, C1 RHF/RKS or UHF/UKS, and for DFT a final cuEST
-    LDA/GGA XC grid built with |globals__cuest_xc| true before SCF. Unsupported
-    symmetry, fractional occupations and external response callbacks raise rather
-    than falling back. Applies to SAPT coupled induction as well. -*/
+    contractions remain on device. Applies to SAPT coupled induction as well. -*/
     options.add_bool("CUEST_DEVICE_CG", false);
     /*- Synchronizing cuEST CPHF/CPKS phase profiling, for both host and device CG.
-        Reports J, K, XC, transforms and CG-update wall timers in timer.dat.
-        These diagnostic fences perturb execution; disable for speedup measurements. !expert -*/
+    Reports J, K, XC, transforms and CG-update wall timers in timer.dat. !expert -*/
     options.add_bool("CUEST_RESPONSE_PROFILE", false);
     /*- Maximum simultaneous resident CPHF/CPKS densities per cuEST J/K call.
-        Zero uses the full AO tile; one retains device residency but uses serial
-        SDK calls, for benchmarking batching against the same operator. !expert -*/
+    Zero uses the full AO tile; one retains device residency with serial calls. !expert -*/
     options.add_int("CUEST_RESPONSE_BATCH_SIZE", 0);
     /*- Maximum RHS per resident CPHF/CPKS AO tile. Zero retains the automatic
-        256 MiB staging bound and maximum of eight RHS. Values 1 through 8
-        explicitly bound the tile for correctness tests and measured tuning;
-        raising it can increase GPU memory. The final partial tile submits
-        only its real density matrices to cuEST, not zero padding. Independent
-        of |globals__cuest_response_batch_size|, which limits SDK call batches
-        within a tile. !expert -*/
+    256 MiB staging bound and maximum of eight RHS. !expert -*/
     options.add_int("CUEST_RESPONSE_TILE_SIZE", 0);
     /*- For device CPHF/CPKS only, evaluate the required Hermitian exchange sum
-        using symmetric Grid-K on (D + D.T)/2. This retains K(D) + K(D).T
-        without computing the discarded antisymmetric part. Generic JK builds
-        continue to return general nonsymmetric K. Enabled by default for the
-        device solver's Grid-K response contractions. !expert -*/
+    using symmetric Grid-K on (D + D.T)/2. !expert -*/
     options.add_bool("CUEST_RESPONSE_SYMMETRIC_K", true);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_MODULI", 8);
     /*- Work threshold for the SAPT einsums matrix-chain cuBLAS fast path.
-    A chain is eligible when its largest link has $m k n$ at least this value
-    cubed, where the link multiplies an $m \times k$ matrix by a $k \times n$ matrix.
-    This is a transfer-overhead heuristic, not a bound on every matrix dimension.
-    Set to 0 to send every otherwise eligible chain to the GPU for CPU/GPU
-    comparisons. Chains requesting nonzero GEMM beta remain on CPU. No effect unless
+    A chain is eligible when its largest link has m*k*n at least this value cubed.
+    Set to 0 to send every eligible chain to the GPU. No effect unless
     |globals__use_cuest| is true. -*/
     options.add_int("CUEST_GEMM_MIN_DIM", 256);
+    /*- How cuEST J/K builds compute Coulomb. DF is density-fitted J with
+    |globals__df_basis_scf|. DIRECT is integral-direct four-center J (cuEST
+    Direct-J), screened with |globals__ints_tolerance|; it is exact for
+    symmetric and nonsymmetric densities. If |globals__cuest_k_build| is also
+    not DF, no DF integral plan is built and the auxiliary basis is unused.
+    DIRECT requires cuEST >= 0.3. Analytic Coulomb gradients are not
+    implemented for DIRECT. No effect unless a cuEST J/K builder is selected. -*/
+    options.add_str("CUEST_J_BUILD", "DF", "DF DIRECT");
+    /*- How cuEST J/K builds compute exchange (alpha K + beta wK, for symmetric
+    SCF densities and the nonsymmetric densities of SAPT and CPHF/CPKS).
+    DF is density-fitted K. GRID, GRID_FIT and GRID_RAW are seminumerical grid exchange
+    (cuEST Grid-K; Hohenstein, Alkan, Wu and Parrish, arXiv:2611.16420):
+    GRID (alias GRID_FIT) uses cuEST's symmetric overlap fit so the quadrature
+    reproduces the analytic overlap on the retained subspace. GRID_RAW uses unfitted collocation.
+    This is the overlap fit only, not an SAD difference-density correction. The exchange grid
+    follows the DFT grid options (|globals__dft_grid_name| SG0 or SG1, or
+    |globals__dft_radial_points| and |globals__dft_spherical_points|); converge
+    the exchange quadrature for the property of interest. Requires
+    cuEST >= 0.3. Analytic exchange gradients are not implemented for any grid
+    mode. No effect unless a cuEST J/K builder is selected. -*/
+    options.add_str("CUEST_K_BUILD", "DF", "DF GRID GRID_FIT GRID_RAW");
+    /*- Density-weighted Schwarz threshold for DIRECT Coulomb. When not set,
+    follows INTS_TOLERANCE, which still controls the AO pair list. Zero disables
+    the additional density-weighted screening. !expert -*/
+    options.add_double("CUEST_DIRECTJ_DENSITY_THRESHOLD", 1.0e-14);
+    /*- AO collocation screening threshold for all Grid-K modes. !expert -*/
+    options.add_double("CUEST_GRIDK_COLLOCATION_THRESHOLD", 1.0e-18);
+    /*- Variable device scratch budget for all Grid-K modes, in decimal MB. Must
+    be positive. Smaller values make cuEST tile more and may run slower; they do
+    not change the result. This is not a cap on total device memory: plans, AO
+    matrices and fixed SDK workspace come on top. !expert -*/
+    options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
+    /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
+    (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;
+    changing this cutoff affects only the exchange fit, not the SCF orbital
+    space or the quadrature grid. !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-7);
+    /*- Cutoff on the eigenvalues of the quadrature overlap in the orthonormalized
+    basis (unity for an exact grid) for |globals__cuest_k_build| GRID_FIT; directions
+    below it are left out of the fit. Must be in (0, 1). !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_CUTOFF", 1.0e-2);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly
@@ -347,14 +297,30 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_str("QC_MODULE", "", "CCENERGY DETCI DFMP2 FNOCC OCC CCT3 BUILTIN MRCC F12");
     /*- What algorithm to use for the SCF computation. See Table :ref:`SCF
     Convergence & Algorithm <table:conv_scf>` for default algorithm for
-    different calculation types. -*/
-    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST");
-#ifdef USING_OpenOrbitalOptimizer
-    /*- Orbital optimizer package to use for SCF. If compiled with OpenOrbitalOptimizer support, change this to use it or the internal code. -*/
+    different calculation types. DFJ+GRIDK and DIRECTJ+GRIDK
+    select Coulomb and grid exchange algorithms; their only implemented
+    provider requires USE_CUEST=true. Grid exchange defaults to the overlap fit; set
+    CUEST_K_BUILD GRID_RAW to disable fitting. Explicit contradictory J/K
+    selectors, incremental Fock, and analytic derivatives are unsupported. -*/
+    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK CUEST DFJ+GRIDK DIRECTJ+GRIDK");
+#if defined(USING_OpenOrbitalOptimizer)
+    /*- Package driving the first-order SCF iterations. If compiled with
+        OpenOrbitalOptimizer support, change this to use it or the internal code. The
+        second-order iterations, if any, are selected separately with
+        |globals__second_order_orbital_optimizer_package|. -*/
     options.add_str("ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL OOO OPENORBITALOPTIMIZER");
 #else
-    /*- Orbital optimizer package to use for SCF. -*/
+    /*- Package driving the first-order SCF iterations. -*/
     options.add_str("ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL");
+#endif
+#if defined(USING_OpenTrustRegion)
+    /*- Package driving the second-order SCF iterations once |scf__soscf| turns them on.
+        The first-order iterations that precede them are selected separately with
+        |globals__orbital_optimizer_package|. Ignored when |scf__soscf| is false. -*/
+    options.add_str("SECOND_ORDER_ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL OTR OPENTRUSTREGION");
+#else
+    /*- Package driving the second-order SCF iterations once |scf__soscf| turns them on. -*/
+    options.add_str("SECOND_ORDER_ORBITAL_OPTIMIZER_PACKAGE", "INTERNAL", "INTERNAL");
 #endif
     /*- Algorithm to use for MP2 computation.
     See :ref:`Cross-module Redundancies <table:managedmethods>` for details. -*/
@@ -1347,11 +1313,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- Monomer A GRAC shift in Hartree. To automatically compute prior to
         SAPT(DFT), do NOT set this option but set |sapt__sapt_dft_grac_compute|
-        to "SINGLE" or "ITERATIVE" as described below. -*/
+        to "SINGLE" or "ITERATIVE" as described below. Set to ``-1`` (any value
+        <= -1) to run monomer A without a GRAC correction; the sentinel is
+        never passed to |scf__dft_grac_shift|, so the monomer DFT runs
+        unshifted and the reported shift is zero. -*/
         options.add_double("SAPT_DFT_GRAC_SHIFT_A", 0.0);
         /*- Monomer B GRAC shift in Hartree. To automatically compute prior to
         SAPT(DFT), do NOT set this option but set |sapt__sapt_dft_grac_compute|
-        to "SINGLE" or "ITERATIVE" as described below. -*/
+        to "SINGLE" or "ITERATIVE" as described below. Set to ``-1`` (any value
+        <= -1) to run monomer B without a GRAC correction; the sentinel is
+        never passed to |scf__dft_grac_shift|, so the monomer DFT runs
+        unshifted and the reported shift is zero. -*/
         options.add_double("SAPT_DFT_GRAC_SHIFT_B", 0.0);
         /*- SAPT_DFT_GRAC_COMPUTE will enable automatically computing GRAC
          shifts prior to running SAPT(DFT). Note that the user must not specify
@@ -1361,7 +1333,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
          options ("LEVEL_SHIFT", "LEVEL_SHIFT_CUTOFF") to attempt to converge
          the neutral/cation calculations. "ITERATIVE" will try 3 times to
          converge the cation before failing the SAPT(DFT) computation. -*/
-    options.add_str("SAPT_DFT_GRAC_COMPUTE", "NONE", "NONE SINGLE ITERATIVE");
+        options.add_str("SAPT_DFT_GRAC_COMPUTE", "NONE", "NONE SINGLE ITERATIVE");
     /*- Compute or echo monomer GRAC shifts and stop before SAPT energies.
     Requires SINGLE or ITERATIVE and a non-HF functional. The returned dimer
     wavefunction has CURRENT ENERGY zero, not an interaction energy. -*/
@@ -1374,11 +1346,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     the dimer field must stay the sum of the monomer fields. -*/
     options.add_bool("SAPT_DFT_GRAC_USE_EXT_POT", false);
     /*- Seed the GRAC electron-removed SCF with the converged given monomer's
-    orbitals instead of a fresh SAD guess. The given monomer may already be
-    charged; the target has one fewer electron in the same geometry and basis.
-    Seeding can reduce the iteration count but can also bias which cation SCF
-    solution is reached, so it is off by default. Fresh guesses in the
-    |sapt__sapt_dft_grac_compute| convergence tiers can explore other solutions. -*/
+    orbitals instead of a fresh SAD guess. Off by default. -*/
     options.add_bool("SAPT_DFT_GRAC_SEED_CATION", false);
         /*- To ensure that the GRAC shift is computed with a sufficiently large
           basis set, the user can specify a larger basis set for the GRAC
@@ -1390,13 +1358,25 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Induction treatment for SAPT(DFT). ``CPKS`` computes DFT response,
         ``CPHF`` reuses the SAPT0 induction terms computed from HF orbitals
         (adding the Delta-HF correction only when |sapt__sapt_dft_do_dhf| is
-        true), and ``NONE`` omits second-order induction. ``CPHF`` and ``NONE``
-        are unavailable with F-SAPT. -*/
+        true), and ``NONE`` omits second-order induction. ``NONE`` is
+        unavailable with F-SAPT. -*/
         options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
         /*- Enables SAPT(DFT) to be run with PyEinsums if available -*/
         options.add_bool("SAPT_DFT_USE_EINSUMS", true);
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
+        /*- Include the long-range exact exchange (x_beta wK) of a range-separated
+        functional in the coupled induction (CPKS) response kernel? False drops only
+        that term and keeps the functional's own short-range xc kernel and any global
+        x_alpha K. Intended for reproducing response codes without a range-separated
+        kernel. !expert -*/
+        options.add_bool("SAPT_DFT_IND_LR_EXCH_KERNEL", true);
+        /*- Include the long-range exact exchange of a range-separated functional in
+        the FDDS dispersion kernel? False uses (1 - x_alpha) full-range ALDA exchange
+        plus x_alpha K, with no erfc-attenuated LDA and no wK; for LC-wPBE (x_alpha = 0)
+        this is the pure ALDA kernel of Cencek & Szalewicz, JCP 139, 024104 (2013).
+        !expert -*/
+        options.add_bool("SAPT_DFT_DISP_LR_EXCH_KERNEL", true);
         /*- Compute the Delta-DFT correction? -*/
         options.add_bool("SAPT_DFT_DO_DDFT", false);
         /*- Do SAPT(DFT) Dispersion? Might turn off if using Delte-DFT correction and SAPT_DFT_D4_IE -*/
@@ -1432,16 +1412,41 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("SAPT_FDDS_DISP_LEG_LAMBDA", 0.3);
         /*- Minimum rho cutoff for the in the LDA response for FDDS !expert -*/
         options.add_double("SAPT_FDDS_V2_RHO_CUTOFF", 1.e-6);
-        /*- Which MP2 dispersion/exchange-dispersion module to use? EINSUMS
-        selects the blocked Python Einsums2 SAPT0 implementation for HF,
-        without F-SAPT or S-infinity exchange-dispersion. !expert -*/
+        /*- Which MP2 Exch-Disp module to use? EINSUMS selects the blocked Python
+        Einsums2 SAPT0 implementation for HF, without F-SAPT or S-infinity
+        exchange-dispersion. !expert -*/
         options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT EINSUMS");
         /*- Virtual-orbital compute block edge for EINSUMS MP2 dispersion.
         Reduced if needed to bound scratch memory. !expert -*/
         options.add_int("SAPT_DFT_EINSUMS_DISP_BLOCK", 24);
-        /*- FSAPT localization through SAPT(DFT)? Set SAPTDFT for PyEinsums
-         f-terms or use an FISAPT object (C++ side) for f-terms.
-        -*/
+        /*- DFHelper storage algorithm for the FDDS dispersion three-index
+        transformations.  STORE keeps the AO integrals in the Schwarz-screened
+        sparse layout and folds the fitting metric into them before the MO
+        transform, so no unscreened AO block is ever held and no pre-metric
+        copy of a transformed tensor is ever written.  DIRECT and DIRECT_IAQ
+        are the older paths, which write every transformed tensor twice and,
+        for DIRECT_IAQ, store the AO integrals densely.  LEGACY reproduces the
+        pre-screening choice exactly: DIRECT for the first round of a hybrid
+        functional, DIRECT_IAQ otherwise.  AUTO picks STORE. !expert -*/
+        options.add_str("SAPT_FDDS_DISP_DF_ALGORITHM", "AUTO", "AUTO STORE DIRECT DIRECT_IAQ LEGACY");
+        /*- Transform the hybrid FDDS dispersion second-round integrals one
+        monomer at a time.  QR, X and Y consume monomer A's (aa|R), (ar|R) and
+        (rr|R) and release them before monomer B's are ever read, so doing both
+        monomers in one pass only makes the two sets share scratch -- on a
+        protein-sized dimer (rr|R) and (ss|R) alone are 283 and 322 GiB.  The
+        split costs one extra AO integral build and metric fold. !expert -*/
+        options.add_bool("SAPT_FDDS_DISP_SPLIT_MONOMERS", true);
+        /*- Where the STORE path of FDDS dispersion keeps its Schwarz-screened
+        three-index AO integrals.  INCORE holds them in memory, which is the
+        whole of STORE's memory increase over LEGACY; OUT_OF_CORE writes them to
+        scratch and reads them back per transformation, which keeps memory at the
+        LEGACY level; AUTO holds them in memory when they fit the dispersion
+        budget and writes them to scratch otherwise.  Ignored by DIRECT,
+        DIRECT_IAQ and LEGACY, which do not store the AO integrals. !expert -*/
+        options.add_str("SAPT_FDDS_DISP_AO_STORAGE", "AUTO", "AUTO INCORE OUT_OF_CORE");
+        /*- Run F-SAPT partitioning on SAPT(DFT)? ``FISAPT`` computes the
+         fragment terms with an FISAPT object (C++ side); ``SAPTDFT`` uses
+         PyEinsums f-terms. -*/
         options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE SAPTDFT FISAPT");
         /*- Interior option to clean up printing !expert -*/
         options.add_bool("SAPT_QUIET", false);
@@ -1459,9 +1464,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("CPHF_R_CONVERGENCE", 1E-8);
         /*- Maximum number of iterations for CPHF -*/
         options.add_int("MAXITER", 50);
-        /*- Schwarz screening threshold for FISAPT integral builds. When empirical F-SAPT
-        reuses cached scalar cuEST integrals it inherits their screening by default.
-        Set this option explicitly to require a particular fragment threshold. -*/
+        /*- Schwarz screening threshold. Mininum absolute value below which TEI are neglected. -*/
         options.add_double("INTS_TOLERANCE", 0.0);
 
         // => ISAPT Zero-th Order Wavefunction Options <= //
@@ -1508,23 +1511,21 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("FISAPT_FSAPT_EXCH_SCALE", true);
         /*- Algorithm for the three-index contributions to F-SAPT electrostatics,
         exchange, and induction. DF transforms MO tensors. CUEST_JK builds Coulomb
-        and exchange operators one localized orbital at a time. CUEST_DFMO uses tiled cuEST DFMO
-        integrals for exchange and orbital Coulomb potentials for the other terms.
-        CUEST_DFMO_DIRECT recomputes the three-index integrals for these fragment
-        builds. SCF and scalar SAPT retain their configured DF plans.
-        With C link assignment, AUTO uses CUEST_DFMO when empirical SAPT can
-        reuse its cached scalar DF integrals or the occupied-virtual DF storage
-        exceeds the FISAPT memory budget on cuEST. -*/
+        and exchange operators one localized orbital at a time. CUEST_DFMO uses tiled
+        cuEST DFMO integrals for exchange and orbital Coulomb potentials for the other
+        terms. CUEST_DFMO_DIRECT recomputes the three-index integrals for these fragment
+        builds. -*/
         options.add_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM", "AUTO", "AUTO DF CUEST_JK CUEST_DFMO CUEST_DFMO_DIRECT");
         /*- Do F-SAPT induction scaling? (ratio of HF induction to F-SAPT induction) -*/
         options.add_bool("FISAPT_FSAPT_IND_SCALE", true);
-        /*- Do F-SAPT coupled response? Uses the HF-like gap + 4J - K - K^T Hessian
-        unless FISAPT_FSAPT_IND_XC_RESPONSE is set. -*/
+        /*- Do F-SAPT coupled response? In SAPT(DFT) with SAPT_DFT_INDUCTION_TYPE=CPKS this
+        uses each monomer's SCF Hessian (exact exchange and XC kernel included), so the
+        fragments sum to the SAPT(DFT) induction. -*/
         options.add_bool("FISAPT_FSAPT_IND_RESPONSE", false);
-        /*- Use the monomer SCF response Hessian, XC kernel included, for F-SAPT coupled
-        response in SAPT(DFT)? Requires FISAPT_FSAPT_IND_RESPONSE and SAPT_DFT_DO_FSAPT=FISAPT;
-        currently limited to CPU HF, SVWN and PBE monomers. -*/
-        options.add_bool("FISAPT_FSAPT_IND_XC_RESPONSE", false);
+        /*- Number of F-SAPT coupled-induction sources solved together. Each batch shares one
+        Hessian product (JK and, for KS, XC kernel) per iteration. 0 picks the largest batch
+        whose product buffers fit in a tenth of the memory; 1 solves one source at a time. -*/
+        options.add_int("FISAPT_FSAPT_IND_BATCH", 0);
         /*- Do sSAPT0 exchange-scaling with F-SAPT -*/
         options.add_bool("SSAPT0_SCALE", false);
         /*- Filepath (case sensitive) to drop sSAPT0 exchange-scaling F-SAPT data within input file directory. -*/
@@ -1746,8 +1747,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 	        can have ``INCORE`` and ``OUT_OF_CORE`` selected; and ``SCF_TYPE=PK``  can have ``INCORE``,
 	        ``OUT_OF_CORE``, ``YOSHIMINE_OUT_OF_CORE``, and ``REORDER_OUT_OF_CORE`` selected.
 	        ``SCF_TYPE=CD`` has no out-of-core sub-algorithm, so it accepts only ``AUTO`` and
-	        ``INCORE``; any other value raises an exception. !expert -*/
-	    options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE");
+	        ``INCORE``; any other value raises an exception. For cuEST integral-direct J,
+            ``AUTO`` keeps the SDK's kernel policy; ``JIT_ON`` and ``JIT_OFF``
+            force JIT or ahead-of-time kernels without changing screening or precision. !expert -*/
+        options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE JIT_ON JIT_OFF");
         /*- Keep JK object for later use? -*/
         options.add_bool("SAVE_JK", false);
         /*- Memory safety factor for allocating JK -*/
@@ -1863,8 +1866,14 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add("SOLVER_ROOTS_PER_IRREP", new ArrayType());
         /*- Do use second-order SCF convergence methods? -*/
         options.add_bool("SOSCF", false);
-        /*- When to start second-order SCF iterations based on gradient RMS. -*/
+        /*- When to start second-order SCF iterations based on gradient RMS. Both this and
+            |scf__soscf_start| must be satisfied. -*/
         options.add_double("SOSCF_START_CONVERGENCE", 1.0E-2);
+        /*- The earliest iteration on which second-order SCF may start. Both this and
+            |scf__soscf_start_convergence| must be satisfied. Starting earlier than the
+            default gives the first-order iterations less room to settle the occupation,
+            which a second-order step may (true for OTR) hold fixed. -*/
+        options.add_int("SOSCF_START", 3);
         /*- Minimum number of second-order microiterations to perform. -*/
         options.add_int("SOSCF_MIN_ITER", 1);
         /*- Maximum number of second-order microiterations to perform. -*/
@@ -1873,6 +1882,60 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("SOSCF_CONV", 5.0E-3);
         /*- Do we print the SOSCF microiterations?. -*/
         options.add_bool("SOSCF_PRINT", false);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, solver used for the
+            trust-region subproblem. The Davidson family comes in a linear-system (`_LS`) and an
+            augmented-Hessian (`_AH`) formulation; `_LS` is OpenTrustRegion's own default.
+            `TCG` is often faster, markedly so with diffuse basis
+            sets, but is less robust: it can stall before reaching the convergence
+            threshold. -*/
+        options.add_str("OTR_SUBSYSTEM_SOLVER", "DAVIDSON_LS",
+                        "DAVIDSON_LS DAVIDSON_AH JACOBI-DAVIDSON_LS JACOBI-DAVIDSON_AH TCG");
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, number of random
+            trial vectors seeding each microiteration space. Raising it is OpenTrustRegion's
+            suggested remedy when it reports a trial subspace that is too small, at the cost
+            of one Hessian application per vector. -*/
+        options.add_int("OTR_N_RANDOM_TRIAL_VECTORS", 0);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, microiteration at
+            which to switch from Davidson to Jacobi-Davidson. -*/
+        options.add_int("OTR_JACOBI_DAVIDSON_START", 30);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, do a line search
+            along the trust-region step. -*/
+        options.add_bool("OTR_LINE_SEARCH", false);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, whether to perturb
+            the orbital gradient. The perturbation helps the solver leave a stationary point,
+            which is wanted when seeking a minimum and not when a calculation means to sit at
+            a saddle point, and it moves the converged orbitals within |scf__d_convergence|
+            enough to show in a sensitive response property. -*/
+        options.add_bool("OTR_GRAD_NOISE", true);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, initial trust
+            radius. -*/
+        options.add_double("OTR_START_TRUST_RADIUS", 0.4);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, relative residual
+            reduction demanded of the microiterations far from convergence. -*/
+        options.add_double("OTR_GLOBAL_RED_FACTOR", 1.0E-3);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, relative residual
+            reduction demanded of the microiterations near convergence. -*/
+        options.add_double("OTR_LOCAL_RED_FACTOR", 1.0E-4);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, seed for the random
+            trial vectors. Fixed so runs are reproducible. -*/
+        options.add_int("OTR_SEED", 42);
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, what to do when
+            OpenTrustRegion stops at its floating-point precision floor short of
+            |scf__e_convergence| and |scf__d_convergence|. Its trust-region step is accepted on
+            the measured against the predicted energy change, so once neither can be resolved it
+            cannot verify further progress and stops, reporting success. `DIIS` finishes the job
+            with first-order iterations, which converge on the orbital gradient instead and are
+            not subject to that limit, and fails if they cannot reach the thresholds within
+            |scf__maxiter| either.
+            `FAIL` treats the shortfall as non-convergence at once. `WARN` accepts the orbitals,
+            reporting the shortfall in the output. -*/
+        options.add_str("OTR_MAX_PRECISION_REACHED_HANDLING", "DIIS", "DIIS FAIL WARN");
+        /*- For |globals__second_order_orbital_optimizer_package| = `OTR`, verbosity of the
+            solver's own printing: 0 only warnings and errors, 1 its macro-iteration table,
+            2 or more adds debug messages (only for |scf__otr_subsystem_solver| = `TCG`).
+            The table follows the SCF iteration rows, which report the same macro iterations
+            in Psi4's format. Unset, this follows |scf__soscf_print| ; setting it overrides that. -*/
+        options.add_int("OTR_PRINT", 1);
         /*- Whether to perform stability analysis after convergence.  NONE prevents analysis being
             performed. CHECK will print out the analysis of the wavefunction stability at the end of
             the computation.  FOLLOW will perform the analysis and, if a totally symmetric instability
@@ -1903,9 +1966,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("INCFOCK", false);
         /*- Frequency with which to compute the full Fock matrix if using |scf__incfock| . 
         N means rebuild every N SCF iterations to avoid accumulating error from the incremental procedure. -*/
-        options.add_int("INCFOCK_FULL_FOCK_EVERY", 15);
-        /*- Use a variable integral tolerance while building the Fock matrix incrementally? -*/
-        options.add_bool("INCFOCK_VAR_INTS_TOL", false);
+        options.add_int("INCFOCK_FULL_FOCK_EVERY", 5);
+        /*- The density threshold at which to stop building the Fock matrix incrementally -*/
+        options.add_double("INCFOCK_CONVERGENCE", 1.0e-5);
 
         /*- The screening tolerance used for ERI/Density sparsity in the LinK algorithm -*/
         options.add_double("LINK_INTS_TOLERANCE", 1.0e-12);
@@ -2125,23 +2188,31 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("DFT_GRAC_X_FUNC", "XC_GGA_X_LB");
         /*- The gradient regularized asymptotic correction functional corr form. !expert -*/
         options.add_str("DFT_GRAC_C_FUNC", "XC_LDA_C_VWN");
+        /*- Include the switching-function gradient term of the GRAC potential matrix elements (Eq. 17 of
+        Cencek and Szalewicz, J. Chem. Phys. 139, 024104 (2013)). The gradient-dependent switch makes
+        the damped GGA term carry an extra
+        :math:`-2\,\partial F/\partial\gamma\,\nabla\rho\cdot\nabla f` that needs the density Hessian.
+        Off by default, which reproduces the historical Psi4 (and pre-2.9.0 ORCA) potential. !expert -*/
+        options.add_bool("DFT_GRAC_DENSITY_HESSIAN", false);
+        /*- How the GRAC asymptotic potential is spliced in. ``ASYMPTOTIC`` switches to LB94 exchange
+        (scaled by the missing long-range exact exchange) plus VWN correlation. ``STRETCH`` keeps the
+        bulk potential everywhere and only removes the shift where the switch is on, the Sec. IV splice
+        of Cencek and Szalewicz for range-separated hybrids with 100% long-range exact exchange. !expert -*/
+        options.add_str("DFT_GRAC_SPLICE", "ASYMPTOTIC", "ASYMPTOTIC STRETCH");
         /*- Number of spherical points (A :ref:`Lebedev Points <table:lebedevorder>` number). -*/
         options.add_int("DFT_SPHERICAL_POINTS", 302);
         /*- Number of radial points. -*/
         options.add_int("DFT_RADIAL_POINTS", 75);
         /*- Initial SCF radial grid size. Set both this and
         |scf__dft_spherical_points_initial| to positive values to enable XC grid
-        switching. Zero disables switching. Normal DFT settings define the final
-        grid; response and property grids are unchanged. -*/
+        switching. Zero disables switching. -*/
         options.add_int("DFT_RADIAL_POINTS_INITIAL", 0);
         /*- Initial SCF angular grid size (a supported Lebedev number).
-        Used with |scf__dft_radial_points_initial|. The initial grid inherits the
-        radial and pruning schemes, but not a named final grid. -*/
+        Used with |scf__dft_radial_points_initial|. -*/
         options.add_int("DFT_SPHERICAL_POINTS_INITIAL", 0);
         /*- Switch to the final XC grid when both energy change and orbital
         residual fall below this multiple of their SCF convergence tolerances.
-        Must be positive. Final-grid SCF convergence is always required, including
-        at least one additional iteration after switching. -*/
+        Must be positive. -*/
         options.add_double("DFT_GRID_SWITCH_FACTOR", 10.0);
         /*- Spherical Scheme. -*/
         options.add_str("DFT_SPHERICAL_SCHEME", "LEBEDEV", "LEBEDEV");

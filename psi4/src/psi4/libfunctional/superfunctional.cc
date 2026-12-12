@@ -38,6 +38,7 @@
 #include "functional.h"
 #include "LibXCfunctional.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -58,7 +59,8 @@ void SuperFunctional::common_init() {
     x_omega_ = 0.0;
     c_omega_ = 0.0;
     x_alpha_ = 0.0;
-    x_beta_ = 1.0;
+    x_beta_ = 0.0;
+    x_beta_set_ = false;
     c_alpha_ = 0.0;
     c_os_alpha_ = 0.0;
     c_ss_alpha_ = 0.0;
@@ -66,6 +68,8 @@ void SuperFunctional::common_init() {
     grac_shift_ = 0.0;
     grac_alpha_ = 0.5;
     grac_beta_ = 40.0;
+    grac_density_hessian_ = false;
+    grac_stretch_ = false;
 
     needs_vv10_ = false;
     vv10_b_ = 0.0;
@@ -137,6 +141,8 @@ std::shared_ptr<SuperFunctional> SuperFunctional::build_polarized() {
         sup->grac_shift_ = grac_shift_;
         sup->grac_alpha_ = grac_alpha_;
         sup->grac_beta_ = grac_beta_;
+        sup->grac_density_hessian_ = grac_density_hessian_;
+        sup->grac_stretch_ = grac_stretch_;
         sup->set_grac_x_functional(grac_x_functional_->build_polarized());
         sup->set_grac_c_functional(grac_c_functional_->build_polarized());
     }
@@ -148,6 +154,7 @@ std::shared_ptr<SuperFunctional> SuperFunctional::build_polarized() {
     sup->c_omega_ = c_omega_;
     sup->x_alpha_ = x_alpha_;
     sup->x_beta_ = x_beta_;
+    sup->x_beta_set_ = x_beta_set_;
     sup->c_alpha_ = c_alpha_;
     sup->c_ss_alpha_ = c_ss_alpha_;
     sup->c_os_alpha_ = c_os_alpha_;
@@ -182,6 +189,8 @@ std::shared_ptr<SuperFunctional> SuperFunctional::build_worker() {
         sup->grac_shift_ = grac_shift_;
         sup->grac_alpha_ = grac_alpha_;
         sup->grac_beta_ = grac_beta_;
+        sup->grac_density_hessian_ = grac_density_hessian_;
+        sup->grac_stretch_ = grac_stretch_;
         sup->set_grac_x_functional(grac_x_functional_->build_worker());
         sup->set_grac_c_functional(grac_c_functional_->build_worker());
     }
@@ -386,6 +395,7 @@ void SuperFunctional::set_x_alpha(double alpha) {
 void SuperFunctional::set_x_beta(double beta) {
     can_edit();
     x_beta_ = beta;
+    x_beta_set_ = true;
 }
 void SuperFunctional::set_c_alpha(double alpha) {
     can_edit();
@@ -409,6 +419,14 @@ void SuperFunctional::set_grac_alpha(double grac_alpha) {
 void SuperFunctional::set_grac_beta(double grac_beta) {
     can_edit();
     grac_beta_ = grac_beta;
+}
+void SuperFunctional::set_grac_density_hessian(bool val) {
+    can_edit();
+    grac_density_hessian_ = val;
+}
+void SuperFunctional::set_grac_stretch(bool val) {
+    can_edit();
+    grac_stretch_ = val;
 }
 void SuperFunctional::set_grac_shift(double grac_shift) {
     can_edit();
@@ -516,6 +534,13 @@ bool SuperFunctional::is_unpolarized() const {
     }
 }
 void SuperFunctional::allocate() {
+    if (x_omega_ != 0.0 && !x_beta_set_) {
+        throw PSIEXCEPTION(
+            "SuperFunctional: x_omega is nonzero (" + std::to_string(x_omega_) +
+            ") but x_beta was not explicitly set. Call set_x_beta() explicitly "
+            "(the default x_beta is 0.0).");
+    }
+
     // Make sure were either polarized or not
     bool is_polar = !is_unpolarized();
     values_.clear();
@@ -652,9 +677,6 @@ void SuperFunctional::allocate() {
     if (needs_vv10_) {
         vv_values_["W0"] = std::make_shared<Vector>("W0", max_points_);
         vv_values_["KAPPA"] = std::make_shared<Vector>("KAPPA", max_points_);
-        vv_values_["GRID_WX"] = std::make_shared<Vector>("W_X_GRID", max_points_);
-        vv_values_["GRID_WY"] = std::make_shared<Vector>("W_Y_GRID", max_points_);
-        vv_values_["GRID_WZ"] = std::make_shared<Vector>("W_Z_GRID", max_points_);
     }
 }
 std::map<std::string, SharedVector>& SuperFunctional::compute_functional(
@@ -738,10 +760,11 @@ std::map<std::string, SharedVector>& SuperFunctional::compute_functional(
              ++it) {
             ::memset((void*)((*it).second->pointer()), '\0', sizeof(double) * npoints);
         }
-        if (grac_x_functional_) {
+        // The stretch-only splice keeps the bulk potential and needs no asymptotic functional.
+        if (grac_x_functional_ && !grac_stretch_) {
             grac_x_functional_->compute_functional(vals, ac_values_, npoints, 1);
         }
-        if (grac_c_functional_) {
+        if (grac_c_functional_ && !grac_stretch_) {
             grac_c_functional_->compute_functional(vals, ac_values_, npoints, 1);
         }
 
@@ -753,30 +776,87 @@ std::map<std::string, SharedVector>& SuperFunctional::compute_functional(
             double* v_gamma = values_["V_GAMMA_AA"]->pointer();
 
             double* grac_v_rho = ac_values_["V_RHO_A"]->pointer();
-            double* grac_v_gamma = ac_values_["V_GAMMA_AA"]->pointer();
 
             const double galpha = -1.0 * grac_alpha_;
             const double gbeta = grac_beta_;
             const double gshift = grac_shift_;
             const double pow43 = 4.0 / 3.0;
-            double denx;
 
-#pragma omp simd
-            for (size_t i = 0; i < npoints; i++) {
-                if (rho[i] < 1.e-16) {
-                    denx = 1.e2;  // Will force grac_fx to 1
-                } else {
-                    denx = std::pow(sigma[i], 0.5) / std::pow(rho[i], pow43);
+            // Cencek & Szalewicz, JCP 139, 024104 (2013).  Psi4 shifts the bulk down by the
+            // shift instead of the asymptotic part up (their Eq. 8); the two differ by a
+            // constant and give the same orbitals and orbital-energy differences.
+            if (grac_stretch_) {
+                // Sec. IV: a range-separated hybrid with full long-range exact exchange already
+                // decays as -1/r, so only stretch it: v = v_b - (1 - f) shift.  The bulk
+                // gradient and tau terms are untouched, so Eq. 17 has nothing to act on.
+                for (size_t i = 0; i < npoints; i++) {
+                    double denx = (rho[i] < 1.e-16) ? 1.e2 : std::pow(sigma[i], 0.5) / std::pow(rho[i], pow43);
+                    double grac_fx = 1.0 / (1.0 + std::exp(galpha * (denx - gbeta)));
+                    v_rho[i] -= (1.0 - grac_fx) * gshift;
                 }
+            } else if (grac_density_hessian_) {
+                // Indirect (integration-by-parts) matrix elements of (1 - f) v_b need the extra
+                // term of Eq. 17 when f depends on the density gradient:
+                //   <i| (1-f) v_b |j> = int (1-f) [v_rho phi_i phi_j + 2 v_gamma grad(rho).grad(phi_i phi_j)]
+                //                       - int 2 v_gamma (grad(rho).grad(f)) phi_i phi_j,
+                // with grad(f) = alpha f (1-f) grad(g) and g = |grad rho| / rho^(4/3).
+                auto need = [&vals](const char* key) {
+                    auto it = vals.find(key);
+                    if (it == vals.end() || !it->second) {
+                        throw PSIEXCEPTION("GRAC: DFT_GRAC_DENSITY_HESSIAN needs the density Hessian, which was not computed.");
+                    }
+                    return it->second->pointer();
+                };
+                double* rho_x = need("RHO_AX");
+                double* rho_y = need("RHO_AY");
+                double* rho_z = need("RHO_AZ");
+                double* rho_xx = need("RHO_AXX");
+                double* rho_xy = need("RHO_AXY");
+                double* rho_xz = need("RHO_AXZ");
+                double* rho_yy = need("RHO_AYY");
+                double* rho_yz = need("RHO_AYZ");
+                double* rho_zz = need("RHO_AZZ");
+                for (size_t i = 0; i < npoints; i++) {
+                    double denx = (rho[i] < 1.e-16) ? 1.e2 : std::pow(sigma[i], 0.5) / std::pow(rho[i], pow43);
+                    double grac_fx = 1.0 / (1.0 + std::exp(galpha * (denx - gbeta)));
+                    double sr_grac_fx = (1.0 - grac_fx);
 
-                double grac_fx = 1.0 / (1.0 + std::exp(galpha * (denx - gbeta)));
+                    double grad_rho_grad_f = 0.0;
+                    if (rho[i] >= 1.e-16 && sigma[i] > 0.0) {
+                        const double gx = rho_x[i], gy = rho_y[i], gz = rho_z[i];
+                        const double gHg = gx * (rho_xx[i] * gx + rho_xy[i] * gy + rho_xz[i] * gz) +
+                                           gy * (rho_xy[i] * gx + rho_yy[i] * gy + rho_yz[i] * gz) +
+                                           gz * (rho_xz[i] * gx + rho_yz[i] * gy + rho_zz[i] * gz);
+                        const double s = std::sqrt(sigma[i]);
+                        const double r43 = std::pow(rho[i], pow43);
+                        // grad(rho).grad(g) = (grad rho . H . grad rho) / (|grad rho| rho^4/3) - 4/3 |grad rho|^3 / rho^7/3
+                        const double grad_rho_grad_g = gHg / (s * r43) - pow43 * s * sigma[i] / (rho[i] * r43);
+                        grad_rho_grad_f = grac_alpha_ * grac_fx * sr_grac_fx * grad_rho_grad_g;
+                    }
 
-                double sr_grac_fx = (1.0 - grac_fx);
-                v_rho[i] = sr_grac_fx * (v_rho[i] - gshift) + (grac_fx * grac_v_rho[i]);
-                v_gamma[i] = sr_grac_fx * v_gamma[i];
+                    v_rho[i] = sr_grac_fx * (v_rho[i] - gshift) + (grac_fx * grac_v_rho[i]) -
+                               2.0 * v_gamma[i] * grad_rho_grad_f;
+                    v_gamma[i] = sr_grac_fx * v_gamma[i];
+                }
+            } else {
+                double denx;
+#pragma omp simd
+                for (size_t i = 0; i < npoints; i++) {
+                    if (rho[i] < 1.e-16) {
+                        denx = 1.e2;  // Will force grac_fx to 1
+                    } else {
+                        denx = std::pow(sigma[i], 0.5) / std::pow(rho[i], pow43);
+                    }
 
-                // We neglect the gradient of denx with v_gamma, as it requires the laplacian and
-                // there is virtually no difference. See DOI: 10.1002/cphc.200700504
+                    double grac_fx = 1.0 / (1.0 + std::exp(galpha * (denx - gbeta)));
+
+                    double sr_grac_fx = (1.0 - grac_fx);
+                    v_rho[i] = sr_grac_fx * (v_rho[i] - gshift) + (grac_fx * grac_v_rho[i]);
+                    v_gamma[i] = sr_grac_fx * v_gamma[i];
+
+                    // This omits the switching-gradient term of Eq. 17 of Cencek & Szalewicz
+                    // (2013); set DFT_GRAC_DENSITY_HESSIAN to include it.
+                }
             }
         }
 
@@ -828,19 +908,96 @@ std::map<std::string, SharedVector>& SuperFunctional::compute_functional(
 
     return values_;
 }
+namespace {
+
+// Process right-grid points in L1D-resident tiles (6 * 512 * 8 B = 24 KB) across all active left
+// points in a block so right coordinates and intermediates stay hot in cache.
+constexpr size_t kVV10TileSize = 512;
+
+struct VV10LeftPoint {
+    size_t index;
+    double x;
+    double y;
+    double z;
+    double w0;
+    double kappa;
+    double phi = 0.0;
+    double u = 0.0;
+    double w = 0.0;
+};
+
+// Accumulate VV10 pair-kernel sums for one active left point over a right-grid tile.
+// Uses a single reciprocal per pair via the identity (with gs = g + gp, inv = 1 / (g * gp * gs)):
+//   1/g + 1/gs = gp * (gs + g) * inv
+// Positive prefactor r_pref[t] = +1.5 * w * rho avoids per-pair sign flips (phi subtracts).
+void accumulate_vv10_tile(VV10LeftPoint& lp, size_t count, const double* r_x, const double* r_y, const double* r_z,
+                          const double* r_W0, const double* r_kappa, const double* r_pref) noexcept {
+    const double lx = lp.x;
+    const double ly = lp.y;
+    const double lz = lp.z;
+    const double lw0 = lp.w0;
+    const double lkappa = lp.kappa;
+
+    double phi_neg = 0.0;
+    double u = 0.0;
+    double w = 0.0;
+
+#pragma omp simd reduction(+ : phi_neg, u, w)
+    for (size_t t = 0; t < count; ++t) {
+        const double dx = lx - r_x[t];
+        const double dy = ly - r_y[t];
+        const double dz = lz - r_z[t];
+        const double R2 = dx * dx + dy * dy + dz * dz;
+
+        const double g = lw0 * R2 + lkappa;
+        const double gp = r_W0[t] * R2 + r_kappa[t];
+        const double gs = g + gp;
+        const double inv = 1.0 / (g * gp * gs);
+
+        const double pk = r_pref[t] * inv;
+        const double tmp_u = (pk * (gp * (gs + g))) * inv;
+
+        phi_neg += pk;
+        u += tmp_u;
+        w += tmp_u * R2;
+    }
+
+    lp.phi -= phi_neg;
+    lp.u += u;
+    lp.w += w;
+}
+
+void accumulate_vv10_right_block(std::vector<VV10LeftPoint>& active_left, size_t r_npoints, const double* r_x,
+                                 const double* r_y, const double* r_z, const double* r_W0, const double* r_kappa,
+                                 const double* r_w, const double* r_rho) noexcept {
+    alignas(64) double r_pref_tile[kVV10TileSize];
+    for (size_t j0 = 0; j0 < r_npoints; j0 += kVV10TileSize) {
+        const size_t count = std::min(kVV10TileSize, r_npoints - j0);
+#pragma omp simd
+        for (size_t t = 0; t < count; ++t) {
+            r_pref_tile[t] = 1.5 * r_w[j0 + t] * r_rho[j0 + t];
+        }
+
+        for (auto& lp : active_left) {
+            accumulate_vv10_tile(lp, count, r_x + j0, r_y + j0, r_z + j0, r_W0 + j0, r_kappa + j0, r_pref_tile);
+        }
+    }
+}
+
+}  // namespace
+
 std::map<std::string, SharedVector> SuperFunctional::compute_vv10_cache(const std::map<std::string, SharedVector>& vals,
                                                                         std::shared_ptr<BlockOPoints> block,
                                                                         double rho_thresh, int npoints, bool internal) {
     npoints = (npoints == -1 ? vals.find("RHO_A")->second->dimpi()[0] : npoints);
+    const size_t npts = static_cast<size_t>(npoints);
 
-    // Precompute prefactors
+    // Precompute prefactors (cbrt(sqrt(x)) == x^(1/6))
     const double Wp_pref = (4.0 / 3.0) * M_PI;
     const double Wg_pref = vv10_c_;
-    const double kappa_pref = (1.5 * vv10_b_ * M_PI) / std::pow(9.0 * M_PI, 1.0 / 6.0);
-    const double kappa_pow = 1.0 / 6.0;
+    const double kappa_pref = (1.5 * vv10_b_ * M_PI) / std::cbrt(std::sqrt(9.0 * M_PI));
 
     size_t nact = 0;
-    // rho_thresh = 0.0;
 
     // Zero out the vectors
     vv_values_["W0"]->zero();
@@ -851,18 +1008,16 @@ std::map<std::string, SharedVector> SuperFunctional::compute_vv10_cache(const st
     double* rhop = vals.find("RHO_A")->second->pointer();
     double* gammap = vals.find("GAMMA_AA")->second->pointer();
 
-    // Eh, worth a shot
-    // clang 10 on Mac objects at runtime: #pragma omp simd
-    for (size_t i = 0; i < npoints; i++) {
-        if (rhop[i] < rho_thresh) continue;
+    for (size_t i = 0; i < npts; i++) {
+        const double rho = rhop[i];
+        if (rho < rho_thresh) continue;
 
-        double Wp = Wp_pref * rhop[i];
-
-        double Wg_tmp = gammap[i] / (rhop[i] * rhop[i]);
-        double Wg = Wg_pref * Wg_tmp * Wg_tmp;
+        const double Wp = Wp_pref * rho;
+        const double Wg_tmp = gammap[i] / (rho * rho);
+        const double Wg = Wg_pref * Wg_tmp * Wg_tmp;
 
         w0p[i] = std::sqrt(Wp + Wg);
-        kappap[i] = kappa_pref * std::pow(rhop[i], kappa_pow);
+        kappap[i] = kappa_pref * std::cbrt(std::sqrt(rho));
         nact++;
     }
 
@@ -870,7 +1025,6 @@ std::map<std::string, SharedVector> SuperFunctional::compute_vv10_cache(const st
         return vv_values_;
     }
 
-    // printf("Nact/Ntot %zu / %d\n", nact, npoints);
     // Sieve the results
     auto w_vec = std::make_shared<Vector>("W Grid points", nact);
     auto x_vec = std::make_shared<Vector>("X Grid points", nact);
@@ -889,7 +1043,7 @@ std::map<std::string, SharedVector> SuperFunctional::compute_vv10_cache(const st
     double* kappa_vecp = kappa_vec->pointer();
 
     size_t sieve_pos = 0;
-    for (size_t i = 0; i < npoints; i++) {
+    for (size_t i = 0; i < npts; i++) {
         if (rhop[i] < rho_thresh) continue;
 
         w_vecp[sieve_pos] = block->w()[i];
@@ -920,6 +1074,9 @@ double SuperFunctional::compute_vv10_kernel(const std::map<std::string, SharedVe
                                             const std::vector<std::map<std::string, SharedVector>>& vv10_cache,
                                             std::shared_ptr<BlockOPoints> block, int npoints, bool do_grad) {
     // Kernel between left (*this) and right (vv10_cache) grids
+    if (do_grad) {
+        throw PSIEXCEPTION("SuperFunctional: VV10 analytic gradients are not implemented.");
+    }
 
     // Compute the vv10 cache in place
     const double l_thresh = 1.e-12;
@@ -930,128 +1087,69 @@ double SuperFunctional::compute_vv10_kernel(const std::map<std::string, SharedVe
     double vv10_e = 0.0;
     double* v_rho = values_["V_RHO_A"]->pointer();
     double* v_gamma = values_["V_GAMMA_AA"]->pointer();
-    double* x_grid = vv_values_["GRID_WX"]->pointer();
-    double* y_grid = vv_values_["GRID_WY"]->pointer();
-    double* z_grid = vv_values_["GRID_WZ"]->pointer();
-    std::fill(x_grid, x_grid + l_npoints, 0.0);
-    std::fill(y_grid, y_grid + l_npoints, 0.0);
-    std::fill(z_grid, z_grid + l_npoints, 0.0);
 
     // Constants
     const double vv10_beta = vv10_beta_;
 
     // Get left points
-    const auto l_x = block->x();
-    const auto l_y = block->y();
-    const auto l_z = block->z();
-    const auto l_w = block->w();
-    const auto l_rho = vals.find("RHO_A")->second->pointer();
-    const auto l_gamma = vals.find("GAMMA_AA")->second->pointer();
-    const auto l_W0 = vv_values_["W0"]->pointer();
-    const auto l_kappa = vv_values_["KAPPA"]->pointer();
+    const double* l_x = block->x();
+    const double* l_y = block->y();
+    const double* l_z = block->z();
+    const double* l_w = block->w();
+    const double* l_rho = vals.find("RHO_A")->second->pointer();
+    const double* l_gamma = vals.find("GAMMA_AA")->second->pointer();
+    const double* l_W0 = vv_values_["W0"]->pointer();
+    const double* l_kappa = vv_values_["KAPPA"]->pointer();
 
+    // Initialize local terms and gather active left points above the density threshold
+    std::vector<VV10LeftPoint> active_left;
+    active_left.reserve(l_npoints);
     for (size_t i = 0; i < l_npoints; i++) {
-        // Add Phi agnostic quantities
         vv10_e += l_w[i] * l_rho[i] * vv10_beta;
         v_rho[i] = vv10_beta;
         v_gamma[i] = 0.0;
-
-        if (l_rho[i] < l_thresh) continue;
-
-        // Compute interior kernel
-        double phi = 0.0;
-        double U = 0.0;
-        double W = 0.0;
-        double xc = 0.0;
-        double yc = 0.0;
-        double zc = 0.0;
-        for (auto r_block : vv10_cache) {
-            // Get right points
-            const auto r_x = r_block["X"]->pointer();
-            const auto r_y = r_block["Y"]->pointer();
-            const auto r_z = r_block["Z"]->pointer();
-            const auto r_w = r_block["W"]->pointer();
-            const auto r_rho = r_block["RHO"]->pointer();
-            const auto r_W0 = r_block["W0"]->pointer();
-            const auto r_kappa = r_block["KAPPA"]->pointer();
-
-            const size_t r_npoints = r_block["KAPPA"]->dimpi()[0];
-
-            // Interior Kernel
-            if (do_grad) {
-#pragma omp simd reduction(+ : phi, U, W, xc, yc, zc)
-                for (size_t j = 0; j < r_npoints; j++) {
-                    // Distance between grid points
-                    const double d_x = l_x[i] - r_x[j];
-                    const double d_y = l_y[i] - r_y[j];
-                    const double d_z = l_z[i] - r_z[j];
-                    const double R2 = d_x * d_x + d_y * d_y + d_z * d_z;
-
-                    // g/gp values
-                    const double g = l_W0[i] * R2 + l_kappa[i];
-                    const double gp = r_W0[j] * R2 + r_kappa[j];
-                    const double gs = g + gp;
-
-                    // Sum the kernel
-                    const double phi_kernel = (-1.5 * r_w[j] * r_rho[j]) / (g * gp * gs);
-
-                    // Dumb question, does FMA do subtraction?
-                    phi += phi_kernel;
-                    const double tmp_U = -1.0 * phi_kernel * ((1.0 / g) + (1.0 / gs));
-                    U += tmp_U;
-                    W += tmp_U * R2;
-
-                    // Grid contribution
-                    const double Q = -2.0 * phi_kernel * (l_W0[i] / g + r_W0[j] / gp + (l_W0[i] + r_W0[j]) / gs);
-                    xc += Q * d_x;
-                    yc += Q * d_y;
-                    zc += Q * d_z;
-                }
-
-            } else {
-#pragma omp simd reduction(+ : phi, U, W)
-                for (size_t j = 0; j < r_npoints; j++) {
-                    // Distance between grid points
-                    const double d_x = l_x[i] - r_x[j];
-                    const double d_y = l_y[i] - r_y[j];
-                    const double d_z = l_z[i] - r_z[j];
-                    const double R2 = d_x * d_x + d_y * d_y + d_z * d_z;
-
-                    // g/gp values
-                    const double g = l_W0[i] * R2 + l_kappa[i];
-                    const double gp = r_W0[j] * R2 + r_kappa[j];
-                    const double gs = g + gp;
-
-                    // Sum the kernel
-                    const double phi_kernel = (-1.5 * r_w[j] * r_rho[j]) / (g * gp * gs);
-
-                    // Dumb question, does FMA do subtraction?
-                    phi += phi_kernel;
-                    const double tmp_U = -1.0 * phi_kernel * ((1.0 / g) + (1.0 / gs));
-                    U += tmp_U;
-                    W += tmp_U * R2;
-                }
-            }
-
-        }  // End r blocks
-        // Mathematica for the win
-        const double kappa_dn = l_kappa[i] / (6.0 * l_rho[i]);
-        const double w0_dgamma = vv10_c_ * l_gamma[i] / (l_W0[i] * std::pow(l_rho[i], 4.0));
-        const double w0_drho =
-            2.0 / l_W0[i] * (M_PI / 3.0 - vv10_c_ * (l_gamma[i] * l_gamma[i]) / std::pow(l_rho[i], 5.0));
-
-        // Sum it all together
-        vv10_e += 0.5 * l_w[i] * l_rho[i] * phi;
-        v_rho[i] += phi + l_rho[i] * (kappa_dn * U + w0_drho * W);
-        v_gamma[i] += l_rho[i] * w0_dgamma * W;
-        if (do_grad) {
-            x_grid[i] += l_rho[i] * l_w[i] * xc;
-            y_grid[i] += l_rho[i] * l_w[i] * yc;
-            z_grid[i] += l_rho[i] * l_w[i] * zc;
+        if (l_rho[i] >= l_thresh) {
+            active_left.push_back({i, l_x[i], l_y[i], l_z[i], l_W0[i], l_kappa[i]});
         }
     }
 
-    // printf("Nact/Ntot Ext %zu / %zu\n", nact, l_npoints);
+    if (active_left.empty()) {
+        return vv10_e;
+    }
+
+    for (const auto& r_block : vv10_cache) {
+        const size_t r_npoints = r_block.at("KAPPA")->dimpi()[0];
+        if (r_npoints == 0) continue;
+
+        const double* r_x = r_block.at("X")->pointer();
+        const double* r_y = r_block.at("Y")->pointer();
+        const double* r_z = r_block.at("Z")->pointer();
+        const double* r_W0 = r_block.at("W0")->pointer();
+        const double* r_kappa = r_block.at("KAPPA")->pointer();
+
+        const double* r_w = r_block.at("W")->pointer();
+        const double* r_rho = r_block.at("RHO")->pointer();
+
+        accumulate_vv10_right_block(active_left, r_npoints, r_x, r_y, r_z, r_W0, r_kappa, r_w, r_rho);
+    }
+
+    for (const auto& lp : active_left) {
+        const size_t i = lp.index;
+        const double rho = l_rho[i];
+        const double r2 = rho * rho;
+        const double r4 = r2 * r2;
+        const double r5 = r4 * rho;
+        const double inv_lW0 = 1.0 / l_W0[i];
+        const double gam = l_gamma[i];
+        const double kappa_dn = l_kappa[i] / (6.0 * rho);
+        const double w0_dgamma = vv10_c_ * gam * inv_lW0 / r4;
+        const double w0_drho = 2.0 * inv_lW0 * (M_PI / 3.0 - vv10_c_ * (gam * gam) / r5);
+
+        vv10_e += 0.5 * l_w[i] * rho * lp.phi;
+        v_rho[i] += lp.phi + rho * (kappa_dn * lp.u + w0_drho * lp.w);
+        v_gamma[i] += rho * w0_dgamma * lp.w;
+    }
+
     return vv10_e;
 }
 void SuperFunctional::test_functional(SharedVector rho_a, SharedVector rho_b, SharedVector gamma_aa,

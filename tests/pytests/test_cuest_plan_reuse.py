@@ -322,3 +322,104 @@ def test_cuest_non_c1_frame_change_requires_new_basis_lifecycle(tmp_path):
         assert _creations(trace) == 1
     finally:
         jk.finalize()
+
+
+def test_cuest_gridk_workspace_reuses_plan(tmp_path):
+    mol, trace = _setup(tmp_path)
+    psi4.set_options({
+        "cuest_k_build": "GRID",
+        "cuest_gridk_workspace_mb": 64,
+        "dft_radial_points": 99,
+        "dft_spherical_points": 590,
+        "dft_pruning_scheme": "none",
+    })
+    jk, primary, _ = _builder(mol)
+    try:
+        jk.initialize()
+        expected = _compute(jk, primary.nbf())
+        psi4.set_options({"cuest_gridk_workspace_mb": 256})
+        got = _compute(jk, primary.nbf())
+        _equal(expected, got, atol=1.e-10)
+        assert _creations(trace) == 1
+    finally:
+        jk.finalize()
+
+
+def test_cuest_gridk_plan_reuse_and_switch(tmp_path):
+    """Grid/operator/backend changes rebuild; unchanged initialize does not."""
+    mol, trace = _setup(tmp_path)
+    psi4.set_options({
+        "cuest_k_build": "GRID",
+        "dft_radial_points": 99,
+        "dft_spherical_points": 590,
+        "dft_pruning_scheme": "none",
+    })
+    jk, primary, aux = _builder(mol)
+    try:
+        jk.initialize()
+        j_ref, k_ref = _compute(jk, primary.nbf())
+        assert _creations(trace) == 1
+        jk.initialize()
+        _compute(jk, primary.nbf())
+        assert _creations(trace) == 1
+        jk.set_omega_alpha(0.25)
+        _, weighted = _compute(jk, primary.nbf())
+        assert _creations(trace) == 2
+        for ref, got in zip(k_ref, weighted):
+            np.testing.assert_allclose(got, 0.25 * ref, atol=1.e-10, rtol=0)
+        jk.set_omega_alpha(1.0)
+        assert _creations(trace) == 3
+        psi4.set_options({"dft_radial_points": 100})
+        _compute(jk, primary.nbf())  # Detect a live grid-option edit without initialize().
+        assert _creations(trace) == 4
+        psi4.set_options({"cuest_k_build": "DF"})
+        j_df, k_df = _compute(jk, primary.nbf())
+        assert _creations(trace) == 5
+        for ref, got in zip(j_ref, j_df):
+            np.testing.assert_allclose(got, ref, atol=1.e-10, rtol=0)
+        psi4.set_options({"use_cuest": False})
+        cpu = psi4.core.JK.build_JK(primary, aux)
+        try:
+            cpu.initialize()
+            j_cpu, k_cpu = _compute(cpu, primary.nbf())
+            _equal((j_cpu, k_cpu), (j_df, k_df))
+        finally:
+            cpu.finalize()
+        psi4.set_options({"use_cuest": True, "cuest_k_build": "GRID"})
+        jk.initialize()
+        assert _creations(trace) == 6
+    finally:
+        jk.finalize()
+
+
+def test_cuest_directj_switch_and_no_df_plan(tmp_path):
+    """Direct-J + Grid-K stores no DF tensor; a live J-mode switch rebuilds."""
+    mol, trace = _setup(tmp_path)
+    psi4.set_options({
+        "cuest_j_build": "DIRECT",
+        "cuest_k_build": "GRID",
+        "dft_radial_points": 99,
+        "dft_spherical_points": 590,
+        "dft_pruning_scheme": "none",
+    })
+    jk, primary, _ = _builder(mol)
+    try:
+        jk.initialize()
+        j_direct, k_grid = _compute(jk, primary.nbf())
+        psi4.core.flush_outfile()
+        assert "cuEST DF plan (" not in trace.read_text()
+        jk.initialize()
+        assert _creations(trace) == 1
+        psi4.set_options({"cuest_j_build": "DF"})
+        j_df, k_again = _compute(jk, primary.nbf())
+        psi4.core.flush_outfile()
+        assert "cuEST DF plan (" in trace.read_text()
+        for ref, got in zip(k_grid, k_again):
+            np.testing.assert_allclose(got, ref, atol=1.e-10, rtol=0)
+        psi4.set_options({"cuest_j_build": "DIRECT"})
+        j_restored, _ = _compute(jk, primary.nbf())
+        for ref, got in zip(j_direct, j_restored):
+            np.testing.assert_allclose(got, ref, atol=1.e-10, rtol=0)
+        assert _creations(trace) == 3
+    finally:
+        jk.finalize()

@@ -84,6 +84,8 @@ void export_fock(py::module &m) {
         .def("set_do_J", &JK::set_do_J)
         .def("set_do_K", &JK::set_do_K)
         .def("set_do_wK", &JK::set_do_wK)
+        .def("get_do_wK", &JK::get_do_wK, "Are range-separated exchange (wK) matrices built?")
+        .def("get_do_K", &JK::get_do_K, "Are full 1/r12 exchange (K) matrices built?")
         .def("set_omega", &JK::set_omega, "Dampening term for range separated DFT", "omega"_a)
         .def("get_omega", &JK::get_omega, "Dampening term for range separated DFT")
         .def("set_wcombine", &JK::set_wcombine, "Are Exchange terms in one Matrix", "wcombine"_a )
@@ -196,28 +198,28 @@ void export_fock(py::module &m) {
         .def("get_MO_core", &DFHelper::get_MO_core)
         .def("add_space", &DFHelper::add_space)
         .def("add_disk_tensor", &DFHelper::add_disk_tensor)
-        .def("write_disk_tensor", 
+        .def("write_disk_tensor",
              py::overload_cast<std::string, SharedMatrix>(&DFHelper::write_disk_tensor),
              "name"_a, "M"_a)
-        .def("write_disk_tensor", 
+        .def("write_disk_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>>(&DFHelper::write_disk_tensor),
              "name"_a, "M"_a, "a1"_a)
-        .def("write_disk_tensor", 
+        .def("write_disk_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>, std::vector<size_t>>(&DFHelper::write_disk_tensor),
              "name"_a, "M"_a, "a1"_a, "a2"_a)
-        .def("write_disk_tensor", 
+        .def("write_disk_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>, std::vector<size_t>, std::vector<size_t>>(&DFHelper::write_disk_tensor),
              "name"_a, "M"_a, "a1"_a, "a2"_a, "a3"_a)
-        .def("fill_tensor", 
+        .def("fill_tensor",
              py::overload_cast<std::string, SharedMatrix>(&DFHelper::fill_tensor),
              "name"_a, "M"_a)
-        .def("fill_tensor", 
+        .def("fill_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>>(&DFHelper::fill_tensor),
              "name"_a, "M"_a, "a1"_a)
-        .def("fill_tensor", 
+        .def("fill_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>, std::vector<size_t>>(&DFHelper::fill_tensor),
              "name"_a, "M"_a, "a1"_a, "a2"_a)
-        .def("fill_tensor", 
+        .def("fill_tensor",
              py::overload_cast<std::string, SharedMatrix, std::vector<size_t>, std::vector<size_t>, std::vector<size_t>>(&DFHelper::fill_tensor),
              "name"_a, "M"_a, "a1"_a, "a2"_a, "a3"_a)
         .def("initialize", &DFHelper::initialize)
@@ -226,6 +228,10 @@ void export_fock(py::module &m) {
         .def("transform", &DFHelper::transform)
         .def("clear_spaces", &DFHelper::clear_spaces)
         .def("clear_all", &DFHelper::clear_all)
+        .def("release_AO", &DFHelper::release_AO,
+             "Give back the three-index AO integrals.  They are only read by transform(), so once the last\n"
+             "transform has run they are dead weight -- and on a large dimer they are the biggest thing\n"
+             "DFHelper owns.  initialize() must be called again before transforming any further.")
         .def("transpose", &DFHelper::transpose)
         .def("get_space_size", &DFHelper::get_space_size)
         .def("get_tensor_size", &DFHelper::get_tensor_size)

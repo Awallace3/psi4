@@ -185,8 +185,8 @@ def OptionsStateCM(osd) -> Iterator[None]:
     collected state when exiting the with-statement.
 
     """
-    oso = OptionsState(osd)
+    optstash = OptionsState(osd)
     try:
         yield
     finally:
-        oso.restore()
+        optstash.restore()

@@ -46,14 +46,14 @@ class BlockOPoints;
  *
  * This class directly holds semilocal DFA objects
  * and sketches the definition of the generalized Kohn-Sham functional
- * via alpha and omega parameters for long-range and global hybrid
+ * via alpha, beta, and omega parameters for global and long-range hybrid
  * exact exchange mixing, and alpha and omega parameters for long-range
  * and global MP2-like correlation.
  *
  * A DFT functional is defined as:
  *
  * E_XC = E_X + E_C + E(-D)
- * E_X  = (1-\alpha_x) E_X^DFA [\omega_x] + \alpha_x E_X^HF + (1-\alpha_x) E_X^HF,LR
+ * E_X  = E_X^DFA [\omega_x] + \alpha_x E_X^HF + \beta_x E_X^HF,LR [\omega_x]
  * E_C  = E_C^DFA [\omega_c] + \alpha_c E_C^MP2
  *
  *
@@ -73,6 +73,7 @@ class SuperFunctional {
     std::vector<std::shared_ptr<Functional>> x_functionals_;
     double x_alpha_;
     double x_beta_;
+    bool x_beta_set_;
     double x_omega_;
 
     // => Correlation-side DFA functionals <= //
@@ -88,6 +89,11 @@ class SuperFunctional {
     double grac_shift_;
     double grac_alpha_;
     double grac_beta_;
+    // Include the switching-function gradient term of the indirect matrix elements
+    // (Cencek & Szalewicz, JCP 139, 024104 (2013), Eq. 17); needs the density Hessian
+    bool grac_density_hessian_;
+    // Stretch the bulk potential by the shift instead of splicing in LB94 (ibid. Sec. IV)
+    bool grac_stretch_;
 
     // => VV10 parameters corrections <= //
     bool needs_vv10_;
@@ -184,7 +190,7 @@ class SuperFunctional {
                                                            std::shared_ptr<BlockOPoints> block, double rho_thresh,
                                                            int npoints = -1, bool internal = false);
 
-    // Copmutes the Cache data for VV10 dispersion
+    // Computes the VV10 kernel between this block and the cached grid
     double compute_vv10_kernel(const std::map<std::string, SharedVector>& vals,
                                const std::vector<std::map<std::string, SharedVector>>& vv10_cache,
                                std::shared_ptr<BlockOPoints> block, int npoints = -1, bool do_grad = false);
@@ -235,6 +241,8 @@ class SuperFunctional {
     void set_grac_shift(double grac_shift);
     void set_grac_alpha(double grac_alpha);
     void set_grac_beta(double grac_beta);
+    void set_grac_density_hessian(bool val);
+    void set_grac_stretch(bool val);
     void set_density_tolerance(double cut);
     void print_density_threshold(std::string out_fname = "outfile", int print = 1) const;
     void py_print_density_threshold() const { print_density_threshold("outfile", 1); }
@@ -261,6 +269,8 @@ class SuperFunctional {
     double grac_shift() const { return grac_shift_; }
     double grac_alpha() const { return grac_alpha_; }
     double grac_beta() const { return grac_beta_; }
+    bool grac_density_hessian() const { return grac_density_hessian_; }
+    bool grac_stretch() const { return grac_stretch_; }
     double density_tolerance() const { return density_tolerance_; }
 
     bool needs_xc() const { return ((c_functionals_.size() + x_functionals_.size()) > 0); }

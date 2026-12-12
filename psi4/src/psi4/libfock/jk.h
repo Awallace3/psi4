@@ -469,6 +469,7 @@ class PSI_API JK {
     */
     virtual void set_do_wK(bool do_wK) { do_wK_ = do_wK; }
     bool get_do_wK() {return do_wK_;}
+    bool get_do_K() {return do_K_;}
     /**
     * Set to combine wK integral tensors
     * @param wcombine do we combine wK matrices?
@@ -476,9 +477,6 @@ class PSI_API JK {
     */
     virtual void set_wcombine(bool wcombine);
     bool get_wcombine() { return wcombine_; }
-    /// True if K contains the preweighted alpha/r + beta*erf(omega*r)/r
-    /// operator, with no separate wK result. Not the MemDFJK wcombine layout.
-    virtual bool returns_combined_exchange() const { return false; }
 
     /**
     * Set the omega value for wK
@@ -500,6 +498,25 @@ class PSI_API JK {
     */
     virtual void set_omega_beta(double beta) { omega_beta_ = beta; }
     double get_omega_beta() { return omega_beta_; }
+
+    /**
+    * Does this JK fold the functional's exact-exchange coefficients into the
+    * K it returns?
+    *
+    * Most implementations hand back a bare exchange matrix and leave the
+    * caller to scale it by alpha, and to add a separately built wK scaled by
+    * beta.  cuESTJK instead passes alpha, beta and omega to cuEST when it
+    * builds its DF integral plan, so the K it returns already carries both
+    * coefficients and the long-range term.  Callers must not scale that K a
+    * second time, and must not add wK on top of it.
+    *
+    * This is a property of the JK object, not of the USE_CUEST option.  With
+    * a non-DF SCF_TYPE, USE_CUEST accelerates only the DFT quadrature while
+    * J and K still come from an ordinary CPU JK that does need the scaling,
+    * so keying the decision on the option silently replaced the functional's
+    * alpha with 1.0 and returned a badly wrong hybrid-DFT energy.
+    */
+    virtual bool exchange_is_prescaled() const { return false; }
 
     // => Computers <= //
 
@@ -763,12 +780,6 @@ class PSI_API DirectJK : public JK {
 
     /// Pseudo-density matrix to be used this iteration
     std::vector<SharedMatrix> D_ref_;
-
-    /// \Delta J & \Delta K matricies to accumulate eri contributions into this iteration (to avoid roundoff error)
-    std::vector<SharedMatrix> J_delta_;
-    std::vector<SharedMatrix> K_delta_;
-    std::vector<SharedMatrix> wK_delta_;
-
 
     // Is the JK currently on the first SCF iteration of this SCF cycle?
     bool initial_iteration_ = true;
@@ -1258,6 +1269,8 @@ class PSI_API MemDFJK : public JK {
  */
 class PSI_API CompositeJK : public JK {
    protected:
+    bool cuest_components_ = false;
+    bool requested_k_ = true;  // full-range request, distinct from combined K storage
 
     /// The number of threads to be used for integral computation
     int nthreads_;
@@ -1311,7 +1324,7 @@ class PSI_API CompositeJK : public JK {
     void incfock_postiter();
 
     /// Common initialization
-    void common_init();
+    void common_init(const std::string& jk_type);
 
     /**
     * Return number of ERI shell quartets computed during the JK build process.
@@ -1329,8 +1342,19 @@ class PSI_API CompositeJK : public JK {
      *        structure as this molecule
      */
     CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
+    CompositeJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                const std::string& type);
     /// Destructor
     ~CompositeJK() override;
+
+    static bool is_cuest_type(const std::string& type) {
+        return type == "DFJ+GRIDK" || type == "DIRECTJ+GRIDK";
+    }
+    bool exchange_is_prescaled() const override { return cuest_components_; }
+    void set_do_wK(bool value) override {
+        JK::set_do_wK(value);
+        if (cuest_components_) do_K_ = requested_k_ || value;
+    }
 
     bool do_incfock_iter() { return do_incfock_iter_; }
 

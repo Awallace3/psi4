@@ -4528,111 +4528,123 @@ def _sapt_cpscf_solve(
     else:
         cache["wfn_B"].set_jk(jk)
 
-    if core.get_global_option("CUEST_DEVICE_CG"):
-        matrices = solve_device_sapt_response(
-            [cache["wfn_A"], cache["wfn_B"]], [rhsA, rhsB], maxiter, conv
-        )
-        return [matrix.np.copy() for matrix in matrices]
+    # Disable the unsupported VV10 response kernel, restoring state on every exit.
+    # Snapshot both states before changing either: the functionals may alias.
+    _vv10_functionals = [cache[f"wfn_{monomer}"].functional() for monomer in ("A", "B")]
+    _vv10_states = [functional.needs_vv10() for functional in _vv10_functionals]
+    try:
+        for functional, enabled in zip(_vv10_functionals, _vv10_states):
+            if enabled:
+                functional.set_do_vv10(False)
 
-    def setup_P_X(eps_occ, eps_vir, name="P_X"):
-        # P_X[i, a] = eps_occ[i] - eps_vir[a]: a single einsums outer sum,
-        # where v1 needed two tensor contractions against vectors of ones.
-        P_X = _ein_zeros(eps_occ.shape[0], eps_vir.shape[0], name=name)
-        ein.linalg.outer_sum(
-            P_X,
-            [_ein(eps_occ, name="eps_occ"), _ein(eps_vir, name="eps_vir")],
-            [1.0, -1.0],
-        )
-        return P_X
+        if core.get_global_option("CUEST_DEVICE_CG"):
+            matrices = solve_device_sapt_response(
+                [cache["wfn_A"], cache["wfn_B"]], [rhsA, rhsB], maxiter, conv
+            )
+            return [matrix.np.copy() for matrix in matrices]
 
-    # Make a preconditioner function
-    P_A = setup_P_X(cache["eps_occ_A"], cache["eps_vir_A"])
-    P_B = setup_P_X(cache["eps_occ_B"], cache["eps_vir_B"])
+        def setup_P_X(eps_occ, eps_vir, name="P_X"):
+            # P_X[i, a] = eps_occ[i] - eps_vir[a]: a single einsums outer sum,
+            # where v1 needed two tensor contractions against vectors of ones.
+            P_X = _ein_zeros(eps_occ.shape[0], eps_vir.shape[0], name=name)
+            ein.linalg.outer_sum(
+                P_X,
+                [_ein(eps_occ, name="eps_occ"), _ein(eps_vir, name="eps_vir")],
+                [1.0, -1.0],
+            )
+            return P_X
 
-    # Preconditioner function
-    def apply_precon(x_vec, act_mask):
-        if act_mask[0]:
-            pA = x_vec[0].copy()
-            pA /= P_A
-        else:
-            pA = False
+        # Make a preconditioner function
+        P_A = setup_P_X(cache["eps_occ_A"], cache["eps_vir_A"])
+        P_B = setup_P_X(cache["eps_occ_B"], cache["eps_vir_B"])
 
-        if act_mask[1]:
-            pB = x_vec[1].copy()
-            pB /= P_B
-        else:
-            pB = False
-        return [pA, pB]
+        # Preconditioner function
+        def apply_precon(x_vec, act_mask):
+            if act_mask[0]:
+                pA = x_vec[0].copy()
+                pA /= P_A
+            else:
+                pA = False
 
-    # Hx function
-    def hessian_vec(x_vec, act_mask):
-        # NOTE: to fully convert induction to einsums here, would need to
-        # re-write cphf_HX, onel_Hx, and twoel_Hx functions in
-        # libscf_solver/uhf.cc
-        if act_mask[0]:
-            xA = cache["wfn_A"].cphf_Hx([core.Matrix.from_array(x_vec[0])])[0].np
-        else:
-            xA = False
+            if act_mask[1]:
+                pB = x_vec[1].copy()
+                pB /= P_B
+            else:
+                pB = False
+            return [pA, pB]
 
-        if act_mask[1]:
-            xB = cache["wfn_B"].cphf_Hx([core.Matrix.from_array(x_vec[1])])[0].np
-        else:
-            xB = False
+        # Hx function
+        def hessian_vec(x_vec, act_mask):
+            # NOTE: to fully convert induction to einsums here, would need to
+            # re-write cphf_HX, onel_Hx, and twoel_Hx functions in
+            # libscf_solver/uhf.cc
+            if act_mask[0]:
+                xA = cache["wfn_A"].cphf_Hx([core.Matrix.from_array(x_vec[0])])[0].np
+            else:
+                xA = False
 
-        return [xA, xB]
+            if act_mask[1]:
+                xB = cache["wfn_B"].cphf_Hx([core.Matrix.from_array(x_vec[1])])[0].np
+            else:
+                xB = False
 
-    # Manipulate the printing
-    sep_size = 51
-    core.print_out("   " + ("-" * sep_size) + "\n")
-    core.print_out("   " + "SAPT Coupled Induction Solver".center(sep_size) + "\n")
-    core.print_out("   " + ("-" * sep_size) + "\n")
-    core.print_out("    Maxiter             = %11d\n" % maxiter)
-    core.print_out("    Convergence         = %11.3E\n" % conv)
-    core.print_out("   " + ("-" * sep_size) + "\n")
+            return [xA, xB]
 
-    tstart = time.time()
-    core.print_out(
-        "     %4s %12s     %12s     %9s\n" % ("Iter", "(A<-B)", "(B->A)", "Time [s]")
-    )
-    core.print_out("   " + ("-" * sep_size) + "\n")
+        # Manipulate the printing
+        sep_size = 51
+        core.print_out("   " + ("-" * sep_size) + "\n")
+        core.print_out("   " + "SAPT Coupled Induction Solver".center(sep_size) + "\n")
+        core.print_out("   " + ("-" * sep_size) + "\n")
+        core.print_out("    Maxiter             = %11d\n" % maxiter)
+        core.print_out("    Convergence         = %11.3E\n" % conv)
+        core.print_out("   " + ("-" * sep_size) + "\n")
 
-    start_resid = [_dot(rhsA, rhsA), _dot(rhsB, rhsB)]
-
-    def pfunc(niter, x_vec, r_vec):
-        if niter == 0:
-            niter = "Guess"
-        else:
-            niter = "%5d" % niter
-        # Compute IndAB
-        valA = (_dot(r_vec[0], r_vec[0]) / start_resid[0]) ** 0.5
-        if valA < conv:
-            cA = "*"
-        else:
-            cA = " "
-
-        # Compute IndBA
-        valB = (_dot(r_vec[1], r_vec[1]) / start_resid[1]) ** 0.5
-        if valB < conv:
-            cB = "*"
-        else:
-            cB = " "
-
+        tstart = time.time()
         core.print_out(
-            "    %5s %15.6e%1s %15.6e%1s %9d\n"
-            % (niter, valA, cA, valB, cB, time.time() - tstart)
+            "     %4s %12s     %12s     %9s\n" % ("Iter", "(A<-B)", "(B->A)", "Time [s]")
         )
-        return [valA, valB]
+        core.print_out("   " + ("-" * sep_size) + "\n")
 
-    # Compute the solver
-    vecs, resid = solvers.cg_solver_ein(
-        [rhsA, rhsB],
-        hessian_vec,
-        apply_precon,
-        maxiter=maxiter,
-        rcond=conv,
-        printlvl=0,
-        printer=pfunc,
-    )
-    core.print_out("   " + ("-" * sep_size) + "\n")
+        start_resid = [_dot(rhsA, rhsA), _dot(rhsB, rhsB)]
 
-    return vecs
+        def pfunc(niter, x_vec, r_vec):
+            if niter == 0:
+                niter = "Guess"
+            else:
+                niter = "%5d" % niter
+            # Compute IndAB
+            valA = (_dot(r_vec[0], r_vec[0]) / start_resid[0]) ** 0.5
+            if valA < conv:
+                cA = "*"
+            else:
+                cA = " "
+
+            # Compute IndBA
+            valB = (_dot(r_vec[1], r_vec[1]) / start_resid[1]) ** 0.5
+            if valB < conv:
+                cB = "*"
+            else:
+                cB = " "
+
+            core.print_out(
+                "    %5s %15.6e%1s %15.6e%1s %9d\n"
+                % (niter, valA, cA, valB, cB, time.time() - tstart)
+            )
+            return [valA, valB]
+
+        # Compute the solver
+        vecs, resid = solvers.cg_solver_ein(
+            [rhsA, rhsB],
+            hessian_vec,
+            apply_precon,
+            maxiter=maxiter,
+            rcond=conv,
+            printlvl=0,
+            printer=pfunc,
+        )
+        core.print_out("   " + ("-" * sep_size) + "\n")
+
+        return vecs
+    finally:
+        for functional, enabled in zip(_vv10_functionals, _vv10_states):
+            functional.set_do_vv10(enabled)

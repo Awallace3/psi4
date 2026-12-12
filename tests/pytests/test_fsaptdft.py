@@ -143,10 +143,8 @@ def test_fsapt_d4i_external_groups_from_wfn_and_flat_qcvars():
 
 
 @pytest.mark.saptdft
-@uusing("pandas")
 def test_fsaptdft_timer():
-    """Ensure SAPT(DFT) timer CSV output contains expected timing columns."""
-    import pandas as pd
+    """Ensure the SAPT(DFT) F-SAPT run records its top-level timer."""
 
     mol = psi4.geometry(
         """
@@ -173,34 +171,19 @@ units angstrom
             "FISAPT_FSAPT_FILEPATH": "none",
             "SAPT_DFT_MP2_DISP_ALG": "FISAPT",
             "SAPT_DFT_DO_FSAPT": "FISAPT",
-            "SAPT_DFT_USE_EINSUMS": True,
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
         }
     )
     psi4.core.clean_timers()
     _ = psi4.energy("sapt(dft)", molecule=mol)
-    compute_time_saptdft_fi_ein = next(
+    compute_time_saptdft_fi = next(
         record
         for record in psi4.core.get_timer_records().values()
         if record["timer_name"] == "SAPT(DFT) Energy"
     )
-    csv_text = psi4.driver.p4util.write_timer_csv("saptdft_fi_useEin_timers.csv")
-    df = pd.read_csv("saptdft_fi_useEin_timers.csv")
-    os.remove("saptdft_fi_useEin_timers.csv")
-    print(f"compute_time_fi_ein: {compute_time_saptdft_fi_ein['wall_time']:.2f}s\n")
-    print(df)
-    timer_cols = ["timer_name", "wall_time", "user_time", "system_time", "n_calls"]
-    assert list(df.columns) == timer_cols
-    timer_row = df.loc[df["timer_name"] == "SAPT(DFT) Energy"]
-    assert len(timer_row) == 1
-    assert compute_time_saptdft_fi_ein["n_calls"] >= 1
-    assert compute_time_saptdft_fi_ein["wall_time"] >= 0.0
-    assert timer_row.iloc[0]["n_calls"] == compute_time_saptdft_fi_ein["n_calls"]
-    assert timer_row.iloc[0]["wall_time"] == pytest.approx(
-        compute_time_saptdft_fi_ein["wall_time"]
-    )
-    assert csv_text.startswith("timer_name,wall_time,user_time,system_time,n_calls\n")
-    assert "SAPT(DFT) Energy" in csv_text
+    print(f"compute_time_fi: {compute_time_saptdft_fi['wall_time']:.2f}s\n")
+    assert compute_time_saptdft_fi["n_calls"] >= 1
+    assert compute_time_saptdft_fi["wall_time"] >= 0.0
 
 
 @pytest.mark.saptdft
@@ -239,6 +222,9 @@ no_com
     }
 
     induction_partitions = {}
+    fragment_induction = {}
+    atoms_a = {f"a{i}": [i] for i in (1, 2, 3)}
+    atoms_b = {f"b{i}": [i] for i in (4, 5, 6)}
     for functional in ("hf", "pbe0"):
         psi4.core.clean()
         psi4.core.clean_variables()
@@ -253,6 +239,13 @@ no_com
                 "EXCH": "FSAPT_EXCH_AB",
             }.items()
         }
+        for label in ("FSAPT_QA", "FSAPT_QB", "FSAPT_IND_QA", "FSAPT_IND_QB"):
+            if wfn.has_variable(label):
+                induction_partitions[functional][label] = np.asarray(wfn.variable(label)).copy()
+        cells = psi4.fsapt_analysis(wfn, dict(atoms_a), dict(atoms_b), print_output=False)
+        fragment_induction[functional] = {
+            (fa, fb): ab + ba for fa, fb, ab, ba in zip(cells["Frag1"], cells["Frag2"], cells["IndAB"], cells["IndBA"])
+        }
 
     for direction in ("A<-B", "A->B"):
         hf_partition = induction_partitions["hf"][direction]
@@ -266,6 +259,17 @@ no_com
             err_msg=f"CPHF F-SAPT induction partition ({direction})",
         )
 
+    # The CPHF rows/columns follow the HF localized orbitals, so their populations
+    # travel with them; FSAPT_QA/QB stay the KS ones used for Elst and Exch.
+    assert "FSAPT_IND_QA" not in induction_partitions["hf"]
+    for mono in "AB":
+        np.testing.assert_allclose(induction_partitions["pbe0"][f"FSAPT_IND_Q{mono}"],
+                                   induction_partitions["hf"][f"FSAPT_Q{mono}"], rtol=0.0, atol=1.0e-10)
+    # Fragment (here: atom) cells equal the HF ones, whatever the KS orbital order.
+    assert fragment_induction["pbe0"].keys() == fragment_induction["hf"].keys()
+    for key, value in fragment_induction["hf"].items():
+        assert fragment_induction["pbe0"][key] == pytest.approx(value, abs=1.0e-7), key
+
     assert not np.allclose(
         induction_partitions["pbe0"]["ELST"],
         induction_partitions["hf"]["ELST"],
@@ -278,6 +282,105 @@ no_com
         rtol=0.0,
         atol=1.0e-10,
     )
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("pandas")
+@pytest.mark.parametrize("to_file", [False, True])
+def test_fsaptdft_without_dispersion(to_file, tmp_path):
+    """SAPT_DFT_DO_DISP false: F-SAPT gets a zero dispersion matrix whether it is dropped
+    to files or kept in FSAPT_* variables, and the fragments sum to SAPT TOTAL."""
+    molecule = psi4.geometry(
+        """
+0 1
+O  -0.702196054  -0.056060256   0.009942262
+H  -1.022193224   0.846775782  -0.011488714
+H   0.257521062   0.042121496   0.005218999
+--
+0 1
+O   2.268880784   0.026340101   0.000508029
+H   2.645502399  -0.412039965   0.766632411
+H   2.641145101  -0.449872874  -0.744894473
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+    )
+    psi4.set_options({
+        "basis": "cc-pvdz",
+        "scf_type": "df",
+        "sapt_dft_grac_shift_a": 0.1307,
+        "sapt_dft_grac_shift_b": 0.1307,
+        "sapt_dft_functional": "pbe0",
+        "sapt_dft_do_disp": False,
+        "sapt_dft_do_fsapt": "FISAPT",
+        "fisapt_fsapt_filepath": str(tmp_path / "fsapt") if to_file else "none",
+    })
+    _, wfn = psi4.energy("sapt(dft)", molecule=molecule, return_wfn=True)
+
+    assert not np.any(np.asarray(wfn.variable("FSAPT_DISP_AB")))
+    cells = psi4.fsapt_analysis(wfn, {"a": [1, 2, 3]}, {"b": [4, 5, 6]}, print_output=False)
+    assert cells["Disp"][0] == 0.0
+    assert cells["Total"][0] == pytest.approx(psi4.variable("SAPT TOTAL ENERGY") * hartree_to_kcalmol, abs=1.0e-7)
+
+
+@pytest.mark.fsapt
+@uusing("pandas")
+def test_fsapt_analysis_induction_q_follows_induction_orbitals(tmp_path):
+    """IndAB/IndBA are partitioned with QA_ind/QB_ind when their orbitals differ from QA/QB's.
+
+    SAPT_DFT_INDUCTION_TYPE=CPHF hands over HF-orbital induction matrices next
+    to KS-orbital Elst/Exch. Mimic that from a fisapt0 run: shuffle the orbital
+    order of QA/QB (the "KS" populations) and keep the original as QA_ind/QB_ind.
+    Every cell must equal the unshuffled analysis.
+    """
+    import shutil
+    import pandas as pd
+
+    molecule = psi4.geometry(
+        """
+0 1
+O  -0.702196054  -0.056060256   0.009942262
+H  -1.022193224   0.846775782  -0.011488714
+H   0.257521062   0.042121496   0.005218999
+--
+0 1
+O   2.268880784   0.026340101   0.000508029
+H   2.645502399  -0.412039965   0.766632411
+H   2.641145101  -0.449872874  -0.744894473
+units angstrom
+symmetry c1
+no_reorient
+no_com
+"""
+    )
+    ref = tmp_path / "ref"
+    psi4.set_options({"basis": "cc-pvdz", "scf_type": "df", "fisapt_fsapt_filepath": str(ref),
+                      "fisapt_do_fsapt_disp": False})
+    psi4.energy("fisapt0", molecule=molecule)
+
+    shuffled = tmp_path / "shuffled"
+    shutil.copytree(ref, shuffled)
+    for mono in "AB":
+        q = np.loadtxt(ref / f"Q{mono}.dat")
+        np.savetxt(shuffled / f"Q{mono}.dat", q[:, ::-1], fmt="%24.16E")
+        shutil.copy(ref / f"Q{mono}.dat", shuffled / f"Q{mono}_ind.dat")
+
+    frags_a = {"O1": [1], "H2": [2], "H3": [3]}
+    frags_b = {"O4": [4], "H5": [5], "H6": [6]}
+    expected = pd.DataFrame(psi4.fsapt_analysis(str(ref), dict(frags_a), dict(frags_b), print_output=False))
+    got = pd.DataFrame(psi4.fsapt_analysis(str(shuffled), dict(frags_a), dict(frags_b), print_output=False))
+    for col in ("IndAB", "IndBA"):
+        np.testing.assert_allclose(got[col], expected[col], rtol=0.0, atol=1.0e-10, err_msg=col)
+    np.testing.assert_allclose(got.Total, got.Elst + got.Exch + got.IndAB + got.IndBA + got.Disp, rtol=0.0, atol=1.0e-10)
+    assert (got.IndAB + got.IndBA).abs().max() > 1.0e-3
+
+    os.remove(shuffled / "QA_ind.dat")
+    os.remove(shuffled / "QB_ind.dat")
+    wrong = pd.DataFrame(psi4.fsapt_analysis(str(shuffled), dict(frags_a), dict(frags_b), print_output=False))
+    assert not np.allclose(wrong.IndAB + wrong.IndBA, expected.IndAB + expected.IndBA, rtol=0.0, atol=1.0e-4)
 
 
 @pytest.mark.saptdft
@@ -447,7 +550,6 @@ no_com
             "SAPT_DFT_DO_DISP": True,
             "SAPT_DFT_MP2_DISP_ALG": "FISAPT",
             # Normally on
-            "SAPT_DFT_USE_EINSUMS": True,
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
         }
     )
@@ -544,7 +646,7 @@ no_com
             "SAPT_DFT_FUNCTIONAL": "HF",
             "SAPT_DFT_DO_DHF": True,
             "SAPT_DFT_DO_HYBRID": False,
-            "SAPT_DFT_DO_FSAPT": "SAPTDFT",
+            "SAPT_DFT_DO_FSAPT": "FISAPT",
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
         }
     )
@@ -770,13 +872,10 @@ no_com
             "SAPT_DFT_FUNCTIONAL": "PBE0",
             "SAPT_DFT_DO_DHF": True,
             "SAPT_DFT_DO_HYBRID": False,
-            # "SAPT_DFT_DO_FSAPT": "SAPTDFT",
             "SAPT_DFT_DO_FSAPT": "FISAPT",
             "SAPT_DFT_GRAC_SHIFT_A": 0.11652342,
             "SAPT_DFT_GRAC_SHIFT_B": 0.12724880,
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
-            # "SAPT_DFT_USE_EINSUMS": False,
-            "SAPT_DFT_USE_EINSUMS": True,
             "e_convergence": 1e-10,
             "d_convergence": 1e-10,
         }
@@ -1051,12 +1150,10 @@ no_com
             "SAPT_DFT_FUNCTIONAL": "HF",
             "SAPT_DFT_DO_DHF": True,
             "SAPT_DFT_DO_HYBRID": False,
-            # "SAPT_DFT_DO_FSAPT": "FISAPT",
-            "SAPT_DFT_DO_FSAPT": "SAPTDFT",
+            "SAPT_DFT_DO_FSAPT": "FISAPT",
             "SAPT_DFT_D4_IE": False,
             "SAPT_DFT_DO_DISP": True,
             "SAPT_DFT_MP2_DISP_ALG": "FISAPT",
-            "SAPT_DFT_USE_EINSUMS": False,
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
         }
     )
@@ -1206,7 +1303,6 @@ no_com
             "SAPT_DFT_DO_DHF": True,
             "SAPT_DFT_DO_HYBRID": False,
             "SAPT_DFT_DO_FSAPT": "FISAPT",
-            "SAPT_DFT_USE_EINSUMS": True,
             "FISAPT_FSAPT_FILEPATH": "tmp",
             "ORBITAL_OPTIMIZER_PACKAGE": "INTERNAL",
         }

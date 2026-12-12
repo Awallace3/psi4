@@ -167,8 +167,8 @@ def setup_fisapt_object(
         "ZC",
         "ZC_orig",
     ]
-    # When not using einsums, we are using localization from the FISAPT
-    # object
+    # The SAPT cache carries no nuclear partition unless the caller supplied
+    # one; build the per-fragment charges from the molecule's fragments.
     if "ZA" not in cache:
         mol = wfn.molecule()
         natoms = mol.natom()
@@ -335,9 +335,6 @@ def setup_fisapt_object(
     }
     pp(scalar_cache)
     fisapt.set_scalar(scalar_cache)
-    if core.get_option("FISAPT", "FISAPT_FSAPT_IND_XC_RESPONSE"):
-        # find() solves with these monomers' own Hessians, XC kernel included.
-        fisapt.set_cpks_monomers(wfn_A, wfn_B)
     return fisapt
 
 
@@ -391,6 +388,27 @@ def drop_saptdft_variables(wfn, wfn_A, wfn_B, cache, scalars):
     fisapt.set_vector(vector_cache)
     fisapt.fdrop()
     fisapt.save_variables_to_wfn(wfn, sapt_type='SAPT(DFT)')
+    # Without SAPT dispersion, F-SAPT still gets a (zero) Disp_AB, as in fisapt_proc and the variable path.
+    if not core.get_option("SAPT", "SAPT_DFT_DO_DISP"):
+        disp_ab = cache["Elst_AB"].clone()
+        disp_ab.zero()
+        disp_ab.name = "Disp"
+        filepath = core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH")
+        if filepath.lower() != "none":
+            fisapt_proc._drop(disp_ab, filepath)
+        core.set_variable("FSAPT_DISP_AB", disp_ab)
+        wfn.set_variable("FSAPT_DISP_AB", disp_ab)
+    # CPHF induction partitions on HF orbitals; drop their populations as
+    # QA_ind/QB_ind (FSAPT_IND_QA/QB) so fsapt.py assigns IndAB/IndBA with them.
+    if "IndQocc0A" in cache:
+        filepath = core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH")
+        for mono in "AB":
+            q = cache[f"IndQocc0{mono}"].clone()
+            q.name = f"Q{mono}_ind"
+            if filepath.lower() != "none":
+                fisapt_proc._drop(q, filepath)
+            core.set_variable(f"FSAPT_IND_Q{mono}", q)
+            wfn.set_variable(f"FSAPT_IND_Q{mono}", q)
     # Now drop empirical D3/D4 dispersion if computed and expose the
     # same variable through both global and returned-wavefunction APIs.
     if core.get_option("SAPT", "SAPT_DFT_D4_IE") or core.get_option("SAPT", "SAPT_DFT_D3_IE"):

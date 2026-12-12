@@ -1075,11 +1075,10 @@ no_com"""
 @pytest.mark.parametrize("freeze_core", [False, True])
 def test_fsapt_fdisp_blocked_matches_pair(freeze_core, monkeypatch):
     """
-    The BLOCKED F-SAPT dispersion kernel reproduces the original PAIR loop,
+    The BLOCKED F-SAPT dispersion kernel reproduces the original PAIR loop.
     Compare both signed components and the partition on the *same* localized
     wavefunction. Edges 1 and 5 force multiple/short blocks; 500 clips to the
-    available virtual and DF dimensions. Separate localizations need not
-    produce the same partition when occupied orbitals are degenerate.
+    available virtual and DF dimensions.
     """
     mol = psi4.geometry(
         """
@@ -1135,8 +1134,6 @@ no_com
         psi4.set_options({"FISAPT_FDISP_ALGORITHM": "BLOCKED", "FISAPT_FDISP_BLOCK": edge})
         original(obj)
         actual = snapshot()
-        # Declare the tolerance before comparison; neither total energy nor
-        # compensating errors in the signed components can satisfy this test.
         for label, ref, value in zip(("Disp20", "Exch-Disp20", "Disp_AB"), reference, actual):
             np.testing.assert_allclose(value, ref, rtol=1e-11, atol=1e-12,
                                        err_msg=f"{label}, block={edge}, frozen={freeze_core}")

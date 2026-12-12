@@ -1751,7 +1751,8 @@ PSI Variables by Alpha
    The gradient-regulation asymptotic correction (GRAC) [E_h] 
    used in a SAPT(DFT) computation for monomer A or B, respectively,
    to improve the accuracy by correctly describing the electron density
-   at long-range.
+   at long-range. Zero when GRAC was disabled for that monomer by setting
+   its shift option to ``-1``.
 
 .. psivar:: SAPT DFT GRAC SHIFT ONLY
 

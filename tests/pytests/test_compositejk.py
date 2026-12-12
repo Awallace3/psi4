@@ -7,6 +7,32 @@ import psi4
 
 pytestmark = [pytest.mark.psi, pytest.mark.api]
 
+
+@pytest.mark.parametrize("route", ["DFDIRJ+GRIDK", "DFJ+LINK", "DIRECTJ+DF", "CUESTDFJ+CUESTGRIDK",
+                                   "CUESTDIRECTJ+CUESTGRIDK"])
+def test_cuest_composite_rejects_mixed_selectors(route):
+    with pytest.raises(RuntimeError, match="SCF_TYPE|valid"):
+        psi4.core.set_global_option("SCF_TYPE", route)
+
+
+@pytest.mark.parametrize("route", ["DFJ+GRIDK", "DIRECTJ+GRIDK"])
+@pytest.mark.parametrize("provider", [False, True])
+def test_cuest_composite_requires_provider(mols, route, provider):
+    if provider and psi4.addons("cuest"):
+        pytest.skip("missing-provider guard; positive path tested with cuEST")
+    psi4.set_options({"use_cuest": provider})
+    primary = psi4.core.BasisSet.build(mols["h2o"], "ORBITAL", "sto-3g")
+    with pytest.raises(RuntimeError, match="requires .*USE_CUEST=true"):
+        psi4.core.JK.build(primary, jk_type=route, aux=psi4.core.BasisSet.zero_ao_basis_set())
+
+
+@pytest.mark.parametrize("route", ["PK", "DF", "DIRECT", "DFDIRJ+COSX"])
+def test_cpu_rejects_directj_jit(mols, route):
+    psi4.set_options({"scf_subtype": "jit_on", "use_cuest": False})
+    primary = psi4.core.BasisSet.build(mols["h2o"], "ORBITAL", "cc-pvdz")
+    with pytest.raises(RuntimeError, match="JIT_ON requires cuEST Direct-J"):
+        psi4.core.JK.build(primary, jk_type=route)
+
 @pytest.fixture
 def mols():
     return {
@@ -360,3 +386,28 @@ def test_j_algo_bp86(j_algo, k_algo, df_basis_scf, mols):
     energy_composite = psi4.energy("bp86", molecule=molecule) 
  
     assert compare_values(energy_dfdirj, energy_composite, 6, f'BP86/{df_basis_scf} {scf_type} accurate to {j_algo} (1e-6 threshold)')
+
+
+def test_jk_compute_after_failed_compute(mols):
+    """compute() works on a JK object whose previous compute() raised."""
+
+    molecule = mols["h2o"]
+    psi4.set_options({"scf_type": "dfdirj+cosx", "basis": "cc-pvdz"})
+    basis = psi4.core.BasisSet.build(molecule, "ORBITAL", "CC-PVDZ")
+    aux = psi4.core.BasisSet.build(molecule, "DF_BASIS_SCF", "", "JKFIT", "CC-PVDZ")
+    C = psi4.core.Matrix(basis.nbf(), 5)
+    for i in range(5):
+        C.set(i, i, 1.0)
+
+    jk = psi4.core.JK.build(basis, aux)
+    jk.set_memory(int(1e8))
+    jk.set_do_wK(True)
+    jk.set_omega(0.3)
+    jk.initialize()
+    jk.C_left_add(C)
+    with pytest.raises(RuntimeError, match="do not support wK"):
+        jk.compute()
+
+    jk.set_do_wK(False)
+    jk.compute()
+    assert compare(basis.nbf(), jk.K()[0].rows(), "K built after a failed compute")

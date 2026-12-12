@@ -54,8 +54,7 @@ list(APPEND _cuEST_LIB_SUFFIXES lib lib/13 lib/12)
 
 # Shared
 find_library(cuEST_LIBRARY
-  # The canonical 0.2.50 archive can be staged without an unversioned symlink.
-  NAMES cuest libcuest.so.0.2.50
+  NAMES cuest
   HINTS ${_cuEST_ROOT_HINTS}
   PATH_SUFFIXES ${_cuEST_LIB_SUFFIXES}
 )
@@ -67,15 +66,26 @@ find_library(cuEST_STATIC_LIBRARY
   PATH_SUFFIXES ${_cuEST_LIB_SUFFIXES}
 )
 
-# ---- found? ----
-# Headers alone must not report success without creating an imported target.
-if(cuEST_LIBRARY)
-  set(_cuEST_LINK_LIBRARY "${cuEST_LIBRARY}")
-else()
-  set(_cuEST_LINK_LIBRARY "${cuEST_STATIC_LIBRARY}")
+# The NVIDIA SDK publishes its API version in cuest.h. Read the header we
+# will compile against (not the CUDA version or the package build suffix).
+unset(cuEST_VERSION)
+if(EXISTS "${cuEST_INCLUDE_DIR}/cuest.h")
+  foreach(_part MAJOR MINOR PATCH)
+    file(STRINGS "${cuEST_INCLUDE_DIR}/cuest.h" _line
+      REGEX "^#[ \t]*define[ \t]+CUEST_VER_${_part}[ \t]+[0-9]+")
+    string(REGEX MATCH "[0-9]+" _cuEST_${_part} "${_line}")
+  endforeach()
+  if(NOT "${_cuEST_MAJOR}" STREQUAL "" AND NOT "${_cuEST_MINOR}" STREQUAL "" AND NOT "${_cuEST_PATCH}" STREQUAL "")
+    set(cuEST_VERSION "${_cuEST_MAJOR}.${_cuEST_MINOR}.${_cuEST_PATCH}")
+  endif()
+endif()
+set(_cuEST_lib "${cuEST_LIBRARY}")
+if(NOT _cuEST_lib)
+  set(_cuEST_lib "${cuEST_STATIC_LIBRARY}")
 endif()
 find_package_handle_standard_args(cuEST
-  REQUIRED_VARS cuEST_INCLUDE_DIR _cuEST_LINK_LIBRARY
+  REQUIRED_VARS cuEST_INCLUDE_DIR _cuEST_lib cuEST_VERSION
+  VERSION_VAR cuEST_VERSION
   HANDLE_COMPONENTS
 )
 

@@ -156,8 +156,10 @@ def test_sapt_chain_gpu_eligibility(available, use_cuest, min_dim, beta, expecte
     options = {"USE_CUEST": use_cuest, "CUEST_GEMM_MIN_DIM": min_dim}
     monkeypatch.setattr(module, "_HAVE_CUEST_GEMM", available)
     monkeypatch.setattr(module.core, "get_global_option", lambda name: options[name])
-    tensors = [SimpleNamespace(shape=(10, 10)), SimpleNamespace(shape=(10, 10))]
+    tensors = [psi4.core.Matrix(10, 10), psi4.core.Matrix(10, 10)]
     assert module._use_cuest_gemm(tensors, ["N", "N"], [beta]) is expected
+    assert module._use_cuest_gemm([SimpleNamespace(shape=(10, 10)), SimpleNamespace(shape=(10, 10))],
+                                  ["N", "N"], [beta]) is False
 
 
 @pytest.mark.parametrize("return_flags", [None, [False, False, False], [True, False, True], [False, True]])

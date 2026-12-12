@@ -82,9 +82,11 @@ def test_cpscf_mixed_symmetry_batch(unrestricted):
         _assert_matrices(ref, apply(dense + blocked), atol=1.e-11)
 
 
-@pytest.mark.parametrize("unrestricted", [False, True])
-@pytest.mark.parametrize("method,message", [
-    ("m06-l", "MGGA"), ("wb97m-v", "VV10")])
+@pytest.mark.parametrize("unrestricted,method,message", [
+    (True, "m06-l", "MGGA"),
+    (False, "wb97m-v", "VV10"),
+    (True, "wb97m-v", "VV10"),
+])
 def test_cpscf_unsupported_native_kernels(method, message, unrestricted):
     wfn = _wavefunction(method, unrestricted)
     with pytest.raises(RuntimeError, match=message):
@@ -657,6 +659,8 @@ def test_vx_grac_conventions(grid):
 @pytest.mark.parametrize("unrestricted", [False, True])
 @pytest.mark.parametrize("method,message", [("m06-l", "MGGA"), ("wb97m-v", "VV10")])
 def test_vx_unsupported_on_grid(method, message, unrestricted, grid):
+    if method == "m06-l" and grid == "host" and not unrestricted:
+        pytest.skip("RKS MGGA host response is supported in RV::compute_Vx_full")
     wfn = _wavefunction("pbe", unrestricted)
     V = _potential(wfn, grid, name=method)
     Cs = _occupied(wfn, unrestricted)
@@ -1143,3 +1147,61 @@ def test_vx_grid_switched_saptdft_cpks_induction(initial, grid, tmp_path):
         print(f"\n{initial} {grid} {key}: fixed75 {values['fixed75'][key]:.12f} switched "
               f"{values['switched'][key]:.12f} diff {diff:.2e}")
         assert abs(diff) < 1.e-7, key
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.cuest
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("directj", [False, True])
+def test_cuest_gridk_cpks(unrestricted, directj):
+    """Fixed CPU orbitals/XC isolate Grid-K and Direct-J in CPKS and check the solver residual."""
+    wfn = _wavefunction("pbe0", unrestricted)
+    rhs = _rotations(wfn, unrestricted, count=2)
+    original = wfn.jk()
+    reference_jk = None
+    if directj:
+        psi4.set_options({"scf_type": "direct"})
+        reference_jk = psi4.core.JK.build_JK(wfn.basisset(), wfn.get_basisset("DF_BASIS_SCF"))
+        reference_jk.set_do_J(True)
+        reference_jk.set_do_K(True)
+        reference_jk.initialize()
+        wfn.set_jk(reference_jk)
+    expected = [m.np.copy() for m in wfn.cphf_Hx(rhs)]
+    psi4.set_options({
+        "scf_type": "df",
+        "use_cuest": True,
+        "cuest_j_build": "DIRECT" if directj else "DF",
+        "cuest_k_build": "GRID",
+        "dft_radial_points": 99,
+        "dft_spherical_points": 590,
+        "dft_pruning_scheme": "none",
+    })
+    if directj:
+        psi4.set_options({"ints_tolerance": 1.e-14})
+    jk = psi4.core.JK.build_JK(wfn.basisset(), wfn.get_basisset("DF_BASIS_SCF"))
+    jk.set_do_J(True)
+    jk.set_do_K(True)
+    jk.set_omega_alpha(0.25)
+    jk.set_omega_beta(0.0)
+    jk.set_omega(0.0)
+    jk.initialize()
+    try:
+        wfn.set_jk(jk)
+        for ref, got in zip(expected, wfn.cphf_Hx(rhs)):
+            np.testing.assert_allclose(got.np, ref, atol=2.e-5, rtol=0)
+        solved = wfn.cphf_solve(rhs, 1.e-9, 100, 0)
+        assert wfn.cphf_converged()
+        for ref, got in zip(rhs, wfn.cphf_Hx(solved)):
+            np.testing.assert_allclose(got.np, ref.np, atol=1.e-9, rtol=0)
+        # SAPT can borrow the same builder for bare exchange before CPKS.
+        jk.set_omega_alpha(1.0)
+        for ref, got in zip(expected, wfn.cphf_Hx(rhs)):
+            np.testing.assert_allclose(got.np, ref, atol=2.e-5, rtol=0)
+        assert jk.get_omega_alpha() == 1.0
+    finally:
+        wfn.set_jk(original)
+        jk.finalize()
+        if reference_jk is not None:
+            reference_jk.finalize()
+        psi4.set_options({"cuest_j_build": "DF", "cuest_k_build": "DF", "use_cuest": False})

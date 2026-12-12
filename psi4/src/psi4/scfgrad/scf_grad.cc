@@ -52,6 +52,7 @@
 #include "psi4/libmints/mintshelper.h"
 #include "psi4/psi4-dec.h"
 #include "psi4/libfock/v.h"
+#include "psi4/libfock/jk.h"
 #include "psi4/libfunctional/superfunctional.h"
 #include "psi4/libdisp/dispersion.h"
 #include "psi4/libscf_solver/hf.h"
@@ -83,6 +84,9 @@ namespace scfgrad {
 SCFDeriv::SCFDeriv(std::shared_ptr<scf::HF> ref_wfn, Options& options) :
     Wavefunction(options)
 {
+    if (CompositeJK::is_cuest_type(ref_wfn->scf_type()) || CompositeJK::is_cuest_type(options.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK; "
+                           "use finite differences of energies (dertype=0).");
     shallow_copy(ref_wfn);
     common_init();
     functional_ = ref_wfn->functional();
@@ -103,7 +107,7 @@ SCFDeriv::~SCFDeriv()
 void SCFDeriv::common_init()
 {
 
-    module_ = "scf";
+    set_module("scf");
     print_ = options_.get_int("PRINT");
     debug_ = options_.get_int("DEBUG");
 }
@@ -251,8 +255,7 @@ SharedMatrix SCFDeriv::compute_gradient()
     // In order to expose range-seperated functioinals through cuEST, cuest_df_plan_ was passed alpha, beta, and omega in cuESTJK.cc.
     // These quantities must be reset here, as the gradient computation re-uses the same cuest_df_plan_ and thus already implicitly carries alpha, beta.
     const bool use_cuest_grad = options_.get_str("SCF_TYPE").find("DF") != std::string::npos
-                                && options_.get_bool("USE_CUEST")
-                                && !functional_->is_x_lrc();
+                                && options_.get_bool("USE_CUEST");
 
     if (use_cuest_grad) {
         alpha = 1.0;
@@ -514,12 +517,6 @@ SharedMatrix SCFDeriv::compute_hessian()
             int nQ = s2.nfunction();
             int oQ = s2.function_index();
             int aQ = s2.ncenter();
-            int Px = 3 * aP + 0;
-            int Py = 3 * aP + 1;
-            int Pz = 3 * aP + 2;
-            int Qx = 3 * aQ + 0;
-            int Qy = 3 * aQ + 1;
-            int Qz = 3 * aQ + 2;
 #define DEBUGINTS 0
 
 #if DEBUGINTS
@@ -897,9 +894,6 @@ SharedMatrix SCFDeriv::compute_hessian()
             int nP = s1.nfunction();
             int oP = s1.function_index();
             int aP = s1.ncenter();
-            int Px = 3 * aP + 0;
-            int Py = 3 * aP + 1;
-            int Pz = 3 * aP + 2;
             int nQ = s2.nfunction();
             int oQ = s2.function_index();
             int aQ = s2.ncenter();
@@ -998,9 +992,6 @@ SharedMatrix SCFDeriv::compute_hessian()
             int nQ = s2.nfunction();
             int oQ = s2.function_index();
             int aQ = s2.ncenter();
-            int Px = 3 * aP + 0;
-            int Py = 3 * aP + 1;
-            int Pz = 3 * aP + 2;
 
             Sints[thread]->compute_shell_deriv2(P, Q);
             const auto &buffers = Sints[thread]->buffers();

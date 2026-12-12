@@ -1454,7 +1454,8 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
         wfn._disp_functor = _disp_functor
 
     # Set the DF basis sets
-    df_needed = core.get_global_option("SCF_TYPE") in ["DF", "MEM_DF", "DISK_DF" ]
+    df_needed = core.get_global_option("SCF_TYPE") in ["DF", "MEM_DF", "DISK_DF"]
+    df_needed |= core.get_global_option("SCF_TYPE") == "DFJ+GRIDK" and core.get_option("SCF", "USE_CUEST")
     df_needed |= "DFDIRJ" in core.get_global_option("SCF_TYPE")
     df_needed |= (core.get_global_option("SCF_TYPE") == "DIRECT" and core.get_option("SCF", "DF_SCF_GUESS"))
     if df_needed:
@@ -1753,10 +1754,6 @@ def _seed_scf_orbitals(scf_wfn, old_wfn, scf_molecule, source):
     # guess carries the wrong occupations, so let the iterator restore them.
     old_ref = old_wfn.name().replace("KS", "").replace("HF", "")
     new_ref = scf_wfn.name().replace("KS", "").replace("HF", "")
-    # hf.cc takes the occupations from the column counts of the guess, which are the
-    # donor's. Same reference but a different electron count -- an ionized monomer
-    # seeded from its neutral, say -- would otherwise silently solve for the donor's
-    # charge, so key the reset on the occupations themselves as well.
     if old_ref != new_ref or (old_wfn.nalpha(), old_wfn.nbeta()) != (scf_wfn.nalpha(), scf_wfn.nbeta()):
         scf_wfn.reset_occ_ = True
 
@@ -1871,9 +1868,10 @@ def scf_helper(name, post_scf=True, **kwargs):
     if do_timer:
         core.tstart()
 
-    # Second-order SCF requires non-symmetric density matrix support
+    # Second-order SCF requires non-symmetric density matrix support and full Fock builds
     if core.get_option('SCF', 'SOSCF'):
         proc_util.check_non_symmetric_jk_density("Second-order SCF")
+        proc_util.check_incremental_fock("Second-order SCF")
 
     # sort out cast_up settings. no need to stash these since only read, never reset
     cast = False
@@ -1957,8 +1955,7 @@ def scf_helper(name, post_scf=True, **kwargs):
     # the FIRST scf call
     if cast:
         # Cast is a special case
-        with p4util.timer("SCF: Wavefunction build"):
-            base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
+        base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
         core.print_out("\n         ---------------------------------------------------------\n")
         if banner:
             core.print_out("         " + banner.center(58))
@@ -1970,7 +1967,14 @@ def scf_helper(name, post_scf=True, **kwargs):
         if hasattr(ref_wfn, "_disp_functor"):
             disp_energy = ref_wfn._disp_functor.compute_energy(ref_wfn.molecule())
             ref_wfn.set_variable("-D Energy", disp_energy)
-        ref_wfn.compute_energy()
+        # A basis-cast guess can switch the entire preliminary SCF to DF.
+        # Its J builder must not inherit a kernel override for the final SCF.
+        if castdf and core.get_option("SCF", "SCF_SUBTYPE") in ("JIT_ON", "JIT_OFF"):
+            with p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]):
+                core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
+                ref_wfn.compute_energy()
+        else:
+            ref_wfn.compute_energy()
 
     # cast clean-up
     if cast:
@@ -2098,10 +2102,12 @@ def scf_helper(name, post_scf=True, **kwargs):
             for x in props:
                 oeprop.add(x)
 
-            # Populate free-atom volumes if we're doing MBIS
+            # Populate free-atom volumes
+            # if we're doing MBIS
             if 'MBIS_VOLUME_RATIOS' in props:
                 p4util.free_atom_volumes(scf_wfn)
 
+            # Compute properties
             oeprop.compute()
             for obj in [core, scf_wfn]:
                 with warnings.catch_warnings():
@@ -2118,13 +2124,7 @@ def scf_helper(name, post_scf=True, **kwargs):
         filename = core.get_writer_file_prefix(scf_molecule.name()) + ".molden"
         dovirt = bool(core.get_option("SCF", "MOLDEN_WITH_VIRTUAL"))
 
-        occa = scf_wfn.occupation_a()
-        occb = scf_wfn.occupation_a()
-
-        mw = core.MoldenWriter(scf_wfn)
-        mw.write(filename, scf_wfn.Ca(), scf_wfn.Cb(), scf_wfn.epsilon_a(),
-                 scf_wfn.epsilon_b(), scf_wfn.occupation_a(),
-                 scf_wfn.occupation_b(), dovirt)
+        scf_wfn.write_molden(filename, dovirt, False)
 
     # Write checkpoint file (orbitals and basis); Can be disabled, e.g., for findif displacements
     if write_checkpoint_file and isinstance(_chkfile, str):
@@ -2140,8 +2140,8 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     _t_driver4 = time.perf_counter()
     core.print_out("\n  ==> SCF Driver Timing <==\n\n")
-    core.print_out("    Build + factory: %7.3fs\n" % (_t_driver1 - _t_driver0))
-    core.print_out("    Driver setup:    %7.3fs\n" % (_t_driver2 - _t_driver1))
+    core.print_out("    Wfn.build:       %7.3fs\n" % (_t_driver1 - _t_driver0))
+    core.print_out("    Wfn factory:     %7.3fs\n" % (_t_driver2 - _t_driver1))
     core.print_out("    compute_energy:  %7.3fs\n" % (_t_driver3 - _t_driver2))
     core.print_out("    Post-SCF:        %7.3fs\n" % (_t_driver4 - _t_driver3))
     core.print_out("    Total driver:    %7.3fs\n\n" % (_t_driver4 - _t_driver0))
@@ -2903,7 +2903,7 @@ def run_scf_gradient(name, **kwargs):
     # across finalization so compute_gradient() can access it.
     optstash_jk = None
     if core.get_option('SCF', 'USE_CUEST') and \
-            'DF' in core.get_global_option('SCF_TYPE') and \
+            core.get_global_option('SCF_TYPE') in ('DF', 'DISK_DF', 'MEM_DF') and \
             not core.get_option('SCF', 'SAVE_JK'):
         optstash_jk = p4util.OptionsState(['SCF', 'SAVE_JK'])
         core.set_local_option('SCF', 'SAVE_JK', True)

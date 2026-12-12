@@ -822,11 +822,9 @@ class BasisSet(object):
         ecp_atom_basis_shell = collections.OrderedDict()
         ecp_atom_basis_ncore = collections.OrderedDict()
         names = {}
-        # File/input text is already fixed for this construction. Parse each
-        # source/entry once instead of rescanning a whole library basis for
-        # every repeated atom (including SAD atomic-basis preparation).
-        # Keep this local: custom definitions, paths, and puream may change
-        # between builds. Copy shells before postprocessing or attachment.
+        # Parse each (source, entry) once per construction rather than once per
+        # atom. Cached results are copied before postprocessing or attachment
+        # so no two atoms share mutable shell objects.
         parsed_entries = {}
         summary = []
         bastitles = []

@@ -537,7 +537,7 @@ potential and the corresponding Kohn-Sham HOMO energy. However,
 if |sapt__sapt_dft_grac_compute| is set to ``SINGLE`` or ``ITERATIVE``.
 
 GRAC shifts without an interaction-energy calculation
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Set |sapt__sapt_dft_grac_shift_only| to ``true`` to compute the shifts
 and stop before dimer HF, monomer HF/DFT, dispersion, or F-SAPT.
@@ -582,6 +582,31 @@ When reusing shifts with this option, the A/B payload must also match.
 Strong embedding fields may yield unphysical IPs; this option does not
 validate the physical appropriateness of including MM charges in ionization.
 
+Running a monomer without GRAC
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To run SAPT(DFT) with a monomer's functional left uncorrected, set its shift
+to ``-1``::
+
+    set sapt_dft_grac_shift_a -1
+    set sapt_dft_grac_shift_b -1
+
+Any value at or below ``-1`` is treated as this request rather than as a shift.
+A real GRAC shift is the ionization potential plus the HOMO energy and is
+accepted only within :math:`-1 < \Delta < 1` E\ :sub:`h`, so the sentinel cannot be
+mistaken for a computed value. The sentinel is never passed to
+|scf__dft_grac_shift|: that monomer's DFT runs unshifted, its shift is
+reported as zero in ``SAPT DFT GRAC SHIFT A``/``B``, and the output states
+that GRAC was disabled. Like an explicit shift, it suppresses the automatic
+computation of |sapt__sapt_dft_grac_compute| for that monomer and satisfies
+the requirement that both shifts be given when
+|sapt__sapt_dft_grac_compute| is ``NONE``. The two monomers are independent,
+so one may be disabled while the other is supplied or computed.
+
+Disabling GRAC is useful for testing or for functionals that already have
+the correct asymptotic behavior; SAPT(DFT) results without an asymptotic
+correction are generally less accurate.
+
 
 The dispersion term needs to be computed with orbital response for good
 accuracy, and it is recommended to enable |sapt__sapt_dft_do_hybrid| (set to
@@ -600,74 +625,6 @@ uncoupled exchange-dispersion energy directly.
              have been changed. Before, the former defaulted to ``FIXED`` with Hesselmann value of 0.686 for the latter. Now, the former defaults to ``DISP`` and should you instead select ``FIXED``, the default for the latter is the Xie value of 0.770. This might cause
              an older version of |PSIfour| to produce a different value of
              exchange-dispersion energy from the latest version.
-
-Two-stage XC grids
-~~~~~~~~~~~~~~~~~~
-
-SAPT(DFT)'s monomer and automatic-GRAC SCFs use the same optional XC grid
-switching as ordinary DFT through ``scf_helper``. Set both
-|scf__dft_radial_points_initial| and |scf__dft_spherical_points_initial|
-positive to enable it. The normal DFT options always define the **final**
-grid, including its pruning scheme or named grid. The initial grid inherits
-the radial and pruning schemes but uses explicit point counts, not the final
-grid name. Defaults are unchanged when both initial counts are zero.
-
-For example, for a benchmark using a 99-by-590 final grid::
-
-    set {
-        dft_radial_points 99
-        dft_spherical_points 590
-        dft_radial_points_initial 50
-        dft_spherical_points_initial 302
-        dft_grid_switch_factor 10.0
-    }
-
-The unpruned nominal point-count ratio here is 0.258; initial 65-by-302
-instead gives 0.336. These are trial settings, not validated accuracy
-recommendations, and pruning, ghost atoms, and point removal alter actual
-grid sizes.
-
-Both the energy change and orbital residual must pass the initial trigger:
-|scf__dft_grid_switch_factor| times their respective SCF tolerances (default
-10, i.e. one decade looser). Switching discards old DIIS history and
-grid-dependent collocation caches/workers and rebuilds cuEST integration
-plans when applicable. At least one further final-grid iteration is mandatory,
-even if the initial grid already passed final tolerances; convergence on the
-final grid is still required. COSX final-iteration caps cannot truncate an
-XC-switching calculation before that convergence. OpenOrbitalOptimizer falls
-back to the internal iterator for switching. A failed switched SCF cannot
-be finalized by setting ``FAIL_ON_MAXITER false``.
-
-``SCF DFT INITIAL GRID ITERATIONS`` and ``SCF DFT FINAL GRID ITERATIONS`` on
-each switched wavefunction record the iteration counts. Standalone response
-potentials use the normal final-grid settings.
-
-To investigate XC costs, set |globals__cuest_xc_timing| true. ``XC micro:``
-timers separate individual cuEST API calls (including workspace queries),
-workspace allocation/release, CUDA transfers/allocations and XC kernels,
-and LibXC evaluations by component and API. Host functional wrappers include
-packing/accumulation while their nested API timers isolate LibXC, including
-GRAC's potential-only components. Host worker timers measure per-thread
-seconds, **not additive wall time**. Device API boundaries synchronize to
-measure completed work, so profiling perturbs execution; turn it off for
-production speed comparisons. These timings are not device-occupancy metrics.
-
-``devtools/saptdft_grid_sweep.py`` runs fresh-process small-dimer controls,
-switching trials, and progressively reduced final grids. Its JSON output
-separates switching error against a fixed-grid control at the same final size
-from quadrature error against 99-by-590. Use ``--iterative-grac`` to check
-computed shifts as well as SAPT components, and check all relevant components
-rather than relying on cancellation in the total. No universal minimum safe
-grid size is assumed. The default is an electrostatics/exchange screen with
-DFT induction and dispersion disabled; ``--full-sapt`` enables CPKS induction
-and dispersion for complete interaction-energy checks. ``--compact`` selects
-four representative grid configurations.
-
-``devtools/saptdft_xc_profile.py`` exports the full timer hierarchy and
-microtimers to JSON for a small GRAC/PBE0 SCF. Use ``--use-cuest`` only with a
-GPU build inside an allocation; otherwise it profiles CPU LibXC. Explicit
-grid/plan cleanup is profiled, but destructor cleanup remains unprofiled and
-best-effort so a profiling synchronization failure cannot mask another error.
 
 Induction treatments
 ~~~~~~~~~~~~~~~~~~~~
@@ -690,9 +647,42 @@ HF segment,
 total ``CPHF`` induction, but no ``Ind20`` or directional breakdown is
 available.
 
-F-SAPT requires the SAPT(DFT) fragment induction and therefore works only with
-``CPKS``; both ``CPHF`` and ``NONE`` are rejected when |sapt__sapt_dft_do_fsapt|
-is enabled.
+With |sapt__sapt_dft_do_fsapt| (see :ref:`sec:fsaptdft`), ``CPKS`` partitions the SAPT(DFT) induction.
+``CPHF`` partitions the SAPT0 induction on the HF localized orbitals, while
+electrostatics and exchange use the KS ones; the HF orbital populations are
+stored next to the KS ones as ``QA_ind.dat``/``QB_ind.dat`` (variables
+``FSAPT_IND_QA``/``FSAPT_IND_QB``), and the F-SAPT analysis assigns the
+induction to fragments with them. ``NONE`` is rejected with F-SAPT.
+
+External potentials
+~~~~~~~~~~~~~~~~~~~
+
+SAPT(DFT) (including SAPT(HF), ``SAPT_DFT_FUNCTIONAL HF``) accepts the same
+``external_potentials`` argument as SCF, keyed by fragment::
+
+    e = energy('sapt(dft)', external_potentials={
+        "A": [[-0.834, 1.0, 0.0, 0.0]],   # [charge, x, y, z]
+        "B": [[ 0.417, 0.0, 2.0, 0.0]],
+        "C": np.array([[0.5, 0.0, 0.0, 4.0], [-0.5, 0.0, 0.0, -4.0]]),
+    })
+
+Each value takes any form accepted by the SCF ``external_potentials`` keyword
+(point charges, diffuse charges, or a matrix). The fragment determines where a
+potential acts:
+
+* ``A`` belongs to monomer A. It is present in monomer A's SCFs and in the
+  dimer SCF, and its interaction with monomer B (nuclei and electrons) is part
+  of the A–B interaction energy.
+* ``B`` likewise belongs to monomer B.
+* ``C`` is an environment. It is present in every dimer and monomer SCF, so it
+  polarizes both monomers, but it is not itself an interacting partner.
+
+The dimer SCF sees the union C+A+B, monomer A sees C+A, and monomer B sees C+B,
+so the dimer field is always the sum of the monomer fields. When both A and B
+are given, the interaction between the A and B charges is included in the
+electrostatics and printed as ``Elst (extern-extern)``. Charges and
+coordinates are in atomic units, in the input frame of the molecule, exactly as
+for SCF (see :ref:`sec:scfqmmm`).
 
 SAPT(DFT)-D3 and SAPT(DFT)-D4 variants
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -721,228 +711,6 @@ still reported through standard SAPT variables (electrostatics, exchange,
 induction, dispersion, and total), and the corresponding -D3/-D4 interaction
 energy contribution is included in the printed SAPT(DFT) summary and stored in
 the dispersion QCVariable.
-
-cuEST coupled-perturbed response
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-With ``USE_CUEST true`` and density-fitted J/K, RHF/UHF coupled-perturbed
-Hessian actions use cuEST's nonsymmetric exchange builder for the distinct
-occupied and rotated-virtual coefficients. Its ``K`` is already weighted by
-the functional's full- and long-range exchange fractions; response assembly
-uses that combined operator once, including pure long-range hybrids.
-For a compatible bare-K plan borrowed from SAPT, response scales the result
-to the functional's weight without changing the shared plan. An incompatible
-range-separated mixture raises an error rather than using incorrect weights.
-
-Set |globals__cuest_gridk| to true to select **DF-J + Grid-K** instead of
-DF-JK for cuEST builds. This includes the nonsymmetric exchange contractions
-used by SAPT and CPKS. The option defaults to false and requires cuEST's
-Grid-K APIs (included in the 0.2.50 SDK). Grid-K integrates exchange on its
-own GPU grid using the ``DFT_RADIAL_POINTS``, ``DFT_SPHERICAL_POINTS``,
-``DFT_RADIAL_SCHEME``, ``DFT_PRUNING_SCHEME``, and other DFT grid settings.
-It works with either setting of ``CUEST_XC``. The plan is reused until the
-geometry, exchange operator, or grid settings change. Exchange is already
-weighted by the same full- and long-range fractions as DF-K.
-
-|globals__cuest_gridk_workspace_mb| bounds Grid-K's **variable device
-scratch component** in decimal MB, for both ordinary JK and resident
-CPHF/CPKS. The memory-oriented default is 256 MB instead of the former
-hard-coded 8000 MB; set ``CUEST_GRIDK_WORKSPACE_MB 8000`` when reproducing
-older measurements. Smaller workspaces may require more internal tiling
-without changing the grid, precision, screening, or exchange operator.
-Values must be positive; an insufficient budget may be rejected by cuEST.
-The same budget is retained between each workspace query and computation.
-Changing it between solves does not rebuild the persistent integral plan.
-
-This is **not a total GPU-memory cap**: fixed SDK workspace overhead,
-Direct-J's independently queried scratch, plans, molecular grids, AO
-panels and solver/XC arrays remain additional. Ordinary JK reports separate
-J and K workspace queries, their shared maximum, and AO staging.
-Resident CG exposes the same split through ``cphf_device_stats()`` as
-``jk_coulomb_workspace_device_bytes``,
-``jk_exchange_workspace_device_bytes``, and ``jk_workspace_device_bytes``,
-alongside ``jk_variable_workspace_budget_bytes``.
-``jk_explicit_plan_device_bytes`` covers Psi4-owned basis/pair/integral-plan
-workspaces, not opaque SDK caches or the molecular grid.
-``ao_staging_device_bytes``, ``jk_symmetric_density_device_bytes``, and
-``orbital_panel_device_bytes`` report separate resident staging categories.
-These categories are not a measured device peak.
-
-Set |globals__cuest_directj| to true as well for **Direct-J + Grid-K**.
-Coulomb then uses cuEST's integral-direct four-center builder, including
-general signed CPKS densities. No DF integral plan or GPU auxiliary basis
-is constructed for this combination; the existing JK factory still accepts
-an auxiliary basis, which is unused by these kernels. With Grid-K disabled,
-``CUEST_DIRECTJ true`` instead selects Direct-J + DF-K and retains the DF
-plan for exchange. Both options default to false and do not change native
-CPU ``SCF_TYPE DIRECT`` routing. Select the cuEST builder with
-``SCF_TYPE DF`` and ``USE_CUEST true``.
-
-Direct-J preserves the SDK's kernel-selection default (JIT on CUDA 13+
-in cuEST 0.2.50). |globals__cuest_directj_jit| can explicitly select ``ON``
-or ``OFF`` for matched-input comparisons; the default is ``DEFAULT``.
-Changing it invalidates the Direct-J plan. Unsupported JIT requests raise
-an error, not a silent fallback. Pair and density-weighted Schwarz screening
-are controlled by ``INTS_TOLERANCE`` (or the JK cutoff setter).
-Density-dependent screening can set a floor on the true CPKS residual:
-use a tighter integral cutoff than the requested response accuracy, and
-check convergence against a tighter cutoff (zero disables screening).
-Unlike K, J depends only on the symmetric part of the density; this does
-not permit symmetrizing the density supplied to nonsymmetric Grid-K.
-Analytic Coulomb gradients for Direct-J are not implemented and raise an
-error rather than silently using DF-J derivatives.
-
-Direct-J + Grid-K removes the resident DF integral tensor, not every size
-limit in a SAPT calculation. At 10,000 AOs one dense FP64 AO matrix alone
-occupies 800,000,000 bytes; even a single-RHS CG staging tile contains
-several such matrices. The automatic tile's 256 MiB heuristic has a
-minimum of one RHS, so it is not a hard staging cap for large AO bases.
-Occupied/virtual solver vectors, XC fields, SCF diagonalization and
-separate SAPT/dispersion intermediates also require memory. An end-to-end
-10,000-AO calculation therefore needs its own memory audit and measured
-validation; enabling these JK options alone does not establish that limit.
-
-Grid-K is a numerical quadrature approximation, not another density-fitting
-algorithm: converge the grid against the desired energy and CPKS residual
-accuracy. The nonsymmetric kernel preserves general signed response densities;
-it does not replace them by symmetric SCF densities. Analytic exchange
-gradients for this mode are not implemented and raise an error.
-
-Eligible dense one-irrep orbital transforms use FP64 cuBLAS on the shared
-cuEST stream. Multi-factor products retain intermediate matrices on the GPU.
-``CUEST_GEMM_MIN_DIM`` applies the same largest-link work threshold as the
-SAPT tensor chains (default 256; zero forces eligible nonempty products).
-Small, empty, and symmetry-blocked products retain native BLAS. The timer
-``cuEST CPSCF: cuBLAS`` identifies executed GPU transforms.
-
-For LDA/GGA CPKS, ``CUEST_XC true`` uses response density and potential
-contractions on the cuEST grid when the linked cuEST provides nonsymmetric
-XC densities. Functional derivatives are evaluated on the device with a
-CUDA-enabled LibXC, and otherwise on the host. Set ``CUEST_XC false``
-**before SCF** to retain the native CPU XC response grid and kernel.
-Native MGGA and VV10 response kernels remain unsupported and raise errors;
-this acceleration does not add CPKS support for M06, r²SCAN, or wB97M-V.
-By default the iterative solver and inter-build matrices remain on the host;
-enabling the backend alone does not guarantee a speedup for small systems.
-
-Set |globals__cuest_device_cg| to true to select the separate
-**device-resident preconditioned conjugate-gradient solver** for
-``Wavefunction.cphf_solve`` and SAPT monomer response. MO vectors, full Fock
-panels, AO pseudodensities, J/K/XC contractions, vector updates, and dot-product
-results remain on the GPU during iteration. The host schedules kernels and
-reads only residual/status scalars; RHS upload and solution download occur
-outside the iterative loop. UKS alpha/beta response is solved as a coupled
-equation, and a fresh Hessian action certifies the true final residual rather
-than trusting only the recursively updated residual.
-
-This opt-in requires a cuEST build with CUDA NVRTC and driver support,
-``SAVE_JK true``, an initialized cuEST JK object, C1 symmetry, positive
-orbital-gap preconditioning, a positive-definite response Hessian (a stable
-SCF reference), and RHF/RKS or UHF/UKS. A positive orbital gap alone does not
-establish SCF stability; detected nonpositive curvature raises an error.
-DFT additionally requires
-``CUEST_XC true`` selected before SCF and a compatible final LDA/GGA GPU grid.
-Reference XC derivatives are prepared once per solve (on the host when CUDA
-LibXC is unavailable), then retained on the device. MGGA, VV10, fractional
-occupations, UKS GRAC kernels, and external/PCM/DDX/PE response contributions
-are rejected explicitly. Unsupported cases do not silently fall back to the
-host solver. The default remains false.
-
-``Wavefunction.cphf_device_stats()`` reports setup/iteration/total timings,
-operator calls, the final relative residual, and explicit solver transfer
-byte counters. The setup upload counter covers solver vectors and
-orbital/Fock panels, not XC reference preparation or SDK-internal transfers.
-Measure total solve time as well as iteration time: preparation and kernel
-compilation can dominate small problems, so no fixed speedup is guaranteed.
-
-For bottleneck diagnosis, |globals__cuest_response_profile| adds shared-stream
-fences and separates J, K, XC, orbital transforms, and CG updates in
-``timer.dat`` for both solvers. These synchronized timings deliberately
-perturb execution; disable this option for unperturbed speedup measurements.
-|globals__cuest_response_batch_size| limits simultaneous resident densities
-per SDK call. Zero uses the full AO tile; one uses serial SDK calls without
-moving response matrices to the host. This isolates batching efficiency from
-device residency while retaining the same J/K operator.
-
-|globals__cuest_response_tile_size| separately controls the resident AO
-staging tile: zero retains the automatic 256 MiB staging budget and
-eight-RHS cap; values one through eight explicitly bound the tile. A larger
-forced tile may use more memory and is not guaranteed to be faster.
-Only real densities in a partial final tile are submitted to cuEST. UKS
-retains the fixed alpha/beta storage pitch, so padding is skipped separately
-for each spin, not mistaken for another physical RHS. All full/partial
-workspace shapes are queried before iteration. ``cphf_device_stats()``
-reports ``ao_rhs_tile``, ``jk_density_slots_submitted``,
-``jk_padding_slots_avoided``, ``jk_exchange_density_slots_submitted``,
-``jk_coulomb_calls``, and ``jk_exchange_calls`` to audit actual SDK call
-arguments. DF-K with an empty occupied spin submits no exchange density
-for that spin. These counts do not imply a measured speedup.
-
-The response-only |globals__cuest_response_symmetric_k| optimization (default
-true, active only for device-CG Grid-K) uses
-the fact that CPKS consumes :math:`K(D)+K(D)^T`, rather than general
-:math:`K(D)`. With :math:`D_s=(D+D^T)/2`, the cuEST operator-symmetry
-restoration gives
-:math:`K(D)+K(D)^T=2K_{\mathrm{sym}}(D_s)`. The signed symmetric density
-is formed on device for exchange only; J and XC keep their original
-inputs. This avoids the second Grid-K build otherwise required for a
-nonsymmetric density. It does **not** change general JK results or
-substitute a positive-semidefinite DF exchange kernel for a signed response.
-
-
-cuEST SAD routing and SCF lifecycle timings
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-In builds with cuEST support, ``USE_CUEST true`` and ``SCF_TYPE DF`` route
-molecular J/K through cuEST. With |globals__cuest_sad| (default true), the
-atomic J/K builds used by SAD, SADNO, HUCKEL, and MODHUCKEL
-guesses also use cuEST, including the internal and OpenOrbitalOptimizer SAD
-solvers. |globals__cuest_gridk| also selects Grid-K for these cuEST atomic
-builds. The atomic calculations retain bare HF exchange and their original
-occupations and convergence criteria. The SAD fitting basis must be spherical;
-the driver constructs it that way even for Cartesian orbital functions.
-Explicit non-DF |scf__sad_scf_type| settings retain the CPU direct builder.
-The default GPU route uses cuEST pair screening. Explicit CPU screening modes
-other than ``SCHWARZ``, nonpositive integral tolerance, custom
-``DF_FITTING_CONDITION``, or Cartesian fitting functions retain CPU atomic
-J/K rather than silently ignoring those contracts. GPU runtime failures are
-reported as errors, not retried on CPU.
-``CUEST_SAD false`` keeps atomic J/K on CPU without disabling molecular GPU
-J/K. This is an important comparison control: tiny atomic calculations may
-cost more to initialize and transfer than the GPU saves. With ``SAD_PRINT``
-enabled, ``SAD J/K backend`` identifies the selected atomic builder.
-
-The hierarchical ``timer.dat`` report includes ``SCF: Driver`` and nested
-regions for wavefunction construction, functional setup, native constructors,
-auxiliary/SAD basis construction, initialization, iterations, finalization,
-properties, and checkpoint writes. Initialization separates JK factory,
-memory estimates, JK initialization, and collocation-cache construction;
-finalization separates native cleanup, variable publication, and cache release.
-Passed-in JK objects are still reused: no ``SCF: JK initialize`` call is
-recorded for such a reuse. The existing ``HF: Guess`` / ``SAD Guess`` timers
-measure the atomic-guess work; nested atomic timers remain suppressed.
-
-These regions include both Python and native work. Compute exclusive time by
-subtracting only immediate children; summing nested timers double counts work.
-Neither an SCF residual nor a GPU-backed wall-time region measures interpreter
-time or device occupancy. For those questions use native-aware sampling and
-GPU tracing alongside the timer tree. Set ``BENCH 1`` to print cuEST's detailed
-per-build J/K timing line; normal runs omit that high-frequency output.
-
-Repeated atoms reuse parsed basis-file entries within a single basis
-construction. Each assignment receives independent shell data, and the cache
-ends with that construction, so custom definitions and pure/cartesian choices
-are re-read on subsequent builds. This reduces host setup work on both CPU
-and GPU routes without retaining whole basis objects across SCFs.
-
-Benchmark paired fresh-process CPU/GPU runs on the same source, hardware
-allocation, precision, basis, grid, and convergence settings. Report absolute
-time as well as speedup, using several repeats and a size ladder: small systems
-test correctness and overhead, while larger peptide/nanotube and protein-like
-systems test throughput and memory scaling. Keep GRAC seeding, delta-HF,
-dispersion and induction choices fixed. In particular, ``INDUCTION_TYPE NONE``
-with delta-HF enabled still includes the three HF SCFs, but not explicit
-CPHF/CPKS response.
 
 
 Approximate SAPT Decomposition of DFT-D Methods
@@ -993,17 +761,20 @@ Basic Keywords for SAPT(DFT)
 .. include:: autodir_options_c/sapt__sapt_dft_induction_type.rst
 .. include:: autodir_options_c/sapt__sapt_dft_exch_disp_scale_scheme.rst
 .. include:: autodir_options_c/sapt__sapt_dft_grac_compute.rst
+.. include:: autodir_options_c/sapt__sapt_dft_grac_shift_only.rst
 .. include:: autodir_options_c/sapt__sapt_dft_do_ddft.rst
 .. include:: autodir_options_c/sapt__sapt_dft_do_disp.rst
-.. include:: autodir_options_c/sapt__sapt_dft_use_einsums.rst
 
 Advanced Keywords for SAPT(DFT)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. include:: autodir_options_c/sapt__sapt_dft_functional.rst
+.. include:: autodir_options_c/sapt__sapt_dft_grac_basis.rst
+.. include:: autodir_options_c/sapt__sapt_dft_grac_use_ext_pot.rst
 .. include:: autodir_options_c/sapt__sapt_dft_do_hybrid.rst
 .. include:: autodir_options_c/sapt__sapt_dft_exch_disp_fixed_scale.rst
 .. include:: autodir_options_c/sapt__sapt_dft_mp2_disp_alg.rst
+.. include:: autodir_options_c/sapt__sapt_dft_do_fsapt.rst
 .. include:: autodir_options_c/sapt__sapt_quiet.rst
 
 

@@ -11,9 +11,9 @@ scf_iterator = importlib.import_module("psi4.driver.procrouting.scf_proc.scf_ite
 pytestmark = [pytest.mark.psi, pytest.mark.api, pytest.mark.quick]
 
 
-@pytest.mark.parametrize("option", ["CUEST_GRIDK", "CUEST_DIRECTJ", "CUEST_DEVICE_CG", "CUEST_RESPONSE_PROFILE", "CUEST_DIIS"])
-def test_cuest_gridk_option_default(option):
-    """Register the opt-in even in CPU-only builds; DF-K remains the default."""
+@pytest.mark.parametrize("option", ["CUEST_DEVICE_CG", "CUEST_RESPONSE_PROFILE", "CUEST_DIIS"])
+def test_cuest_opt_in_defaults(option):
+    """Register the CUDA SAPT(DFT) opt-in flags even in CPU-only builds."""
     psi4.core.clean_options()
     assert not psi4.core.get_global_option(option)
     try:
@@ -35,20 +35,14 @@ def test_cuest_response_symmetric_k_default():
 
 def test_cuest_response_tuning_defaults():
     psi4.core.clean_options()
-    assert psi4.core.get_global_option("CUEST_DIRECTJ_JIT") == "DEFAULT"
     assert psi4.core.get_global_option("CUEST_RESPONSE_TILE_SIZE") == 0
     assert psi4.core.get_global_option("CUEST_GRIDK_WORKSPACE_MB") == 256
     assert psi4.core.get_global_option("CUEST_DIIS_MAX_MEMORY_MB") == 32000
     try:
-        for policy in ("ON", "OFF", "DEFAULT"):
-            psi4.set_options({"cuest_directj_jit": policy})
-            assert psi4.core.get_global_option("CUEST_DIRECTJ_JIT") == policy
         psi4.set_options({"cuest_response_tile_size": 2})
         assert psi4.core.get_global_option("CUEST_RESPONSE_TILE_SIZE") == 2
         psi4.set_options({"cuest_gridk_workspace_mb": 64})
         assert psi4.core.get_global_option("CUEST_GRIDK_WORKSPACE_MB") == 64
-        with pytest.raises((RuntimeError, psi4.ValidationError)):
-            psi4.set_options({"cuest_directj_jit": "AUTO"})
     finally:
         psi4.core.clean_options()
 

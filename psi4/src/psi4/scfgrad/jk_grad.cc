@@ -93,6 +93,8 @@ std::shared_ptr<JKGrad> JKGrad::build_JKGrad(int deriv, std::shared_ptr<MintsHel
 {
     Options& options = Process::environment.options;
 
+    if (CompositeJK::is_cuest_type(options.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK.");
     if (options.get_str("SCF_TYPE").find("DF") != std::string::npos && !options.get_bool("USE_CUEST")) {
         DFJKGrad* jk = new DFJKGrad(deriv, mints);
 
@@ -762,7 +764,6 @@ void DFJKGrad::build_UV_terms() {
     // => Memory Constraints <= //
 
     int max_rows;
-    size_t effective_memory = memory_ - 1L * naux * naux;
     size_t row_cost = 2L * na * (size_t)na;
     size_t rows = memory_ / row_cost;
     rows = (rows > naux ? naux : rows);
@@ -2448,7 +2449,6 @@ std::map<std::string, std::shared_ptr<Matrix>> DirectJKGrad::compute1(
     double** Dap = Da_->pointer();
     double** Dbp = Db_->pointer();
 
-    size_t computed_shells = 0L;
     // shell pair blocks
     auto blocksPQ = ints[0]->get_blocks12();
     auto blocksRS = ints[0]->get_blocks34();
@@ -2756,7 +2756,6 @@ std::map<std::string, std::shared_ptr<Matrix>> DirectJKGrad::compute2(
     double** Dap = Da_->pointer();
     double** Dbp = Db_->pointer();
 
-    size_t computed_shells = 0L;
     // shell pair blocks
     auto blocksPQ = ints[0]->get_blocks12();
     auto blocksRS = ints[0]->get_blocks34();
@@ -3171,12 +3170,15 @@ void cuESTJKGrad::print_header() const {
 }
 void cuESTJKGrad::compute_gradient() {
     if (!do_J_ && !do_K_ && !do_wK_) return;
-    if (do_J_ && std::dynamic_pointer_cast<cuESTJK>(jk_)->uses_directj())
-        throw PSIEXCEPTION("Analytic Coulomb gradients with CUEST_DIRECTJ are not implemented; "
-                           "set CUEST_DIRECTJ false before SCF or use numerical derivatives.");
-    if ((do_K_ || do_wK_) && std::dynamic_pointer_cast<cuESTJK>(jk_)->uses_gridk())
-        throw PSIEXCEPTION("Analytic exchange gradients with CUEST_GRIDK are not implemented; "
-                           "set CUEST_GRIDK false before SCF or use numerical derivatives.");
+    {
+        auto cuest_jk = std::dynamic_pointer_cast<cuESTJK>(jk_);
+        if (cuest_jk && do_J_ && cuest_jk->uses_directj())
+            throw PSIEXCEPTION("Analytic Coulomb gradients with CUEST_J_BUILD DIRECT are not implemented; "
+                               "set CUEST_J_BUILD DF before the SCF or use numerical derivatives.");
+        if (cuest_jk && (do_K_ || do_wK_) && cuest_jk->uses_gridk())
+            throw PSIEXCEPTION("Analytic exchange gradients with CUEST_K_BUILD GRID, GRID_FIT or GRID_RAW are not implemented; "
+                               "set CUEST_K_BUILD DF before the SCF or use numerical derivatives.");
+    }
 
     if (!(Ca_ && Cb_ && Da_ && Db_ && Dt_)) throw PSIEXCEPTION("Occupation/Density not set");
 
@@ -3191,7 +3193,7 @@ void cuESTJKGrad::compute_gradient() {
         gradients_["Exchange"] = std::make_shared<Matrix>("Exchange Gradient", natom, 3);
     }
     if (do_wK_) {
-        throw PSIEXCEPTION("cuESTJKGrad does not support range-separated exchange");
+        gradients_["Exchange,LR"] = std::make_shared<Matrix>("Exchange,LR Gradient", natom, 3);
     }
 
     // => Sizing <= //

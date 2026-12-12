@@ -28,7 +28,9 @@
 """
 The SCF iteration functions
 """
+import math
 import os
+import time
 
 import numpy as np
 
@@ -36,8 +38,9 @@ from psi4 import core
 
 from ... import p4util
 from ...constants import constants
-from ...p4util.exceptions import SCFConvergenceError, ValidationError
+from ...p4util.exceptions import PsiException, SCFConvergenceError, ValidationError
 from ..solvent.efp import get_qm_atoms_opts, modify_Fock_induced, modify_Fock_permanent
+from . import otr_proc
 
 #import logging
 #logger = logging.getLogger("scf.scf_iterator")
@@ -55,16 +58,30 @@ from ..solvent.efp import get_qm_atoms_opts, modify_Fock_induced, modify_Fock_pe
 #    self.iterations(e_conv=1.e-5, d_conv=1.e-4)
 
 
-@p4util.timer("SCF: Release collocation")
-def _release_collocation_cache(self):
-    """Free the DFT collocation cache held by this wavefunction's V_potential.
+def _release_diis_file(self):
+    """Delete this wavefunction's on-disk DIIS subspace when the SCF fails.
 
-    The cache is sized from the *whole* memory budget (see scf_initialize), so it
-    must be released as soon as the SCF is done with it -- including when the SCF
-    fails, since a non-converged SCF never reaches finalize_energy().
+    finalize() normally deletes PSIF_LIBDIIS, but a non-converged SCF never reaches it, so
+    the file stays on disk. The next SCF in the same process reopens it and writes entries
+    with the same names; if its matrices are larger, PSIO refuses to grow an entry into
+    its neighbour and dies with PSIO_ERROR 18 (Incorrect block end address).
     """
+    if self.initialized_diis_manager_:
+        self.diis_manager_.delete_diis_file()
+        self.diis_manager_ = None
+        self.initialized_diis_manager_ = False
+
+
+def _release_collocation_cache(self):
+    """Release this wavefunction's grid cache, including on SCF failure."""
     if self.V_potential():
         self.V_potential().clear_collocation_cache()
+
+
+def _release_dft_workspaces(self):
+    """Keep the potential usable, but release scratch between SCFs."""
+    if self.V_potential():
+        self.V_potential().release_workspaces()
 
 
 @p4util.timer("SCF: Compute energy")
@@ -85,11 +102,13 @@ def scf_compute_energy(self):
         with p4util.OptionsStateCM(['SCF_TYPE']):
             core.set_global_option('SCF_TYPE', 'DF')
             self.initialize()
+            core.release_freed_memory()
             try:
                 self.iterations()
             except SCFConvergenceError:
+                _release_cuest_diis(self)
                 self.finalize()
-                _release_collocation_cache(self)
+                _release_dft_workspaces(self)
                 raise SCFConvergenceError("""SCF DF preiterations""", self.iteration_, self, 0, 0)
             except BaseException:
                 _release_cuest_diis(self)
@@ -102,8 +121,11 @@ def scf_compute_energy(self):
         self.initialize_jk(self.memory_jk_)
     else:
         self.initialize()
+    # Return freed integral/guess scratch before allocating iteration workspaces.
+    core.release_freed_memory()
     self.iteration_energies = []
 
+    _t_iter_start = time.perf_counter()
     try:
         self.iterations()
     except SCFConvergenceError as e:
@@ -114,8 +136,12 @@ def scf_compute_energy(self):
             # energy = 0.0
             # A P::e fn to either throw or protest upon nonconvergence
             # die_if_not_converged()
+            # Release the DIIS scratch file and DFT workspaces, which otherwise outlive this
+            # wavefunction and collide with the next SCF in the process.
             _release_cuest_diis(self)
-            _release_collocation_cache(self)
+            _release_diis_file(self)
+            _release_dft_workspaces(self)
+            self.finalize()
             raise e
         else:
             core.print_out("  Energy and/or wave function did not converge, but proceeding anyway.\n\n")
@@ -125,11 +151,19 @@ def scf_compute_energy(self):
     else:
         core.print_out("  Energy and wave function converged.\n\n")
 
+    _t_final_start = time.perf_counter()
     try:
         scf_energy = self.finalize_energy()
     except BaseException:
         _release_cuest_diis(self)
         raise
+    _t_final_end = time.perf_counter()
+
+    core.print_out("\n  ==> SCF Phase Timing <==\n\n")
+    core.print_out("    Iterations:      %7.3fs\n" % (_t_final_start - _t_iter_start))
+    core.print_out("    Finalize:        %7.3fs\n" % (_t_final_end - _t_final_start))
+    core.print_out("\n")
+
     return scf_energy
 
 
@@ -139,8 +173,6 @@ def _release_cuest_diis(self):
         try:
             self.diis_manager_.delete_diis_file()
         except Exception as error:
-            # Preserve the original SCF failure, but never report failed cleanup
-            # as a successful resource release.
             if not hasattr(self, "_cuest_diis_stats"):
                 self._cuest_diis_stats = {}
             self._cuest_diis_stats["cleanup_failed"] = 1
@@ -160,17 +192,9 @@ def _build_jk(wfn, memory):
 
 
 def _resident_doubles():
-    """What this process is actually holding right now, in doubles, or None off Linux.
+    """Return RSS in doubles, or None when unavailable.
 
-    ``memory_committed()`` only knows about the stores that declare themselves -- an
-    in-core (Q|mn), a collocation cache -- and that is less than the process is holding.
-    The rest is the holes glibc leaves behind: a released cache is tens of thousands of
-    small matrices, so ``malloc_trim`` can hand back the free tops of the arenas but not
-    a hole with a live allocation above it.  An SCF that divides up
-    ``setting - committed`` therefore hands out memory the process has already spent;
-    measured at 1.5 GiB by the last SCF of a SAPT(DFT) job, enough to put the peak over
-    the declaration even though every printed grant fit.  VmRSS is what a cgroup kills
-    on, so budget against that when we can read it.
+    RSS includes allocations and allocator overhead absent from the memory ledger.
     """
     try:
         with open("/proc/self/statm") as fh:
@@ -180,40 +204,24 @@ def _resident_doubles():
     return resident_pages * os.sysconf("SC_PAGE_SIZE") / 8
 
 
-@p4util.timer("SCF: Memory reserve")
 def _scf_memory_reserve(wfn):
-    """Estimate, in doubles, what this SCF will spend *outside* the two budgets it hands out.
+    """Estimate memory outside the JK and collocation grants, in doubles.
 
-    ``scf_initialize`` divides the memory setting between the JK and the DFT collocation
-    cache, but those are not the only two consumers.  The SCF matrices, the grid itself,
-    the per-thread point-function scratch and the JK's own per-call transients are all
-    paid for out of whatever the split happens to leave behind, and none of them is
-    declared to the memory ledger.  That residue is what ``SCF_MEM_SAFETY_FACTOR`` has
-    really been covering, and a fixed fraction of a user-chosen number is the wrong shape
-    for it: the transient term grows as naux*nocc*nbf while the fraction stays put, so
-    the factor is wasteful on small jobs and too small on exactly the large ones where
-    running out of memory is most expensive.
-
-    Every input below is known before a single integral is computed, so this can run
-    before the budget is divided.  The coefficients come from per-stage high-water
-    measurements on eight systems (nanotube and peptide dimers, cc-pVDZ through
-    aug-cc-pVTZ, 4-32 threads); see ~/docs/saptdft-memory.html for the derivations.
+    Reserve for SCF matrices, the grid, and thread-local workspaces before
+    splitting the budget. The empirical coefficients are not hard bounds.
     """
     nbf = wfn.basisset().nbf()
     nthread = core.get_num_threads()
 
-    # Columns of C that the JK is handed: one set of occupieds if the densities are
-    # constrained equal, alpha and beta separately otherwise.
+    # Count both occupied sets only when alpha and beta densities differ.
     nocc = max(1, wfn.nalpha())
     if not wfn.same_a_b_dens():
         nocc += wfn.nbeta()
 
-    # Interpreter, library statics and per-thread scratch that no module declares.  Flat
-    # at 0.21 GiB across every probe, plus ~0.9 MB per thread of OpenMP/BLAS stacks.
+    # Estimated interpreter/library footprint and per-thread stacks.
     base = (0.21 * 1024**3 + 0.9e6 * nthread) / 8
 
-    # The nbf^2 matrices an SCF holds: H, S, X, Fa/Fb, Ca/Cb, Da/Db, Va/Vb and friends,
-    # plus two DIIS vectors (error and target) per subspace entry.
+    # SCF matrices plus error/target pairs for each DIIS entry.
     matrices = float(nbf**2 * (12 + 2 * core.get_option("SCF", "DIIS_MAX_VECS")))
 
     # Grid storage and the point-function scratch.  Both are zero for a grid-less SCF.
@@ -228,21 +236,13 @@ def _scf_memory_reserve(wfn):
         # BlockOPoints: x/y/z/w per point (32 B), plus a local-function map per block
         # (26 B per function held), plus ~4 MB/thread of libxc workspace.
         grid_mem = (32.0 * grid.npoints() + 26.0 * nblocks * max_functions + 4.0e6 * nthread) / 8
-        # PointFunctions basis/point values, per thread.  The fit is for a GGA (phi and
-        # three gradient components); an LDA needs a quarter of it, a meta-GGA 2.5x.
+        # Scale the GGA point-function workspace estimate for LDA and meta-GGA.
         ansatz_scale = {0: 0.25, 1: 1.0, 2: 2.5}.get(vbase.functional().ansatz(), 1.0)
         points_mem = ansatz_scale * nthread * (3.38 * max_points * max_functions +
                                                1.887 * max_functions**2)
 
-    # compute_JK's per-call buffers, but only the part that lands outside the JK's grant.
-    # The large ones -- DFHelper's T1/T2 and DiskDFJK's E_left/E_right/Q_temp, which scale
-    # as naux*nocc*nbf -- are blocked against the grant itself (Qshell_blocks_for_JK_build,
-    # DiskDFJK::max_rows), so charging them here as well counted them twice: the omol25
-    # SAPT(DFT) dHF dimer was told it needed 136 GiB and peaked at 54.9.  What escapes the
-    # grant is the BLAS/libint working set on top of those blocks, plus the per-thread C
-    # buffers.  Over 45 SCFs in five such jobs (24 threads, grants of 27-83 GiB, MemDFJK and
-    # DiskDFJK) the high-water above base + grant + cache + the terms above never exceeded
-    # 0.16 * naux*nocc*nbf; 0.2 keeps that as a margin.
+    # Reserve only work outside the JK grant: BLAS/libint and per-thread buffers.
+    # DFHelper/DiskDFJK already block their large intermediates against that grant.
     scf_type = core.get_global_option("SCF_TYPE").upper()
     naux = 0
     if "DF" in scf_type and "+" not in scf_type:
@@ -279,8 +279,7 @@ def initialize_jk(self, memory, jk=None):
     jk.set_omega_alpha(functional.x_alpha())
     jk.set_omega_beta(functional.x_beta() if functional.is_x_lrc() else 0.0)
 
-    with p4util.timer("SCF: JK native initialize"):
-        jk.initialize()
+    jk.initialize()
     jk.print_header()
 
 
@@ -289,50 +288,27 @@ def scf_initialize(self):
     """Specialized initialization, compute integrals and does everything to prepare for iterations"""
     from ..cuest_diis import validate_cuest_diis
     validate_cuest_diis(self)
+    _t_init_start = time.perf_counter()
 
     # Figure out memory distributions
 
-    # Get memory in terms of doubles.  The memory setting describes an empty process, but
-    # an SCF is often started with earlier wavefunctions still alive -- SAPT(DFT) holds the
-    # dimer and both monomers, and a GRAC shift holds the neutral while the cation runs --
-    # whose JK integrals and collocation caches are already spending it.  Divide up what is
-    # actually left instead of handing out the whole setting again.  Our own cache, if this
-    # wavefunction has one from a previous SCF, would otherwise be double-counted against
-    # us; drop it only on a first attempt, which is the only case that rebuilds it below.
+    # Budget in doubles, subtracting stores held by other live wavefunctions.
+    # Drop our own cache only when this attempt will rebuild it.
     if self.attempt_number_ == 1:
         _release_collocation_cache(self)
-    # Return whatever the caches we just dropped were still holding before measuring, so
-    # that recoverable arena space is not mistaken for memory this SCF cannot have.
-    with p4util.timer("SCF: Reclaim memory"):
-        core.release_freed_memory()
-        committed_memory = core.memory_committed()
-        resident_memory = _resident_doubles()
+    # Trim freed arenas before measuring resident overhead.
+    core.release_freed_memory()
+    committed_memory = core.memory_committed()
+    resident_memory = _resident_doubles()
     unclaimed_memory = max(0.0, (core.get_memory() / 8) - committed_memory)
 
-    # Set aside the undeclared-but-mandatory part before dividing up the rest.  Without
-    # this the JK and the cache are handed a fraction of the whole setting and everything
-    # else -- SCF matrices, grid, JK transients -- has to fit in the rounding error, which
-    # is why a job whose printed JK estimate fits its allocation can still be killed.  The
-    # reserve is capped at half the budget so that an under-declared run degrades into an
-    # out-of-core JK (which DFHelper handles) rather than a zero grant.
+    # Reserve working memory before splitting the remainder between JK and cache.
     reserve_terms = _scf_memory_reserve(self)
-    # The interpreter-and-libraries term is resident before psi4 allocates anything, so it
-    # is not part of what the memory keyword describes -- that keyword has always sized the
-    # big arrays, not the process.  Subtracting it from the budget would silently take a
-    # fifth of a gigabyte away from every job that declares a small one, which is enough to
-    # push a Cholesky or in-core DF JK under the floor it needs to start.  It is still real
-    # memory, so it is still counted against the cache ceiling below and in the advice about
-    # how much this SCF actually needs; it just is not taken out of the split.
+    # Interpreter overhead affects RSS and the cache ceiling, not the array budget.
     process_reserve = reserve_terms["base"]
     reserve_total = sum(reserve_terms.values()) - process_reserve
 
-    # What the process is resident for beyond both the stores that declared themselves and
-    # the interpreter we just reserved for: the holes glibc leaves where a released cache
-    # used to be, the matrices and grids of wavefunctions that are still alive, and anything
-    # else in this process that never announced itself.  It caps the cache below, and when the
-    # declaration is a real budget it is also held back from the split; it is never taken from
-    # a nominal one, where a job that declares a megabyte to force an out-of-core algorithm
-    # would be handed nothing at all.
+    # Account for resident allocations and fragmentation outside the ledger.
     if resident_memory is None:
         overhead_memory = 0.0
     else:
@@ -340,27 +316,17 @@ def scf_initialize(self):
     held_memory = committed_memory + overhead_memory
 
     resident_hold = 0.0
-    if reserve_total >= unclaimed_memory:
-        # The declaration is smaller than the parts of this SCF that are not negotiable, so
-        # it is not a budget at all -- a test that asks for two megabytes to force a disk
-        # algorithm, say.  Holding a reserve back cannot make such a job fit; it only pushes
-        # the JK under the floor its out-of-core algorithm needs to start.  Hand over the
-        # whole (fictional) budget and let the JK pick the smallest algorithm it has.
+    if committed_memory == 0 and reserve_total + process_reserve >= unclaimed_memory:
+        # Preserve nominal tiny budgets used to force disk algorithms.
+        # Retained stores must not disable the next SCF's working reserve.
         reserve_memory = 0.0
     else:
         reserve_memory = min(reserve_total, 0.5 * unclaimed_memory)
-        # A real budget also has to cover what is already resident without a ledger entry.
-        # The JK never sees that memory and an out-of-core DiskDFJK fills whatever it is
-        # granted: the SAPT(DFT) monomers in the dimer basis start with 9 GiB of it, which
-        # an oversized JK-transient term used to cover by accident.  Same half cap.
+        # Cap the combined reserve at half the available budget to leave JK room.
         resident_hold = min(overhead_memory, max(0.0, 0.5 * unclaimed_memory - reserve_memory))
 
-    # With an absolute reserve subtracted, the factor is only residual slop, so the 0.75
-    # default is far too conservative; honour it if the user set it, otherwise use 0.95.
-    # When the reserve was not taken, nothing else is held back, and 0.95 hands an
-    # out-of-core DiskDFJK -- which really does fill its grant -- the whole setting: the
-    # SAPT(DFT) dHF dimer got 60.8 GiB of a 64 GiB job and was killed where the 0.75
-    # default had given it 48 GiB and finished.  Keep the default there.
+    # Honor an explicit safety factor. Use 0.95 with a reserve; otherwise retain
+    # the configured default so an out-of-core JK still leaves working headroom.
     if core.has_option_changed("SCF", "SCF_MEM_SAFETY_FACTOR"):
         safety_factor = core.get_option("SCF", "SCF_MEM_SAFETY_FACTOR")
     elif reserve_memory == 0.0 and reserve_total > 0.0:
@@ -390,25 +356,13 @@ def scf_initialize(self):
         jk = _build_jk(self, total_memory)
 
     if initialize_jk_obj:
-        # What this SCF is about to allocate for a JK of its own.  DiskJK, DirectJK and
-        # CompositeJK all return 0 here because they cannot predict their footprint; that
-        # means "unknown", not "nothing", so the remainder is not the cache's to take --
-        # treating it that way is what lets an out-of-core SCF claim a *larger* collocation
-        # cache than the DF one it was meant to be cheaper than.
-        with p4util.timer("SCF: JK estimate"):
-            jk_size = jk.memory_estimate()
+        # A zero estimate means unknown, not free memory for the cache.
+        jk_size = jk.memory_estimate()
         jk_size_known = jk_size > 0
     else:
-        # A re-used JK's integrals are already counted in committed_memory, but the buffers it
-        # allocates on every build are not.  A MemDFJK on its disk algorithm (SCF_SUBTYPE
-        # OUT_OF_CORE, or AUTO when the AOs do not fit) holds nothing in core and sizes its
-        # (Q|mn) blocks and M/T/C buffers from its whole grant on every build, so treating it
-        # as free hands that grant to the cache a second time: the second SCF of a GRAC pair,
-        # and monomer B after monomer A, then cached the full grid on top of a 70 GiB JK and
-        # were killed in their first iteration.  Charge what the JK may still allocate.  JKs
-        # that cannot predict their footprint report 0 and keep the old treatment.
-        with p4util.timer("SCF: JK estimate"):
-            reused_jk_predictable = jk.memory_estimate() > 0
+        # Reused integrals are already in the ledger; charge the remaining grant
+        # for per-call buffers. Preserve prior handling for unknown JK footprints.
+        reused_jk_predictable = jk.memory_estimate() > 0
         if reused_jk_predictable:
             jk_size = max(0, jk.memory() - jk.memory_held())
         else:
@@ -427,13 +381,8 @@ def scf_initialize(self):
     if collocation_memory > collocation_size:
         collocation_memory = collocation_size
 
-    # Keep the cache under what is actually left of the declaration once the undeclared
-    # residue is counted.  Everything else in this SCF is sized by the problem; the cache is
-    # the only part that can be asked to take less, and it is what pushed the peak past the
-    # declaration when fragmentation reached a GiB and a half by the last SCF of a SAPT(DFT)
-    # job.  This is a ceiling rather than a subtraction on purpose: a job with headroom to
-    # spare keeps its whole cache, and with no residue to account for the safety factor
-    # already holds the split below this line, so nothing changes.  The JK keeps its budget.
+    # Reduce only the cache when resident overhead exhausts headroom.
+    # Withheld cache memory must not be reassigned to JK.
     cache_ceiling = safety_factor * max(
         0.0, (core.get_memory() / 8) - held_memory - process_reserve - reserve_memory - jk_size)
     withheld_memory = max(0.0, collocation_memory - cache_ceiling)
@@ -442,15 +391,8 @@ def scf_initialize(self):
     # Set constants
     self.iteration_ = 0
     self.memory_jk_ = int(total_memory - collocation_memory - withheld_memory)
-    # When the cache takes everything above the JK's own estimate, the line above is
-    # total_memory - (total_memory - jk_size), which is jk_size only up to the rounding
-    # of two float subtractions -- and int() then truncates, so the JK can be handed one
-    # double less than the size it just asked for.  DFHelper and CDJK both treat that as
-    # "not enough memory to do in-core" and throw, which turns a grant that is exactly
-    # right into a fatal error.  Never hand the JK less than it reported it needs -- but
-    # only when that need fits the budget.  An out-of-core DiskDFJK reports its in-core
-    # size, which can be larger than the whole setting; flooring at it then gave the JK
-    # 108 GiB of a 96 GiB job, which it sized its blocks from and was killed.
+    # Avoid rounding one double below a fitting estimate. Never raise a disk
+    # grant to an in-core estimate larger than the available budget.
     if jk_size_known and 0 < jk_size <= total_memory:
         self.memory_jk_ = max(self.memory_jk_, int(jk_size))
     self.memory_collocation_ = int(collocation_memory)
@@ -481,8 +423,7 @@ def scf_initialize(self):
                 "not taken" if reserve_memory == 0.0 else "capped at half the remaining budget"))
         if initialize_jk_obj:
             core.print_out("    JK allocation                   {:11.3f} [GiB]\n".format(gib(self.memory_jk_)))
-        # A re-used JK keeps the grant it was built with and never sees memory_jk_, so show
-        # what it may still allocate per build, which is what the split above charged for it.
+        # A reused JK retains its original grant; report its unheld portion.
         elif reused_jk_predictable:
             core.print_out("    Re-used JK working budget       {:11.3f} [GiB]  of {:.3f} [GiB] granted\n".format(
                 gib(jk_size), gib(jk.memory())))
@@ -494,9 +435,12 @@ def scf_initialize(self):
                 gib(self.memory_collocation_), gib(collocation_size)))
 
         if jk_size_known:
-            # jk_size is what a JK built here will allocate; for a re-used one it is what
-            # it may still allocate beyond the integrals already inside committed_memory.
-            required = held_memory + process_reserve + reserve_memory + jk_size
+            # A new out-of-core JK uses its grant, not its larger in-core estimate.
+            jk_charged = jk_size
+            jk_out_of_core = initialize_jk_obj and jk_size > self.memory_jk_
+            if jk_out_of_core:
+                jk_charged = self.memory_jk_
+            required = held_memory + process_reserve + reserve_memory + jk_charged
             peak = required + self.memory_collocation_
             core.print_out("    Estimated peak                  {:11.3f} [GiB]\n".format(gib(peak)))
             core.print_out("    Minimum memory for this SCF     {:11.3f} [GiB]".format(gib(1.05 * required)))
@@ -504,6 +448,9 @@ def scf_initialize(self):
                 core.print_out("  {:.3f} [GiB] to also cache the grid".format(
                     gib(1.05 * required + collocation_size)))
             core.print_out("\n")
+            if jk_out_of_core:
+                core.print_out("      (JK out of core; {:.3f} [GiB] more would hold it in core)\n".format(
+                    gib(jk_size - jk_charged)))
         else:
             core.print_out("    Estimated peak                      unknown  {} cannot predict its footprint\n".format(
                 core.get_global_option("SCF_TYPE")))
@@ -531,36 +478,49 @@ def scf_initialize(self):
 
     # Initialize all integrals and perform the first guess
     if self.attempt_number_ == 1:
+        mints = core.MintsHelper(self.basisset())
+
+        _t0 = time.perf_counter()
         if initialize_jk_obj:
+            # Grid workers are not needed during integral construction.
+            _release_dft_workspaces(self)
             self.initialize_jk(self.memory_jk_, jk=jk)
+        _t1 = time.perf_counter()
         if self.V_potential():
-            with p4util.timer("SCF: Build collocation"):
-                self.V_potential().build_collocation_cache(self.memory_collocation_)
-        with p4util.timer("HF: Form core H"):
-            self.form_H()
+            self.V_potential().build_collocation_cache(self.memory_collocation_)
+        core.timer_on("HF: Form core H")
+        self.form_H()
+        core.timer_off("HF: Form core H")
+        _t2 = time.perf_counter()
 
         if efp_enabled:
             # EFP: Add in permanent moment contribution and cache
-            with p4util.timer("HF: Form Vefp"):
-                mints = core.MintsHelper(self.basisset())
-                verbose = core.get_option('SCF', "PRINT")
-                Vefp = modify_Fock_permanent(self.molecule(), mints, verbose=verbose - 1)
-                Vefp = core.Matrix.from_array(Vefp)
-                self.H().add(Vefp)
-                Horig = self.H().clone()
-                self.Horig = Horig
-                core.print_out("  QM/EFP: iterating Total Energy including QM/EFP Induction\n")
+            core.timer_on("HF: Form Vefp")
+            verbose = core.get_option('SCF', "PRINT")
+            Vefp = modify_Fock_permanent(self.molecule(), mints, verbose=verbose - 1)
+            Vefp = core.Matrix.from_array(Vefp)
+            self.H().add(Vefp)
+            Horig = self.H().clone()
+            self.Horig = Horig
+            core.print_out("  QM/EFP: iterating Total Energy including QM/EFP Induction\n")
+            core.timer_off("HF: Form Vefp")
 
-        with p4util.timer("HF: Form S/X"):
-            self.form_Shalf()
+        core.timer_on("HF: Form S/X")
+        self.form_Shalf()
+        core.timer_off("HF: Form S/X")
+        _t3 = time.perf_counter()
 
         core.print_out("\n  ==> Pre-Iterations <==\n\n")
 
         # force SCF_SUBTYPE to AUTO during SCF guess
         with p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]):
             core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
-            with p4util.timer("HF: Guess"):
+            core.timer_on("HF: Guess")
+            try:
                 self.guess()
+            finally:
+                core.timer_off("HF: Guess")
+        _t4 = time.perf_counter()
 
         # Print out initial docc/socc/etc data
         if self.get_print():
@@ -570,6 +530,16 @@ def scf_initialize(self):
                 self.print_preiterations(small=lack_occupancy)
             else:
                 self.print_preiterations(small=lack_occupancy)
+
+        _t5 = time.perf_counter()
+        core.print_out("\n  ==> SCF Init Timing <==\n\n")
+        core.print_out("    Pre-JK setup:    %7.3fs\n" % (_t0 - _t_init_start))
+        core.print_out("    JK init:         %7.3fs\n" % (_t1 - _t0))
+        core.print_out("    Form core H:     %7.3fs\n" % (_t2 - _t1))
+        core.print_out("    Form S/X:        %7.3fs\n" % (_t3 - _t2))
+        core.print_out("    SAD guess:       %7.3fs\n" % (_t4 - _t3))
+        core.print_out("    Print/other:     %7.3fs\n" % (_t5 - _t4))
+        core.print_out("    Total init:      %7.3fs\n\n" % (_t5 - _t_init_start))
 
     else:
         # We're reading the orbitals from the previous set of iterations.
@@ -583,25 +553,23 @@ def scf_initialize(self):
         self.functional().set_do_vv10(False)
         self.functional().set_lock(True)
 
-    # Print iteration header
-    is_dfjk = core.get_global_option('SCF_TYPE').endswith('DF')
-    diis_rms = core.get_option('SCF', 'DIIS_RMS_ERROR')
-    variable_screening = "DIRECT" in core.get_option('SCF', 'SCF_TYPE') and core.get_option('SCF', 'INCFOCK') and core.get_option('SCF', 'INCFOCK_VAR_INTS_TOL')
+    # Print iteration header. The column header comes later, from scf_iterate, once the
+    # orbital optimizer that will actually run is known.
     core.print_out("  ==> Iterations <==\n\n")
-    core.print_out("%s                        Total Energy        Delta E     %s |[F,P]|%s\n\n" %
-                   ("   " if is_dfjk else "", "RMS" if diis_rms else "MAX", "    Ints Tol" if variable_screening else ""))
 
 
 @p4util.timer("SCF: Iterations")
 def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
-    """Iterate SCF, requiring the requested final-grid evaluations after a switch.
-
-    The optional Python argument permits controlled policy experiments without
-    changing the registered C++ options. Ordinary callers retain minimum one.
-    """
+    """Iterate SCF, requiring the requested final-grid evaluations after a switch."""
     _validate_ooo_cuest(self)
+    # The thresholds this SCF converges to: those handed to iterations(), else the options.
+    if e_conv is None:
+        e_conv = core.get_option("SCF", "E_CONVERGENCE")
+    if d_conv is None:
+        d_conv = core.get_option("SCF", "D_CONVERGENCE")
 
     is_dfjk = core.get_global_option('SCF_TYPE').endswith('DF')
+    diis_rms = core.get_option('SCF', 'DIIS_RMS_ERROR')
     verbose = core.get_option('SCF', "PRINT")
     reference = core.get_option('SCF', "REFERENCE")
 
@@ -610,13 +578,31 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
     self.MOM_excited_ = _validate_MOM()
     self.diis_start_ = core.get_option('SCF', 'DIIS_START')
     damping_enabled = _validate_damping()
-    soscf_enabled = _validate_soscf()
     frac_enabled = _validate_frac()
-    efp_enabled = hasattr(self.molecule(), 'EFP')
+    soscf_enabled = _validate_soscf()
+    if soscf_enabled:
+        # refuse here what would otherwise die deep in C++
+        if reference == "CUHF":
+            raise ValidationError(
+                "Second-order SCF: no orbital Hessian is implemented for a CUHF reference.\n"
+                "     Please set SOSCF to false")
+        if self.functional().needs_xc() and (self.functional().is_meta()
+                                             or self.functional().needs_vv10()):
+            kind = "meta-GGA" if self.functional().is_meta() else "VV10"
+            raise ValidationError(
+                f"Second-order SCF: the {kind} exchange-correlation kernel cannot supply the\n"
+                "     rotated potential the orbital Hessian needs.\n"
+                "     Please set SOSCF to false")
+        if frac_enabled:
+            # FRAC_START changes occ through form_C but SOSCF doesn't notice and returns wrong E
+            # MOM is fine: it reassigns which orbitals are occupied, not how much, and internal SOSCF ok
+            raise ValidationError(
+                "Second-order SCF: fractional occupation varies the occupation during the\n"
+                "     SCF, which a second-order step, taken at fixed occupation, cannot follow.\n"
+                "     Please set SOSCF to false")
+    potentials = _python_applied_potentials(self)
+    efp_enabled = potentials["efp"]
     cosx_enabled = "COSX" in core.get_option('SCF', 'SCF_TYPE')
-    directjk_enabled = "DIRECT" in core.get_option('SCF', 'SCF_TYPE')
-    incfock_enabled = core.get_option('SCF', 'INCFOCK')
-    var_tol_enabled = core.get_option('SCF', 'INCFOCK_VAR_INTS_TOL')
     xc_initial = bool(self.V_potential() and self.V_potential().initial_grid())
     xc_switching = xc_initial
     self._xc_grid_switching = xc_switching
@@ -628,73 +614,110 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
     xc_switch_factor = core.get_option("SCF", "DFT_GRID_SWITCH_FACTOR")
     if xc_switching and (not np.isfinite(xc_switch_factor) or xc_switch_factor <= 0):
         raise ValidationError("DFT_GRID_SWITCH_FACTOR must be finite and positive.")
-    xc_e_conv = (core.get_option("SCF", "E_CONVERGENCE") if e_conv is None else e_conv) * xc_switch_factor
-    xc_d_conv = (core.get_option("SCF", "D_CONVERGENCE") if d_conv is None else d_conv) * xc_switch_factor
+    xc_e_conv = e_conv * xc_switch_factor
+    xc_d_conv = d_conv * xc_switch_factor
     xc_initial_iterations = xc_final_iterations = 0
     ooo_scf = core.get_option("SCF", "ORBITAL_OPTIMIZER_PACKAGE") in ["OOO", "OPENORBITALOPTIMIZER"]
     if ooo_scf:
-        pcm_enabled = core.get_option('SCF', 'PCM')
-        ddx_enabled = core.get_option('SCF', 'DDX')
-        pe_enabled = core.get_option('SCF', 'PE')
+        pcm_enabled, ddx_enabled, pe_enabled = potentials["pcm"], potentials["ddx"], potentials["pe"]
         level_shift_enabled = core.get_option("SCF", "LEVEL_SHIFT") != 0.0
         autograc_enabled = core.get_option("SAPT", "SAPT_DFT_GRAC_COMPUTE") != "NONE"
         guessmix_enabled = core.get_option("SCF", "GUESS_MIX")
-        if (reference in ["ROHF", "CUHF"] or soscf_enabled or self.MOM_excited_ or frac_enabled or
+        if (reference in ["ROHF", "CUHF"] or self.MOM_excited_ or frac_enabled or
             efp_enabled or pcm_enabled or ddx_enabled or pe_enabled or autograc_enabled or
             level_shift_enabled or guessmix_enabled or xc_switching):
             core.print_out(f"    Note: OpenOrbitalOptimizer not compatible with at least one of the following. Falling back to orbital_optimizer_package=internal\n")
-            core.print_out(f"          {reference=}, soscf={soscf_enabled}, mom={self.MOM_excited_}, frac={frac_enabled}, efp={efp_enabled},\n")
+            core.print_out(f"          {reference=}, mom={self.MOM_excited_}, frac={frac_enabled}, efp={efp_enabled},\n")
             core.print_out(f"          pcm={pcm_enabled}, ddx={ddx_enabled}, pe={pe_enabled}, autograc={autograc_enabled}, level_shift={level_shift_enabled},\n")
             core.print_out(f"          guess_mix={guessmix_enabled}, xc_grid_switching={xc_switching}\n")
-        else:
-            # SAD needs some special work since the guess doesn't actually make the orbitals in Psi4
-            if self.sad_ and self.iteration_ <= 0:
-                self.iteration_ += 1
-                self.form_G()
-                self.form_initial_F()
-                self.form_initial_C()
-                self.reset_occupation()
-                self.find_occupation()
-                ene_sad = self.compute_E()
-                core.print_out(
-                    "   @%s%s iter %3s: %20.14f   %12.5e   %-11.5e %s\n" %
-                    ("DF-" if is_dfjk else "", reference, "SAD", ene_sad, ene_sad, 0.0, ""))
-            if core.get_option("SCF", "GUESS") == "READ" and self.iteration_ <= 0:
-                self.form_G()
-                self.form_initial_F()
-                self.form_initial_C()
-                self.reset_occupation()
-                self.find_occupation()
-                ene_sad = self.compute_E()
+            ooo_scf = False
 
-            try:
-                self.openorbital_scf()
-            except RuntimeError as ex:
-                if "openorbital_scf is virtual; it has not been implemented for your class" in str(ex):
-                    core.print_out(f"    Note: OpenOrbitalOptimizer NYI for {reference}. Falling back to Internal.\n")
-                else:
-                    raise ex
+    # Name the optimizer that will actually drive the SCF. Both fallback guards have run
+    # by now, so a package demoted above is reported as Internal rather than as requested.
+    # Second-order package, consulted only once SOSCF turns second-order iterations on.
+    otr_soscf = otr_proc.selected(self, soscf_enabled, potentials)
+
+    # Record what actually drove the SCF, so demotions/altered defaults are detectable other than print format
+    _LABELS = {"internal": "Internal", "openorbitaloptimizer": "OpenOrbitalOptimizer",
+               "opentrustregion": "OpenTrustRegion"}
+    first_module = "openorbitaloptimizer" if ooo_scf else "internal"
+    self.set_module_role("orbital_optimizer", first_module)
+    if soscf_enabled:
+        second_module = "opentrustregion" if otr_soscf else "internal"
+        self.set_module_role("second_order_orbital_optimizer", second_module)
+    first_label = _LABELS[first_module]
+    second_label = _LABELS[second_module] if soscf_enabled else "off"
+    core.print_out(f"  The orbital optimizer module is {first_label}, second-order {second_label}\n\n")
+    core.print_out("%s                        Total Energy        Delta E     %s |[F,P]|\n\n" %
+                   ("   " if is_dfjk else "", "RMS" if diis_rms else "MAX"))
+
+    # Whether a first-order package stopped deliberately at the second-order handoff point,
+    # as opposed to this being a fresh SCF or a re-entry for some other reason.
+    reached_handoff = False
+    if ooo_scf:
+        # SAD needs some special work since the guess doesn't actually make the orbitals in Psi4
+        if self.sad_ and self.iteration_ <= 0:
+            self.iteration_ += 1
+            self.form_G()
+            self.form_initial_F()
+            self.form_initial_C()
+            self.reset_occupation()
+            self.find_occupation()
+            ene_sad = self.compute_E()
+            core.print_out(
+                "   @%s%s iter %3s: %20.14f   %12.5e   %-11.5e %s\n" %
+                ("DF-" if is_dfjk else "", reference, "SAD", ene_sad, ene_sad, 0.0, ""))
+        if core.get_option("SCF", "GUESS") == "READ" and self.iteration_ <= 0:
+            self.form_G()
+            self.form_initial_F()
+            self.form_initial_C()
+            self.reset_occupation()
+            self.find_occupation()
+            ene_sad = self.compute_E()
+
+        try:
+            reached_handoff = self.openorbital_scf()
+        except RuntimeError as ex:
+            if "openorbital_scf is virtual; it has not been implemented for your class" in str(ex):
+                core.print_out(f"    Note: OpenOrbitalOptimizer NYI for {reference}. Falling back to Internal.\n")
+            elif "FAIL_ON_MAXITER" in str(ex):
+                # OpenOrbitalOptimizer ran its own loop to MAXITER without converging. That is
+                # ordinary non-convergence, so raise what the rest of the driver raises for it
+                # rather than letting a bare RuntimeError past the FAIL_ON_MAXITER handling.
+                # It threw before copying its solution back, so the wavefunction still holds
+                # the guess and nothing measured here would describe the run; report what its
+                # last iteration recorded on the way past instead.
+                raise SCFConvergenceError("""SCF iterations""", self.iteration_, self,
+                                          self.openorbital_final_energy_delta(),
+                                          self.openorbital_final_d_rms())
             else:
-                SCFE = self.compute_E()
-                self.set_energies("Total Energy", SCFE)
-                self.set_variable("SCF ITERATION ENERGY", SCFE)
-                self.iteration_energies.append(SCFE)  # note 1-len array, not niter-len array like INTERNAL
+                raise ex
+        else:
+            SCFE = self.compute_E()
+            self.set_energies("Total Energy", SCFE)
+            self.set_variable("SCF ITERATION ENERGY", SCFE)
+            self.iteration_energies.append(SCFE)  # note 1-len array, not niter-len array like INTERNAL
 
-                self.form_G()
-                self.form_F()
-                self.form_C()
-                self.form_D()
+            self.form_G()
+            self.form_F()
+            self.form_C()
+            self.form_D()
+
+            if not soscf_enabled or not reached_handoff:
+                # OpenOrbitalOptimizer finished the SCF itself, either by converging or by
+                # running out of iterations. Falling through would spend another J/K build
+                # just to find that out, and would put the SCF one iteration over MAXITER
+                # when OpenOrbitalOptimizer had already used the whole budget.
                 return
+            # Asked only to reach the handoff point (see its convergence callback in
+            # rhf.cc/uhf.cc), so fall through and let the second-order package finish.
+            core.print_out("    OpenOrbitalOptimizer reached the second-order handoff point.\n")
 
     # does the JK algorithm use severe screening approximations for early SCF iterations?
     early_screening = False
     if cosx_enabled:
         early_screening = True
         self.jk().set_COSX_grid("Initial")
-
-    variable_screening = False
-    if directjk_enabled and incfock_enabled and var_tol_enabled:
-        variable_screening = True
 
     # maximum number of scf iterations to run after early screening is disabled
     scf_maxiter_post_screening = core.get_option('SCF', 'COSX_MAXITER_FINAL')
@@ -704,13 +727,24 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
 
     # has early_screening changed from True to False?
     early_screening_disabled = False
-    fixed_ints_tol = core.get_option('SCF', 'INTS_TOLERANCE') if variable_screening else None
 
     # SCF iterations!
-    SCFE_old = 0.0
+    # A handoff arrives mid-SCF, so the energy it reached is what this loop's first Delta E
+    # should measure against. Taking 0.0 there printed the total energy in that column, on the
+    # Handoff row and on the first row of a stability-follow pass alike.
+    SCFE_old = self.get_energies("Total Energy") if self.iteration_ > 0 else 0.0
     Dnorm = 0.0
+    # Whether Dnorm holds a gradient measured for the orbitals this loop starts from. Only a
+    # handoff does: the first-order package stopped exactly at the handoff threshold. Other
+    # re-entries with iteration_ > 0 -- STABILITY_ANALYSIS FOLLOW, or the DF guess before
+    # SCF_TYPE DIRECT -- leave Dnorm at 0.0, which would read as a converged gradient and hand
+    # straight off on their first iteration however far from converged the orbitals are.
+    dnorm_measured = reached_handoff
     scf_iter_post_screening = 0
+    polish = None
+
     while True:
+        iter_t0 = time.perf_counter()
         self.iteration_ += 1
 
         diis_performed = False
@@ -732,22 +766,16 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
         SCFE = 0.0
         self.clear_external_potentials()
 
-        ints_tol_field = ""
-        if variable_screening: # trying out qchem's incfock error mitigation strategy            
-            if self.iteration_ == 1:
-                itr_thresh = 1.0e-6
-            else:
-                itr_thresh = fixed_ints_tol * Dnorm
-
-            core.set_local_option("SCF", "INTS_TOLERANCE", itr_thresh)
-            ints_tol_field = f" {itr_thresh:11.3e}"
-
+        _it0 = _it1 = _it2 = _it3 = _it4 = _it5 = _it6 = time.perf_counter()
+        _iter_detailed = False
         # Two-electron contribution to Fock matrix from self.jk()
-        with p4util.timer("HF: Form G"):
-            self.form_G()
+        core.timer_on("HF: Form G")
+        self.form_G()
+        core.timer_off("HF: Form G")
         if not xc_initial:
             self._xc_grid_ready_for_finalize = (
                 not xc_switching or xc_final_iterations + 1 >= xc_final_min_iterations)
+        _it1 = time.perf_counter()
 
         # Check if special J/K construction algorithms were used
         incfock_performed = hasattr(self.jk(), "do_incfock_iter") and self.jk().do_incfock_iter()
@@ -795,18 +823,21 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
         self.set_variable("PE ENERGY", upe)  # P::e PE
         self.set_energies("PE Energy", upe)
 
-        with p4util.timer("HF: Form F"):
-            # SAD has no orbitals yet, so build an initial Fock matrix.
-            if (self.iteration_ == 0) and self.sad_:
-                self.form_initial_F()
-            else:
-                self.form_F()
+        core.timer_on("HF: Form F")
+        # SAD: since we don't have orbitals yet, we might not be able
+        # to form the real Fock matrix. Instead, build an initial one
+        if (self.iteration_ == 0) and self.sad_:
+            self.form_initial_F()
+        else:
+            self.form_F()
+        core.timer_off("HF: Form F")
 
         if verbose > 3:
             self.Fa().print_out()
             self.Fb().print_out()
 
         SCFE += self.compute_E()
+        _it2 = time.perf_counter()
         if efp_enabled:
             global efp_Dt_psi4_yo
 
@@ -833,13 +864,60 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
             self.set_variable("SCF DFT FINAL GRID ITERATIONS", xc_final_iterations)
 
         # Check if we are doing SOSCF
-        if (soscf_enabled and (self.iteration_ >= 3) and (Dnorm < core.get_option('SCF', 'SOSCF_START_CONVERGENCE'))):
+        if (soscf_enabled and not xc_initial and not dnorm_measured
+                and self.iteration_ >= core.get_option('SCF', 'SOSCF_START')):
+            # Measure the gradient if it has not been measured yet, only relevant for SOSCF_START=1
+            Dnorm = self.compute_orbital_gradient(False, core.get_option('SCF', 'DIIS_MAX_VECS'))
+            dnorm_measured = True
+        if (soscf_enabled and not xc_initial and (self.iteration_ >= core.get_option('SCF', 'SOSCF_START'))
+                and (Dnorm < core.get_option('SCF', 'SOSCF_START_CONVERGENCE'))):
             Dnorm = self.compute_orbital_gradient(False, core.get_option('SCF', 'DIIS_MAX_VECS'))
             diis_performed = False
             if self.functional().needs_xc():
                 base_name = "SOKS, nmicro="
             else:
                 base_name = "SOSCF, nmicro="
+
+            # This iteration cost a J/K build like any other, so it counts against MAXITER.
+            # The loop's own check is at the bottom and the handoff returns before reaching
+            # it, which let a first-order package that used the whole budget hand off anyway.
+            if self.iteration_ > core.get_option('SCF', 'MAXITER'):
+                raise SCFConvergenceError("""SCF iterations""", self.iteration_, self, Ediff, Dnorm)
+
+            # Already converged, there is nothing to hand off, so this falls through to the
+            # "conv" branch below, as for the internal code.
+            if otr_soscf and not _converged(Ediff, Dnorm, e_conv=e_conv, d_conv=d_conv):
+                # With no iteration left, OTR could only re-evaluate this state, so fail as any SCF
+                # would.
+                if self.iteration_ >= core.get_option('SCF', 'MAXITER'):
+                    raise SCFConvergenceError("""SCF iterations""", self.iteration_, self, Ediff, Dnorm)
+                # Hand the rest of the SCF to OpenTrustRegion. It owns the remaining
+                # iterations, so this returns rather than continuing the first-order loop.
+                # Print this iteration before handing over: OpenTrustRegion restarts the
+                # numbering in its own table, so the row would otherwise go missing from
+                # this one while still counting in SCF ITERATIONS.
+                core.print_out(
+                    "   @%s%s iter %3s: %20.14f   %12.5e   %-11.5e %s\n" %
+                    ("DF-" if is_dfjk else "", reference, self.iteration_, SCFE, Ediff, Dnorm,
+                     "Handoff"))
+                otr_outcome = otr_proc.run(self, e_conv, d_conv)
+                if otr_outcome is not otr_proc.NEEDS_POLISH:
+                    return otr_outcome
+                # Finish with first-order iterations. Turn second order off so this loop
+                # neither hands off again nor starts internal microiterations, and drop the
+                # DIIS subspace, whose vectors predate the orbitals OpenTrustRegion returned.
+                otr_soscf = False
+                soscf_enabled = False
+                # The polish gets what is left of MAXITER, as any other SCF would
+                polish = otr_proc.Polish(self, e_conv, d_conv)
+                # Measure the next energy change after the first iteration of the polish from
+                # where OpenTrustRegion finished, not from the handoff iteration before it ran.
+                SCFE_old = self.get_energies("Total Energy")
+                if self.initialized_diis_manager_:
+                    self.diis_manager_.reset_subspace()
+                core.print_out("    Finishing with first-order iterations, which converge on\n"
+                               "    the orbital gradient rather than the energy change.\n")
+                continue
 
             if not _converged(Ediff, Dnorm, e_conv=e_conv, d_conv=d_conv):
                 nmicro = self.soscf_update(core.get_option('SCF', 'SOSCF_CONV'),
@@ -859,8 +937,9 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
             else:
                 # need to ensure orthogonal orbitals and set epsilon
                 status.append(base_name + "conv")
-                with p4util.timer("HF: Form C"):
-                    self.form_C()
+                core.timer_on("HF: Form C")
+                self.form_C()
+                core.timer_off("HF: Form C")
                 soscf_performed = True  # Stops DIIS
 
         if not soscf_performed:
@@ -871,22 +950,27 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
             # nalpha_ and nbeta_ are not guaranteed physical.
             # From here on, the density matrices are correct.
             if (self.iteration_ == 0) and self.sad_:
-                with p4util.timer("HF: Form C"):
-                    self.form_initial_C()
+                self.form_initial_C()
                 self.reset_occupation()
                 self.find_occupation()
 
             else:
                 # Run DIIS
-                with p4util.timer("HF: DIIS"):
-                    diis_performed = False
-                    add_to_diis_subspace = self.diis_enabled_ and self.iteration_ >= self.diis_start_
+                _iter_detailed = False  # toggle for cuEST printing
+                _it3 = time.perf_counter()
+                core.timer_on("HF: DIIS")
+                diis_performed = False
+                add_to_diis_subspace = self.diis_enabled_ and self.iteration_ >= self.diis_start_
 
-                    Dnorm = self.compute_orbital_gradient(add_to_diis_subspace, core.get_option('SCF', 'DIIS_MAX_VECS'))
+                Dnorm = self.compute_orbital_gradient(add_to_diis_subspace, core.get_option('SCF', 'DIIS_MAX_VECS'))
+                dnorm_measured = True
 
-                    if add_to_diis_subspace:
-                        for engine_used in self.diis(Dnorm):
-                            status.append(engine_used)
+                if add_to_diis_subspace:
+                    for engine_used in self.diis(Dnorm):
+                        status.append(engine_used)
+
+                core.timer_off("HF: DIIS")
+                _it4 = time.perf_counter()
 
                 if verbose > 4 and diis_performed:
                     core.print_out("  After DIIS:\n")
@@ -894,13 +978,15 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
                     self.Fb().print_out()
 
                 # frac, MOM invoked here from Wfn::HF::find_occupation
-                with p4util.timer("HF: Form C"):
-                    level_shift = core.get_option("SCF", "LEVEL_SHIFT")
-                    if level_shift > 0 and Dnorm > core.get_option('SCF', 'LEVEL_SHIFT_CUTOFF'):
-                        status.append("SHIFT")
-                        self.form_C(level_shift)
-                    else:
-                        self.form_C()
+                core.timer_on("HF: Form C")
+                level_shift = core.get_option("SCF", "LEVEL_SHIFT")
+                if level_shift > 0 and Dnorm > core.get_option('SCF', 'LEVEL_SHIFT_CUTOFF'):
+                    status.append("SHIFT")
+                    self.form_C(level_shift)
+                else:
+                    self.form_C()
+                core.timer_off("HF: Form C")
+                _it5 = time.perf_counter()
 
                 if self.MOM_performed_:
                     status.append("MOM")
@@ -917,8 +1003,10 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
                     self.find_occupation()
 
         # Form new density matrix
-        with p4util.timer("HF: Form D"):
-            self.form_D()
+        core.timer_on("HF: Form D")
+        self.form_D()
+        core.timer_off("HF: Form D")
+        _it6 = time.perf_counter()
 
         self.set_variable("SCF ITERATION ENERGY", SCFE)
         core.set_variable("SCF D NORM", Dnorm)
@@ -940,10 +1028,18 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
             self.Db().print_out()
 
         # Print out the iteration
+        iter_wall = time.perf_counter() - iter_t0
         core.print_out(
-            "   @%s%s iter %3s: %20.14f   %12.5e   %-11.5e%s %s\n" %
+            "   @%s%s iter %3s: %20.14f   %12.5e   %-11.5e %7.2fs %s\n" %
             ("DF-" if is_dfjk else "", reference, "SAD" if
-             ((self.iteration_ == 0) and self.sad_) else self.iteration_, SCFE, Ediff, Dnorm, ints_tol_field, '/'.join(status)))
+             ((self.iteration_ == 0) and self.sad_) else self.iteration_, SCFE, Ediff, Dnorm, iter_wall, '/'.join(status)))
+
+        if _iter_detailed:
+            core.print_out(
+                "    iter breakdown: G=%5.1fms F+E=%5.1fms DIIS=%5.1fms C=%5.1fms D=%5.1fms other=%5.1fms\n" %
+                ((_it1 - _it0) * 1000, (_it2 - _it1) * 1000, (_it4 - _it3) * 1000,
+                 (_it5 - _it4) * 1000, (_it6 - _it5) * 1000,
+                 (iter_wall - (_it1 - _it0) - (_it2 - _it1) - (_it4 - _it3) - (_it5 - _it4) - (_it6 - _it5)) * 1000))
 
         # if a an excited MOM is requested but not started, don't stop yet
         # Note that MOM_performed_ just checks initialization, and our convergence measures used the pre-MOM orbitals
@@ -1011,6 +1107,8 @@ def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
                 break
 
         if self.iteration_ >= core.get_option('SCF', 'MAXITER'):
+            if polish is not None:
+                polish.give_up(self, Ediff, Dnorm, e_conv, d_conv)
             raise SCFConvergenceError("""SCF iterations""", self.iteration_, self, Ediff, Dnorm)
 
 
@@ -1205,7 +1303,7 @@ def scf_finalize_energy(self):
 
     with p4util.timer("SCF: Native finalize"):
         self.finalize()
-    _release_collocation_cache(self)
+    _release_dft_workspaces(self)
 
     core.print_out("\nComputation Completed\n")
     core.del_variable("SCF D NORM")
@@ -1452,6 +1550,22 @@ def _validate_MOM():
     return enabled
 
 
+def _python_applied_potentials(wfn):
+    """The Fock contributions this loop adds from Python on every iteration.
+
+    A package that takes over the iteration loop stops applying them, so both fallback guards
+    have to refuse them. Keeping the list here rather than in each guard means a new embedding
+    or solvent model is refused by both, instead of being silently dropped after the handoff by
+    whichever guard nobody remembered to update.
+    """
+    return {
+        "efp": hasattr(wfn.molecule(), "EFP"),
+        "pcm": core.get_option("SCF", "PCM"),
+        "ddx": core.get_option("SCF", "DDX"),
+        "pe": core.get_option("SCF", "PE"),
+    }
+
+
 def _validate_ooo_cuest(self):
     """Reject OOO DFT callbacks that do not update cuEST's occupied AO coefficients."""
     if core.get_option("SCF", "ORBITAL_OPTIMIZER_PACKAGE") not in ["OOO", "OPENORBITALOPTIMIZER"]:
@@ -1472,7 +1586,7 @@ def _validate_soscf():
     Raises
     ------
     ValidationError
-        If any of |scf__soscf|, |scf__soscf_start_convergence|,
+        If any of |scf__soscf|, |scf__soscf_start|, |scf__soscf_start_convergence|,
         |scf__soscf_min_iter|, |scf__soscf_max_iter| don't play well together.
 
     Returns
@@ -1484,9 +1598,15 @@ def _validate_soscf():
     enabled = core.get_option('SCF', 'SOSCF')
 
     if enabled:
+        if core.get_global_option("SCF_TYPE") in ("DFJ+GRIDK", "DIRECTJ+GRIDK"):
+            core.print_out("\nWARNING: SOSCF disabled for cuEST composite JK\n")
+            return False
         if core.get_option('SCF', 'USE_CUEST'):
             core.print_out("\nWARNING: SOSCF disabled because USE_CUEST is enabled\n")
             return False
+        start_iter = core.get_option('SCF', 'SOSCF_START')
+        if start_iter < 1:
+            raise ValidationError('SCF SOSCF_START ({}) must be at least 1'.format(start_iter))
         start = core.get_option('SCF', 'SOSCF_START_CONVERGENCE')
         if start < 0.0:
             raise ValidationError('SCF SOSCF_START_CONVERGENCE ({}) must be positive'.format(start))

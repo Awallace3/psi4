@@ -27,6 +27,7 @@
  */
 
 #include "dfhelper.h"
+#include "dfhelper_jk_blocking.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -105,8 +106,12 @@ void df_io_check(const char* who, const std::string& file, size_t done, size_t w
 
 DFHelper::DFHelper(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> aux)
     : primary_(primary), aux_(aux) {
-    if(Process::environment.options["SCF_SUBTYPE"].has_changed()) {
-        subalgo_ = Process::environment.options.get_str("SCF_SUBTYPE");
+    auto& options = Process::environment.options;
+    const auto subtype = options.get_str("SCF_SUBTYPE");
+    // This helper is also built outside SCF. Do not interpret a Direct-J
+    // kernel policy from the reference calculation as DF storage policy.
+    if(options["SCF_SUBTYPE"].has_changed() && subtype != "JIT_ON" && subtype != "JIT_OFF") {
+        subalgo_ = subtype;
     }
     else {
         // Default to in-core for MemDF b/c out-of-core is so slow we don't want it to be hit w/o explicit user SCF_SUBTYPE.
@@ -356,7 +361,7 @@ void DFHelper::prepare_sparsity() {
     size_t screen_threads = (nthreads_ == 1 ? 1 : 2);  // TODO: Replace screen_threads with nthreads_?
     auto rifactory = std::make_shared<IntegralFactory>(primary_, primary_, primary_, primary_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(screen_threads);
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
 #pragma omp parallel num_threads(screen_threads) if (nbf_ > 1000)
     {
@@ -465,7 +470,7 @@ void DFHelper::prepare_AO() {
     std::shared_ptr<BasisSet> zero = BasisSet::zero_ao_basis_set();
     auto rifactory = std::make_shared<IntegralFactory>(aux_, zero, primary_, primary_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(nthreads_);
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
     for(int rank = 1; rank < nthreads_; rank++) {
         eri[rank] = std::shared_ptr<TwoBodyAOInt>(eri.front()->clone());
@@ -483,21 +488,28 @@ void DFHelper::prepare_AO() {
     double* Fp = F.get();
 
     // grab metric
-    double* metp;
-    if (!hold_met_) {
-        metric = std::unique_ptr<double[]>(new double[naux_ * naux_]);
-        metp = metric.get();
-        std::string filename = return_metfile(mpower_);
-        get_tensor_(std::get<0>(files_[filename]), metp, 0, naux_ - 1, 0, naux_ - 1);
+    const bool fold_metric = !metric_is_identity();
+    double* metp = nullptr;
+    if (fold_metric) {
+        if (!hold_met_) {
+            metric = std::unique_ptr<double[]>(new double[naux_ * naux_]);
+            metp = metric.get();
+            std::string filename = return_metfile(mpower_);
+            get_tensor_(std::get<0>(files_[filename]), metp, 0, naux_ - 1, 0, naux_ - 1);
 
-    } else
-        metp = metric_prep_core(mpower_);
+        } else
+            metp = metric_prep_core(mpower_);
+    }
 
     // prepare files
     AO_filename_maker(1);
     AO_filename_maker(2);
     std::string putf = AO_names_[1];
     std::string op = "ab";
+    // initialize() can rebuild this file with a different fitting metric.
+    // Append mode ignores fseek: remove the old data before writing it again.
+    file_streams_.erase(putf);
+    std::remove(putf.c_str());
 
     // Contract metric according to previously calculated scheme
     size_t count = 0;
@@ -518,17 +530,21 @@ void DFHelper::prepare_AO() {
 
         // loop and contract
         timer_on("DFH: AO-Met. Contraction");
+        double* outp = Mp;
+        if (fold_metric) {
+            outp = Fp;
 #pragma omp parallel for num_threads(nthreads_) schedule(guided)
-        for (size_t j = 0; j < block_size; j++) {
-            size_t mi = small_skips_[begin + j];
-            size_t skips = big_skips_[begin + j] - big_skips_[begin];
-            C_DGEMM('N', 'N', naux_, mi, naux_, 1.0, metp, naux_, &Mp[skips], mi, 0.0, &Fp[skips], mi);
+            for (size_t j = 0; j < block_size; j++) {
+                size_t mi = small_skips_[begin + j];
+                size_t skips = big_skips_[begin + j] - big_skips_[begin];
+                C_DGEMM('N', 'N', naux_, mi, naux_, 1.0, metp, naux_, &Mp[skips], mi, 0.0, &Fp[skips], mi);
+            }
         }
         timer_off("DFH: AO-Met. Contraction");
         timer_off("DFH: Total Workflow");
 
         // put
-        put_tensor_AO(putf, Fp, size, count, op);
+        put_tensor_AO(putf, outp, size, count, op);
         count += size;
     }
 }
@@ -537,7 +553,7 @@ void DFHelper::prepare_AO_wK() {
     std::shared_ptr<BasisSet> zero = BasisSet::zero_ao_basis_set();
     auto rifactory = std::make_shared<IntegralFactory>(aux_, zero, primary_, primary_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(nthreads_);
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
 #pragma omp parallel num_threads(nthreads_)
     {
@@ -553,6 +569,10 @@ void DFHelper::prepare_AO_wK() {
     std::pair<size_t, size_t> plargest = pshell_blocks_for_AO_build(memory_, 0, psteps);
 }
 void DFHelper::update_core_claim() {
+    if (!Ppq_ && !wPpq_ && !m1Ppq_) {
+        core_claim_.set(0);
+        return;
+    }
     // Read the claim off the buffers themselves rather than off the branch that
     // allocated them: the in-core AO integrals come in three pieces that appear and
     // disappear independently (wK adds wPpq_ and m1Ppq_, and a transform may drop
@@ -569,7 +589,7 @@ void DFHelper::prepare_AO_core() {
     std::shared_ptr<BasisSet> zero = BasisSet::zero_ao_basis_set();
     auto rifactory = std::make_shared<IntegralFactory>(aux_, zero, primary_, primary_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(nthreads_);
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
 #pragma omp parallel num_threads(nthreads_)
     {
@@ -592,7 +612,7 @@ void DFHelper::prepare_AO_core() {
     // staging at an eighth of the tensor, but never below the largest single p
     // shell block, which is the smallest the blocking can legally return.
     size_t ao_budget = memory_;
-    if (!direct_iaQ_ && !direct_) {
+    if (!direct_iaQ_ && !direct_ && !metric_is_identity()) {
         size_t largest_shell = 0;
         for (size_t i = 0; i < pshells_; i++) {
             size_t cur = symm_big_skips_[pshell_aggs_[i + 1]] - symm_big_skips_[pshell_aggs_[i]];
@@ -615,7 +635,11 @@ void DFHelper::prepare_AO_core() {
     double* ppq = Ppq_.get();
 
     // outfile->Printf("\n    ==> Begin AO Blocked Construction <==\n\n");
-    if (direct_iaQ_ || direct_) {
+    // STORE folds the metric into the AO tensor here, but only if there is a
+    // metric to fold.  With J^0 the symmetric two-pass build below would cost
+    // a full naux^2 x big_skips_ GEMM to multiply by the identity, so fall
+    // through to the same one-shot build the direct methods use.
+    if (direct_iaQ_ || direct_ || metric_is_identity()) {
         timer_on("DFH: AO Construction");
         if (direct_iaQ_) {
             compute_dense_Qpq_blocking_Q(0, Qshells_ - 1, &Ppq_[0], eri);
@@ -667,7 +691,7 @@ void DFHelper::prepare_AO_wK_core() {
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(nthreads_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> weri(nthreads_);
 
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
 
     weri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->erf_eri(omega_));
@@ -888,59 +912,12 @@ std::pair<size_t, size_t> DFHelper::Qshell_blocks_for_transform(const size_t mem
 }
 std::tuple<size_t, size_t> DFHelper::Qshell_blocks_for_JK_build(std::vector<std::pair<size_t, size_t>>& b,
                                                                 size_t max_nocc, bool lr_symmetric) {
-    // strategy here:
-    // 1. depending on lr_symmetric, T2 can either be the same as T1 or
-    // it can just be used as a Jtmp.
-    // 2. T3 is always used, includes C_buffers
-
-    // K tmps
-    size_t T1 = nbf_ * max_nocc;
-    size_t T2 = (lr_symmetric ? nbf_ * nbf_ : nbf_ * max_nocc);
-
-    // C_buffers
-    size_t T3 = std::max(nthreads_ * nbf_ * nbf_, nthreads_ * nbf_ * max_nocc);
-
-    // total AO buffer size is max if core alg is used, otherwise init to 0
-    size_t total_AO_buffer = (AO_core_ ? big_skips_[nbf_] : 0);
-
-    size_t block_size = 0, largest = 0;
-    for (size_t i = 0, tmpbs = 0, count = 1; i < Qshells_; i++, count++) {
-        // get shell info
-        size_t begin = Qshell_aggs_[i];
-        size_t end = Qshell_aggs_[i + 1] - 1;
-
-        // update AO buffer, block sizes
-        size_t current = (end - begin + 1) * small_skips_[nbf_];
-        total_AO_buffer += (AO_core_ ? 0 : current);
-        tmpbs += end - begin + 1;
-
-        // compute total memory used by aggregate block
-        size_t constraint = total_AO_buffer + T1 * tmpbs + T3;
-        constraint += (lr_symmetric ? T2 : T2 * tmpbs);
-
-        if (constraint > memory_ || i == Qshells_ - 1) {
-            if (count == 1 && i != Qshells_ - 1) {
-                std::stringstream error;
-                error << "DFHelper: not enough memory for JK blocking!";
-                throw PSIEXCEPTION(error.str().c_str());
-            }
-            if (constraint > memory_) {
-                total_AO_buffer -= current;
-                tmpbs -= end - begin + 1;
-                b.push_back(std::make_pair(i - count + 1, i - 1));
-                i--;
-            } else if (i == Qshells_ - 1) {
-                b.push_back(std::make_pair(i - count + 1, i));
-            }
-            if (block_size < tmpbs) {
-                largest = total_AO_buffer;
-                block_size = tmpbs;
-            }
-            count = total_AO_buffer = tmpbs = 0;
-        }
+    try {
+        return detail::dfhelper_jk_blocks(b, Qshell_aggs_, nbf_, nthreads_, max_nocc, lr_symmetric,
+                                         AO_core_, big_skips_[nbf_], small_skips_[nbf_], memory_);
+    } catch (const std::runtime_error& error) {
+        throw PSIEXCEPTION(error.what());
     }
-
-    return std::make_tuple(largest, block_size);
 }
 
 FILE* DFHelper::stream_check(std::string filename, std::string op) {
@@ -1272,7 +1249,6 @@ void DFHelper::compute_sparse_pQq_blocking_p(const size_t start, const size_t st
                                              std::vector<std::shared_ptr<TwoBodyAOInt>> eri) {
     size_t begin = pshell_aggs_[start];
     size_t end = pshell_aggs_[stop + 1] - 1;
-    size_t block_size = end - begin + 1;
     size_t startind = big_skips_[begin];
     //    outfile->Printf("      MU shell: (%zu, %zu)", start, stop);
     //    outfile->Printf(", nbf_ index: (%zu, %zu), size: %zu\n", begin, end, block_size);
@@ -1330,7 +1306,6 @@ void DFHelper::compute_sparse_pQq_blocking_p_symm(const size_t start, const size
                                                   std::vector<std::shared_ptr<TwoBodyAOInt>> eri) {
     size_t begin = pshell_aggs_[start];
     size_t end = pshell_aggs_[stop + 1] - 1;
-    size_t block_size = end - begin + 1;
     size_t startind = symm_big_skips_[begin];
     //    outfile->Printf("      MU shell: (%zu, %zu)", start, stop);
     //    outfile->Printf(", nbf_ index: (%zu, %zu), size: %zu\n", begin, end, block_size);
@@ -1397,7 +1372,6 @@ void DFHelper::compute_sparse_pQq_blocking_p_symm_abw(const size_t start, const 
 ) {
     size_t begin = pshell_aggs_[start];
     size_t end = pshell_aggs_[stop + 1] - 1;
-    size_t block_size = end - begin + 1;
     size_t startind = symm_big_skips_[begin];
     //    outfile->Printf("      MU shell: (%zu, %zu)", start, stop);
     //    outfile->Printf(", nbf_ index: (%zu, %zu), size: %zu\n", begin, end, block_size);
@@ -1477,7 +1451,10 @@ void DFHelper::grab_AO(const size_t start, const size_t stop, double* Mp) {
 }
 void DFHelper::prepare_metric_core() {
     timer_on("DFH: metric construction");
-    FittingMetric J(aux_, true);
+    // When the 3-index integrals are erf-attenuated, the fitting metric must be
+    // attenuated with the same omega. Mixing (ar|w|R) with a plain Coulomb J^-1
+    // yields an effective range separation of omega/sqrt(2), not omega.
+    FittingMetric J(aux_, use_omega_eri_ ? omega_ : 0.0, true);
     J.form_fitting_metric();
     metrics_[1.0] = J.get_metric();
     timer_off("DFH: metric construction");
@@ -1506,7 +1483,9 @@ double* DFHelper::metric_prep_core(double m_pow) {
 }
 void DFHelper::prepare_metric() {
     // construct metric
-    FittingMetric J(aux_, true);
+    // See prepare_metric_core(): the metric has to carry the same omega as the
+    // 3-index integrals, otherwise the fit reproduces erf(omega*r/sqrt(2))/r.
+    FittingMetric J(aux_, use_omega_eri_ ? omega_ : 0.0, true);
     J.form_fitting_metric();
     auto metric = J.get_metric();
     auto Mp = metric->pointer()[0];
@@ -1626,15 +1605,6 @@ void DFHelper::contract_metric_Qpq(std::string file, double* metp, double* Mp, d
         timer_off("DFH: Total Workflow");
         put_tensor(putf, Fp, begin, end, 0, r * Q - 1, op);
     }
-
-    // The pre-metric copy is dead the moment the metric has been folded out of
-    // it, and it is exactly as large as the result.  Callers that transform each
-    // name once can drop it here instead of at clear_all(): a big transform
-    // otherwise carries both copies of every tensor on scratch until the
-    // DFHelper goes away, which doubles the peak disk a job needs.  erase()
-    // releases the last reference to the stream, and ~StreamStruct closes and
-    // unlinks the file.  Re-registering the name with add_transformation() and
-    // transforming again simply rebuilds it into a fresh file.
     if (release_pre_metric_tensors_) file_streams_.erase(getf);
 }
 
@@ -1693,15 +1663,6 @@ void DFHelper::contract_metric(std::string file, double* metp, double* Mp, doubl
             put_tensor(putf, Fp, 0, a0 - 1, begin * a2, (end + 1) * a2 - 1, op);
         }
     }
-
-    // The pre-metric copy is dead the moment the metric has been folded out of
-    // it, and it is exactly as large as the result.  Callers that transform each
-    // name once can drop it here instead of at clear_all(): a big transform
-    // otherwise carries both copies of every tensor on scratch until the
-    // DFHelper goes away, which doubles the peak disk a job needs.  erase()
-    // releases the last reference to the stream, and ~StreamStruct closes and
-    // unlinks the file.  Re-registering the name with add_transformation() and
-    // transforming again simply rebuilds it into a fresh file.
     if (release_pre_metric_tensors_) file_streams_.erase(getf);
 }
 
@@ -1836,6 +1797,40 @@ void DFHelper::clear_transformations() {
     transf_core_.clear();
 }
 
+void DFHelper::release_tensor(std::string name) {
+    transf_core_.erase(name);
+    auto entry = files_.find(name);
+    if (entry == files_.end()) return;
+    const std::string& pre_metric = std::get<0>(entry->second);
+    const std::string& final_file = std::get<1>(entry->second);
+    file_streams_.erase(pre_metric);
+    file_streams_.erase(final_file);
+    sizes_.erase(pre_metric);
+    sizes_.erase(final_file);
+    tsizes_.erase(final_file);
+    if (transf_.erase(name)) {
+        order_.clear();
+        bspace_.clear();
+        strides_.clear();
+        ordered_ = false;
+        transformed_ = false;
+    }
+    files_.erase(entry);
+}
+
+void DFHelper::release_AO() {
+    Ppq_.reset();
+    wPpq_.reset();
+    m1Ppq_.reset();
+    update_core_claim();
+    // Keep the names: prepare_AO() writes back to AO_names_[1] on reinitialize.
+    for (const auto& name : AO_names_) {
+        file_streams_.erase(name);
+        sizes_.erase(name);
+    }
+    built_ = false;
+}
+
 void DFHelper::clear_all() {
     // invokes destructors, eliminating all files.
     file_streams_.clear();
@@ -1922,26 +1917,19 @@ void DFHelper::transform() {
         outfile->Printf("Entering DFHelper::transform\n");
     }
 
+    if (!built_) {
+        throw PSIEXCEPTION("DFHelper:transform: the AO integrals are gone, call initialize() first.");
+    }
     timer_on("DFH: transform()");
     // outfile->Printf("\n     ==> DFHelper:--Begin Transformations <==\n\n");
 
-    size_t nthreads = nthreads_;
 
     // reset tranposes (in case the transpose() function was called)
     tsizes_.clear();
 
     // get optimal path and info
     if (!ordered_) info_ = identify_order();
-
-    // Drop any pre-metric scratch left over from an earlier transform() of these
-    // same names.  add_transformation() hands a re-registered name a fresh file,
-    // so this only bites a name that survived in transf_ without being
-    // re-registered: it keeps its original file, put_transformations_Qpq() opens
-    // that file in append mode, and contract_metric_Qpq() keeps reading the
-    // first pass's bytes from offset zero.  The file would then grow by a full
-    // copy per transform() while the extra passes are silently discarded.
-    // Unlinking here makes that pattern fail loudly instead of quietly eating
-    // scratch; callers should pair clear_spaces() with clear_transformations().
+    // Repeated transforms must not append behind stale pre-metric data.
     for (const auto& name : order_) {
         auto entry = files_.find(name);
         if (entry != files_.end()) file_streams_.erase(std::get<0>(entry->second));
@@ -1963,7 +1951,9 @@ void DFHelper::transform() {
     std::shared_ptr<BasisSet> zero = BasisSet::zero_ao_basis_set();
     auto rifactory = std::make_shared<IntegralFactory>(aux_, zero, primary_, primary_);
     std::vector<std::shared_ptr<TwoBodyAOInt>> eri(nthread);
-    eri[0] = std::shared_ptr<TwoBodyAOInt>(rifactory->eri());
+    // Out-of-core DIRECT/DIRECT_iaQ builds AO blocks here rather than in
+    // prepare_AO_core(). Match its operator and the fitting metric.
+    eri[0] = std::shared_ptr<TwoBodyAOInt>(use_omega_eri_ ? rifactory->erf_eri(omega_) : rifactory->eri());
     if (!(eri.front()->sieve_initialized())) eri.front()->initialize_sieve();
 #pragma omp parallel num_threads(nthreads_)
     {
@@ -2141,7 +2131,7 @@ void DFHelper::transform() {
         update_core_claim();
     }
 
-    if (direct_iaQ_ || direct_) {
+    if (needs_metric_pass()) {
         // prepare metric
         std::unique_ptr<double[]> metric;
         double* metp;
@@ -2296,7 +2286,7 @@ void DFHelper::put_transformations_pQq(int begin, int end, int rblock_size, int 
     int lblock_size = rblock_size;
     std::string putf, op;
     if (!MO_core_) {
-        putf = (!direct_ ? std::get<1>(files_[order_[ind]]) : std::get<0>(files_[order_[ind]]));
+        putf = (!needs_metric_pass() ? std::get<1>(files_[order_[ind]]) : std::get<0>(files_[order_[ind]]));
         op = "wb";
         bcount = 0;
     } else {
@@ -3146,6 +3136,9 @@ void DFHelper::compute_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMat
     size_t totsb = std::get<1>(info);
 
     // prep stream, blocking
+    if (!built_) {
+        throw PSIEXCEPTION("DFHelper:compute_JK: the AO integrals are gone, call initialize() first.");
+    }
     if (!direct_ && !AO_core_) stream_check(AO_names_[1], "rb");
 
     std::vector<std::vector<double>> C_buffers(nthreads_);

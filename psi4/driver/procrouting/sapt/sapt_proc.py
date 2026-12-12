@@ -26,6 +26,9 @@
 # @END LICENSE
 #
 
+import contextlib
+import os
+
 import numpy as np
 
 from psi4 import core
@@ -35,6 +38,7 @@ from ...constants import constants
 from ...p4util.exceptions import ValidationError
 from ..empirical_disp import edisp_interaction_energy
 from .. import proc_util
+from ..dft import build_superfunctional
 from ..proc import (
     _set_external_potentials_to_wavefunction,
     run_scf,
@@ -68,8 +72,15 @@ try:
 except ImportError:
     einsums_available = False
 
+
 # Only export the run_ scripts
 __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
+
+# A user-supplied SAPT_DFT_GRAC_SHIFT_A/B at or below this value switches GRAC
+# off for that monomer. A real shift (IP + HOMO) is rejected by
+# compute_GRAC_shift unless -1 < shift < 1, so the sentinel cannot collide
+# with a physical value.
+GRAC_SHIFT_DISABLED = -1.0
 
 
 def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
@@ -109,15 +120,15 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
     if selected:
         if core.get_global_option("CUEST_MIXED_PRECISION"):
             raise ValidationError("Automatic cuEST HF dispersion requires native FP64: set CUEST_MIXED_PRECISION=false.")
-        if core.get_option("SAPT","DO_DISP_EXCH_SINF"):
+        if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
             raise ValidationError("Automatic cuEST HF dispersion does not support S-inf exchange-dispersion.")
         if fsapt_type != "NONE":
-            if (fsapt_type not in ("SAPTDFT","FISAPT")
-                    or core.get_option("SAPT","SAPT_DFT_INDUCTION_TYPE") not in ("CPHF","CPKS")
-                    or str(core.get_option("FISAPT","FISAPT_LINK_ASSIGNMENT")).upper()!="C"
-                    or not core.get_option("FISAPT","FISAPT_FSAPT_IND_RESPONSE")
-                    or any(core.get_option("FISAPT",key) for key in (
-                        "SSAPT0_SCALE","FISAPT_EXCH_PARPERP"))):
+            if (fsapt_type not in ("SAPTDFT", "FISAPT")
+                    or core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE") not in ("CPHF", "CPKS")
+                    or str(core.get_option("FISAPT", "FISAPT_LINK_ASSIGNMENT")).upper() != "C"
+                    or not core.get_option("FISAPT", "FISAPT_FSAPT_IND_RESPONSE")
+                    or any(core.get_option("FISAPT", key) for key in (
+                        "SSAPT0_SCALE", "FISAPT_EXCH_PARPERP"))):
                 raise ValidationError("Automatic cuEST FISAPT currently requires C-assignment, "
                                       "coupled HF induction, no SSAPT0 or parallel/perpendicular exchange.")
         if not use_einsums:
@@ -156,30 +167,34 @@ def run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
         optstash.restore()
 
 
-def _check_fsapt_xc_response(external_potentials) -> None:
-    """Reject settings FISAPT_FSAPT_IND_XC_RESPONSE does not support yet."""
+def _fsapt_coupled_ks_induction() -> bool:
+    """Whether F-SAPT solves coupled per-source induction on the SAPT(DFT) KS orbitals."""
+    return (core.get_option("FISAPT", "FISAPT_FSAPT_IND_RESPONSE")
+            and core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper() == "FISAPT"
+            and core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper() == "CPKS")
+
+
+def _check_fsapt_coupled_ks_induction(external_potentials) -> None:
+    """Reject settings the monomer-Hessian F-SAPT coupled induction does not support yet.
+
+    On KS orbitals only the monomers' own SCF Hessian (``cphf_Hx``: exact-exchange fraction, LRC
+    exchange and XC kernel, on GRAC-shifted orbitals when GRAC is on) gives the response the SAPT(DFT)
+    induction total is built from, so the sources sum to that total. The HF-like gap + 4J - K - K^T
+    product has no such meaning there, so unsupported settings are an error rather than a fallback.
+    """
     def opt(module, key):
         return core.get_option(module, key)
 
     def need(ok, what):
         if not ok:
-            raise ValidationError(f"FISAPT_FSAPT_IND_XC_RESPONSE requires {what}.")
+            raise ValidationError(f"FISAPT_FSAPT_IND_RESPONSE in SAPT(DFT) requires {what}.")
 
-    need(opt("FISAPT", "FISAPT_FSAPT_IND_RESPONSE"), "FISAPT_FSAPT_IND_RESPONSE=true")
-    need(opt("SAPT", "SAPT_DFT_DO_FSAPT") == "FISAPT" and opt("SAPT", "SAPT_DFT_INDUCTION_TYPE") == "CPKS",
-         "SAPT_DFT_DO_FSAPT=FISAPT and SAPT_DFT_INDUCTION_TYPE=CPKS")
-    need(opt("SAPT", "SAPT_DFT_FUNCTIONAL").upper() in ("HF", "SVWN", "PBE"), "an HF, SVWN or PBE functional")
-    need(not opt("SAPT", "SAPT_DFT_DO_DDFT") and opt("SAPT", "SAPT_DFT_GRAC_COMPUTE") == "NONE"
-         and opt("SAPT", "SAPT_DFT_GRAC_SHIFT_A") == 0. and opt("SAPT", "SAPT_DFT_GRAC_SHIFT_B") == 0.
-         and opt("SCF", "LEVEL_SHIFT") == 0., "no deltaDFT, GRAC or level shift")
+    need(not opt("SAPT", "SAPT_DFT_DO_DDFT") and opt("SCF", "LEVEL_SHIFT") == 0., "no deltaDFT or level shift")
     need(opt("FISAPT", "FISAPT_LINK_ASSIGNMENT") == "C" and not opt("FISAPT", "SSAPT0_SCALE")
          and not opt("FISAPT", "FISAPT_EXCH_PARPERP") and not opt("SAPT", "DO_IND_EXCH_SINF"),
          "FISAPT_LINK_ASSIGNMENT=C and unscaled S^2 exchange-induction")
     options = core.get_global_option_list()
-    has_external = external_potentials is not None and (
-        not isinstance(external_potentials, dict)
-        or any(value is not None for value in external_potentials.values()))
-    need(not has_external and not any(k in options and opt("SCF", k) for k in ("PCM", "PE", "DDX")),
+    need(not external_potentials and not any(k in options and opt("SCF", k) for k in ("PCM", "PE", "DDX")),
          "no external potentials or embedding")
     need(not core.get_global_option("USE_CUEST")
          and not ("BRIANQC_ENABLE" in options and core.get_global_option("BRIANQC_ENABLE")), "CPU monomers")
@@ -206,8 +221,12 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     core.Wavefunction
         The dimer wavefunction with SAPT(DFT) results stored as variables.
     """
-    if core.get_option("FISAPT", "FISAPT_FSAPT_IND_XC_RESPONSE"):
-        _check_fsapt_xc_response(kwargs.get("external_potentials"))
+    if _fsapt_coupled_ks_induction() and not (
+        core.get_global_option("USE_CUEST")
+        and core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL").upper() == "HF"
+        and core.get_option("SAPT", "SAPT_DFT_DO_DISP")
+    ):
+        _check_fsapt_coupled_ks_induction(kwargs.get("external_potentials"))
     core.prepare_options_for_module("SAPT")
     cuda_provider_factory = kwargs.pop("cuda_provider_factory", None)
     cuda_dispersion_block_size = kwargs.pop("cuda_dispersion_block_size", 24)
@@ -269,6 +288,21 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     do_mon_grac_shift_B = False
     mon_a_shift = core.get_option("SAPT", "SAPT_DFT_GRAC_SHIFT_A")
     mon_b_shift = core.get_option("SAPT", "SAPT_DFT_GRAC_SHIFT_B")
+    # A shift <= -1 is a request to run that monomer without GRAC. Replace it
+    # by 0 here, before anything can forward it to DFT_GRAC_SHIFT: a zero
+    # shift is never applied to the monomer SCF.
+    grac_disabled_A = (
+        core.has_option_changed("SAPT", "SAPT_DFT_GRAC_SHIFT_A")
+        and mon_a_shift <= GRAC_SHIFT_DISABLED
+    )
+    grac_disabled_B = (
+        core.has_option_changed("SAPT", "SAPT_DFT_GRAC_SHIFT_B")
+        and mon_b_shift <= GRAC_SHIFT_DISABLED
+    )
+    if grac_disabled_A:
+        mon_a_shift = 0.0
+    if grac_disabled_B:
+        mon_b_shift = 0.0
     grac_compute = core.get_option("SAPT", "SAPT_DFT_GRAC_COMPUTE")
     shift_only = core.get_option("SAPT", "SAPT_DFT_GRAC_SHIFT_ONLY")
     grac_use_ext_pot = core.get_option("SAPT", "SAPT_DFT_GRAC_USE_EXT_POT")
@@ -285,7 +319,10 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
         do_mon_grac_shift_B = True
 
     sapt_dft_functional = core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL")
+    sapt_sup = build_superfunctional(sapt_dft_functional.lower(), True, npoints=1, deriv=1)[0]
+    functional_needs_vv10 = sapt_sup.needs_vv10()
     e_disp_param_name = None
+    do_vv10 = False
     supported_functionals_edisp = ["hf", "pbe0", "b3lyp"]
 
     # SAPT_DFT_D4_IE and SAPT_DFT_D3_IE control whether to run -D3/-D4.
@@ -398,6 +435,19 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             )
         # # Re-prepare options after local option changes
         # core.prepare_options_for_module("SAPT")
+    elif "-VV10" in name.upper():
+        core.print_out(r"DFT-VV10(SAPT): $\Delta$-DFT+VV10 for dispersion")
+        core.set_global_option("SAPT_DFT_DO_DISP", 0)
+        core.set_global_option("SAPT_DFT_DO_DDFT", 1)
+        do_vv10 = True
+
+
+    if functional_needs_vv10 and "-VV10" not in name.upper():
+        raise ValidationError(
+            "SAPT(DFT): functionals with an intrinsic VV10 term (for example, wb97m-v) "
+            "are not supported through plain SAPT(DFT) because VV10 conflicts with the "
+            "natural FDDS dispersion model. Use DFT-VV10(SAPT) instead."
+        )
 
     do_delta_dft = core.get_option("SAPT", "SAPT_DFT_DO_DDFT")
     do_disp = core.get_option("SAPT", "SAPT_DFT_DO_DISP")
@@ -559,15 +609,22 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     data["SAPT DFT GRAC SHIFT B"] = mon_b_shift
     core.print_out("\n  ==> SAPT(DFT) GRAC Shifts <==\n\n")
     core.print_out("   Monomer   E(monomer) [Eh]   E(ionized) [Eh]     HOMO [Eh]     IP [Eh]   GRAC shift [Eh]\n")
-    for label, shift, computed in (("A", mon_a_shift, do_mon_grac_shift_A),
-                                    ("B", mon_b_shift, do_mon_grac_shift_B)):
+    for label, shift, computed, disabled in (
+        ("A", mon_a_shift, do_mon_grac_shift_A, grac_disabled_A),
+        ("B", mon_b_shift, do_mon_grac_shift_B, grac_disabled_B),
+    ):
         if computed:
             values = [data[f"SAPT DFT GRAC {quantity} {label}"] for quantity in
                       ("MONOMER ENERGY", "IONIZED MONOMER ENERGY", "HOMO", "IP")]
             core.print_out(f"         {label} {values[0]:18.8f} {values[1]:18.8f} {values[2]:13.8f} {values[3]:11.8f} {shift:17.8f}\n")
         else:
             core.print_out(f"         {label} {'':63s} {shift:17.8f}\n")
-            if do_dft:
+            if disabled and do_dft:
+                core.print_out(
+                    f"   Monomer {label} GRAC disabled by SAPT_DFT_GRAC_SHIFT_{label} <= {GRAC_SHIFT_DISABLED:.0f};"
+                    " its DFT runs without an asymptotic correction.\n"
+                )
+            elif do_dft:
                 core.print_out(f"   Monomer {label} GRAC shift supplied by the user (not computed).\n")
             else:
                 core.print_out(f"   Monomer {label} GRAC shift not applicable for HF.\n")
@@ -723,7 +780,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
                     _set_external_potentials_to_wavefunction(ext_pot_B, hf_wfn_B)
 
             # Build the SAPT0 cache needed for electrostatics and exchange.
-            hf_cache_ein = jk_terms.build_sapt_jk_cache(
+            hf_cache = jk_terms.build_sapt_jk_cache(
                 hf_wfn_dimer,
                 hf_wfn_A,
                 hf_wfn_B,
@@ -734,21 +791,21 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
 
             # Electrostatics
             core.timer_on("SAPT(HF):elst")
-            elst, extern_extern_IE = jk_terms.electrostatics(hf_cache_ein, True)
+            elst, extern_extern_IE = jk_terms.electrostatics(hf_cache, True)
             hf_data["extern_extern_IE"] = extern_extern_IE
             hf_data.update(elst)
             core.timer_off("SAPT(HF):elst")
 
             # Exchange
             core.timer_on("SAPT(HF):exch")
-            exch = jk_terms.exchange(hf_cache_ein, sapt_jk, True)
+            exch = jk_terms.exchange(hf_cache, sapt_jk, True)
             hf_data.update(exch)
             core.timer_off("SAPT(HF):exch")
 
             if induction_type != "NONE":
                 core.timer_on("SAPT(HF):ind")
                 ind = jk_terms.induction(
-                    hf_cache_ein,
+                    hf_cache,
                     sapt_jk,
                     True,
                     maxiter=core.get_option("SAPT", "MAXITER"),
@@ -790,30 +847,24 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
                 if do_delta_hf:
                     hf_data["Delta HF Correction"] = data["Delta HF Correction"]
                 if fsapt_type == "FISAPT":
-                    # The einsums exchange-induction path retains JK-owned
-                    # J_P matrices. Clone them before finalizing the HF JK
-                    # object so the later FISAPT::find() cannot dereference
-                    # released storage.
-                    hf_cache_ein["J_P_A"] = hf_cache_ein["J_P_A"].clone()
-                    hf_cache_ein["J_P_B"] = hf_cache_ein["J_P_B"].clone()
+                    # Keep the J_P matrices independent of the HF JK object,
+                    # which is finalized below, so the later FISAPT::find()
+                    # cannot dereference released storage.
+                    hf_cache["J_P_A"] = hf_cache["J_P_A"].clone()
+                    hf_cache["J_P_B"] = hf_cache["J_P_B"].clone()
 
                     # Retain the SAPT0 cache and wavefunctions so FISAPT::find()
                     # can partition the same HF induction used by CPHF.
                     fsapt_induction_data = (
                         hf_wfn_A,
                         hf_wfn_B,
-                        hf_cache_ein,
+                        hf_cache,
                         hf_data.copy(),
                     )
             sapt_jk.finalize()
 
-            # Dropping wavefunction aliases alone leaves this dense HF cache
-            # live throughout the DFT stage. FISAPT's tuple above intentionally
-            # retains its own reference; all other routes can release it now.
-            del hf_cache_ein
+            del hf_cache
             del hf_wfn_A, hf_wfn_B, sapt_jk
-            # The DFT segment below allocates its own caches; without this the arenas these
-            # wavefunctions leave behind are still resident when it does.
             core.release_freed_memory()
 
         else:
@@ -923,6 +974,9 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_jk = wfn_B.jk()
     wfn_A.set_jk(sapt_jk)
 
+    # Bound unconditionally: the VV10 branch below checks it even when the
+    # delta-DFT segment is skipped.
+    dft_wfn_dimer = None
     if do_delta_dft and do_dft:
         optstash2 = p4util.OptionsState(
             ["SCF_TYPE"],
@@ -961,7 +1015,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
                 "C": construct_external_potential_in_field_C([ext_pot_C, ext_pot_B_not_in_C])
             }
 
-        run_scf(
+        dft_wfn_dimer = run_scf(
             sapt_dft_functional.lower(),
             molecule=sapt_dimer,
             jk=sapt_jk,
@@ -1048,6 +1102,55 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             data=data,
         )
         core.timer_off("SAPT(DFT):D3 Interaction Energy")
+    elif do_vv10:
+        core.print_out("\n")
+        core.print_out(
+            "         ---------------------------------------------------------\n"
+        )
+        core.print_out(
+            "         " + "SAPT(DFT): VV10 Interaction Energy".center(58) + "\n"
+        )
+        core.print_out("\n")
+        core.timer_on("SAPT(DFT):VV10 Interaction Energy")
+        if dft_wfn_dimer is None:
+            raise ValidationError(
+                "SAPT(DFT): DFT-VV10(SAPT) requires delta-DFT wavefunctions "
+                "(set SAPT_DFT_DO_DDFT=True or use DFT-VV10(SAPT) method name)."
+            )
+
+        # VV10 is a nonlocal density functional; its energy changes when the
+        # basis is extended with ghost atoms.  Using bare monomer wavefunctions
+        # (monomer basis) against a dimer wavefunction (full dimer basis) would
+        # produce large BSSE artefacts.  Instead, run CP-corrected monomer SCFs
+        # in the full dimer basis so the supermolecular subtraction is
+        # internally consistent.
+        core.print_out(
+            "         VV10: running CP-corrected monomer SCFs in dimer basis\n\n"
+        )
+        # The monomer B GRAC shift is still set globally here, and the dimer
+        # SCF ran unshifted; the CP monomers must match the dimer.
+        core.set_global_option("DFT_GRAC_SHIFT", 0.0)
+        core.timer_on("SAPT(DFT):VV10 Monomer A CP")
+        monomerA_cp = sapt_dimer.extract_subsets(1, 2)
+        dft_wfn_monomerA_cp = run_scf(
+            sapt_dft_functional.lower(), molecule=monomerA_cp, jk=sapt_jk
+        )
+        core.timer_off("SAPT(DFT):VV10 Monomer A CP")
+
+        core.timer_on("SAPT(DFT):VV10 Monomer B CP")
+        monomerB_cp = sapt_dimer.extract_subsets(2, 1)
+        dft_wfn_monomerB_cp = run_scf(
+            sapt_dft_functional.lower(), molecule=monomerB_cp, jk=sapt_jk
+        )
+        core.timer_off("SAPT(DFT):VV10 Monomer B CP")
+
+        edisp_interaction_energy.sapt_dft_vv10_interaction_energy(
+            dimer_wfn=dft_wfn_dimer,
+            monomerA_wfn=dft_wfn_monomerA_cp,
+            monomerB_wfn=dft_wfn_monomerB_cp,
+            data=data,
+        )
+        core.timer_off("SAPT(DFT):VV10 Interaction Energy")
 
     core.set_global_option("SAVE_JK", False)
     core.set_global_option("DFT_GRAC_SHIFT", 0.0)
@@ -1171,6 +1274,80 @@ sapt_dft_grac_convergence_tier_options = {
 }
 
 
+@contextlib.contextmanager
+def _without_lr_exchange_kernel(wfns, active):
+    """Zero x_beta on the LRC monomer functionals for the duration of the block.
+
+    RHF::twoel_Hx_full adds -x_beta wK to the CPKS Hessian product; x_beta enters nothing
+    else there (the xc kernel comes from the functional's own components and the GRAC
+    potential is fixed at initialization), so this removes exactly the long-range
+    exact-exchange term from the coupled induction kernel. Restored on exit, also on error.
+    """
+    saved = [(wfn.functional(), wfn.functional().x_beta()) for wfn in wfns if wfn.functional().is_x_lrc()]
+    if not active or not saved:
+        yield
+        return
+    core.print_out("\n   Coupled induction kernel: long-range exact exchange (x_beta wK) omitted"
+                   " (SAPT_DFT_IND_LR_EXCH_KERNEL false)\n")
+    try:
+        for func, _ in saved:
+            func.set_lock(False)
+            func.set_x_beta(0.0)
+            func.set_lock(True)
+        yield
+    finally:
+        for func, beta in saved:
+            func.set_lock(False)
+            func.set_x_beta(beta)
+            func.set_lock(True)
+
+
+def _grac_cation_ground_state(dft_functional, mol_cation, jk_obj, wfn_given, scf_kwargs):
+    """Converge the GRAC cation from the neutral orbitals (GUESS READ) and from SAD, and keep the
+    lower energy. Either guess alone can land on an excited cation state: from SAD, wB97X ethene
+    converges to its second ionization (13.0 eV, against 10.4 eV from the neutral orbitals) and
+    n-pentane sits 0.2-0.35 eV high; from the neutral orbitals, wB97X pyridine lands 0.05 eV above
+    the SAD state, its n/pi cation states being nearly degenerate.
+    """
+    nelec_cation = wfn_given.nalpha() + wfn_given.nbeta() - 1
+    best = None
+    read_file = core.Wavefunction.build(mol_cation, core.get_global_option("BASIS")).get_scratch_filename(180)
+    for guess in ("READ", "SAD"):
+        core.set_local_option("SCF", "GUESS", guess)
+        if guess == "READ":
+            wfn_given.to_file(read_file)
+        try:
+            wfn = run_scf(dft_functional.lower(), molecule=mol_cation, jk=jk_obj, **scf_kwargs)
+        except ConvergenceError:
+            core.print_out(f"  GRAC cation from the {guess} guess did not converge.\n")
+            continue
+        except ValidationError as err:
+            # e.g. BASIS_GUESS cannot be combined with GUESS READ
+            core.print_out(f"  GRAC cation: {guess} guess unavailable ({err}).\n")
+            continue
+        finally:
+            if guess == "READ" and os.path.isfile(read_file + ".npy"):
+                os.remove(read_file + ".npy")
+        energy = wfn.energy()
+        # A same-reference READ (open-shell neutral, UKS -> UKS) keeps the guess's electron count, and would
+        # converge back to the neutral; refuse anything that is not one electron short. No energy test: an
+        # anion unbound in a small basis (OH-/STO-3G) legitimately sits above its detached neutral.
+        if wfn.nalpha() + wfn.nbeta() != nelec_cation:
+            core.print_out(f"  GRAC cation from the {guess} guess rejected: {wfn.nalpha()}a/{wfn.nbeta()}b electrons, "
+                           f"E = {energy:.10f} [Eh].\n")
+            wfn = None
+            continue
+        core.print_out(f"  GRAC cation energy from the {guess} guess: {energy:.10f} [Eh]\n")
+        if best is None or energy < best[0]:
+            best = (energy, guess, wfn)  # drop the losing wavefunction before the next SCF
+        wfn = None
+    if best is None:
+        raise ConvergenceError("GRAC cation SCF", core.get_option("SCF", "MAXITER"))
+    energy, guess, wfn_cation = best
+    core.print_out(f"  GRAC cation: using the {guess} guess state ({energy:.10f} [Eh]).\n")
+    return wfn_cation
+
+
 def compute_GRAC_shift(
     molecule: core.Molecule,
     sapt_dft_grac_convergence_tier: str,
@@ -1216,8 +1393,10 @@ def compute_GRAC_shift(
         ["SCF", "LEVEL_SHIFT_CUTOFF"],
         ["SCF", "SCF_INITIAL_ACCELERATOR"],
         ["SCF", "ORBITAL_OPTIMIZER_PACKAGE"],
+        ["SCF", "GUESS"],
         ["BASIS"],
     )
+    neutral_guess = core.get_option("SCF", "GUESS")
 
     monomer_label = label
     label = f"Monomer {label}"
@@ -1279,26 +1458,26 @@ def compute_GRAC_shift(
                 core.print_out(
                     f"\n\n  ==> GRAC {label} Electron Removed Molecule: charge={mol_cation.molecular_charge()} mult={mol_cation.multiplicity()} <==\n\n"
                 )
-                cation_kwargs = dict(scf_kwargs)
                 if core.get_option("SAPT", "SAPT_DFT_GRAC_SEED_CATION"):
-                    # Seed from the given monomer (which may already be charged),
-                    # with the same geometry/basis but one electron removed.
-                    # Occupations are reset for the target electron count by
-                    # _seed_scf_orbitals. This is opt-in because the starting
-                    # orbitals can bias which cation SCF solution is reached.
+                    cation_kwargs = dict(scf_kwargs)
                     cation_kwargs["guess_wfn"] = wfn_given
-                wfn_cation = run_scf(
-                    dft_functional.lower(),
-                    molecule=mol_cation,
-                    jk=jk_obj,
-                    **cation_kwargs,
-                )
+                    wfn_cation = run_scf(
+                        dft_functional.lower(),
+                        molecule=mol_cation,
+                        jk=jk_obj,
+                        **cation_kwargs,
+                    )
+                else:
+                    wfn_cation = _grac_cation_ground_state(
+                        dft_functional, mol_cation, jk_obj, wfn_given, scf_kwargs
+                    )
+                core.set_local_option("SCF", "GUESS", neutral_guess)
             except ConvergenceError:
+                core.set_local_option("SCF", "GUESS", neutral_guess)
                 # A failed attempt's wavefunctions are still bound in this
                 # function's scope, so without dropping them here they stay
-                # resident while the next tier allocates its own from the full
-                # budget. SCF failure already clears the collocation cache;
-                # dropping the wavefunctions releases their remaining grid/matrices.
+                # resident -- grid data, collocation cache and all -- while the
+                # next convergence tier allocates its own from the full budget.
                 wfn_given = None
                 wfn_cation = None
                 if len(grac_options) == 1:
@@ -1465,16 +1644,6 @@ def sapt_dft(
     fsapt_induction_data : tuple or None, optional
         Private transport of SAPT0 monomer wavefunctions, cache, and scalar data
         used to partition CPHF induction with the FISAPT implementation.
-    cuda_provider_factory : callable or None, optional
-        Audited explicit cuEST0.2.50 provider context factory. Required when
-        USE_CUEST selects ordinary HF dispersion; no CPU factor fallback.
-    cuda_dispersion_block_size : int, optional
-        Positive virtual compute-block edge for automatic cuEST HF dispersion.
-    cuda_dispersion_factor_cache_bytes : int, optional
-        Nonnegative byte cap for the packed-S GPU dispersion factor cache.
-        Zero preserves the existing no-cache default. Positive caps require
-        automatic cuEST HF dispersion and remain subject to the provider's
-        device-memory admission; they do not enable a host-factor fallback.
 
     Returns
     -------
@@ -1500,11 +1669,6 @@ def sapt_dft(
     >>> wfnD = psi4.core.Wavefunction.build(sapt_dimer)
     >>> data = psi4.procrouting.sapt.sapt_dft(wfnD, wfnA, wfnB)
     """
-
-    if core.get_option("FISAPT", "FISAPT_FSAPT_IND_XC_RESPONSE"):
-        _check_fsapt_xc_response(external_potentials)
-        if do_delta_dft:
-            raise ValidationError("FISAPT_FSAPT_IND_XC_RESPONSE requires no deltaDFT.")
 
     # Handle the input options
     if data is None:
@@ -1561,36 +1725,61 @@ def sapt_dft(
     if print_header:
         sapt_dft_header()
 
+    # SAPT exchange terms are expectation values of the exact 1/r12 operator, so
+    # they always use the full K. wK is needed only for the CPKS kernel of an
+    # LRC monomer (RHF::twoel_Hx_full applies -x_alpha*K - x_beta*wK).
+    lrc_A = wfn_A.functional().is_x_lrc()
+    omega_A = wfn_A.functional().x_omega() if lrc_A else 0.0
+    lrc_B = wfn_B.functional().is_x_lrc()
+    omega_B = wfn_B.functional().x_omega() if lrc_B else 0.0
+
+    def _build_sapt_jk(omega):
+        jk_new = core.JK.build(dimer_wfn.basisset())
+        jk_new.set_do_J(True)
+        jk_new.set_do_K(True)
+        if omega:
+            jk_new.set_do_wK(True)
+            jk_new.set_omega(omega)
+        # SAPT reads J(), K() and wK() separately; wcombine folds x_alpha*K +
+        # x_beta*wK into wK() and zeroes K(), which would silently destroy the
+        # exchange terms.
+        jk_new.set_wcombine(False)
+        jk_new.initialize()
+        jk_new.print_header()
+        return jk_new
+
     if sapt_jk is None:
         core.print_out("\n   => Building SAPT JK object <= \n\n")
-        sapt_jk = core.JK.build(dimer_wfn.basisset())
-        sapt_jk.set_do_J(True)
-        sapt_jk.set_do_K(True)
-        if wfn_A.functional().is_x_lrc():
-            sapt_jk.set_do_wK(True)
-            sapt_jk.set_omega(wfn_A.functional().x_omega())
-        sapt_jk.initialize()
-        sapt_jk.print_header()
-        if wfn_B.functional().is_x_lrc() and (
-            wfn_A.functional().x_omega() != wfn_B.functional().x_omega()
-        ):
-            core.print_out("   => Monomer B: Building SAPT JK object <= \n\n")
-            core.print_out("      Reason: MonomerA Omega != MonomerB Omega\n\n")
-            sapt_jk_B = core.JK.build(dimer_wfn.basisset())
-            sapt_jk_B.set_do_J(True)
-            sapt_jk_B.set_do_K(True)
-            sapt_jk_B.set_do_wK(True)
-            sapt_jk_B.set_omega(wfn_B.functional().x_omega())
-            sapt_jk_B.initialize()
-            sapt_jk_B.print_header()
-
+        sapt_jk = _build_sapt_jk(omega_A)
     else:
-        sapt_jk.set_do_K(True)
+        # A JK handed down from the monomer SCF. Per jk.h, set_do_X() only takes
+        # effect before initialize() -- calling set_do_wK() on a live object
+        # leaves the erf-attenuated 3-index tensors unbuilt. So validate the
+        # reused object and rebuild it if it cannot supply what we need.
+        # A functional with x_alpha = 0 (wB97, wB97X-D3, ...) carries no full K
+        # at all: its SCF JK was built with do_K = False. SAPT exchange needs
+        # the full 1/r12 K regardless of the functional, so that object cannot
+        # be reused either.
+        has_K = sapt_jk.get_do_K()
+        has_wK = (not lrc_A) or (
+            sapt_jk.get_do_wK() and abs(sapt_jk.get_omega() - omega_A) < 1.0e-12
+        )
+        reusable = has_K and has_wK
+        if not reusable:
+            reason = "lacks K" if not has_K else "lacks wK at omega = %.4f" % omega_A
+            core.print_out("\n   => Rebuilding SAPT JK object <= \n\n")
+            core.print_out("      Reason: reused JK %s\n\n" % reason)
+            sapt_jk = _build_sapt_jk(omega_A)
+            wfn_A.set_jk(sapt_jk)
+            wfn_B.set_jk(sapt_jk)
+        elif sapt_jk.get_wcombine():
+            raise ValidationError(
+                "SAPT(DFT) cannot use a JK object with WCOMBINE enabled: it folds "
+                "x_alpha*K + x_beta*wK into wK() and zeroes K(), but SAPT needs the "
+                "full 1/r12 exchange matrix. Set WCOMBINE to false."
+            )
 
-    sapt_jk.set_do_J(True)
-    sapt_jk.set_do_K(True)
-
-    if wfn_A.functional().is_x_lrc():
+    if lrc_A:
         if core.get_global_option("USE_CUEST"):
             raise ValidationError(
                 "SAPT(DFT) with a range-separated SAPT_DFT_FUNCTIONAL is not supported under "
@@ -1598,8 +1787,6 @@ def sapt_dft(
                 "K, so the separate K and wK the SAPT exchange formulas need are not available. "
                 "Use a global hybrid (e.g. PBE0) for SAPT_DFT_FUNCTIONAL, or set USE_CUEST false."
             )
-        sapt_jk.set_do_wK(True)
-        sapt_jk.set_omega(wfn_A.functional().x_omega())
     else:
         # SAPT needs bare K, not the hybrid-weighted K used by the monomer SCF.
         # cuEST folds x_alpha into its DF plan (0.25 for PBE0), so these setters
@@ -1607,6 +1794,13 @@ def sapt_dft(
         # already return bare K for global hybrids.
         sapt_jk.set_omega_alpha(1.0)
         sapt_jk.set_omega_beta(0.0)
+
+    # Monomer B needs its own JK whenever its omega differs from the one sapt_jk
+    # was built with -- including the case where A is not range separated at all.
+    if lrc_B and omega_B != omega_A and sapt_jk_B is None:
+        core.print_out("   => Monomer B: Building SAPT JK object <= \n\n")
+        core.print_out("      Reason: MonomerA Omega != MonomerB Omega\n\n")
+        sapt_jk_B = _build_sapt_jk(omega_B)
 
     use_einsums = core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
 
@@ -1642,15 +1836,17 @@ def sapt_dft(
     # Induction
     core.timer_on("SAPT(DFT):ind")
     if induction_type == "CPKS" or (induction_type == "CPHF" and not do_dft):
-        ind = jk_terms.induction(
-            cache,
-            sapt_jk,
-            True,
-            sapt_jk_B=sapt_jk_B,
-            maxiter=core.get_option("SAPT", "MAXITER"),
-            conv=core.get_option("SAPT", "CPHF_R_CONVERGENCE"),
-            Sinf=core.get_option("SAPT", "DO_IND_EXCH_SINF"),
-        )
+        keep_lr = core.get_option("SAPT", "SAPT_DFT_IND_LR_EXCH_KERNEL")
+        with _without_lr_exchange_kernel([wfn_A, wfn_B], active=do_dft and not keep_lr):
+            ind = jk_terms.induction(
+                cache,
+                sapt_jk,
+                True,
+                sapt_jk_B=sapt_jk_B,
+                maxiter=core.get_option("SAPT", "MAXITER"),
+                conv=core.get_option("SAPT", "CPHF_R_CONVERGENCE"),
+                Sinf=core.get_option("SAPT", "DO_IND_EXCH_SINF"),
+            )
         data.update(ind)
     else:
         core.print_out(f"\n   SAPT(DFT) induction skipped ({induction_type}).\n")
@@ -1787,6 +1983,11 @@ def sapt_dft(
                 for key in ("IndAB_AB", "IndBA_AB", "sIndAB_AB", "sIndBA_AB")
                 if key in hf_matrices
             }
+            # The orbital rows/columns above follow the HF localized orbitals, whose
+            # order and atomic populations differ from the KS ones in Qocc0A/B.
+            # Keep the HF populations so fsapt.py assigns them with their own Q.
+            induction_matrices["IndQocc0A"] = hf_matrices["Qocc0A"].clone()
+            induction_matrices["IndQocc0B"] = hf_matrices["Qocc0B"].clone()
             del hf_FISAPT_obj
             core.timer_off("SAPT(DFT): F-SAPT Induction")
 
@@ -1816,7 +2017,15 @@ def sapt_dft(
                 FISAPT_obj.fexch()
             with p4util.timer("SAPT(DFT): F-SAPT Induction"):
                 if induction_matrices is None:
-                    FISAPT_obj.find()
+                    coupled_ks = _fsapt_coupled_ks_induction()
+                    if coupled_ks:
+                        _check_fsapt_coupled_ks_induction(external_potentials)
+                        # find() solves with these monomers' own Hessians, XC kernel included.
+                        FISAPT_obj.set_cpks_monomers(wfn_A, wfn_B)
+                    # The per-source solve must use the kernel of the SAPT(DFT) induction total it sums to.
+                    keep_lr = core.get_option("SAPT", "SAPT_DFT_IND_LR_EXCH_KERNEL")
+                    with _without_lr_exchange_kernel([wfn_A, wfn_B], active=coupled_ks and do_dft and not keep_lr):
+                        FISAPT_obj.find()
                 else:
                     FISAPT_obj.set_matrix(induction_matrices)
         finally:
@@ -1838,24 +2047,18 @@ def sapt_dft(
         # Hybrid xc kernel check
         do_hybrid = core.get_option("SAPT", "SAPT_DFT_DO_HYBRID")
         is_x_hybrid = wfn_B.functional().is_x_hybrid()
-        is_x_lrc = wfn_B.functional().is_x_lrc()
+        # SAPT_DFT_DISP_LR_EXCH_KERNEL false treats an LRC functional as its global part only:
+        # (1 - x_alpha) full-range ALDA + x_alpha K, no erfc-LDA and no wK.
+        is_x_lrc = wfn_B.functional().is_x_lrc() and core.get_option("SAPT", "SAPT_DFT_DISP_LR_EXCH_KERNEL")
+        if wfn_B.functional().is_x_lrc() and not is_x_lrc:
+            core.print_out("   FDDS kernel: long-range exact exchange omitted (SAPT_DFT_DISP_LR_EXCH_KERNEL false)\n")
         hybrid_specified = core.has_option_changed("SAPT", "SAPT_DFT_DO_HYBRID")
-        if is_x_lrc:
-            if do_hybrid:
-                if hybrid_specified:
-                    raise ValidationError(
-                        "SAPT(DFT): Hybrid xc kernel not yet implemented for range-separated funtionals."
-                    )
-                else:
-                    core.print_out(
-                        "Warning: Hybrid xc kernel not yet implemented for range-separated funtionals; hybrid kernel capability is turned off.\n"
-                    )
-            is_hybrid = False
+        if do_hybrid:
+            # An LRC functional with no global exact exchange (LC-wPBE, wB97: x_alpha = 0,
+            # x_beta = 1) is not is_x_hybrid(), but its kernel still needs the long-range wK.
+            is_hybrid = is_x_hybrid or is_x_lrc
         else:
-            if do_hybrid:
-                is_hybrid = is_x_hybrid
-            else:
-                is_hybrid = False
+            is_hybrid = False
 
         # Dispersion
         core.timer_on("SAPT(DFT):disp")
@@ -1873,10 +2076,13 @@ def sapt_dft(
             core.timer_on("FDDS disp")
             core.print_out("\n")
             x_alpha = wfn_B.functional().x_alpha()
+            x_beta = wfn_B.functional().x_beta() if is_x_lrc else 0.0
+            omega = wfn_B.functional().x_omega() if is_x_lrc else 0.0
             if not is_hybrid:
                 x_alpha = 0.0
+                x_beta = 0.0
             fdds_disp = sapt_mp2.df_fdds_dispersion(
-                primary_basis, aux_basis, cache, is_hybrid, x_alpha
+                primary_basis, aux_basis, cache, is_hybrid, x_alpha, x_beta, is_x_lrc, omega
             )
             data.update(fdds_disp)
             nfrozen_A = 0
@@ -1963,15 +2169,6 @@ def sapt_dft(
     if do_fsapt and use_cuda_dispersion:
         pass  # All fragment terms, including dispersion, consumed the same device IBO gauge above.
     elif do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
-        # Because dispersion is defined differently between SAPT0 (E_disp20 =
-        # -4\sigma_{abrs} |(ar|bs)|^2 / (epsilon_a + epsilon_b)) and SAPT(DFT)
-        # with FDDS dispersion, we will only implement F-SAPT for the SAPT0
-        # case. Practically speaking, -D3/-D4 dispersion is preferred for
-        # SAPT(DFT) due to computational costs, so those are the only currently
-        # supported dispersion method for F-SAPT in SAPT(DFT). Hence,
-        # FSAPT_DISP_AB will be set to zero if SAPT(DFT) is requested with FDDS
-        # dispersion with DO_FSAPT.
-
         if do_disp:
             core.timer_on("SAPT(DFT): F-SAPT Dispersion")
             cache = jk_terms.fdisp0(
@@ -1980,7 +2177,6 @@ def sapt_dft(
             data["Exch-Disp20,u"] = cache["Exch-Disp20,u"]
             data["Disp20,u"] = cache["Disp20,u"]
             core.timer_off("SAPT(DFT): F-SAPT Dispersion")
-
     elif do_fsapt and do_disp:
         core.timer_on("SAPT(DFT): F-SAPT Dispersion")
         FISAPT_obj.fdisp()
@@ -2034,6 +2230,9 @@ def sapt_dft(
 
         _set_fsapt_var("FSAPT_QA", cache["Qocc0A"])
         _set_fsapt_var("FSAPT_QB", cache["Qocc0B"])
+        if "IndQocc0A" in cache:
+            _set_fsapt_var("FSAPT_IND_QA", cache["IndQocc0A"])
+            _set_fsapt_var("FSAPT_IND_QB", cache["IndQocc0B"])
         _set_fsapt_var("FSAPT_ELST_AB", cache["Elst_AB"])
         _set_fsapt_var(
             "FSAPT_AB_SIZE", np.array(cache["Elst_AB"].np.shape).reshape(1, -1)
@@ -2041,15 +2240,17 @@ def sapt_dft(
         _set_fsapt_var("FSAPT_EXCH_AB", cache["Exch_AB"])
         _set_fsapt_var("FSAPT_INDAB_AB", cache["IndAB_AB"])
         _set_fsapt_var("FSAPT_INDBA_AB", cache["IndBA_AB"])
-        if sapt_dft_D4_IE or sapt_dft_D3_IE:
+        # No FSAPT dispersion (empirical, or SAPT_DFT_DO_DISP off): zero Disp_AB, as the file path does.
+        if "Disp_AB" in cache and not (sapt_dft_D4_IE or sapt_dft_D3_IE):
+            _set_fsapt_var("FSAPT_DISP_AB", cache["Disp_AB"])
+        else:
             disp_ab = cache["Elst_AB"].clone()
             disp_ab.zero()
             _set_fsapt_var("FSAPT_DISP_AB", disp_ab)
+        if sapt_dft_D4_IE or sapt_dft_D3_IE:
             _set_fsapt_var("FSAPT_EMPIRICAL_DISP", cache["FSAPT_EMPIRICAL_DISP"])
-        else:
-            _set_fsapt_var("FSAPT_DISP_AB", cache["Disp_AB"])
-        if use_cuda_dispersion and core.get_option("FISAPT","FISAPT_FSAPT_FILEPATH").upper()!="NONE":
-            jk_terms.fisapt_cuda_drop(cache,dimer_wfn)
+        if use_cuda_dispersion and core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE":
+            jk_terms.fisapt_cuda_drop(cache, dimer_wfn)
     if do_fsapt and external_potentials:
         # The fragment analysis uses these centers to include the external
         # row/column in its functional-group totals. Coordinates are in bohr.
