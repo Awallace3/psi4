@@ -102,9 +102,12 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
 
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
+    // Guard degenerate combinations (omega == 0 with nonzero beta, or beta == 0 with nonzero
+    // omega): passing a nonzero LRC parameter into cuEST activates its LRC DF path even though
+    // beta * erf(omega r) / r == 0, introducing non-deterministic Coulomb noise on non-LRC plans.
     double exchange_fraction = exchange.alpha;
-    double lrc_exchange_fraction = exchange.beta;
-    double lr_exchange_omega = exchange.omega;
+    double lrc_exchange_fraction = (exchange.omega == 0.0) ? 0.0 : exchange.beta;
+    double lr_exchange_omega = (lrc_exchange_fraction == 0.0 && std::isfinite(exchange.omega)) ? 0.0 : exchange.omega;
 
     // Set omega params if applicable
     CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
