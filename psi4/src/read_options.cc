@@ -1278,8 +1278,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("SAPT_FDDS_DISP_LEG_LAMBDA", 0.3);
         /*- Minimum rho cutoff for the in the LDA response for FDDS !expert -*/
         options.add_double("SAPT_FDDS_V2_RHO_CUTOFF", 1.e-6);
-        /*- Which MP2 Exch-Disp module to use? !expert -*/
-        options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT");
+        /*- Which MP2 Exch-Disp module to use? EINSUMS selects the blocked Python
+        Einsums2 SAPT0 implementation for HF, without F-SAPT or S-infinity
+        exchange-dispersion. !expert -*/
+        options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT EINSUMS");
+        /*- Virtual-orbital compute block edge for EINSUMS MP2 dispersion.
+        Reduced if needed to bound scratch memory. !expert -*/
+        options.add_int("SAPT_DFT_EINSUMS_DISP_BLOCK", 24);
         /*- DFHelper storage algorithm for the FDDS dispersion three-index
         transformations.  STORE keeps the AO integrals in the Schwarz-screened
         sparse layout and folds the fitting metric into them before the MO
@@ -1306,8 +1311,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         DIRECT_IAQ and LEGACY, which do not store the AO integrals. !expert -*/
         options.add_str("SAPT_FDDS_DISP_AO_STORAGE", "AUTO", "AUTO INCORE OUT_OF_CORE");
         /*- Run F-SAPT partitioning on SAPT(DFT)? ``FISAPT`` computes the
-         fragment terms with an FISAPT object (C++ side). -*/
-        options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE FISAPT");
+         fragment terms with an FISAPT object (C++ side); ``SAPTDFT`` uses
+         Einsums v2 Python fragment terms. -*/
+        options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE SAPTDFT FISAPT");
         /*- Interior option to clean up printing !expert -*/
         options.add_bool("SAPT_QUIET", false);
     }
