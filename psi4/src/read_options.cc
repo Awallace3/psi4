@@ -1436,6 +1436,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         selects the blocked Python Einsums2 SAPT0 implementation for HF,
         without F-SAPT or S-infinity exchange-dispersion. !expert -*/
         options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT EINSUMS");
+        /*- Use eligible CUDA Einsums2 graph contractions with EINSUMS MP2
+        dispersion. Packing, elementwise operations and reductions remain on
+        CPU; small blocks can remain CPU under the library cost model. !expert -*/
+        options.add_bool("SAPT_DFT_EINSUMS_GPU", false);
         /*- Virtual-orbital compute block edge for EINSUMS MP2 dispersion.
         Reduced if needed to bound scratch memory. !expert -*/
         options.add_int("SAPT_DFT_EINSUMS_DISP_BLOCK", 24);

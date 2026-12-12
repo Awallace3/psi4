@@ -75,9 +75,10 @@ __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
 def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
     """Guard both public entrypoints using their effective computational mode."""
     python_disp = core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS"
-    if not python_disp:
+    gpu_disp = core.get_option("SAPT", "SAPT_DFT_EINSUMS_GPU")
+    if not (python_disp or gpu_disp):
         return
-    if not use_einsums:
+    if not python_disp or not use_einsums:
         raise ValidationError("Einsums dispersion requires SAPT_DFT_MP2_DISP_ALG=EINSUMS "
                               "and SAPT_DFT_USE_EINSUMS=true with Einsums2 available.")
     if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D4_IE")
@@ -91,6 +92,9 @@ def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
         raise ValidationError("EINSUMS dispersion does not support DO_DISP_EXCH_SINF.")
     if core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK") < 1:
         raise ValidationError("SAPT_DFT_EINSUMS_DISP_BLOCK must be positive.")
+    if gpu_disp:
+        from .sapt_dispersion_gpu import gpu_runtime
+        gpu_runtime()  # never silently accept CPU/mock for an explicit request
 
 
 def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
@@ -122,6 +126,8 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
                                       "coupled HF induction, no SSAPT0 or parallel/perpendicular exchange.")
         if not use_einsums:
             raise ValidationError("Automatic cuEST HF dispersion currently requires Einsums2 SAPT cache support.")
+        if core.get_option("SAPT", "SAPT_DFT_EINSUMS_GPU"):
+            raise ValidationError("Automatic cuEST CUDA dispersion conflicts with E2 GPU dispersion selection.")
         # The outer driver normalizes absence to an empty/all-None mapping.
         # Do not use array truthiness to classify actual external fields.
         has_external = external_potentials is not None and (
