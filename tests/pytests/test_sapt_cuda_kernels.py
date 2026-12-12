@@ -258,7 +258,7 @@ def test_session_cublas_and_dma_helpers():
 
 def test_cuest_factory_abi_version_dispatch_without_sha256():
     _load_runtime()
-    abi = importlib.import_module("_test_sapt_cuda_runtime_pkg.sapt_cuest_factory_abi")
+    abi = importlib.import_module("_test_sapt_cuda_runtime_pkg.sapt_cuest_plan")
 
     def fake_native(ver, math_mode=1):
         def getter(val):

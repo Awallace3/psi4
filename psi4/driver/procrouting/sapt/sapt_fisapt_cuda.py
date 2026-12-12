@@ -21,9 +21,11 @@ import time
 import numpy as np
 
 from .sapt_cuda_runtime import DeviceArray, cleanup as _cleanup
-from .sapt_cuest_dfmo_cuda import CuESTDFMOProvider
-from .sapt_cuest_overlap_cuda import CuESTOverlapBlocks
-from .sapt_cuest_potential_cuda import CuESTPointPotential
+from .sapt_cuest_integrals import (
+    CuESTDFMOProvider,
+    CuESTOverlapBlocks,
+    CuESTPointPotential,
+)
 from .sapt_dispersion_cuda import blocked_device_dispersion
 from .sapt_dispersion_cuda_setup import DeviceMath, prepare_hf
 from .sapt_fisapt_ibo_cuda import (

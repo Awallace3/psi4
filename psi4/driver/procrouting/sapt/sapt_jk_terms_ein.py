@@ -2656,7 +2656,7 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
         raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
     if dimer_wfn.nirrep() != 1:
         raise NotImplementedError("Experimental CUDA dispersion currently requires C1 symmetry")
-    from .sapt_cuest_basis import require_spherical_basis
+    from .sapt_cuest_plan import require_spherical_basis
     require_spherical_basis(dimer_wfn.basisset(),role="primary")
 
     if (type(nfrozen_A) is not int or type(nfrozen_B) is not int
@@ -2679,7 +2679,7 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
 
     from .sapt_dispersion_cuda import blocked_device_dispersion
     from .sapt_dispersion_cuda_setup import prepare_hf
-    from .sapt_cuest_dfmo_cuda import CuESTDFMOProvider
+    from .sapt_cuest_integrals import CuESTDFMOProvider
     started = time.perf_counter()
     primary = dimer_wfn.basisset()
     auxiliary = core.BasisSet.build(
@@ -2730,7 +2730,7 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,sca
     """Bounded automatic GPU fragment continuation; never CPU localization/factors."""
     if type(factor_cache_bytes) is not int or factor_cache_bytes<0:
         raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
-    from .sapt_cuest_basis import require_spherical_basis
+    from .sapt_cuest_plan import require_spherical_basis
     from .sapt_fisapt_cuda import fragment_terms, HF_FIELDS
     mol=dimer_wfn.molecule()
     # Molecule::get_fragments returns [first,last_exclusive) pairs, NOT atom lists.

@@ -141,7 +141,7 @@ def _available_device_bytes(session):
 
 
 def _dfmo_call(session, provider, pairs, *, variable_bytes=None):
-    from .sapt_cuest_dfmo_cuda import CuESTDFMOProvider
+    from .sapt_cuest_integrals import CuESTDFMOProvider
     if (variable_bytes is not None and isinstance(provider, CuESTDFMOProvider)
             and variable_bytes != provider.variable_bytes):
         factors = provider.compute_device(pairs, variable_bytes=variable_bytes)
