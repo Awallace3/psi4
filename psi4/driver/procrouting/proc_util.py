@@ -123,6 +123,17 @@ def check_non_symmetric_jk_density(name):
                               "     Please set SCF_TYPE to %s" % (name, supp_string))
 
 
+def check_incremental_fock(name):
+    """
+    Ensure incremental Fock builds are off for the selected method.
+    """
+    if core.get_option('SCF', 'INCFOCK'):
+        raise ValidationError("Method %s: Requires full Fock builds.\n"
+                              "     The orbital Hessian is applied to trial densities that are not steps along\n"
+                              "     the SCF's own density sequence, which is what an incremental build accumulates against.\n"
+                              "     Please set INCFOCK to false" % (name))
+
+
 def check_disk_df(name, optstash):
 
     optstash.add_option(['SCF_TYPE'])
@@ -269,7 +280,7 @@ def sapt_empirical_dispersion(name, dimer_wfn, **kwargs):
 
     sapt_dimer = dimer_wfn.molecule()
     sapt_dimer, monomerA, monomerB = prepare_sapt_molecule(sapt_dimer, "dimer")
-    disp_name = name.split("-")[1]
+    disp_name = name.lower().split("-")[1]
 
     # Get the names right between SAPT0 and FISAPT0
     saptd_name = name.split('-')[0].upper()
@@ -280,14 +291,23 @@ def sapt_empirical_dispersion(name, dimer_wfn, **kwargs):
 
     save_pair = (saptd_name == "FISAPT0")
 
-    if 'd4' in disp_name.lower() and not disp_name.lower().endswith('(s)'):
+    if disp_name.startswith('d4') or disp_name == 'gd4(s)':
+        # Explicit ATM names and GD4(S) use the standard HF parametrization.
+        # The two SAPT0 fits differ in both damping and summation rule.
+        if disp_name == 'gd4(s)' or disp_name.removesuffix('(s)').endswith('atm'):
+            mode = 'gd4_supermolecular'
+        elif disp_name.endswith('(s)'):
+            mode = 'supermolecular'
+        else:
+            mode = 'intermolecular'
+
         result = edisp_interaction_energy.sapt_dft_d4_interaction_energy(
             sapt_dimer=sapt_dimer,
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd4_functional_name='hf-d4bjeeqtwo',
-            d4_type='intermolecular',
+            dftd4_functional_name='hf',
+            d4_type=mode,
             data={},
         )
         disp_interaction_energy = result['D4 IE']
