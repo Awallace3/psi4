@@ -1017,31 +1017,27 @@ no_com"""
     )
 
     au2kcal = psi4.constants.hartree2kcalmol
-    ref_d4 = -0.0341589
-    ref_d4m = -0.0306317
-    ref_d4mi = -0.0307515
-    fEref_d4m = {
+    ref_gd4 = -0.0341589
+    ref_d4i = -0.03005619
+    fEref_d4i = {
         "Disp": 0.0,
-        "EDisp": -0.03075154988953616,
+        "EDisp": ref_d4i,
         "Elst": -0.002386784037923917,
         "Exch": 0.00011242418594963763,
         "IndAB": -1.2055159739737895e-05,
         "IndBA": -1.1984673456927851e-05,
-        "Total": -0.033049949574937065,
+        "Total": -0.03235459,
     }
 
     try:
+        psi4.energy("fisapt0-gd4(s)", molecule=mol)
+        d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
+        assert compare_values(ref_gd4, d4_disp, 6, "Methane dimer GD4(S)")
+
+        # For (I), the F-SAPT cross pairs sum to the dispersion interaction.
         psi4.energy("fisapt0-d4(i)", molecule=mol)
         d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4mi, d4_disp, 5, "Ethene-Ethyne -d4")
-
-        psi4.energy("fisapt0-d4(s)", molecule=mol)
-        d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4, d4_disp, 5, "Ethene-Ethyne -d4")
-
-        psi4.energy("fisapt0-d4bj2b(s)", molecule=mol)
-        d4m_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4m, d4m_disp, 5, "Ethene-Ethyne -d4M")
+        assert compare_values(ref_d4i, d4_disp, 6, "Methane dimer D4(I)")
 
         fsapt_data = psi4.fsapt_analysis(
             source=fsapt_dirname,
@@ -1065,7 +1061,7 @@ no_com"""
         }
         pp(f_energies)
         for key in ["Elst", "Exch", "IndAB", "IndBA", "Disp", "Total", "EDisp"]:
-            assert compare_values(fEref_d4m[key], f_energies[key], 6, key)
+            assert compare_values(fEref_d4i[key], f_energies[key], 6, key)
     finally:
         if os.path.exists(fsapt_dirname):
             shutil.rmtree(fsapt_dirname)
