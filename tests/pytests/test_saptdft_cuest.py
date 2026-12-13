@@ -28,6 +28,7 @@ induction/dispersion remain outside this GPU-XC configuration; these tests use
 delta HF and D4(I) instead.
 """
 
+import numpy as np
 import pytest
 
 import psi4
@@ -398,4 +399,200 @@ def test_saptdft_cuest_disp0_upfront_direct_and_no_midrun_switch():
     with CUDASession(memory_limit_bytes=1024) as s:
         with pytest.raises(MemoryError, match="do not switch mid-run"):
             CuESTDFMOProvider(s, pri, ri, integral_direct=False)
+    psi4.core.clean()
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.parametrize("ext_case,use_einsums", [
+    ("none", False),
+    ("C", False),
+    ("A+B", False),
+    ("A+B+C", False),
+    ("A+B+C", True),
+])
+def test_saptdft_cuest_fisapt_hf_matches_cpu_external_and_drop(tmp_path, ext_case, use_einsums):
+    """GPU pybind11 F-SAPT(HF) matches CPU FISAPT for all extern splits, drop files, and Einsums flags."""
+    ext_map = {
+        "none": None,
+        "C": {"C": {"points": [[0.4, 0.0, 4.0, 1.5], [-0.4, 0.0, -4.0, 1.5]]}},
+        "A+B": {
+            "A": {"points": [[0.3, -3.5, 0.2, 0.0]]},
+            "B": {"points": [[-0.3, 3.5, -0.2, 3.0]]},
+        },
+        "A+B+C": {
+            "A": {"points": [[0.3, -3.5, 0.2, 0.0]]},
+            "B": {"points": [[-0.3, 3.5, -0.2, 3.0]]},
+            "C": {"points": [[0.4, 0.0, 4.0, 1.5], [-0.4, 0.0, -4.0, 1.5]]},
+        },
+    }
+    ext = ext_map[ext_case]
+    do_drop = (ext_case == "A+B+C")
+
+    def _run(use_gpu):
+        psi4.core.clean(); psi4.core.clean_options(); psi4.core.clean_variables()
+        mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+        drop_dir = tmp_path / f"{ext_case}_{use_einsums}_{'gpu' if use_gpu else 'cpu'}"
+        opts = {
+            "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True,
+            "e_convergence": 1e-10, "d_convergence": 1e-10,
+            "sapt_dft_functional": "hf", "sapt_dft_do_disp": True,
+            "sapt_dft_do_dhf": True, "sapt_dft_do_fsapt": "FISAPT",
+            "sapt_dft_induction_type": "cphf",
+            "fisapt_fsapt_ind_response": True,
+            "sapt_dft_use_einsums": use_einsums,
+            "use_cuest": use_gpu, "cuest_xc": False, "cuest_mixed_precision": False,
+            "fisapt_fsapt_filepath": str(drop_dir) if do_drop else "NONE",
+        }
+        psi4.set_options(opts)
+        kw = {"return_wfn": True}
+        if ext is not None:
+            kw["external_potentials"] = ext
+        _, wfn = psi4.energy("sapt(dft)", molecule=mol, **kw)
+        scalars = {k: psi4.variable(k) for k in (
+            "SAPT ELST ENERGY", "SAPT EXCH ENERGY", "SAPT IND ENERGY",
+            "SAPT DISP ENERGY", "SAPT TOTAL ENERGY",
+        )}
+        mats = {k: np.asarray(wfn.variable(k)) for k in (
+            "FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB",
+            "FSAPT_INDBA_AB", "FSAPT_DISP_AB",
+        )}
+        return scalars, mats, getattr(wfn, "_sapt_cuda_fisapt_execution", None), drop_dir
+
+    cpu_sc, cpu_mats, cpu_ex, cpu_dir = _run(False)
+    gpu_sc, gpu_mats, gpu_ex, gpu_dir = _run(True)
+    assert cpu_ex is None
+    assert gpu_ex is not None
+    assert "pybind11" in gpu_ex["jkfit_producer"]["producer"]
+    assert "pybind11" in gpu_ex["rifit_producer"]["producer"]
+    for key in cpu_sc:
+        assert abs(gpu_sc[key] - cpu_sc[key]) < 1e-8, f"{ext_case} {key}: cpu={cpu_sc[key]} gpu={gpu_sc[key]}"
+    for key in cpu_mats:
+        max_diff = float(np.max(np.abs(gpu_mats[key] - cpu_mats[key])))
+        assert max_diff < 1e-7, f"{ext_case} {key}: max_diff={max_diff}"
+    if do_drop:
+        for fname in ("Extern_A.xyz", "Extern_B.xyz", "Extern_C.xyz"):
+            assert (gpu_dir / fname).read_text() == (cpu_dir / fname).read_text()
+        for fname in ("Elst.dat", "Exch.dat", "IndAB.dat", "IndBA.dat", "Disp.dat"):
+            assert (gpu_dir / fname).is_file()
+    psi4.core.clean()
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_saptdft_cuest_fisapt_hf_direct_upfront_vvfree_and_guards():
+    """GPU F-SAPT(HF) supports integral-direct, up-front cap switch, vv_free response, and strict guards."""
+    from psi4.driver.procrouting.sapt.sapt_cuda_runtime import default_cuda_provider_factory
+    from psi4.driver.procrouting.sapt.sapt_fisapt_cuda import HFResponseOperator, fisapt_cuda
+    from psi4.driver.procrouting.sapt import sapt_jk_terms
+
+    ext = {
+        "A": {"points": [[0.3, -3.5, 0.2, 0.0]]},
+        "B": {"points": [[-0.3, 3.5, -0.2, 3.0]]},
+        "C": {"points": [[0.4, 0.0, 4.0, 1.5], [-0.4, 0.0, -4.0, 1.5]]},
+    }
+
+    def _run_fsapt(use_gpu, extra=None, mem_limit=None):
+        psi4.core.clean(); psi4.core.clean_options(); psi4.core.clean_variables()
+        mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+        opts = {
+            "basis": "aug-cc-pvdz", "scf_type": "df", "freeze_core": True,
+            "e_convergence": 1e-10, "d_convergence": 1e-10,
+            "sapt_dft_functional": "hf", "sapt_dft_do_disp": True,
+            "sapt_dft_do_dhf": True, "sapt_dft_do_fsapt": "FISAPT",
+            "sapt_dft_induction_type": "cphf",
+            "fisapt_fsapt_ind_response": True, "sapt_dft_use_einsums": False,
+            "use_cuest": use_gpu, "cuest_xc": False, "cuest_mixed_precision": False,
+        }
+        if extra:
+            opts.update(extra)
+        psi4.set_options(opts)
+        kw = {"external_potentials": ext, "return_wfn": True}
+        if mem_limit is not None:
+            kw["cuda_memory_limit_bytes"] = mem_limit
+        _, wfn = psi4.energy("sapt(dft)", molecule=mol, **kw)
+        return (
+            {k: psi4.variable(k) for k in ("SAPT DISP ENERGY", "SAPT TOTAL ENERGY")},
+            {k: np.asarray(wfn.variable(k)) for k in ("FSAPT_ELST_AB", "FSAPT_INDAB_AB", "FSAPT_DISP_AB")},
+            getattr(wfn, "_sapt_cuda_fisapt_execution", None),
+        )
+
+    cpu_sc, cpu_mats, _ = _run_fsapt(False)
+    # 1. Explicit integral-direct DF (exercises cuest_jk_cphf + direct DFMO)
+    dir_sc, dir_mats, dir_ex = _run_fsapt(True, extra={"cuest_df_integral_direct": True})
+    assert dir_ex["jkfit_producer"]["three_index_integral_direct"] is True
+    assert dir_ex["rifit_producer"]["three_index_integral_direct"] is True
+    for k in cpu_sc:
+        assert abs(dir_sc[k] - cpu_sc[k]) < 1e-8
+    for k in cpu_mats:
+        assert float(np.max(np.abs(dir_mats[k] - cpu_mats[k]))) < 1e-7
+
+    # 2. Up-front memory pre-check switches CUEST_DF_INTEGRAL_DIRECT=True before SCF & restores
+    cap_sc, cap_mats, cap_ex = _run_fsapt(True, mem_limit=32 * 1024**2)
+    assert not psi4.core.get_global_option("CUEST_DF_INTEGRAL_DIRECT")
+    assert cap_ex["jkfit_producer"]["three_index_integral_direct"] is True
+    assert cap_ex["rifit_producer"]["three_index_integral_direct"] is True
+    for k in cpu_sc:
+        assert abs(cap_sc[k] - cpu_sc[k]) < 1e-8
+    for k in cpu_mats:
+        assert float(np.max(np.abs(cap_mats[k] - cpu_mats[k]))) < 1e-7
+
+    # 3. Native FP64 guard rejects CUEST_MIXED_PRECISION=True & kwargs_lower preserves ints 0/1
+    lowered = psi4.p4util.kwargs_lower({
+        "cuda_dispersion_block_size": 1,
+        "cuda_dispersion_factor_cache_bytes": 0,
+        "cuda_memory_limit_bytes": 1,
+    })
+    assert type(lowered["cuda_dispersion_block_size"]) is int and lowered["cuda_dispersion_block_size"] == 1
+    assert type(lowered["cuda_dispersion_factor_cache_bytes"]) is int and lowered["cuda_dispersion_factor_cache_bytes"] == 0
+    assert type(lowered["cuda_memory_limit_bytes"]) is int and lowered["cuda_memory_limit_bytes"] == 1
+    with pytest.raises(psi4.ValidationError, match="native FP64"):
+        _run_fsapt(True, extra={"cuest_mixed_precision": True})
+
+    # 4. HFResponseOperator vv_free matches cached VV and mid-run DF switch raises ValidationError
+    psi4.core.clean(); psi4.core.clean_options()
+    mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "use_cuest": True, "cuest_xc": False,
+        "cuest_mixed_precision": False, "cuest_df_integral_direct": False,
+        "sapt_dft_functional": "hf", "sapt_dft_do_disp": True, "sapt_dft_do_fsapt": "FISAPT",
+    })
+    sapt_dimer, monA, monB = psi4.proc_util.prepare_sapt_molecule(mol, "dimer")
+    _, wA = psi4.energy("hf", molecule=monA, return_wfn=True)
+    _, wB = psi4.energy("hf", molecule=monB, return_wfn=True)
+    wD = psi4.core.Wavefunction.build(sapt_dimer, "cc-pvdz")
+    jk = psi4.core.JK.build(wD.basisset())
+    jk.set_do_J(True); jk.set_do_K(True); jk.initialize()
+    try:
+        cache = sapt_jk_terms.build_sapt_jk_cache(wD, wA, wB, jk)
+        pri = wD.basisset()
+        jkfit = psi4.core.BasisSet.build(sapt_dimer, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz", puream=1)
+        with default_cuda_provider_factory(pri, jkfit, integral_direct=False) as prov:
+            s = prov.session
+            with s.scope():
+                c_occ = s.upload(np.asarray(cache["Cocc_A"].np))
+                c_vir = s.upload(np.asarray(cache["Cvir_A"].np))
+                e_map = {
+                    "o": s.upload(np.asarray(cache["eps_occ_A"].np)),
+                    "v": s.upload(np.asarray(cache["eps_vir_A"].np)),
+                }
+                rng = np.random.default_rng(13)
+                rhs = s.upload(rng.normal(size=(c_occ.shape[1], c_vir.shape[1])))
+                op_full = HFResponseOperator(prov, c_occ, c_vir, e_map, vv_free=False)
+                op_vvfree = HFResponseOperator(prov, c_occ, c_vir, e_map, vv_free=True)
+                y_full = s.download(op_full.apply(rhs))
+                y_vvfree = s.download(op_vvfree.apply(rhs))
+                np.testing.assert_allclose(y_vvfree, y_full, atol=1e-11, rtol=1e-11)
+        with pytest.raises(psi4.ValidationError, match="Cannot switch DF algorithm on the fly"):
+            fisapt_cuda(
+                cache, wD, wA, wB,
+                provider_factory=lambda p, a: default_cuda_provider_factory(p, a, integral_direct=True),
+                scalars={"Exch10": 0.01, "Ind20,r": -0.01, "Exch-Ind20,r": 0.005, "Delta HF Correction": -0.001},
+            )
+    finally:
+        jk.finalize()
     psi4.core.clean()

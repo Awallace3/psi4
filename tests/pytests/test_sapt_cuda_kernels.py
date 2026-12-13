@@ -41,14 +41,19 @@ def test_sapt_cuda_kernels_source_and_registry_in_sync():
     launched = set()
     for py_file in SAPT_PY_DIR.glob("*.py"):
         launched.update(re.findall(r'\.launch\(\s*"(\w+)"', py_file.read_text()))
-    assert launched and launched <= set(cuh_kernels)
+    assert len(launched) >= 26 and launched <= set(cuh_kernels)
     cuh_text = KERNELS_CUH.read_text()
     assert "1e20" not in cuh_text
     assert "atomicAdd" not in cuh_text
 
 
 def test_python_runtime_has_no_ctypes_or_nvrtc_scaffolding():
-    for fname in ("sapt_cuda_runtime.py", "sapt_dispersion_cuda.py"):
+    for fname in (
+        "sapt_cuda_runtime.py",
+        "sapt_dispersion_cuda.py",
+        "sapt_fisapt_ibo_cuda.py",
+        "sapt_fisapt_cuda.py",
+    ):
         text = (SAPT_PY_DIR / fname).read_text()
         for forbidden in ("import ctypes", "ctypes as ct", "CDLL(", "nvrtcCreateProgram", "cuModuleLoadData"):
             assert forbidden not in text, f"{forbidden!r} must not appear in {fname}"

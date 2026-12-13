@@ -111,7 +111,7 @@ def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
 
 def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, provider_factory,
                                block_size, *, factor_cache_bytes=0):
-    """Automatic GPU scalar HF Disp0 when USE_CUEST is enabled (independent of Einsums2)."""
+    """Automatic native FP64 GPU HF Disp0 / F-SAPT0 when USE_CUEST is enabled (independent of Einsums2)."""
     if (provider_factory is not None
             and not (isinstance(provider_factory, str) or callable(provider_factory))):
         raise ValidationError("CUDA dispersion provider factory must be callable.")
@@ -127,17 +127,30 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, provider_factory,
             and do_disp
             and not core.get_option("SAPT", "SAPT_DFT_D3_IE")
             and not core.get_option("SAPT", "SAPT_DFT_D4_IE")
-            and fsapt_type == "NONE"
-            and core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") != "EINSUMS")
+            and (fsapt_type != "NONE"
+                 or core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") != "EINSUMS"))
     )
+    if factor_cache_bytes and not selected:
+        raise ValidationError("A positive CUDA dispersion factor cache budget requires automatic cuEST HF dispersion.")
     if selected:
         if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D3_IE")
                 or core.get_option("SAPT", "SAPT_DFT_D4_IE")):
             raise ValidationError("GPU CUDA dispersion requires SAPT_DFT_FUNCTIONAL=HF with SAPT_DFT_DO_DISP=true.")
-        if fsapt_type != "NONE":
-            raise ValidationError("Scalar GPU dispersion requires SAPT_DFT_DO_FSAPT=NONE.")
+        if core.get_global_option("CUEST_MIXED_PRECISION"):
+            raise ValidationError("Automatic cuEST HF dispersion requires native FP64: set CUEST_MIXED_PRECISION=false.")
         if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
             raise ValidationError("GPU CUDA dispersion does not support DO_DISP_EXCH_SINF.")
+        if fsapt_type != "NONE":
+            if (fsapt_type not in ("SAPTDFT", "FISAPT")
+                    or core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE") not in ("CPHF", "CPKS")
+                    or str(core.get_option("FISAPT", "FISAPT_LINK_ASSIGNMENT")).upper() != "C"
+                    or not core.get_option("FISAPT", "FISAPT_FSAPT_IND_RESPONSE")
+                    or any(core.get_option("FISAPT", key) for key in (
+                        "SSAPT0_SCALE", "FISAPT_EXCH_PARPERP"))):
+                raise ValidationError(
+                    "Automatic cuEST FISAPT currently requires C-assignment, "
+                    "coupled HF induction, no SSAPT0 or parallel/perpendicular exchange."
+                )
         if type(block_size) is not int or block_size < 1:
             raise ValidationError("CUDA dispersion block size must be a positive integer.")
     return selected
@@ -294,7 +307,13 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     core.Wavefunction
         The dimer wavefunction with SAPT(DFT) results stored as variables.
     """
-    if _fsapt_coupled_ks_induction():
+    if _fsapt_coupled_ks_induction() and not (
+        core.get_global_option("USE_CUEST")
+        and core.built_with_cuda()
+        and hasattr(core, "_sapt_cuda")
+        and core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL").upper() == "HF"
+        and core.get_option("SAPT", "SAPT_DFT_DO_DISP")
+    ):
         _check_fsapt_coupled_ks_induction(kwargs.get("external_potentials"))
     core.prepare_options_for_module("SAPT")
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
@@ -418,6 +437,12 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     cuda_dispersion_block_size = kwargs.pop("cuda_dispersion_block_size", 24)
     cuda_dispersion_factor_cache_bytes = kwargs.pop("cuda_dispersion_factor_cache_bytes", 0)
     cuda_memory_limit_bytes = kwargs.pop("cuda_memory_limit_bytes", None)
+    if cuda_memory_limit_bytes is not None and (
+        isinstance(cuda_memory_limit_bytes, bool)
+        or not isinstance(cuda_memory_limit_bytes, int)
+        or cuda_memory_limit_bytes <= 0
+    ):
+        raise ValidationError("cuda_memory_limit_bytes must be a positive integer.")
     use_cuda_dispersion = _automatic_cuda_dispersion(
         do_dft, do_disp, fsapt_type, cuda_provider_factory, cuda_dispersion_block_size,
         factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
@@ -1870,7 +1895,37 @@ def sapt_dft(
 
     core.timer_off("SAPT(DFT):ind")
 
-    if do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+    if do_fsapt and use_cuda_dispersion:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+        from .sapt_fisapt_cuda import fisapt_cuda
+
+        effective_provider_factory = cuda_provider_factory or default_cuda_provider_factory
+
+        def _release_sapt_jk():
+            nonlocal cleanup_jk
+            if cleanup_jk and sapt_jk is not None:
+                core.print_out("\n   => Finalizing SAPT JK object before GPU RIFIT dispersion <= \n\n")
+                sapt_jk.finalize()
+                core.release_freed_memory()
+                cleanup_jk = False
+
+        core.timer_on("SAPT(DFT): GPU F-SAPT")
+        cache, fragment_data = fisapt_cuda(
+            cache,
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            provider_factory=effective_provider_factory,
+            block_size=cuda_dispersion_block_size,
+            scalars=data,
+            factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+            external_potentials=external_potentials,
+            release_sapt_jk=_release_sapt_jk,
+        )
+        dimer_wfn._sapt_cuda_fisapt_execution = fragment_data.pop("FISAPT execution")
+        data.update(fragment_data)
+        core.timer_off("SAPT(DFT): GPU F-SAPT")
+    elif do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
         core.timer_on("SAPT(DFT):Localize Orbitals")
         sapt_fsapt_ein.localization(cache, dimer_wfn)
         core.timer_off("SAPT(DFT):Localize Orbitals")
@@ -2148,7 +2203,9 @@ def sapt_dft(
         core.timer_off("SAPT(DFT):disp")
 
     # Now do F-SAPT on dispersion if requested
-    if do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+    if do_fsapt and use_cuda_dispersion:
+        pass  # All fragment terms, including dispersion, consumed the same device IBO gauge above.
+    elif do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
         if do_disp:
             core.timer_on("SAPT(DFT): F-SAPT Dispersion")
             cache = sapt_fsapt_ein.fdisp0(
@@ -2198,7 +2255,8 @@ def sapt_dft(
     )
 
     # because FISAPT_obj drop sets core variables, avoid setting them twice
-    if core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE" and do_fsapt:
+    if (core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE"
+            and do_fsapt and not use_cuda_dispersion):
         FISAPT_obj = saptdft_fisapt.drop_saptdft_variables(
             dimer_wfn, wfn_A, wfn_B, cache, data
         )
@@ -2228,6 +2286,10 @@ def sapt_dft(
             _set_fsapt_var("FSAPT_DISP_AB", disp_ab)
         if sapt_dft_D4_IE or sapt_dft_D3_IE:
             _set_fsapt_var("FSAPT_EMPIRICAL_DISP", cache["FSAPT_EMPIRICAL_DISP"])
+        if use_cuda_dispersion and core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE":
+            from .sapt_fisapt_cuda import fisapt_cuda_drop
+
+            fisapt_cuda_drop(cache, dimer_wfn, external_potentials=external_potentials)
     if do_fsapt and external_potentials:
         # The fragment analysis uses these centers to include the external
         # row/column in its functional-group totals. Coordinates are in bohr.
