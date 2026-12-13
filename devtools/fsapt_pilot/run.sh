@@ -67,6 +67,8 @@ if [[ $arm == water ]]; then
     [[ $rc == 0 ]]
 else
     [[ $6 == pbe0 ]]
+    mkdir "$out/preflight"
+    (out=$out/preflight; arm=water; run "$6" "$7" gpu)
     run "$6" "$7" gpu
     [[ -s "$out/$6-$7-gpu/subgroups.json" ]]
 fi

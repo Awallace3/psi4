@@ -77,31 +77,25 @@ def main():
     print(psi4.core.__file__, sys.argv[3:], flush=True)
     psi4.core.set_output_file(str(out / "psi4.out"), False)
     psi4.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
-    psi4.set_memory("8 GiB" if case == "water" else ("280 GiB" if method == "hf" else "55 GB"))
+    assert method == "pbe0" and backend == "gpu"
+    psi4.set_memory("8 GiB" if case == "water" else "55 GB")
     paths = {"mixed": "3.46", "aug": "2.31", "plain": "2.31"}
-    if case == "water" and env == "iso":
+    if case == "water":
         for scheme, radius in paths.items():
             prepare(Path(base) / radius / frame, scheme)
     src = Path(base) / paths.get(case, "") / frame
     mol, bases, groups, nbf = prepare(src, case)
-    opts = dict(**bases, reference="rhf", scf_type="df", freeze_core=True, guess="sad", maxiter=500,
-                orbital_optimizer_package="internal", use_cuest=backend == "gpu",
-                cuest_mixed_precision=method == "pbe0", fisapt_fsapt_integral_algorithm="AUTO",
+    opts = dict(**bases, scf_type="df", freeze_core=True, guess="sad", maxiter=500,
+                orbital_optimizer_package="internal", use_cuest=True,
+                cuest_mixed_precision=True, fisapt_fsapt_integral_algorithm="AUTO",
                 fisapt_fsapt_filepath="none", fisapt_fsapt_ind_response=False)
-    if method == "hf":
-        driver = "fisapt0"
-        opts.update(fisapt_do_fsapt=True, fisapt_do_fsapt_disp=True, fisapt_fdisp_algorithm="BLOCKED",
-                    fisapt_fsapt_exch_scale=True, fisapt_fsapt_ind_scale=True, ssapt0_scale=False,
-                    fisapt_link_assignment="C")
-    else:
-        assert method == "pbe0"
-        driver = "sapt(dft)-d4(i)"
-        opts.update(sapt_dft_functional="PBE0", sapt_dft_do_dhf=True, sapt_dft_grac_compute="ITERATIVE",
-                    sapt_dft_induction_type="CPKS", sapt_dft_do_fsapt="FISAPT", sapt_dft_use_einsums=False)
+    driver = "sapt(dft)-d4(i)"
+    opts.update(sapt_dft_functional="PBE0", sapt_dft_do_dhf=True, sapt_dft_grac_compute="ITERATIVE",
+                sapt_dft_induction_type="CPKS", sapt_dft_do_fsapt="FISAPT", sapt_dft_use_einsums=False)
     psi4.set_options(opts)
     kwargs = {}
     if env == "mm":
-        field = ({"B": [[0.12, [9., 2., 1.]], [-0.12, [10., -2., 1.]]]} if case == "water"
+        field = ({"B": [[0.12, 9., 2., 1.], [-0.12, 10., -2., 1.]]} if case == "water"
                  else json.loads((src / "field.json").read_text()))
         assert list(field) == ["B"] and field["B"]
         kwargs["external_potentials"] = field
@@ -121,7 +115,7 @@ def main():
     terms = {key: float(wfn.variable(f"SAPT {key} ENERGY")) for key in ("ELST", "EXCH", "IND", "DISP")}
     meta.update(seconds=time.monotonic() - start, hartree=float(energy), components=terms)
     save("scalar", meta)
-    disp = "DISP_AB" if method == "hf" else "EMPIRICAL_DISP"
+    disp = "EMPIRICAL_DISP"
     matrices = {k: np.asarray(wfn.variable("FSAPT_" + k))
                 for k in ("ELST_AB", "EXCH_AB", "INDAB_AB", "INDBA_AB", disp, "QA", "QB")}
     np.savez(out / "fragments.npz", **matrices)
@@ -140,9 +134,6 @@ def main():
         assert abs(table["Total"][-1] - sum(terms.values()) * kcal) < .01, table["Total"][-1]
     assert np.max(errors) < .01 and abs(sums[4]) > 1e-10, errors
     assert abs(sum(terms.values()) - energy) * kcal < .01
-    if case == "water" and method == "hf" and backend == "gpu":
-        ref = json.loads((out.parent / ("hf-" + env + "-cpu") / "result.json").read_text())
-        np.testing.assert_allclose(list(terms.values()), list(ref["components"].values()), rtol=0, atol=1e-6)
     print("validated", terms, errors, flush=True)
     save("result", meta)
 
