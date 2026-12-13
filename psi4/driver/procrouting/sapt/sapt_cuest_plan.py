@@ -457,13 +457,23 @@ class _FactoryAPI:
             (8, "jit_compile_threads", ct.c_int32, jit_compile_threads),
         ))
 
-    def configure_df_plan_parameters(self, parameters, *, version=None):
+    def configure_df_plan_parameters(self, parameters, *, version=None, integral_direct=False):
         """Configure full-Coulomb MATRIXPOWER DF plan policy and verify readback."""
-        fields = DF_PLAN_FIELDS + (
-            DF_PLAN_0301_EXTRA_FIELDS
-            if version is not None and tuple(version) >= (0, 3, 0)
-            else ()
-        )
+        if integral_direct:
+            if version is None or tuple(version) < (0, 3, 0):
+                raise RuntimeError("Integral-direct DF plan requires cuEST >= 0.3.0")
+            fields = tuple(
+                (attr, name, ctype, 1 if name == "three_index_integral_direct" else expected)
+                for attr, name, ctype, expected in DF_PLAN_FIELDS
+            ) + (
+                (8, "three_index_fitting_emulation_mode", ct.c_int, 1),
+            )
+        else:
+            fields = DF_PLAN_FIELDS + (
+                DF_PLAN_0301_EXTRA_FIELDS
+                if version is not None and tuple(version) >= (0, 3, 0)
+                else ()
+            )
         return self._roundtrips(5, parameters, fields)
 
     def set_owned_context_fp64(self, handle, *, handle_pid):
@@ -528,7 +538,8 @@ class DiagnosticPlanOwner:
     COEFFICIENT_CANDIDATE = "UNVALIDATED_PSI4_COEF"
 
     def __init__(self, api, primary, auxiliary, *, coefficient_candidate,
-                 host_workspace_limit=256 * 1024**2, jit_compile_threads=1):
+                 host_workspace_limit=4 * 1024**3, jit_compile_threads=1,
+                 integral_direct=None):
         if not isinstance(api, _FactoryAPI):
             raise TypeError("An explicitly admitted canonical native factory API is required")
         if coefficient_candidate != self.COEFFICIENT_CANDIDATE:
@@ -539,8 +550,11 @@ class DiagnosticPlanOwner:
         if (isinstance(jit_compile_threads, bool) or not isinstance(jit_compile_threads, int)
                 or not 1 <= jit_compile_threads <= 256):
             raise ValueError("JIT compile threads must be an explicit integer1..256")
+        if integral_direct is not None and not isinstance(integral_direct, bool):
+            raise TypeError("integral_direct must be None or bool")
         self.timings = PhaseTimings()
         self.jit_compile_threads = jit_compile_threads
+        self.integral_direct = integral_direct
         with self.timings.measure("owner_admission"):
             api.check()
         if getattr(api, "_plan_owner", None) is not None:
@@ -773,12 +787,48 @@ class DiagnosticPlanOwner:
                 lambda p, t: native.cuestAOPairListCreateWorkspaceQuery(*pair_args, p, t, None),
                 lambda p, t, out: native.cuestAOPairListCreate(*pair_args, p, t, out),
                 native.cuestAOPairListDestroy, (xyz,))
+            want_direct = self.integral_direct
+            if want_direct is None:
+                try:
+                    from psi4 import core as _p4core
+                    want_direct = bool(
+                        _p4core.get_option("SCF", "CUEST_DF_INTEGRAL_DIRECT")
+                        or _p4core.get_option("FISAPT", "FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT"
+                    )
+                except Exception:
+                    want_direct = False
             dp = self._parameters(5)
             with self.timings.measure("plan_configuration"):
                 self.plan_parameters = self.api.configure_df_plan_parameters(
-                    self._raw(dp).value, version=self.version)
+                    self._raw(dp).value, version=self.version, integral_direct=want_direct)
             plan_args = (self._raw(self._context), self._raw(self._primary),
                          self._raw(self._auxiliary), self._raw(self._pairs), self._raw(dp))
+            # In automatic mode on cuEST >= 0.3.0, pre-check whether the cached 3-index DF plan
+            # comfortably fits in single-device VRAM; if not, switch seamlessly to integral-direct
+            # (zero 3-index tensor cached on GPU; DFMO recomputes 3-center integrals on-the-fly).
+            if (not want_direct and self.integral_direct is None
+                    and self.version is not None and tuple(self.version) >= (0, 3, 0)):
+                p_probe, t_probe = _Descriptor(), _Descriptor()
+                self.api.status(
+                    "DF plan cached workspace probe",
+                    native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args, ct.byref(p_probe), ct.byref(t_probe), None),
+                )
+                avail = None
+                if hasattr(self.session, "runtime") and hasattr(self.session.runtime, "cudaMemGetInfo"):
+                    raw_free, _ = self.session.rt(self.session.runtime.cudaMemGetInfo())
+                    avail = int(raw_free)
+                if self.session.limit is not None:
+                    declared = max(0, int(self.session.limit) - int(self.session.live_bytes) - int(self.session.native_bytes))
+                    avail = declared if avail is None else min(avail, declared)
+                p_dev = int(p_probe.device_bytes)
+                t_dev = int(t_probe.device_bytes)
+                if avail is not None and avail > 0 and (p_dev + t_dev > int(0.75 * avail) or p_dev > int(0.45 * avail)):
+                    dp = self._parameters(5)
+                    with self.timings.measure("plan_configuration_direct"):
+                        self.plan_parameters = self.api.configure_df_plan_parameters(
+                            self._raw(dp).value, version=self.version, integral_direct=True)
+                    plan_args = (self._raw(self._context), self._raw(self._primary),
+                                 self._raw(self._auxiliary), self._raw(self._pairs), self._raw(dp))
             self._plan = self._workspace_object(
                 "DF plan",
                 lambda p, t: native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args, p, t, None),

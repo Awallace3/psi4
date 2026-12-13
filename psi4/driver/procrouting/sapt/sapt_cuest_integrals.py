@@ -93,6 +93,11 @@ class CuESTDFMOProvider:
         if min(self.nao, self.naux) < 1:
             raise ValueError("Nonempty exact AO/RI bases required")
         self.order, self.variable_bytes = output_order, variable_bytes
+        owner_host_limit = max(
+            (parent.host_limit for parent in keepalive if isinstance(parent, DiagnosticPlanOwner)),
+            default=4 * 1024**3,
+        )
+        self.host_workspace_limit = max(256 * 1024**2, int(owner_host_limit))
         self.closed = self.failed = False
         self.calls = self.input_bytes = self.output_bytes = 0
         self.elapsed = 0.0
@@ -231,8 +236,10 @@ class CuESTDFMOProvider:
                         ct.c_void_p(cl.pointer), ct.c_void_p(cr.pointer), ct.c_void_p(output.pointer))
                 query = (*args[:4], ct.byref(temporary), *args[5:])
                 self.status("workspace query", self.native.cuestDFMOIntegralsComputeWorkspaceQuery(*query))
-                if temporary.host_bytes > 256 * 1024**2:
-                    raise MemoryError("DFMO host workspace exceeds explicit256MiB cap")
+                if temporary.host_bytes > self.host_workspace_limit:
+                    raise MemoryError(
+                        f"DFMO host workspace ({temporary.host_bytes} B) exceeds limit ({self.host_workspace_limit} B)"
+                    )
                 host = np.empty(temporary.host_bytes, dtype=np.uint8)
                 device = (self.session.empty((temporary.device_bytes,), dtype=np.uint8)
                           if temporary.device_bytes else None)
@@ -306,6 +313,66 @@ class CuESTDFMOProvider:
         with self.device_timings.measure("call_total"):
             return self._compute_device(pairs, variable_bytes=variable_bytes)
 
+    def query_device_workspace(self, nl, nr, *, variable_bytes=None):
+        """Query DFMO temporary workspace and adapt variable_bytes to fit available VRAM.
+
+        Returns ``(effective_variable_bytes, temporary_descriptor)``.
+        In integral-direct mode cuEST requires a minimum variable buffer size
+        (returning nonzero status below it) and adds AO batch scratch on top of
+        ``variable_bytes``. This helper finds a valid ``variable_bytes`` that fits
+        the session's remaining memory budget when one exists.
+        """
+        if (self.closed or self.failed or self.pid != os.getpid() or not self._device_owner
+                or self._device_parameters is None or self._device_ambiguous):
+            raise RuntimeError("Device DFMO requires a prepared live owned parameter object")
+        var_bytes = self.variable_bytes if variable_bytes is None else variable_bytes
+        if isinstance(var_bytes, bool) or not isinstance(var_bytes, int) or var_bytes < 0:
+            raise ValueError("DFMO variable_bytes override must be a nonnegative integer")
+        nl_values = (ct.c_uint64 * len(nl))(*nl)
+        nr_values = (ct.c_uint64 * len(nr))(*nr)
+
+        def _probe(vb):
+            v = _Descriptor(0, vb)
+            t = _Descriptor()
+            st = self.native.cuestDFMOIntegralsComputeWorkspaceQuery(
+                ct.c_void_p(self.handle), ct.c_void_p(self.plan), self._device_parameters,
+                ct.byref(v), ct.byref(t), len(nl), nl_values, nr_values, None, None, None)
+            return int(st), t
+
+        avail = None
+        if hasattr(self.session, "runtime") and hasattr(self.session.runtime, "cudaMemGetInfo"):
+            raw_free, _ = self.session.rt(self.session.runtime.cudaMemGetInfo())
+            avail = int(raw_free)
+        if self.session.limit is not None:
+            declared = max(0, int(self.session.limit) - int(self.session.live_bytes) - int(self.session.native_bytes))
+            avail = declared if avail is None else min(avail, declared)
+
+        st, temp = _probe(var_bytes)
+        if st != 0:
+            # Integral-direct plans reject too-small variable buffers; step up until valid.
+            cap = max(var_bytes, 512 * 1024**2 if avail is None else max(64 * 1024**2, avail // 2))
+            cand = max(4 * 1024**2, var_bytes * 2)
+            while cand <= cap:
+                st2, temp2 = _probe(cand)
+                if st2 == 0:
+                    var_bytes, st, temp = cand, st2, temp2
+                    break
+                cand *= 2
+            if st != 0:
+                self.status("device workspace query", st)
+
+        if avail is not None and avail > 0 and int(temp.device_bytes) > avail:
+            # Step variable_bytes down while keeping status == 0 so temporary fits avail.
+            lo = 1 * 1024**2
+            cand = var_bytes // 2
+            while cand >= lo and int(temp.device_bytes) > avail:
+                st2, temp2 = _probe(cand)
+                if st2 != 0:
+                    break
+                var_bytes, temp = cand, temp2
+                cand //= 2
+        return var_bytes, temp
+
     def _compute_device(self, pairs, *, variable_bytes=None):
         if (self.closed or self.failed or self.pid != os.getpid() or not self._device_owner
                 or self._device_parameters is None or self._device_ambiguous):
@@ -348,18 +415,19 @@ class CuESTDFMOProvider:
                 pending["packed"] = (cl, cr)
                 nl_values = (ct.c_uint64 * len(nl))(*nl)
                 nr_values = (ct.c_uint64 * len(nr))(*nr)
-                variable, temporary = _Descriptor(0, var_bytes), _Descriptor()
-                pending["descriptors"] = (nl_values, nr_values, variable, temporary)
                 with self.device_timings.measure("pre_query_synchronize"):
                     self.session.synchronize_device()
+                with self.device_timings.measure("workspace_query"):
+                    eff_var, temporary = self.query_device_workspace(nl, nr, variable_bytes=var_bytes)
+                variable = _Descriptor(0, eff_var)
+                pending["descriptors"] = (nl_values, nr_values, variable, temporary)
                 args = (ct.c_void_p(self.handle), ct.c_void_p(self.plan), self._device_parameters,
                         ct.byref(variable), None, len(names), nl_values, nr_values,
                         ct.c_void_p(cl.pointer), ct.c_void_p(cr.pointer), ct.c_void_p(output.pointer))
-                with self.device_timings.measure("workspace_query"):
-                    self.status("device workspace query", self.native.cuestDFMOIntegralsComputeWorkspaceQuery(
-                        *args[:4], ct.byref(temporary), *args[5:]))
-                if temporary.host_bytes > 256 * 1024**2:
-                    raise MemoryError("DFMO host workspace exceeds explicit256MiB cap")
+                if temporary.host_bytes > self.host_workspace_limit:
+                    raise MemoryError(
+                        f"DFMO host workspace ({temporary.host_bytes} B) exceeds limit ({self.host_workspace_limit} B)"
+                    )
                 with self.device_timings.measure("workspace_allocation"):
                     host = np.empty(temporary.host_bytes, dtype=np.uint8)
                     pending["host"] = host
@@ -392,8 +460,14 @@ class CuESTDFMOProvider:
     def report(self):
         self.check_native()
         ver = ".".join(str(v) for v in self.version)
+        plan_direct = None
+        for parent in self.keepalive:
+            if isinstance(parent, DiagnosticPlanOwner) and hasattr(parent, "plan_parameters"):
+                plan_direct = bool(parent.plan_parameters.get("three_index_integral_direct", 0))
+                break
         return {"producer": f"cuEST {ver} C-ABI; Python-owned CUDA buffers", "calls": self.calls,
                 "native_path": self.native_path,
+                "three_index_integral_direct": plan_direct,
                 "coefficient_h2d_bytes": self.input_bytes, "device_factor_bytes": self.output_bytes,
                 "device_coefficient_bytes": self.device_input_bytes,
                 "producer_seconds": self.elapsed,
@@ -445,6 +519,34 @@ class CuESTDFMOProvider:
     def __exit__(self, kind, error, tb):
         cleanup(error, [self.close])
         return False
+
+
+@contextmanager
+def default_cuda_provider_factory(primary, auxiliary, *, memory_limit_bytes=None,
+                                  host_workspace_limit=4 * 1024**3, variable_bytes=None,
+                                  integral_direct=None):
+    """Built-in owned cuEST DFMO provider factory auto-sized to available GPU VRAM."""
+    from .sapt_cuda_runtime import CUDASession
+    native_reserve = 0 if memory_limit_bytes is None else min(128 * 1024**2, max(1, memory_limit_bytes // 16))
+    if variable_bytes is None:
+        if memory_limit_bytes is None:
+            variable_bytes = 256 * 1024**2
+        else:
+            variable_bytes = min(256 * 1024**2, max(1 * 1024**2, memory_limit_bytes // 8))
+    with CUDASession(memory_limit_bytes=memory_limit_bytes, native_persistent_bytes=native_reserve) as session:
+        api = admit_factory_api(session=session)
+        with DiagnosticPlanOwner(api, primary, auxiliary,
+                                 coefficient_candidate=DiagnosticPlanOwner.COEFFICIENT_CANDIDATE,
+                                 host_workspace_limit=host_workspace_limit,
+                                 integral_direct=integral_direct) as owner:
+            with CuESTDFMOProvider(
+                session=session, sdk_root=api.sdk_root, cuest_library=api.native_path,
+                handle=owner.handle, plan=owner.plan, handle_pid=owner.pid,
+                primary_basis=primary, auxiliary_basis=auxiliary,
+                keepalive=(owner,), plan_policy=dict(POLICY),
+                output_order="C", variable_bytes=variable_bytes,
+            ) as provider:
+                yield provider
 
 
 # ---------------------------------------------------------------------------

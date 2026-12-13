@@ -142,50 +142,72 @@ def prepare_hf(session, matrices, energies, *, frozen_a=0, frozen_b=0):
             or np.max(ehost["b"][frozen_b:]) >= np.min(ehost["s"])):
         raise ValueError("HF monomer occupied/virtual gaps must be positive")
     m = DeviceMath(session)
-    d = {name: session.upload(value) for name, value in raw.items()}
+    # Keep only persistent inputs in the caller scope; upload V/J/K/P matrices
+    # and form all intermediate products inside a temporary scope so they are
+    # released before DFMO allocation begins.
+    keep_names = ("S", "D_A", "D_B", "Cocc_A", "Cocc_B", "Cvir_A", "Cvir_B")
+    d = {name: session.upload(raw[name]) for name in keep_names}
     a = m.window(d["Cocc_A"], frozen_a)
     b = m.window(d["Cocc_B"], frozen_b)
     r, s = d["Cvir_A"], d["Cvir_B"]
     S, DA, DB = d["S"], d["D_A"], d["D_B"]
-    # Shared products preserve the canonical equations, including nonsymmetric
-    # K_O^T in Qbr. Density/projector conventions are inherited from upstream.
-    DAS, DBS = m.product(DA, S), m.product(DB, S)
-    DBr, DAs = m.product(DBS, r), m.product(DAS, s)
-    at, bt = m.window(a, transpose=True), m.window(b, transpose=True)
-    spaces = _HFSpaces({
-        "a": a, "b": b, "r": r, "s": s,
-        "r1": m.combine(DBr, r, 1, -1),
-        "s1": m.combine(DAs, s, 1, -1),
-        "a2": m.product(DBS, a),
-        "b2": m.product(DAS, b),
-        "r3": m.combine(DBr, m.product(DAS, DBr), 2, -2),
-        "s3": m.combine(DAs, m.product(DBS, DAs), 2, -2),
-        "a4": m.combine(m.product(DAS, DBS, a), a, -2, 0),
-        "b4": m.combine(m.product(DBS, DAS, b), b, -2, 0),
-    })
+    na_act, nb_act = a.shape[1], b.shape[1]
+    nr, ns = r.shape[1], s.shape[1]
+    out_spaces = {
+        "r1": session.empty((nao, nr)), "s1": session.empty((nao, ns)),
+        "a2": session.empty((nao, na_act)), "b2": session.empty((nao, nb_act)),
+        "r3": session.empty((nao, nr)), "s3": session.empty((nao, ns)),
+        "a4": session.empty((nao, na_act)), "b4": session.empty((nao, nb_act)),
+    }
+    corrections = {
+        "Qar": session.empty((na_act, nr)), "Qbs": session.empty((nb_act, ns)),
+        "Qas": session.empty((na_act, ns)), "Qbr": session.empty((nb_act, nr)),
+        "Sas": session.empty((na_act, ns)), "Sbr": session.empty((nb_act, nr)),
+        "SBar": session.empty((na_act, nr)), "SAbs": session.empty((nb_act, ns)),
+    }
+    with session.scope():
+        tmp_d = {name: session.upload(raw[name]) for name in square if name not in d}
+        all_d = {**d, **tmp_d}
+        DAS, DBS = m.product(DA, S), m.product(DB, S)
+        DBr, DAs = m.product(DBS, r), m.product(DAS, s)
+        at, bt = m.window(a, transpose=True), m.window(b, transpose=True)
+        session.copy_d2d(m.combine(DBr, r, 1, -1), out_spaces["r1"])
+        session.copy_d2d(m.combine(DAs, s, 1, -1), out_spaces["s1"])
+        session.copy_d2d(m.product(DBS, a), out_spaces["a2"])
+        session.copy_d2d(m.product(DAS, b), out_spaces["b2"])
+        session.copy_d2d(m.combine(DBr, m.product(DAS, DBr), 2, -2), out_spaces["r3"])
+        session.copy_d2d(m.combine(DAs, m.product(DBS, DAs), 2, -2), out_spaces["s3"])
+        session.copy_d2d(m.combine(m.product(DAS, DBS, a), a, -2, 0), out_spaces["a4"])
+        session.copy_d2d(m.combine(m.product(DBS, DAS, b), b, -2, 0), out_spaces["b4"])
+
+        def p(*values):
+            return m.product(*values)
+
+        def _store(name, expr_fn):
+            with session.scope():
+                session.copy_d2d(expr_fn(), corrections[name])
+
+        _store("Qar", lambda: m.terms((4, p(at, all_d["J_B"], r)), (2, p(at, all_d["V_B"], r))))
+        _store("Qbs", lambda: m.terms((4, p(bt, all_d["J_A"], s)), (2, p(bt, all_d["V_A"], s))))
+        _store("Qas", lambda: m.terms(
+            (2, p(at, all_d["J_B"], s)), (-1, p(at, all_d["K_B"], s)), (1, p(at, all_d["K_O"], s)),
+            (-2, p(at, all_d["J_B"], DAs)), (-2, p(at, S, DB, all_d["J_A"], s)),
+            (-1, p(at, S, DB, all_d["V_A"], s)), (1, p(at, all_d["V_B"], all_d["P_A"], S, s))))
+        _store("Qbr", lambda: m.terms(
+            (2, p(bt, all_d["J_A"], r)), (-1, p(bt, all_d["K_A"], r)),
+            (1, p(bt, m.window(all_d["K_O"], transpose=True), r)),
+            (-2, p(bt, S, DA, all_d["J_B"], r)), (-2, p(bt, all_d["J_A"], DBr)),
+            (-1, p(bt, S, DA, all_d["V_B"], r)), (1, p(bt, all_d["V_A"], all_d["P_B"], S, r))))
+        _store("Sas", lambda: p(at, S, s))
+        _store("Sbr", lambda: p(bt, S, r))
+        _store("SBar", lambda: p(at, S, DBr))
+        _store("SAbs", lambda: p(bt, S, DAs))
+
+    spaces = _HFSpaces({"a": a, "b": b, "r": r, "s": s, **out_spaces})
     spaces._hf_factorization = {
         "Cocc_A": d["Cocc_A"], "Cocc_B": d["Cocc_B"],
         "S": S, "D_A": DA, "D_B": DB,
         "frozen_a": frozen_a, "frozen_b": frozen_b,
-    }
-
-    def p(*values):
-        return m.product(*values)
-
-    corrections = {
-        "Qar": m.terms((4, p(at, d["J_B"], r)), (2, p(at, d["V_B"], r))),
-        "Qbs": m.terms((4, p(bt, d["J_A"], s)), (2, p(bt, d["V_A"], s))),
-        "Qas": m.terms(
-            (2, p(at, d["J_B"], s)), (-1, p(at, d["K_B"], s)), (1, p(at, d["K_O"], s)),
-            (-2, p(at, d["J_B"], DAs)), (-2, p(at, S, DB, d["J_A"], s)),
-            (-1, p(at, S, DB, d["V_A"], s)), (1, p(at, d["V_B"], d["P_A"], S, s))),
-        "Qbr": m.terms(
-            (2, p(bt, d["J_A"], r)), (-1, p(bt, d["K_A"], r)),
-            (1, p(bt, m.window(d["K_O"], transpose=True), r)),
-            (-2, p(bt, S, DA, d["J_B"], r)), (-2, p(bt, d["J_A"], DBr)),
-            (-1, p(bt, S, DA, d["V_B"], r)), (1, p(bt, d["V_A"], d["P_B"], S, r))),
-        "Sas": p(at, S, s), "Sbr": p(bt, S, r),
-        "SBar": p(at, S, DBr), "SAbs": p(bt, S, DAs),
     }
     # Raw energy upload/slicing is transport, not CPU dispersion arithmetic.
     energy_device = {name: session.upload(value[start:]) for name, value, start in (
@@ -229,8 +251,11 @@ def _cuda_kernels_sha256(session):
     return getattr(session, "cuda_kernels_sha256", "")
 
 
-def _factor_batch(session, provider, pairs, *, device=True):
-    factors = provider.compute_device(pairs) if device else provider.compute(pairs)
+def _factor_batch(session, provider, pairs, *, device=True, variable_bytes=None):
+    if device:
+        factors = _dfmo_call(session, provider, pairs, variable_bytes=variable_bytes)
+    else:
+        factors = provider.compute(pairs)
     if set(factors) != set(pairs):
         raise ValueError("Incomplete DFMO batch")
     for name, (left, right) in pairs.items():
@@ -294,6 +319,16 @@ def _available_device_bytes(session):
     return max(0, declared)
 
 
+def _probe_dfmo_temp_bytes(provider, nl, nr, var_bytes):
+    if hasattr(provider, "query_device_workspace"):
+        try:
+            eff_var, temp = provider.query_device_workspace(nl, nr, variable_bytes=var_bytes)
+            return eff_var, int(temp.device_bytes)
+        except Exception:
+            pass
+    return var_bytes, var_bytes
+
+
 def _dfmo_call(session, provider, pairs, *, variable_bytes=None):
     from .sapt_cuest_integrals import CuESTDFMOProvider
     if (variable_bytes is not None and isinstance(provider, CuESTDFMOProvider)
@@ -355,7 +390,7 @@ def _choose_tile_extents(nr, ns, a, b, q, block_size, localized, avail_bytes):
     # Target ~5120 GEMM rows/cols to saturate H200 FP64 Tensor Cores, bounded by memory.
     target_r = min(nr, max(block_size, (5120 + a - 1) // a))
     target_s = min(ns, max(block_size, (5120 + b - 1) // b))
-    budget = min(2 * 1024**3, max(64 * 1024**2, avail_bytes // 6)) if avail_bytes > 0 else 64 * 1024**2
+    budget = min(2 * 1024**3, max(1, avail_bytes // 6)) if avail_bytes > 0 else 64 * 1024**2
     R_blk, S_blk = target_r, target_s
     while tile_bytes(R_blk, S_blk) > budget and (R_blk > 1 or S_blk > 1):
         if R_blk * a >= S_blk * b and R_blk > 1:
@@ -550,10 +585,11 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
         if headroom > bytes_all_raw + 4 * 1024**3:
             var_bytes = max(base_var, min(2 * 1024**3, headroom // 4))
         elif headroom < base_var * 2:
-            var_bytes = min(base_var, max(16 * 1024**2, headroom // 4))
+            var_bytes = min(base_var, max(1 * 1024**2, headroom // 4))
         else:
             var_bytes = base_var
-        dfmo_reserve = min(var_bytes, headroom // 3) if headroom > 0 else 0
+        var_bytes, probed_temp = _probe_dfmo_temp_bytes(provider, [OA, b], [1, 1], var_bytes)
+        dfmo_reserve = max(probed_temp, min(var_bytes, headroom // 3) if headroom > 0 else 0)
         max_raw_budget = max(0, headroom - dfmo_reserve)
         min_working_raw = bytes_oo + per_r * min(nr, block_size) + per_s * min(ns, block_size)
         if factor_cache_bytes > 0:
@@ -835,29 +871,85 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
         validate_rotations(session, *rotations)
     started = time.perf_counter()
     hf = getattr(spaces, "_hf_factorization", None)
+    q = provider.naux
+    avail_total = _available_device_bytes(session)
+    base_var = getattr(provider, "variable_bytes", 256 * 1024**2)
+    _, dfmo_min_temp = _probe_dfmo_temp_bytes(provider, [a], [1], min(base_var, 4 * 1024**2))
     if algorithm != "blocked":
         if hf is not None and _hf_idempotent(session, m, hf, spaces["a"], spaces["b"], provider.nao):
-            return _factorized_device_dispersion(
-                provider, spaces, corrections, energies,
-                block_size=block_size, rotations=rotations,
-                factor_cache_bytes=factor_cache_bytes, started=started)
-        if algorithm == "factorized":
+            OA_f, OB_f = hf["Cocc_A"].shape[1], hf["Cocc_B"].shape[1]
+            localized_f = rotations is not None
+            bytes_oo_f = 8 * q * (a + b) * (OA_f + OB_f)
+            min_tile_f = 8 * ((5 if localized_f else 3) * a * b
+                              + (2 * q + 2) * 2 * (a + b)
+                              + (q * (a + b) if localized_f else 0))
+            min_slabs_f = 8 * q * (OA_f + b + OB_f + a)
+            # Reserve setup matrices + real DFMO temporary device scratch.
+            min_factorized = bytes_oo_f + min_tile_f + min_slabs_f + max(dfmo_min_temp, 16 * 1024**2)
+            fits_factorized = (avail_total == 0) or (min_factorized <= int(0.88 * avail_total))
+            if fits_factorized or algorithm == "factorized":
+                return _factorized_device_dispersion(
+                    provider, spaces, corrections, energies,
+                    block_size=block_size, rotations=rotations,
+                    factor_cache_bytes=factor_cache_bytes, started=started)
+        elif algorithm == "factorized":
             raise ValueError("Factorized GPU dispersion requires verified idempotent HF inputs from prepare_hf")
-    q, count = provider.naux, 0
+
+    # Zero-OO memory-bounded GPU blocked path: shrink (R_blk, S_blk) and DFMO
+    # variable workspace dynamically so large systems stay within single-GPU VRAM.
+    count = 0
+    localized = rotations is not None
+    n_4idx_blk = 7 if localized else 3
+
+    def _blocked_working_bytes(R, S):
+        r_dfmo = 8 * q * R * (3 * a + 2 * b)
+        r_pack = 8 * (2 * q + 2) * R * (a + b)
+        s_dfmo = 8 * q * S * (3 * b + 2 * a)
+        s_pack = 8 * (2 * q + 2) * S * (a + b)
+        # r_dfmo is freed once af/cb are packed; s_dfmo coexists with af/cb/fa/bc.
+        peak_dfmo_pack = max(r_dfmo + r_pack, r_pack + s_dfmo + s_pack)
+        work_4idx = 8 * n_4idx_blk * R * a * S * b
+        return peak_dfmo_pack + work_4idx + 8 * 2 * a * b
+
+    max_r = min(block_size, nr)
+    max_s = min(block_size, ns)
+    if avail_total > 0:
+        avail_after_dfmo = max(1, avail_total - dfmo_min_temp)
+        work_budget = max(1, int(0.75 * avail_after_dfmo))
+        while _blocked_working_bytes(max_r, max_s) > work_budget and (max_r > 1 or max_s > 1):
+            if max_r * a >= max_s * b and max_r > 1:
+                max_r = max(1, max_r // 2)
+            elif max_s > 1:
+                max_s = max(1, max_s // 2)
+            else:
+                max_r = max(1, max_r // 2)
+        work_bytes = _blocked_working_bytes(max_r, max_s)
+        rem_for_var = max(0, avail_total - work_bytes)
+        blk_var_bytes = min(base_var, max(1 * 1024**2, rem_for_var // 3)) if rem_for_var < base_var * 2 else base_var
+        blk_var_bytes, blk_temp = _probe_dfmo_temp_bytes(provider, [a], [max_r], blk_var_bytes)
+        auto_cache_cap = min(12 * 1024**3, max(0, int(0.85 * avail_total) - work_bytes - blk_temp))
+        if factor_cache_bytes > 0:
+            eff_cache_budget = min(factor_cache_bytes, auto_cache_cap)
+        elif algorithm == "auto":
+            eff_cache_budget = auto_cache_cap
+        else:
+            eff_cache_budget = 0
+    else:
+        blk_var_bytes = base_var
+        eff_cache_budget = factor_cache_bytes
+
     # Deterministic budget selection; a short tail may fit even if a full slab
     # does not. Do not allocate cache for a single R slab: there is no reuse.
     layout = {}
     cache_bytes = 0
-    if nr > block_size and factor_cache_bytes:
-        for s0 in range(0, ns, block_size):
-            S = min(block_size, ns - s0)
+    if nr > max_r and eff_cache_budget:
+        for s0 in range(0, ns, max_s):
+            S = min(max_s, ns - s0)
             size = 8 * (2 * q + 2) * S * (a + b)
-            if size <= factor_cache_bytes - cache_bytes:
+            if size <= eff_cache_budget - cache_bytes:
                 layout[s0] = (S, cache_bytes)
                 cache_bytes += size
     r_batches = s_batches = cache_hits = 0
-    max_r = min(block_size, nr)
-    max_s = min(block_size, ns)
     max_4idx = max_r * a * max_s * b
     r_grid = _reduce_grid(a, b)
     with session.scope():
@@ -877,21 +969,28 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
         w_buf = session.empty((max_4idx,))
         loc_ws = (tuple(session.empty((max_4idx,)) for _ in range(4))
                   if rotations is not None else None)
-        for r0 in range(0, nr, block_size):
-            R = min(block_size, nr - r0)
+        for r0 in range(0, nr, max_r):
+            R = min(max_r, nr - r0)
             with session.scope():
-                rf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "r", r0, R), device=True)
-                r_batches += 1
-                tails = {name: m.window(corrections[name], r0, R)
-                         for name in ("Qar", "SBar", "Qbr", "Sbr")}
-                af = _pack(session, q, rf, "Aar", "Dar", None, "Ear", tails["Qar"], tails["SBar"])
-                cb = _pack(session, q, rf, "Bbr", "Cbr", None, None, tails["Qbr"], tails["Sbr"])
-                for s0 in range(0, ns, block_size):
-                    S = min(block_size, ns - s0)
+                # Pack af/cb into outer r-scope buffers so raw 5-pair DFMO outputs
+                # are freed BEFORE the inner s-loop runs.
+                af = session.empty((2 * q + 2, R * a))
+                cb = session.empty((2 * q + 2, R * b))
+                with session.scope():
+                    rf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "r", r0, R),
+                                       device=True, variable_bytes=blk_var_bytes)
+                    r_batches += 1
+                    tails = {name: m.window(corrections[name], r0, R)
+                             for name in ("Qar", "SBar", "Qbr", "Sbr")}
+                    _pack(session, q, rf, "Aar", "Dar", None, "Ear", tails["Qar"], tails["SBar"], out=af)
+                    _pack(session, q, rf, "Bbr", "Cbr", None, None, tails["Qbr"], tails["Sbr"], out=cb)
+                for s0 in range(0, ns, max_s):
+                    S = min(max_s, ns - s0)
                     entry = cached.get(s0)
                     if entry is None or r0 == 0:
                         with session.scope():
-                            sf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "s", s0, S), device=True)
+                            sf = _factor_batch(session, provider, coefficient_pairs(session, spaces, "s", s0, S),
+                                               device=True, variable_bytes=blk_var_bytes)
                             st = {name: m.window(corrections[name], s0, S)
                                   for name in ("SAbs", "Qbs", "Sas", "Qas")}
                             fa = _pack(session, q, sf, "Dbs", "Abs", "Ebs", None, st["SAbs"], st["Qbs"],

@@ -87,13 +87,17 @@ def reconstruct_inverse_sqrt(session, transpose_vectors, eigenvalues, *, conditi
 class CuSolverSymmetricPower:
     """Native handle lives in the parent's reverse-order owned resource graph."""
 
-    def __init__(self, owner, *, cusolver_library=None, workspace_limit_bytes=128 * 1024**2, max_dimension=None):
+    def __init__(self, owner, *, cusolver_library=None, workspace_limit_bytes=None, max_dimension=None):
         if not isinstance(owner, DiagnosticPlanOwner):
             raise TypeError("An explicit admitted native plan owner is required")
         owner._check_construction()
         owner.assert_live()
         if max_dimension is None:
             max_dimension = 2**31 - 1
+        if workspace_limit_bytes is None:
+            from .sapt_dispersion_cuda import _available_device_bytes
+            avail = _available_device_bytes(owner.session)
+            workspace_limit_bytes = max(512 * 1024**2, avail // 3) if avail > 0 else 512 * 1024**2
         if (type(workspace_limit_bytes) is not int or workspace_limit_bytes < 8
                 or type(max_dimension) is not int or not 1 <= max_dimension <= 2**31 - 1):
             raise ValueError("Bounded positive cuSOLVER workspace/dimension required")
@@ -262,21 +266,25 @@ def build_iao_device(coefficients, metrics):
     if (len(coefficients.shape) != 2 or coefficients.shape[0] != N or coefficients.shape[1] > M
             or s11.shape != (N, N) or s22.shape != (M, M) or h1.shape != (N, N) or h2.shape != (M, M)):
         raise ValueError("Full occupied space/common overlap support required for IAO construction")
-    plan = allocation_plan(N, M, coefficients.shape[1], metrics.power.workspace_limit_bytes)
+    plan = allocation_plan(N, M, coefficients.shape[1], min(metrics.power.workspace_limit_bytes, 8 * (1 + 6 * max(M, coefficients.shape[1]) + 2 * max(M, coefficients.shape[1])**2)))
     session.check_memory(plan["peak_increment_bytes"])
     output = session.empty((N, M))
     occupied_iao = session.empty((coefficients.shape[1], M))
     with session.scope():
-        t1 = session.gemm(h2, m.window(s12, transpose=True))
-        t2 = session.gemm(h1, session.gemm_at_b(t1, session.gemm(t1, coefficients)))
-        gram = session.gemm_at_b(t2, t2)
-        inverse = metrics.power.inverse_sqrt(gram, condition=metrics.condition).matrix
-        tilde = m.product(h1, t2, inverse)
-        density = session.gemm(coefficients, m.window(coefficients, transpose=True))
-        tilde_density = session.gemm(tilde, m.window(tilde, transpose=True))
-        operator = m.terms((1, session.gemm(h1, h1)), (2, m.product(density, s11, tilde_density)),
-                           (-1, density), (-1, tilde_density))
-        an = session.gemm(operator, s12)
+        tilde = session.empty((N, coefficients.shape[1]))
+        with session.scope():
+            t1 = session.gemm(h2, m.window(s12, transpose=True))
+            t2 = session.gemm(h1, session.gemm_at_b(t1, session.gemm(t1, coefficients)))
+            gram = session.gemm_at_b(t2, t2)
+            inverse = metrics.power.inverse_sqrt(gram, condition=metrics.condition).matrix
+            session.copy_d2d(m.product(h1, t2, inverse), tilde)
+        an = session.empty((N, M))
+        with session.scope():
+            density = session.gemm(coefficients, m.window(coefficients, transpose=True))
+            tilde_density = session.gemm(tilde, m.window(tilde, transpose=True))
+            operator = m.terms((1, session.gemm(h1, h1)), (2, m.product(density, s11, tilde_density)),
+                               (-1, density), (-1, tilde_density))
+            session.gemm(operator, s12, out=an)
         metric = session.gemm_at_b(an, session.gemm(s11, an))
         inverse = metrics.power.inverse_sqrt(metric, condition=metrics.condition).matrix
         a = session.gemm(an, inverse)
@@ -326,7 +334,7 @@ class IBODevice:
 
 def jacobi_localize_device(session, coordinates, energies, atom_indices, *, nfrozen=0, power=4,
                            convergence=1e-12, max_iterations=50, require_converged=True,
-                           max_pair_updates=2_000_000, sweep_algorithm="fused"):
+                           max_pair_updates=None, sweep_algorithm="fused"):
     """Matches local2.cc pair order, p2/p4 angle, strict gradient convergence, and permutation."""
     m = DeviceMath(session)
     m.require(coordinates)
@@ -346,9 +354,8 @@ def jacobi_localize_device(session, coordinates, energies, atom_indices, *, nfro
     O, M = coordinates.shape
     K = int(atoms.max()) + 1
     pair_count = nfrozen * (nfrozen - 1) // 2 + (O - nfrozen) * (O - nfrozen - 1) // 2
-    if (type(max_pair_updates) is not int or max_pair_updates < 1
-            or pair_count * max_iterations > max_pair_updates
-            or max(O, M, K) > 2**31 - 1):
+    if (max_pair_updates is not None and (type(max_pair_updates) is not int or max_pair_updates < 1
+            or pair_count * max_iterations > max_pair_updates)) or max(O, M, K) > 2**31 - 1:
         raise ValueError("Ordered IBO pair-update work exceeds bounded admission")
     peak_bytes = 8 * (9 * O * O + 3 * O * M + K * O + O + M + 6)
     session.check_memory(peak_bytes)

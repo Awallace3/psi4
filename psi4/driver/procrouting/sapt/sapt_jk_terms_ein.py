@@ -2721,13 +2721,17 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
     return output
 
 
-def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,scalars=None,
-                factor_cache_bytes=0):
+def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory=None,block_size=24,scalars=None,
+                factor_cache_bytes=0,external_potentials=None,release_sapt_jk=None):
     """Bounded automatic GPU fragment continuation; never CPU localization/factors."""
     if type(factor_cache_bytes) is not int or factor_cache_bytes<0:
         raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
+    from .sapt_cuest_integrals import CuESTDFMOProvider, default_cuda_provider_factory
     from .sapt_cuest_plan import require_spherical_basis
+    from .sapt_dispersion_cuda import blocked_device_dispersion, prepare_hf
     from .sapt_fisapt_cuda import fragment_terms, HF_FIELDS
+    if provider_factory is None:
+        provider_factory = default_cuda_provider_factory
     mol=dimer_wfn.molecule()
     # Molecule::get_fragments returns [first,last_exclusive) pairs, NOT atom lists.
     fragments=[list(range(first,last)) for first,last in mol.get_fragments()]
@@ -2751,6 +2755,36 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,sca
     charges=[np.zeros(mol.natom(),dtype=np.float64) for _ in fragments]
     for values,fragment in zip(charges,fragments):
         for i in fragment:values[i]=mol.Z(i)
+    # Optional fragment external potentials (A, B); environment C is already in monomer orbitals.
+    external_terms={}
+    if "VA_extern" in cache:
+        external_terms["VA_extern"]=np.asarray(cache["VA_extern"].np,dtype=np.float64)
+        ext_a=wfn_A.external_pot()
+        if ext_a is not None:
+            nuc_b=np.zeros(mol.natom(),dtype=np.float64)
+            for b_idx in fragments[1]:
+                if charges[1][b_idx]!=0.0:
+                    atom_mol=core.Molecule.from_arrays(
+                        geom=np.array([[mol.x(b_idx),mol.y(b_idx),mol.z(b_idx)]]),
+                        elez=np.array([int(round(charges[1][b_idx]))]),
+                        units="Bohr",fix_com=True,fix_orientation=True,fix_symmetry="c1")
+                    nuc_b[b_idx]=ext_a.computeNuclearEnergy(atom_mol)
+            external_terms["extern_a_nuc_b"]=nuc_b
+    if "VB_extern" in cache:
+        external_terms["VB_extern"]=np.asarray(cache["VB_extern"].np,dtype=np.float64)
+        ext_b=wfn_B.external_pot()
+        if ext_b is not None:
+            nuc_a=np.zeros(mol.natom(),dtype=np.float64)
+            for a_idx in fragments[0]:
+                if charges[0][a_idx]!=0.0:
+                    atom_mol=core.Molecule.from_arrays(
+                        geom=np.array([[mol.x(a_idx),mol.y(a_idx),mol.z(a_idx)]]),
+                        elez=np.array([int(round(charges[0][a_idx]))]),
+                        units="Bohr",fix_com=True,fix_orientation=True,fix_symmetry="c1")
+                    nuc_a[a_idx]=ext_b.computeNuclearEnergy(atom_mol)
+            external_terms["extern_b_nuc_a"]=nuc_a
+    if "VA_extern" in external_terms and "VB_extern" in external_terms:
+        external_terms["extern_extern_IE"]=float(cache.get("extern_extern_IE",0.0))
     scaling={}
     if core.get_option("FISAPT","FISAPT_FSAPT_EXCH_SCALE"):
         if scalars is None or "Exch10" not in scalars:
@@ -2762,12 +2796,49 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,sca
         scaling["induction"]=np.array([scalars["Ind20,r"],scalars["Exch-Ind20,r"],
                                        scalars.get("Delta HF Correction",0.)],dtype=np.float64)
     started=time.perf_counter()
+    # Phase 1: JKFIT localization, electrostatics, exchange, and coupled induction.
     with provider_factory(primary,jkfit) as provider:
         with provider:
             provider.validate_basis(primary,jkfit)
-            arrays,data=fragment_terms(provider,rifit,minimal,matrices,energies,xyz,*charges,
-                                       frozen=frozen,block_size=block_size,scaling=scaling,
-                                       factor_cache_bytes=factor_cache_bytes)
+            arrays,data=fragment_terms(
+                provider,rifit,minimal,matrices,energies,xyz,*charges,
+                frozen=frozen,block_size=block_size,scaling=scaling,
+                factor_cache_bytes=factor_cache_bytes,
+                external_terms=external_terms or None,
+                monomer_wfns={"A":wfn_A,"B":wfn_B},
+                do_dispersion=False)
+    # Release sapt_jk and JKFIT DFMO plans completely before opening RIFIT dispersion.
+    if callable(release_sapt_jk):
+        release_sapt_jk()
+    u_act_a=arrays.pop("_Uact_A")
+    u_act_b=arrays.pop("_Uact_B")
+    # Phase 2: RIFIT localized GPU dispersion reusing the exact Phase-1 IBO gauge.
+    with provider_factory(primary,rifit) as ri:
+        if not isinstance(ri,CuESTDFMOProvider):
+            raise TypeError("Strict owned cuEST DFMO provider required for GPU FISAPT dispersion")
+        with ri:
+            ri.validate_basis(primary,rifit)
+            ri.prepare_device_compute()
+            with ri.session.scope():
+                spaces,corrections,eps=prepare_hf(
+                    ri.session,{n:matrices[n] for n in HF_FIELDS},
+                    energies,frozen_a=frozen[0],frozen_b=frozen[1])
+                rotations=(ri.session.upload(u_act_a),ri.session.upload(u_act_b))
+                dispersion=blocked_device_dispersion(
+                    ri,spaces,corrections,eps,block_size=block_size,
+                    rotations=rotations,factor_cache_bytes=factor_cache_bytes)
+            ri_report=ri.report()
+    N=mol.natom()
+    A,B=matrices["Cocc_A"].shape[1],matrices["Cocc_B"].shape[1]
+    full=np.zeros((N+A+1,N+B+1),dtype=np.float64)
+    full[N+frozen[0]:N+A,N+frozen[1]:N+B]=dispersion["Disp0 occupied pairs"]
+    arrays["Disp_AB"]=full
+    arrays["Disp20 occupied pairs"]=dispersion["Disp20 occupied pairs"]
+    arrays["Exch-Disp20 occupied pairs"]=dispersion["Exch-Disp20 occupied pairs"]
+    data["Disp20,u"]=dispersion["Disp20,u"]
+    data["Exch-Disp20,u"]=dispersion["Exch-Disp20,u"]
+    data["FISAPT execution"]["rifit_producer"]=ri_report
+    data["FISAPT execution"]["dispersion"]=dispersion["Disp0 execution"]
     work=dict(cache)
     work.update({name:core.Matrix.from_array(value) for name,value in arrays.items()})
     for side,values in zip(("A","B"),charges):
@@ -2777,7 +2848,7 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory,block_size=24,sca
     return work,data
 
 
-def fisapt_cuda_drop(cache,dimer_wfn):
+def fisapt_cuda_drop(cache,dimer_wfn,*,external_potentials=None):
     """Serialize final GPU results with the existing writer, no native FISAPT.
 
     The writer only needs molecule/vectors/matrices accessors. A data-only
@@ -2793,7 +2864,7 @@ def fisapt_cuda_drop(cache,dimer_wfn):
     stash=p4util.OptionsState(["FISAPT","FISAPT_DO_FSAPT_DISP"])
     try:
         core.set_local_option("FISAPT","FISAPT_DO_FSAPT_DISP",core.get_option("SAPT","SAPT_DFT_DO_DISP"))
-        fisapt_proc.fisapt_fdrop(adapter)
+        fisapt_proc.fisapt_fdrop(adapter,external_potentials=external_potentials)
     finally:
         stash.restore()
 
@@ -2802,14 +2873,13 @@ def fdisp0_cuda(cache,dimer_wfn,*,provider_factory,block_size=24,do_print=True):
     """Explicit unscaled two-fragment HF LO dispersion; return a new cache.
 
     Localization is an upstream input, NOT certified GPU work by this call.
-    C-link assignment with exactly two fragments/no external potentials only.
+    C-link assignment with exactly two fragments (external potentials supported).
     Atom/frozen/external slots are zero; the active pair sum is formed on GPU.
     """
     if (str(core.get_option("FISAPT","FISAPT_LINK_ASSIGNMENT")).upper()!="C"
             or core.get_option("FISAPT","SSAPT0_SCALE")
-            or core.get_option("FISAPT","FISAPT_EXCH_PARPERP")
-            or cache.get("external_potentials")):
-        raise NotImplementedError("CUDA fragment dispersion link/scaling/external cases are not implemented")
+            or core.get_option("FISAPT","FISAPT_EXCH_PARPERP")):
+        raise NotImplementedError("CUDA fragment dispersion link/scaling cases are not implemented")
     mol=dimer_wfn.molecule()
     if len(mol.get_fragments())!=2:
         raise NotImplementedError("CUDA fragment dispersion currently requires two fragments")

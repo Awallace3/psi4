@@ -31,6 +31,7 @@ induction/dispersion remain outside this GPU-XC configuration; these tests use
 delta HF and D4(I) instead.
 """
 
+import numpy as np
 import pytest
 
 import psi4
@@ -253,3 +254,167 @@ def test_saptdft_grac_still_works_on_cpu(tmp_path):
     assert "cuESTJK" not in text
     for key in _components:
         assert values[key] is not None
+
+
+_ext_A = {"points": [[0.35, -3.5, 1.2, 0.4], [-0.35, -4.1, -0.9, -0.5]]}
+_ext_B = {"points": [[-0.25, 6.2, 1.1, -0.6], [0.25, 6.8, -1.0, 0.7]]}
+_ext_C = {"points": [[0.40, 1.5, 4.5, 0.8], [-0.40, 1.2, -4.2, -0.7]]}
+_fsapt_mats = ("FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB", "FSAPT_INDBA_AB", "FSAPT_DISP_AB")
+
+
+def _run_fsapt_hf_extern(use_cuest, *, external_potentials=None, do_fsapt="FISAPT",
+                         fdrop_dir=None, extra_options=None, provider_factory=None):
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.core.clean_variables()
+    mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    opts = {
+        "basis": "aug-cc-pvdz",
+        "scf_type": "df",
+        "freeze_core": True,
+        "e_convergence": 1e-10,
+        "d_convergence": 1e-10,
+        "sapt_dft_functional": "hf",
+        "sapt_dft_do_disp": True,
+        "sapt_dft_do_dhf": True,
+        "sapt_dft_do_fsapt": do_fsapt,
+        "sapt_dft_induction_type": "cphf",
+        "sapt_dft_mp2_disp_alg": "fisapt",
+        "fisapt_fsapt_ind_response": True,
+        "fisapt_fsapt_filepath": str(fdrop_dir) if fdrop_dir else "none",
+        "use_cuest": use_cuest,
+        "cuest_xc": False,
+        "cuest_mixed_precision": False,
+    }
+    if extra_options:
+        opts.update(extra_options)
+    psi4.set_options(opts)
+    kw = {}
+    if external_potentials is not None:
+        kw["external_potentials"] = external_potentials
+    if provider_factory is not None:
+        kw["cuda_provider_factory"] = provider_factory
+    _, wfn = psi4.energy("sapt(dft)", molecule=mol, return_wfn=True, **kw)
+    scalars = {k: psi4.variable(k) for k in _components}
+    mats = {k: wfn.variable(k).np.copy() for k in _fsapt_mats} if do_fsapt != "NONE" else {}
+    ex = getattr(wfn, "_sapt_cuda_fisapt_execution", None) or getattr(wfn, "_sapt_cuda_dispersion_execution", None)
+    psi4.core.clean()
+    return scalars, mats, ex
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_saptdft_cuest_fsapt_hf_and_disp0_external_potentials(tmp_path):
+    """GPU FSAPT(HF) and scalar GPU Disp0 support A/B/C external potentials and match CPU FISAPT."""
+    ext = {"A": _ext_A, "B": _ext_B, "C": _ext_C}
+    cpu_dir, gpu_dir = tmp_path / "cpu", tmp_path / "gpu"
+    s_cpu, m_cpu, _ = _run_fsapt_hf_extern(False, external_potentials=ext, fdrop_dir=cpu_dir)
+    s_gpu, m_gpu, ex = _run_fsapt_hf_extern(True, external_potentials=ext, fdrop_dir=gpu_dir)
+
+    for k in _components:
+        assert abs(s_gpu[k] - s_cpu[k]) < 1e-8, f"FSAPT(HF) {k} mismatch: {s_gpu[k]} vs {s_cpu[k]}"
+    for k in _fsapt_mats:
+        np.testing.assert_allclose(m_gpu[k], m_cpu[k], atol=1e-7, rtol=0, err_msg=f"FSAPT(HF) {k} mismatch")
+    for side in ("A", "B", "C"):
+        assert (gpu_dir / f"Extern_{side}.xyz").read_text() == (cpu_dir / f"Extern_{side}.xyz").read_text()
+    assert ex and ex["dispersion"]["backend"] == "CUDA_CUEST_LOCALIZED_DEVICE_EXPERIMENTAL"
+
+    # Scalar GPU Disp0 (no F-SAPT) with A/B/C external potentials matches CPU FISAPT dispersion.
+    sd_cpu, _, _ = _run_fsapt_hf_extern(False, external_potentials=ext, do_fsapt="NONE")
+    sd_gpu, _, ex_d = _run_fsapt_hf_extern(True, external_potentials=ext, do_fsapt="NONE")
+    for k in _components:
+        assert abs(sd_gpu[k] - sd_cpu[k]) < 1e-8, f"Scalar Disp0 {k} mismatch"
+    assert ex_d and ex_d["backend"] == "CUDA_CUEST_DEVICE_INPUT_EXPERIMENTAL"
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_saptdft_cuest_fsapt_hf_integral_direct_and_bounded_vram():
+    """Integral-direct DFMO and zero-OO/VV-free GPU fallbacks stay native FP64 and match CPU FISAPT."""
+    from psi4.driver.procrouting.sapt.sapt_cuest_integrals import default_cuda_provider_factory
+    from psi4.driver.procrouting.sapt.sapt_dispersion_cuda import blocked_device_dispersion, prepare_hf
+
+    ext = {"A": _ext_A, "B": _ext_B, "C": _ext_C}
+    s_cpu, m_cpu, _ = _run_fsapt_hf_extern(False, external_potentials=ext)
+
+    # 1. End-to-end CUEST_DF_INTEGRAL_DIRECT=True (zero cached 3-index tensor anywhere).
+    s_dir, m_dir, ex_dir = _run_fsapt_hf_extern(
+        True, external_potentials=ext, extra_options={"cuest_df_integral_direct": True}
+    )
+    for k in _components:
+        assert abs(s_dir[k] - s_cpu[k]) < 1e-8
+    for k in _fsapt_mats:
+        np.testing.assert_allclose(m_dir[k], m_cpu[k], atol=1e-7, rtol=0)
+    assert ex_dir["dispersion"]["producer"]["three_index_integral_direct"] is True
+
+    # 2. Automatic integral-direct plan switch when cached 3-index DF plan exceeds declared VRAM cap.
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol_tz = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    prim_tz = psi4.core.BasisSet.build(mol_tz, "ORBITAL", "aug-cc-pvtz")
+    rifit_tz = psi4.core.BasisSet.build(mol_tz, "DF_BASIS_MP2", "", "RIFIT", "aug-cc-pvtz", puream=1)
+    with default_cuda_provider_factory(prim_tz, rifit_tz, memory_limit_bytes=48 * 1024**2) as prov_auto:
+        assert prov_auto.report()["three_index_integral_direct"] is True
+
+    # 3. Zero-OO GPU blocked dispersion & VV-free HFResponseOperator match full GPU paths to machine precision.
+    from psi4.driver.procrouting.sapt.sapt_fisapt_cuda import HF_FIELDS, HFResponseOperator
+    from psi4.driver.procrouting.sapt.sapt_jk_terms import build_sapt_jk_cache
+
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "save_jk": True,
+        "use_cuest": True, "cuest_mixed_precision": False,
+        "e_convergence": 1e-10, "d_convergence": 1e-10,
+    })
+    _, wa = psi4.energy("hf", molecule=mol.extract_subsets(1, 2), return_wfn=True)
+    _, wb = psi4.energy("hf", molecule=mol.extract_subsets(2, 1), return_wfn=True)
+    prim = wa.basisset()
+    dimer_wfn = psi4.core.Wavefunction.build(mol, prim)
+    cache = build_sapt_jk_cache(dimer_wfn, wa, wb, wb.jk(), False)
+    jkfit = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz", puream=1)
+    rifit = psi4.core.BasisSet.build(mol, "DF_BASIS_MP2", "", "RIFIT", "cc-pvdz", puream=1)
+    mats = {k: np.asarray(cache[k].np, dtype=np.float64) for k in HF_FIELDS}
+    eps = {
+        "a": np.asarray(cache["eps_occ_A"].np, dtype=np.float64),
+        "r": np.asarray(cache["eps_vir_A"].np, dtype=np.float64),
+        "b": np.asarray(cache["eps_occ_B"].np, dtype=np.float64),
+        "s": np.asarray(cache["eps_vir_B"].np, dtype=np.float64),
+    }
+    with default_cuda_provider_factory(prim, rifit) as prov:
+        prov.prepare_device_compute()
+        with prov.session.scope():
+            spaces, corrs, dev_eps = prepare_hf(prov.session, mats, eps, frozen_a=1, frozen_b=1)
+            r_fac = blocked_device_dispersion(prov, spaces, corrs, dev_eps, block_size=6, algorithm="factorized")
+            r_blk = blocked_device_dispersion(prov, spaces, corrs, dev_eps, block_size=6, algorithm="blocked")
+    assert r_fac["Disp0 execution"]["factor_cache"]["policy"] == "ALGEBRAIC_OCCUPIED_FIRST_FACTORIZED"
+    assert r_blk["Disp0 execution"]["factor_cache"]["policy"] == "PER_CALL_PACKED_S_SLABS_R_MAJOR"
+    assert abs(r_fac["Disp20,u"] - r_blk["Disp20,u"]) < 1e-12
+    assert abs(r_fac["Exch-Disp20,u"] - r_blk["Exch-Disp20,u"]) < 1e-12
+
+    rng = np.random.default_rng(42)
+    rhs = rng.normal(size=(mats["Cocc_A"].shape[1], mats["Cvir_A"].shape[1])) * 0.01
+    with default_cuda_provider_factory(prim, jkfit) as prov_full:
+        prov_full.prepare_device_compute()
+        s = prov_full.session
+        with s.scope():
+            op_full = HFResponseOperator(
+                prov_full, s.upload(mats["Cocc_A"]), s.upload(mats["Cvir_A"]),
+                {"o": s.upload(eps["a"]), "v": s.upload(eps["r"])},
+            )
+            assert not op_full.vv_free
+            sol_full = s.download(op_full.solve(s.upload(rhs)).amplitudes)
+            op_vv = HFResponseOperator(
+                prov_full, s.upload(mats["Cocc_A"]), s.upload(mats["Cvir_A"]),
+                {"o": s.upload(eps["a"]), "v": s.upload(eps["r"])},
+                vv_free=True,
+            )
+            assert op_vv.vv_free
+            sol_vv = s.download(op_vv.solve(s.upload(rhs)).amplitudes)
+    np.testing.assert_allclose(sol_vv, sol_full, atol=1e-11, rtol=0)
+    psi4.core.clean()

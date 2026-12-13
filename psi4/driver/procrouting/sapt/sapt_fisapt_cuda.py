@@ -26,7 +26,12 @@ from .sapt_cuest_integrals import (
     CuESTOverlapBlocks,
     CuESTPointPotential,
 )
-from .sapt_dispersion_cuda import DeviceMath, blocked_device_dispersion, prepare_hf
+from .sapt_dispersion_cuda import (
+    DeviceMath,
+    _available_device_bytes,
+    blocked_device_dispersion,
+    prepare_hf,
+)
 from .sapt_fisapt_ibo_cuda import (
     CuSolverSymmetricPower,
     _rotations,
@@ -303,8 +308,9 @@ class FragmentElstDevice:
         return self
 
 
-def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basis, active_atoms=None):
-    """Native JKFIT/point-potential fragment elst, C-assignment/no externals.
+def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basis, active_atoms=None,
+                 external_terms=None):
+    """Native JKFIT/point-potential fragment elst, C-assignment, with optional external potentials.
 
     Caller prepares both native providers OUTSIDE temporary scopes, then owns
     one CUDA scope spanning all fragment terms that reuse the returned factors.
@@ -331,14 +337,29 @@ def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basi
         raise ValueError("Full-dimer localized occupied/coordinate/charge layouts required")
     N = xyz.shape[0]
     A, B = locc_a.shape[1], locc_b.shape[1]
+    Q = provider.naux
     active_a, active_b = validated_active_atoms(session, za, zb, active_atoms)
     potential_calls = 0
     output = session.empty((N + A + 1, N + B + 1), zero=True)
-    qa, qb = session.empty((provider.naux, A)), session.empty((provider.naux, B))
+    qa, qb = session.empty((Q, A)), session.empty((Q, B))
     with session.scope():
-        factors = provider.compute_device({"aa": (locc_a, locc_a), "bb": (locc_b, locc_b)})
-        diagonal_factors(session, factors["aa"], output=qa)
-        diagonal_factors(session, factors["bb"], output=qb)
+        avail = _available_device_bytes(session)
+        dfmo_budget = min(1024**3, max(64 * 1024**2, avail // 4)) if avail > 0 else 0
+        if dfmo_budget == 0 or 8 * Q * (A * A + B * B) <= dfmo_budget:
+            factors = provider.compute_device({"aa": (locc_a, locc_a), "bb": (locc_b, locc_b)})
+            diagonal_factors(session, factors["aa"], output=qa)
+            diagonal_factors(session, factors["bb"], output=qb)
+        else:
+            # Tile diagonal extraction to bound (Q, blk, blk) DFMO scratch on large systems.
+            max_blk = max(1, int(math.isqrt(max(1, dfmo_budget // (8 * Q)))))
+            for locc, target_q, count_o in ((locc_a, qa, A), (locc_b, qb, B)):
+                for o0 in range(0, count_o, max_blk):
+                    blk = min(max_blk, count_o - o0)
+                    with session.scope():
+                        win = m.window(locc, o0, blk)
+                        fac = provider.compute_device({"diag": (win, win)})["diag"]
+                        diag_blk = diagonal_factors(session, fac)
+                        session.copy_2d(diag_blk, target_q, dst_col=o0)
         scatter_matrix(session, nuclear_matrix(session, xyz, za, zb), output, 0, 0)
         electronic_pairs(session, qa, qb, output, N)
         # cuEST uses positive-test-charge integrals; electrons attract nuclei.
@@ -356,6 +377,32 @@ def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basi
                     v = potential.compute_device(point, charge.view((1,), offset=8 * atom))
                     potential_calls += 1
                     nuclear_electronic(session, v, occupied, output, atom, side=side, natoms=N)
+        if external_terms:
+            def _to_dev(val):
+                return val if isinstance(val, DeviceArray) else session.upload(np.asarray(val, dtype=np.float64))
+
+            if external_terms.get("extern_a_nuc_b") is not None:
+                ea_nb = _to_dev(external_terms["extern_a_nuc_b"]).view((1, N))
+                scatter_matrix(session, ea_nb, output, N + A, 0, weight=1)
+            if external_terms.get("extern_b_nuc_a") is not None:
+                eb_na = _to_dev(external_terms["extern_b_nuc_a"]).view((N, 1))
+                scatter_matrix(session, eb_na, output, 0, N + B, weight=1)
+            if external_terms.get("VA_extern") is not None:
+                with session.scope():
+                    va_ext = _to_dev(external_terms["VA_extern"])
+                    vbb = session.gemm_at_b(locc_b, session.gemm(va_ext, locc_b))
+                    diag_b = diagonal_factors(session, vbb.view((1, B, B)))
+                    scatter_matrix(session, diag_b, output, N + A, N, weight=2)
+            if external_terms.get("VB_extern") is not None:
+                with session.scope():
+                    vb_ext = _to_dev(external_terms["VB_extern"])
+                    vaa = session.gemm_at_b(locc_a, session.gemm(vb_ext, locc_a))
+                    diag_a = diagonal_factors(session, vaa.view((1, A, A)))
+                    scatter_matrix(session, diag_a.view((A, 1)), output, N, N + B, weight=2)
+            ext_ie = float(external_terms.get("extern_extern_IE", 0.0))
+            if ext_ie != 0.0:
+                ext_val = session.upload(np.array([[ext_ie]], dtype=np.float64))
+                scatter_matrix(session, ext_val, output, N + A, N + B, weight=1)
     return FragmentElstDevice(
         provider, qa, qb, output, sum_values(session, output), locc_a, locc_b,
         {"point_potential_calls": potential_calls, "zero_charge_calls_skipped": 2 * N - potential_calls,
@@ -411,16 +458,47 @@ def fexch_device(elst_state, locc_a, locc_b, vir_a, vir_b, matrices, *, natoms):
         tb = session.gemm(vir_b, m.window(sas, transpose=True))
         wbab = session.gemm_at_b(locc_a, session.gemm(wb, ta))
         waba = session.gemm_at_b(locc_b, session.gemm(wa, tb))
-        factors = provider.compute_device({"Bab": (locc_a, ta), "Bba": (locc_b, tb)})
-        if (factors["Bab"].shape != (provider.naux, A, B)
-                or factors["Bba"].shape != (provider.naux, B, A)):
-            raise ValueError("Native exchange DFMO factor layout differs")
-        for value in factors.values():
-            m.require(value)
-        pairs = session.empty((A, B))
-        session.launch("reduce_fragment_exchange", min(65535, A * B), 128,
-                       [provider.naux, A, B, sab, sba, wbab, waba, factors["Bab"], factors["Bba"], pairs])
-        scatter_matrix(session, pairs, output, natoms, natoms)
+        Q = provider.naux
+        avail = _available_device_bytes(session)
+        exch_budget = min(1024**3, max(64 * 1024**2, avail // 3)) if avail > 0 else 0
+        if exch_budget == 0 or 8 * Q * 2 * A * B <= exch_budget:
+            factors = provider.compute_device({"Bab": (locc_a, ta), "Bba": (locc_b, tb)})
+            if (factors["Bab"].shape != (Q, A, B)
+                    or factors["Bba"].shape != (Q, B, A)):
+                raise ValueError("Native exchange DFMO factor layout differs")
+            for value in factors.values():
+                m.require(value)
+            pairs = session.empty((A, B))
+            session.launch("reduce_fragment_exchange", min(65535, A * B), 128,
+                           [Q, A, B, sab, sba, wbab, waba, factors["Bab"], factors["Bba"], pairs])
+            scatter_matrix(session, pairs, output, natoms, natoms)
+        else:
+            # Tile localized occupied pairs so (Q, A_blk, B_blk) stays within VRAM.
+            max_prod = max(1, exch_budget // (16 * Q))
+            a_blk = min(A, max(1, int(math.isqrt(max_prod))))
+            b_blk = min(B, max(1, max_prod // a_blk))
+            for a0 in range(0, A, a_blk):
+                na_t = min(a_blk, A - a0)
+                for b0 in range(0, B, b_blk):
+                    nb_t = min(b_blk, B - b0)
+                    with session.scope():
+                        la_t = m.window(locc_a, a0, na_t)
+                        ta_t = m.window(ta, b0, nb_t)
+                        lb_t = m.window(locc_b, b0, nb_t)
+                        tb_t = m.window(tb, a0, na_t)
+                        fac = provider.compute_device({"Bab": (la_t, ta_t), "Bba": (lb_t, tb_t)})
+                        sab_t = session.empty((na_t, nb_t))
+                        wbab_t = session.empty((na_t, nb_t))
+                        sba_t = session.empty((nb_t, na_t))
+                        waba_t = session.empty((nb_t, na_t))
+                        session.copy_2d(sab.view((na_t, B), offset=8 * a0 * B), sab_t, src_col=b0, cols=nb_t)
+                        session.copy_2d(wbab.view((na_t, B), offset=8 * a0 * B), wbab_t, src_col=b0, cols=nb_t)
+                        session.copy_2d(sba.view((nb_t, A), offset=8 * b0 * A), sba_t, src_col=a0, cols=na_t)
+                        session.copy_2d(waba.view((nb_t, A), offset=8 * b0 * A), waba_t, src_col=a0, cols=na_t)
+                        pairs_t = session.empty((na_t, nb_t))
+                        session.launch("reduce_fragment_exchange", min(65535, na_t * nb_t), 128,
+                                       [Q, na_t, nb_t, sab_t, sba_t, wbab_t, waba_t, fac["Bab"], fac["Bba"], pairs_t])
+                        scatter_matrix(session, pairs_t, output, natoms + a0, natoms + b0)
     return FragmentExchangeDevice(output, sum_values(session, output))
 
 
@@ -448,7 +526,7 @@ class HFResponseOperator:
 
     def __init__(self, provider, occupied, virtual, energies, *,
                  max_workspace_bytes=256 * 1024**2, max_factor_bytes=None,
-                 max_exchange_products=None):
+                 max_exchange_products=None, vv_free=None):
         self.provider, self.session = provider, provider.session
         m = DeviceMath(self.session)
         if set(energies) != {"o", "v"}:
@@ -479,20 +557,39 @@ class HFResponseOperator:
         self.q_batch = min(self.Q, (max_workspace_bytes - fixed) // per_q)
         self.factor_bytes = 8 * self.Q * (self.P + self.O * self.O + self.V * self.V)
         workspace = fixed + self.q_batch * per_q
-        # Reserve PCG vectors, raw coefficient packing and one apply output in
-        # addition to the bounded exchange workspace. Native DFMO allocations
-        # remain independently checked by the owning session at every malloc.
         reserve = workspace + 8 * (32 * self.P + 3 * provider.nao * (self.O + self.V))
         if max_factor_bytes is not None and (
                 type(max_factor_bytes) is not int or max_factor_bytes < 1
                 or self.factor_bytes > max_factor_bytes):
             raise ValueError("Response resident-factor admission exceeds byte budget")
-        self.session.check_memory(self.factor_bytes + reserve)
-        self.work_plan = {"algorithm": "native-fp64-Q-blocked-strided-batched",
-                          "resident_factor_bytes": self.factor_bytes, "workspace_bytes": workspace,
-                          "q_batch": self.q_batch, "reserved_total_bytes": self.factor_bytes + reserve,
-                          "workspace_policy": "one-apply-stream-ordered-reuse",
-                          "per_q_batch_allocations": 0, "per_q_batch_cleanup_scopes": 0}
+        avail = _available_device_bytes(self.session)
+        self._occupied, self._virtual = occupied, virtual
+        # Fall back automatically to VV-free mode when (Q, V, V) would exceed single-GPU VRAM.
+        if vv_free is not None:
+            use_vv_free = bool(vv_free)
+        else:
+            use_vv_free = (max_factor_bytes is None and avail > 0
+                           and self.factor_bytes + reserve > int(0.80 * avail))
+        self.vv_free = use_vv_free
+        if use_vv_free:
+            self.factor_bytes = 8 * self.Q * (self.P + self.O * self.O)
+            self.v_slab = min(
+                self.V,
+                max(1, (max(32 * 1024**2, avail // 5)) // max(1, 8 * self.Q * self.O)),
+            )
+            self.session.check_memory(self.factor_bytes + workspace)
+            self.work_plan = {"algorithm": "native-fp64-vv-free-Q-blocked",
+                              "resident_factor_bytes": self.factor_bytes, "workspace_bytes": workspace,
+                              "q_batch": self.q_batch, "v_slab": self.v_slab,
+                              "reserved_total_bytes": self.factor_bytes + workspace}
+        else:
+            self.v_slab = self.V
+            self.session.check_memory(self.factor_bytes + reserve)
+            self.work_plan = {"algorithm": "native-fp64-Q-blocked-strided-batched",
+                              "resident_factor_bytes": self.factor_bytes, "workspace_bytes": workspace,
+                              "q_batch": self.q_batch, "reserved_total_bytes": self.factor_bytes + reserve,
+                              "workspace_policy": "one-apply-stream-ordered-reuse",
+                              "per_q_batch_allocations": 0, "per_q_batch_cleanup_scopes": 0}
         self.energies = dict(energies)
         provider.validate_basis(provider.primary_basis, provider.auxiliary_basis)
         eo_host = self.session.download(energies["o"])
@@ -502,10 +599,15 @@ class HFResponseOperator:
                 or float(np.max(np.abs(ev_host))) >= 1e300
                 or float(np.max(eo_host)) >= float(np.min(ev_host))):
             raise ValueError("Response requires finite positive orbital gaps")
-        self.factors = provider.compute_device({"ov": (occupied, virtual), "oo": (occupied, occupied),
-                                                "vv": (virtual, virtual)})
-        for name, shape in (("ov", (self.Q, self.O, self.V)), ("oo", (self.Q, self.O, self.O)),
-                            ("vv", (self.Q, self.V, self.V))):
+        if use_vv_free:
+            self.factors = provider.compute_device({"ov": (occupied, virtual), "oo": (occupied, occupied)})
+            expected_shapes = (("ov", (self.Q, self.O, self.V)), ("oo", (self.Q, self.O, self.O)))
+        else:
+            self.factors = provider.compute_device({"ov": (occupied, virtual), "oo": (occupied, occupied),
+                                                    "vv": (virtual, virtual)})
+            expected_shapes = (("ov", (self.Q, self.O, self.V)), ("oo", (self.Q, self.O, self.O)),
+                               ("vv", (self.Q, self.V, self.V)))
+        for name, shape in expected_shapes:
             m.require(self.factors[name])
             if self.factors[name].shape != shape:
                 raise ValueError("Native response factor layout differs")
@@ -536,33 +638,65 @@ class HFResponseOperator:
             # Keep them inside this scope (not on the operator) so independent
             # applies/sources cannot retain scratch or overwrite each other's
             # returned vectors. No native provider work borrows this workspace.
-            t1 = session.empty((self.q_batch, self.O, self.V))
-            k1 = session.empty((self.q_batch, self.O, self.V))
-            t2 = session.empty((self.q_batch, self.O, self.O))
-            k2 = session.empty((self.q_batch, self.O, self.V))
-            for start in range(0, self.Q, self.q_batch):
-                count = min(self.q_batch, self.Q - start)
+            if self.vv_free:
+                m = DeviceMath(session)
+                # K2_ia = sum_Qjb OV_Qib X_jb OV_Qja
+                t2 = session.empty((self.q_batch, self.O, self.O))
+                k2 = session.empty((self.q_batch, self.O, self.V))
+                ones = session.upload(np.ones((1, self.q_batch), dtype=np.float64))
+                for start in range(0, self.Q, self.q_batch):
+                    count = min(self.q_batch, self.Q - start)
+                    ov = self.factors["ov"].view((count, self.O, self.V), offset=8 * start * self.P)
+                    second = t2.view((count, self.O, self.O))
+                    second_exchange = k2.view((count, self.O, self.V))
+                    session.gemm_batched(ov, trial, transpose_right=True, out=second)
+                    session.gemm_batched(second, ov, out=second_exchange)
+                    summed = session.gemm(ones.view((1, count)), second_exchange.view((count, self.P))).view((self.O, self.V))
+                    scatter_matrix(session, summed, exchange, 0, 0, weight=1)
+                # K1_ia = sum_Qj OO_Qij * (C_vir^T B^Q (C_vir X^T))_aj without storing (Q, V, V).
+                right_ao = session.gemm(self._virtual, trial, transpose_right=True)
+                for v0 in range(0, self.V, self.v_slab):
+                    vc = min(self.v_slab, self.V - v0)
+                    with session.scope():
+                        v_win = m.window(self._virtual, v0, vc)
+                        f_vr = self.provider.compute_device({"vr": (v_win, right_ao)})["vr"]
+                        k1_slab = session.empty((self.q_batch, self.O, vc))
+                        for start in range(0, self.Q, self.q_batch):
+                            count = min(self.q_batch, self.Q - start)
+                            oo = self.factors["oo"].view((count, self.O, self.O), offset=8 * start * self.O * self.O)
+                            vr = f_vr.view((count, vc, self.O), offset=8 * start * vc * self.O)
+                            k1 = k1_slab.view((count, self.O, vc))
+                            session.gemm_batched(oo, vr, transpose_right=True, out=k1)
+                            summed = session.gemm(ones.view((1, count)), k1.view((count, self.O * vc))).view((self.O, vc))
+                            scatter_matrix(session, summed, exchange, 0, v0, weight=1)
+            else:
+                t1 = session.empty((self.q_batch, self.O, self.V))
+                k1 = session.empty((self.q_batch, self.O, self.V))
+                t2 = session.empty((self.q_batch, self.O, self.O))
+                k2 = session.empty((self.q_batch, self.O, self.V))
+                for start in range(0, self.Q, self.q_batch):
+                    count = min(self.q_batch, self.Q - start)
 
-                def slab(name, left, right):
-                    return self.factors[name].view((count, left, right),
-                                                   offset=8 * start * left * right)
+                    def slab(name, left, right):
+                        return self.factors[name].view((count, left, right),
+                                                       offset=8 * start * left * right)
 
-                ov = slab("ov", self.O, self.V)
-                oo = slab("oo", self.O, self.O)
-                vv = slab("vv", self.V, self.V)
-                first = t1.view((count, self.O, self.V))
-                first_exchange = k1.view((count, self.O, self.V))
-                second = t2.view((count, self.O, self.O))
-                second_exchange = k2.view((count, self.O, self.V))
-                # K1_ia = sum_Qjb OO_Qij X_jb VV_Qab.
-                session.gemm_batched(oo, trial, out=first)
-                session.gemm_batched(first, vv, transpose_right=True, out=first_exchange)
-                # K2_ia = sum_Qjb OV_Qib X_jb OV_Qja, NOT K1.T.
-                session.gemm_batched(ov, trial, transpose_right=True, out=second)
-                session.gemm_batched(second, ov, out=second_exchange)
-                session.launch("response_accumulate_exchange",
-                               min(65535, (self.P + 255) // 256), 256,
-                               [count, self.P, first_exchange, second_exchange, exchange])
+                    ov = slab("ov", self.O, self.V)
+                    oo = slab("oo", self.O, self.O)
+                    vv = slab("vv", self.V, self.V)
+                    first = t1.view((count, self.O, self.V))
+                    first_exchange = k1.view((count, self.O, self.V))
+                    second = t2.view((count, self.O, self.O))
+                    second_exchange = k2.view((count, self.O, self.V))
+                    # K1_ia = sum_Qjb OO_Qij X_jb VV_Qab.
+                    session.gemm_batched(oo, trial, out=first)
+                    session.gemm_batched(first, vv, transpose_right=True, out=first_exchange)
+                    # K2_ia = sum_Qjb OV_Qib X_jb OV_Qja, NOT K1.T.
+                    session.gemm_batched(ov, trial, transpose_right=True, out=second)
+                    session.gemm_batched(second, ov, out=second_exchange)
+                    session.launch("response_accumulate_exchange",
+                                   min(65535, (self.P + 255) // 256), 256,
+                                   [count, self.P, first_exchange, second_exchange, exchange])
             session.launch("response_finish", min(65535, (self.P + 255) // 256), 256,
                            [self.O, self.V, self.energies["o"], self.energies["v"],
                             trial, coulomb, exchange, output])
@@ -814,45 +948,41 @@ class CoupledFindDevice:
     response_diagnostics: tuple
 
 
-def ind20u_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb):
-    """Native nuclear/electronic sources and device uncoupled Ind20u directions.
-
-    Explicit two-fragment C/no-external numerical seam. The parent elst state
-    retains localized occupied inputs and diagonal JKFIT factors, preventing
-    substitution of a different localized density or metric gauge. All occupied
-    targets participate; no frozen-core trimming or coupled response occurs.
-    """
-    return _directional_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, exchange=False)
+def ind20u_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, *,
+                  external_terms=None):
+    """Native nuclear/electronic/external sources and device uncoupled Ind20u directions."""
+    return _directional_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb,
+                               exchange=False, external_terms=external_terms)
 
 
-def find20u_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb):
-    """Unscaled uncoupled Ind20u AND Exch-Ind20u, same native JKFIT gauge.
-
-    Generalized density coefficients, native DFMO trace factors, projected J_P
-    targets, denominators, full occupied rotations, signed pair/source matrices
-    and their combined totals all stay on device. This is not coupled response,
-    link/external/scaled or automatic FISAPT driver dispatch.
-    """
-    return _directional_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, exchange=True)
+def find20u_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, *,
+                   external_terms=None):
+    """Unscaled uncoupled Ind20u AND Exch-Ind20u, same native JKFIT gauge."""
+    return _directional_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb,
+                               exchange=True, external_terms=external_terms)
 
 
 def coupled_find_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, *,
-                        response_rtol=1e-10, response_atol=1e-12, response_max_iterations=128):
+                        response_rtol=1e-10, response_atol=1e-12, response_max_iterations=128,
+                        external_terms=None, monomer_wfns=None):
     """Resident HF intramonomer response, preserving uncoupled matrices too.
 
-    Each nuclear/electronic source is constructed once, then used by both the
-    existing uncoupled denominator path and the positive-Hessian PCG solve.
-    Only solved physical amplitudes are localized; no second gap division.
-    No native coupled-find/host JK/CPU solver fallback is used.
+    Each nuclear/electronic/external source is constructed once, then used by
+    both the uncoupled denominator path and the positive-Hessian CG solve.
+    When ``monomer_wfns`` with attached ``cuESTJK`` builders are provided, solves
+    sources in GPU-batched tiles via ``CUEST_DEVICE_CG`` without allocating
+    O(Q * V^2) response factors.
     """
     return _directional_device(
         elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb,
-        exchange=True, response_options={"rtol": response_rtol, "atol": response_atol,
-                                         "max_iterations": response_max_iterations})
+        exchange=True,
+        response_options={"rtol": response_rtol, "atol": response_atol,
+                          "max_iterations": response_max_iterations},
+        external_terms=external_terms, monomer_wfns=monomer_wfns)
 
 
 def _directional_device(elst_state, potential, occupied, virtuals, energies, matrices, xyz, za, zb, *,
-                        exchange, response_options=None):
+                        exchange, response_options=None, external_terms=None, monomer_wfns=None):
     provider = elst_state.provider
     elst_state.require_provider(provider)
     session = provider.session
@@ -880,9 +1010,10 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
                 or energies[v].shape != (virtuals[side].shape[1],)):
             raise ValueError("Wrong full-occupied/canonical virtual/energy layouts")
     A, B = local["A"].shape[1], local["B"].shape[1]
+    Q = provider.naux
     shape = (N + A + 1, N + B + 1)
-    if (elst_state.matrix.shape != shape or elst_state.qa.shape != (provider.naux, A)
-            or elst_state.qb.shape != (provider.naux, B) or xyz.shape != (N, 3)
+    if (elst_state.matrix.shape != shape or elst_state.qa.shape != (Q, A)
+            or elst_state.qb.shape != (Q, B) or xyz.shape != (N, 3)
             or za.shape != (N,) or zb.shape != (N,)
             or any(value.shape != (provider.nao, provider.nao) for value in matrices.values())):
         raise ValueError("Wrong atom/source/shared-JKFIT layout")
@@ -892,45 +1023,153 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
     if coupled:
         cab, cba, cxab, cxba = (session.empty(shape, zero=True) for _ in range(4))
     diagnostics = []
+    # Identify active (nonzero-charge) atoms of each monomer once so zero-charge
+    # ghost/other-fragment slots skip point potentials and response solves.
+    za_host = session.download(za)
+    zb_host = session.download(zb)
+    active_atoms_map = {
+        "A": tuple(int(i) for i in np.flatnonzero(za_host != 0.0)),
+        "B": tuple(int(i) for i in np.flatnonzero(zb_host != 0.0)),
+    }
     with session.scope():
         rotations = {side: occupied_rotation(session, occupied[side], local[side], matrices["S"],
                      energies[o], energies[v]) for side, o, v in (("A", "a", "r"), ("B", "b", "s"))}
         validate_rotations(session, rotations["A"], rotations["B"])
-        pairs = {side: (occupied[side], virtuals[side]) for side in ("A", "B")}
+
+        # Compute only the 1D (Q, 1) generalized-density trace vectors rho_A, rho_B
+        # sequentially and discard the (Q, O, O) DFMO factors immediately.
+        rho_vecs = {}
         if exchange:
+            avail_rho = _available_device_bytes(session)
+            rho_budget = min(512 * 1024**2, max(32 * 1024**2, avail_rho // 4)) if avail_rho > 0 else 0
             for side, other in (("A", "B"), ("B", "A")):
-                prime = m.product(matrices["D_" + side], matrices["S"],
-                                  matrices["D_" + other], matrices["S"], occupied[side])
-                pairs["rho_" + side] = (prime, occupied[side])
-                pairs["target_" + side] = (local[side], virtuals[side])
-        factors = provider.compute_device(pairs)
+                O_s = occupied[side].shape[1]
+                rho_out = session.empty((Q, 1), zero=True)
+                with session.scope():
+                    prime = m.product(matrices["D_" + side], matrices["S"],
+                                      matrices["D_" + other], matrices["S"], occupied[side])
+                    if rho_budget == 0 or 8 * Q * O_s * O_s <= rho_budget:
+                        fac = provider.compute_device({"rho": (prime, occupied[side])})["rho"]
+                        session.launch("trace_factors", min(65535, Q), 128, [Q, O_s, fac, rho_out])
+                    else:
+                        o_blk = max(1, int(math.isqrt(max(1, rho_budget // (8 * Q)))))
+                        tmp_rho = session.empty((Q, 1))
+                        for o0 in range(0, O_s, o_blk):
+                            oc = min(o_blk, O_s - o0)
+                            with session.scope():
+                                fac = provider.compute_device({
+                                    "rho": (m.window(prime, o0, oc), m.window(occupied[side], o0, oc))
+                                })["rho"]
+                                session.launch("trace_factors", min(65535, Q), 128, [Q, oc, fac, tmp_rho])
+                                session.axpy(tmp_rho, rho_out, alpha=1.0)
+                rho_vecs[side] = rho_out
+
+        # Process one monomer side at a time in its own scope with V-tiled DFMO.
         for side, other, diagonal, charges, target_output in (
                 ("A", "B", elst_state.qb, zb, ab), ("B", "A", elst_state.qa, za, ba)):
             O, V = occupied[side].shape[1], virtuals[side].shape[1]
-            C = N + local[other].shape[1] + 1
+            K_other = local[other].shape[1]
+            C = N + K_other + 1
             o, v = ("a", "r") if side == "A" else ("b", "s")
             with session.scope():
-                block = factors[side]
-                m.require(block)
-                if block.shape != (provider.naux, O, V):
-                    raise ValueError("Native induction source DFMO layout differs")
-                sources = session.gemm_at_b(diagonal, block.view((provider.naux, O * V)))
-                sources = m.combine(sources, sources, 2, 0)
+                avail = _available_device_bytes(session)
+                dfmo_budget = min(512 * 1024**2, max(32 * 1024**2, avail // 4)) if avail > 0 else 0
+                v_blk = V if dfmo_budget == 0 else min(V, max(1, dfmo_budget // max(1, 8 * Q * O)))
+                src_budget = min(512 * 1024**2, max(32 * 1024**2, avail // 4)) if avail > 0 else 0
+                k_blk = K_other if src_budget == 0 else min(K_other, max(1, src_budget // max(1, 8 * O * V)))
+
+                # Build jp_occ (and all electronic sources if k_blk == K_other) via V-tiled DFMO.
+                # Eliminates separate target_A/target_B DFMO calls via jp_locc = U^T @ jp_occ.
+                jp_occ = session.empty((O, V)) if exchange else None
+                precomputed_sources = None
+                if k_blk == K_other:
+                    precomputed_sources = session.empty((K_other, O, V))
+                for v0 in range(0, V, v_blk):
+                    vc = min(v_blk, V - v0)
+                    with session.scope():
+                        v_win = virtuals[side] if (v0 == 0 and vc == V) else m.window(virtuals[side], v0, vc)
+                        block = provider.compute_device({"ov": (occupied[side], v_win)})["ov"]
+                        if block.shape != (Q, O, vc):
+                            raise ValueError("Native induction source DFMO layout differs")
+                        flat = block.view((Q, O * vc))
+                        if exchange:
+                            jp_slab = session.gemm_at_b(rho_vecs[other], flat).view((O, vc))
+                            session.copy_2d(jp_slab, jp_occ, dst_col=v0)
+                        if precomputed_sources is not None:
+                            src_slab = session.gemm_at_b(diagonal, flat)
+                            src_slab = m.combine(src_slab, src_slab, 2, 0)
+                            for k in range(K_other):
+                                s_k = src_slab.view((O, vc), offset=8 * k * O * vc)
+                                d_k = precomputed_sources.view((O, V), offset=8 * k * O * V)
+                                session.copy_2d(s_k, d_k, dst_col=v0)
+
                 omega = m.combine(matrices["V_" + other], matrices["J_" + other], 1, 2)
                 target = session.gemm_at_b(local[side], session.gemm(omega, virtuals[side]))
                 directional = session.empty((O, C), zero=True)
                 targets, outputs = {"ind": target}, {"ind": directional}
                 if exchange:
-                    jp = projected_coulomb(session, factors["rho_" + other], factors["target_" + side])
+                    jp = session.gemm_at_b(rotations[side], jp_occ)
                     targets["exch"] = exchange_induction_target(
                         session, matrices, local[side], virtuals[side], jp, side=side)
                     outputs["exch"] = session.empty((O, C), zero=True)
+
+                wfn_side = monomer_wfns.get(side) if monomer_wfns else None
+                use_wfn_cphf = bool(coupled and wfn_side is not None and wfn_side.jk() is not None)
+                response = None
+                response_outputs = None
+                pending_cphf = []
+                cphf_batch_max = min(16, max(1, (128 * 1024**2) // max(1, 8 * O * V)))
+
                 if coupled:
-                    response = HFResponseOperator(provider, occupied[side], virtuals[side],
-                                                  {"o": energies[o], "v": energies[v]})
                     response_outputs = {name: session.empty((O, C), zero=True) for name in targets}
+                    if not use_wfn_cphf:
+                        response = HFResponseOperator(provider, occupied[side], virtuals[side],
+                                                      {"o": energies[o], "v": energies[v]})
+
+                    def _flush_wfn_cphf():
+                        if not pending_cphf:
+                            return
+                        from psi4 import core
+                        from ... import p4util
+                        cols = [c for c, _ in pending_cphf]
+                        rhs_mats = [mat for _, mat in pending_cphf]
+                        pending_cphf.clear()
+                        # Prefer device-resident CG unless integral-direct DF is active.
+                        use_dev_cg = not core.get_option("SCF", "CUEST_DF_INTEGRAL_DIRECT")
+                        stash = p4util.OptionsState(["CUEST_DEVICE_CG"])
+                        try:
+                            core.set_global_option("CUEST_DEVICE_CG", use_dev_cg)
+                            tol = min(float(response_options["rtol"]), 1e-10)
+                            sols = wfn_side.cphf_solve(rhs_mats, tol, int(response_options["max_iterations"]), 0)
+                            if not wfn_side.cphf_converged():
+                                raise RuntimeError(f"GPU FISAPT coupled induction ({side}) failed to converge")
+                            stats = wfn_side.cphf_device_stats()
+                            nfock = int(wfn_side.cphf_nfock_builds())
+                        finally:
+                            stash.restore()
+                        with session.scope():
+                            for col, sol in zip(cols, sols):
+                                amp_dev = session.upload(np.asarray(sol.np, dtype=np.float64))
+                                amplitudes = session.gemm_at_b(rotations[side], amp_dev)
+                                session.launch("reduce_induction_source", min(65535, O), 128,
+                                               [O, V, C, col, amplitudes, targets["ind"], targets.get("exch"),
+                                                response_outputs["ind"], response_outputs.get("exch")])
+                        diagnostics.append({
+                            "direction": side,
+                            "source_columns": cols,
+                            "backend": "cuest_device_cg" if use_dev_cg else "cuest_jk_cphf",
+                            "nfock_builds": nfock,
+                            "device_stats": dict(stats),
+                        })
 
                     def solve_source(source, column):
+                        if use_wfn_cphf:
+                            from psi4 import core
+                            rhs_host = session.download(source)
+                            pending_cphf.append((column, core.Matrix.from_array(rhs_host)))
+                            if len(pending_cphf) >= cphf_batch_max:
+                                _flush_wfn_cphf()
+                            return
                         solved = response.solve(source, **response_options)
                         amplitudes = session.gemm_at_b(rotations[side], solved.amplitudes)
                         session.launch("reduce_induction_source", min(65535, O), 128,
@@ -941,8 +1180,10 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
                                             "absolute_residual": solved.absolute_residual,
                                             "relative_residual": solved.relative_residual,
                                             "operator_work_plan": response.work_plan})
+
+                # Nuclear sources (skip zero-charge atoms of other fragment).
                 negative = m.combine(charges, charges, -1, 0)
-                for atom in range(N):
+                for atom in active_atoms_map[other]:
                     with session.scope():
                         potential_ao = potential.compute_device(xyz.view((1, 3), offset=24 * atom),
                                                                 negative.view((1,), offset=8 * atom))
@@ -951,13 +1192,57 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
                                          targets, outputs, column=atom)
                         if coupled:
                             solve_source(source, atom)
-                for k in range(local[other].shape[1]):
+
+                # Electronic localized-orbital sources (precomputed or K-chunked).
+                if precomputed_sources is not None:
+                    for k in range(K_other):
+                        with session.scope():
+                            source = precomputed_sources.view((O, V), offset=8 * k * O * V)
+                            uncoupled_source(session, source, {"o": energies[o], "v": energies[v]}, rotations[side],
+                                             targets, outputs, column=N + k)
+                            if coupled:
+                                solve_source(source, N + k)
+                else:
+                    for k0 in range(0, K_other, k_blk):
+                        kc = min(k_blk, K_other - k0)
+                        with session.scope():
+                            chunk_sources = session.empty((kc, O, V))
+                            diag_k = m.window(diagonal, k0, kc)
+                            for v0 in range(0, V, v_blk):
+                                vc = min(v_blk, V - v0)
+                                with session.scope():
+                                    v_win = virtuals[side] if (v0 == 0 and vc == V) else m.window(virtuals[side], v0, vc)
+                                    block = provider.compute_device({"ov": (occupied[side], v_win)})["ov"]
+                                    src_slab = session.gemm_at_b(diag_k, block.view((Q, O * vc)))
+                                    src_slab = m.combine(src_slab, src_slab, 2, 0)
+                                    for k_rel in range(kc):
+                                        s_k = src_slab.view((O, vc), offset=8 * k_rel * O * vc)
+                                        d_k = chunk_sources.view((O, V), offset=8 * k_rel * O * V)
+                                        session.copy_2d(s_k, d_k, dst_col=v0)
+                            for k_rel in range(kc):
+                                with session.scope():
+                                    source = chunk_sources.view((O, V), offset=8 * k_rel * O * V)
+                                    uncoupled_source(session, source, {"o": energies[o], "v": energies[v]},
+                                                     rotations[side], targets, outputs, column=N + k0 + k_rel)
+                                    if coupled:
+                                        solve_source(source, N + k0 + k_rel)
+
+                # External potential source (column N + K_other) when fragment `other` has one.
+                ext_key = f"V{other}_extern"
+                if external_terms and external_terms.get(ext_key) is not None:
                     with session.scope():
-                        source = sources.view((O, V), offset=8 * k * O * V)
-                        uncoupled_source(session, source, {"o": energies[o], "v": energies[v]}, rotations[side],
-                                         targets, outputs, column=N + k)
+                        ext_raw = external_terms[ext_key]
+                        ext_dev = ext_raw if isinstance(ext_raw, DeviceArray) else session.upload(
+                            np.asarray(ext_raw, dtype=np.float64))
+                        source_ext = session.gemm_at_b(occupied[side], session.gemm(ext_dev, virtuals[side]))
+                        uncoupled_source(session, source_ext, {"o": energies[o], "v": energies[v]},
+                                         rotations[side], targets, outputs, column=N + K_other)
                         if coupled:
-                            solve_source(source, N + k)
+                            solve_source(source_ext, N + K_other)
+
+                if coupled and use_wfn_cphf:
+                    _flush_wfn_cphf()
+
                 if side == "A":
                     scatter_matrix(session, directional, target_output, N, 0)
                 else:
@@ -1049,12 +1334,14 @@ def apply_scale(session, value, factor):
 # ---------------------------------------------------------------------------
 
 def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
-                   frozen=(0, 0), block_size=24, scaling=None, factor_cache_bytes=0):
+                   frozen=(0, 0), block_size=24, scaling=None, factor_cache_bytes=0,
+                   external_terms=None, monomer_wfns=None, do_dispersion=True):
     """Consume an unprepared owned JKFIT provider; retain one gauge through RI.
 
     Returns final host arrays/scalars only. Downloaded U/L is output for
     interpretation/oracle checks, never an input to another production term.
-    The caller closes the original provider before destroying its plan.
+    When ``do_dispersion=False``, returns Phase-1 fragment terms and active IBO
+    rotations so the caller can close the JKFIT plan before opening RIFIT.
     """
     if not isinstance(provider, CuESTDFMOProvider):
         raise TypeError("Strict owned cuEST0.2.50 provider required for GPU FISAPT")
@@ -1101,6 +1388,8 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
     start_alloc = len(session.allocations)
     pre_ri_end = post_ri_start = None
     primary_error = None
+    dispersion = None
+    ri_report = None
     try:
         m = DeviceMath(session)
         raw = {name: session.upload(value) for name, value in matrices.items()}
@@ -1116,34 +1405,37 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
         state = felst_device(provider, potential, la, lb, coords, charges_a, charges_b,
                              jkfit_basis=provider.auxiliary_basis,
                              active_atoms=(tuple(np.flatnonzero(za).tolist()),
-                                           tuple(np.flatnonzero(zb).tolist())))
+                                           tuple(np.flatnonzero(zb).tolist())),
+                             external_terms=external_terms)
         exch = fexch_device(state, la, lb, raw["Cvir_A"], raw["Cvir_B"],
                             {n: raw[n] for n in ("S", "V_A", "J_A", "V_B", "J_B")}, natoms=N)
         induction = coupled_find_device(
             state, potential,
             {s: raw["Cocc_" + s] for s in ("A", "B")},
             {s: raw["Cvir_" + s] for s in ("A", "B")}, ed,
-            {n: raw[n] for n in IND_FIELDS}, coords, charges_a, charges_b)
+            {n: raw[n] for n in IND_FIELDS}, coords, charges_a, charges_b,
+            external_terms=external_terms, monomer_wfns=monomer_wfns)
         rotations = []
         for side, nf in zip(("A", "B"), frozen):
             u = ibos[side].u
             O = u.shape[0]
             active = O - nf
             rotations.append(m.window(u.view((active, O), offset=nf * O * 8), nf, active))
-        # Defer RIFIT sibling construction until coupled_find_device has released
-        # HFResponseOperator buffers so JKFIT response and RIFIT never overlap.
-        pre_ri_end = len(session.allocations)
-        with provider.sibling_provider(rifit) as ri:
-            if ri.session is not session:
-                raise RuntimeError("JKFIT/RIFIT must share the original GPU session")
-            with session.scope():
-                spaces, corrections, eps = prepare_hf(session, {n: matrices[n] for n in HF_FIELDS},
-                                                      energies, frozen_a=frozen[0], frozen_b=frozen[1])
-                dispersion = blocked_device_dispersion(ri, spaces, corrections, eps,
-                                                       block_size=block_size, rotations=tuple(rotations),
-                                                       factor_cache_bytes=factor_cache_bytes)
-            ri_report = ri.report()
-        post_ri_start = len(session.allocations)
+        if do_dispersion:
+            # Defer RIFIT sibling construction until coupled_find_device has released
+            # response buffers so JKFIT response and RIFIT never overlap.
+            pre_ri_end = len(session.allocations)
+            with provider.sibling_provider(rifit) as ri:
+                if ri.session is not session:
+                    raise RuntimeError("JKFIT/RIFIT must share the original GPU session")
+                with session.scope():
+                    spaces, corrections, eps = prepare_hf(session, {n: matrices[n] for n in HF_FIELDS},
+                                                          energies, frozen_a=frozen[0], frozen_b=frozen[1])
+                    dispersion = blocked_device_dispersion(ri, spaces, corrections, eps,
+                                                           block_size=block_size, rotations=tuple(rotations),
+                                                           factor_cache_bytes=factor_cache_bytes)
+                ri_report = ri.report()
+            post_ri_start = len(session.allocations)
         device_outputs = {"Elst_AB": state.matrix, "Exch_AB": exch.matrix,
                           "ExchS2_AB": exch.matrix,
                           "IndAB_AB": induction.coupled.combined_ab, "IndBA_AB": induction.coupled.combined_ba}
@@ -1165,6 +1457,9 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
             device_outputs["Qocc0" + side] = ibos[side].q
             device_outputs["Uocc0" + side] = ibos[side].u
             device_outputs["Locc_" + side] = ibos[side].l
+        if not do_dispersion:
+            device_outputs["_Uact_A"] = rotations[0]
+            device_outputs["_Uact_B"] = rotations[1]
         outputs = {name: session.download(value) for name, value in device_outputs.items()}
         localization = {s: {"iterations": ibos[s].jacobi.iterations,
                             "converged": ibos[s].jacobi.converged,
@@ -1189,31 +1484,34 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
         finally:
             session.allocations[start_alloc:] = [
                 item for item in session.allocations[start_alloc:] if not item.freed]
-    # Final output layout only; pair combination and all sums already ran on GPU.
-    full = np.zeros((N + A + 1, N + B + 1), dtype=np.float64)
-    pairs = dispersion["Disp0 occupied pairs"]
-    full[N + frozen[0]:N + A, N + frozen[1]:N + B] = pairs
-    outputs["Disp_AB"] = full
-    outputs["Disp20 occupied pairs"] = dispersion["Disp20 occupied pairs"]
-    outputs["Exch-Disp20 occupied pairs"] = dispersion["Exch-Disp20 occupied pairs"]
+    if do_dispersion:
+        # Final output layout only; pair combination and all sums already ran on GPU.
+        full = np.zeros((N + A + 1, N + B + 1), dtype=np.float64)
+        pairs = dispersion["Disp0 occupied pairs"]
+        full[N + frozen[0]:N + A, N + frozen[1]:N + B] = pairs
+        outputs["Disp_AB"] = full
+        outputs["Disp20 occupied pairs"] = dispersion["Disp20 occupied pairs"]
+        outputs["Exch-Disp20 occupied pairs"] = dispersion["Exch-Disp20 occupied pairs"]
     if any(not np.isfinite(value).all() for value in outputs.values()):
         raise FloatingPointError("Nonfinite final GPU fragment outputs")
-    return outputs, {
-        "Disp20,u": dispersion["Disp20,u"],
-        "Exch-Disp20,u": dispersion["Exch-Disp20,u"],
+    meta = {
         "FISAPT execution": {
             "backend": "CUDA_CUEST_SHARED_IBO_EXPERIMENTAL",
-            "same_session": True, "gpu_localization": localization, "response": response,
+            "same_session": bool(do_dispersion), "gpu_localization": localization, "response": response,
             "electrostatics_work_plan": state.work_plan,
             "scaling": scale_reports,
             "jkfit_producer": provider.report(), "rifit_producer": ri_report,
-            "dispersion": dispersion["Disp0 execution"],
+            "dispersion": dispersion["Disp0 execution"] if dispersion is not None else None,
             "workflow_seconds_excluding_outer_factory_cleanup": time.perf_counter() - started,
             "raw_hf_upload_bytes": sum(v.nbytes for v in matrices.values()) +
                 sum(v.nbytes for v in energies.values()) +
                 sum(matrices[n].nbytes for n in HF_FIELDS) + sum(v.nbytes for v in energies.values()),
-            "scope": "Two unlinked spherical HF fragments, C-assignment, S^2 exchange with optional "
-                     "canonical normalization and coupled induction with optional delta-HF scaling; "
-                     "signed coupled/uncoupled induction and dispersion; one resident IBO gauge. "
-                     "Raw upstream HF arrays are host inputs; final output layout is host formatting. "
-                     "Not a zero-roundtrip SCF handoff, general/link/SSAPT0 FISAPT or speedup proof."}}
+            "scope": "Two unlinked spherical HF fragments (with optional external potentials), C-assignment, "
+                     "S^2 exchange with optional canonical normalization and coupled induction with optional "
+                     "delta-HF scaling; signed coupled/uncoupled induction and dispersion; one resident IBO gauge.",
+        }
+    }
+    if dispersion is not None:
+        meta["Disp20,u"] = dispersion["Disp20,u"]
+        meta["Exch-Disp20,u"] = dispersion["Exch-Disp20,u"]
+    return outputs, meta

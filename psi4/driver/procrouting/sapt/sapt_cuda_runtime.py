@@ -121,6 +121,28 @@ def load_library(path_or_names, *, search_dirs=()):
         except OSError as error:
             errors.append(f"{name}: {error}")
 
+    # Check libraries already mapped into the process (e.g. via psi4.core RPATH).
+    maps_path = Path("/proc/self/maps")
+    if maps_path.is_file():
+        loaded = []
+        try:
+            for line in maps_path.read_text().splitlines():
+                parts = line.split(None, 5)
+                if len(parts) == 6 and parts[5].startswith("/"):
+                    lib_path = parts[5].strip()
+                    if lib_path not in loaded:
+                        loaded.append(lib_path)
+        except OSError:
+            loaded = []
+        for lib_path in loaded:
+            base = os.path.basename(lib_path)
+            if any(base == name or base.startswith(name + ".") for name in names):
+                if os.path.isfile(lib_path):
+                    try:
+                        return ct.CDLL(lib_path), lib_path
+                    except OSError as error:
+                        errors.append(f"{lib_path}: {error}")
+
     detail = "; ".join(errors[:4])
     raise RuntimeError(f"Could not load shared library {names!r}: {detail}")
 

@@ -115,8 +115,8 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
                 and not core.get_option("SAPT", "SAPT_DFT_D4_IE"))
     if factor_cache_bytes and not selected:
         raise ValidationError("A positive CUDA dispersion factor cache budget requires automatic cuEST HF dispersion.")
-    if selected and not callable(provider_factory):
-        raise ValidationError("USE_CUEST HF dispersion requires an audited cuda_provider_factory.")
+    if selected and provider_factory is not None and not callable(provider_factory):
+        raise ValidationError("cuda_provider_factory must be callable when explicitly provided.")
     if selected:
         if core.get_global_option("CUEST_MIXED_PRECISION"):
             raise ValidationError("Automatic cuEST HF dispersion requires native FP64: set CUEST_MIXED_PRECISION=false.")
@@ -133,13 +133,6 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
                                       "coupled HF induction, no SSAPT0 or parallel/perpendicular exchange.")
         if not use_einsums:
             raise ValidationError("Automatic cuEST HF dispersion currently requires Einsums2 SAPT cache support.")
-        # The outer driver normalizes absence to an empty/all-None mapping.
-        # Do not use array truthiness to classify actual external fields.
-        has_external = external_potentials is not None and (
-            not isinstance(external_potentials, dict)
-            or any(value is not None for value in external_potentials.values()))
-        if has_external:
-            raise ValidationError("Automatic cuEST HF dispersion does not yet support external potentials.")
         if type(block_size) is not int or block_size < 1:
             raise ValidationError("CUDA dispersion block size must be a positive integer.")
     return selected
@@ -1893,11 +1886,24 @@ def sapt_dft(
 
     # Use DFHelper before deleting the JK object for dispersion
     if do_fsapt and use_cuda_dispersion:
+        from .sapt_cuest_integrals import default_cuda_provider_factory
+        effective_provider_factory = cuda_provider_factory or default_cuda_provider_factory
+
+        def _release_sapt_jk():
+            nonlocal cleanup_jk
+            if cleanup_jk:
+                core.print_out("\n   => Finalizing SAPT JK object before GPU RIFIT dispersion <= \n\n")
+                sapt_jk.finalize()
+                core.release_freed_memory()
+                cleanup_jk = False
+
         core.timer_on("SAPT(DFT): GPU F-SAPT")
         cache, fragment_data = jk_terms.fisapt_cuda(
-            cache, dimer_wfn, wfn_A, wfn_B, provider_factory=cuda_provider_factory,
+            cache, dimer_wfn, wfn_A, wfn_B, provider_factory=effective_provider_factory,
             block_size=cuda_dispersion_block_size, scalars=data,
-            factor_cache_bytes=cuda_dispersion_factor_cache_bytes)
+            factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+            external_potentials=external_potentials,
+            release_sapt_jk=_release_sapt_jk)
         dimer_wfn._sapt_cuda_fisapt_execution = fragment_data.pop("FISAPT execution")
         data.update(fragment_data)
         core.timer_off("SAPT(DFT): GPU F-SAPT")
@@ -2103,8 +2109,10 @@ def sapt_dft(
         if not do_fsapt:
             core.timer_on("MP2 disp")
             if use_cuda_dispersion:
+                from .sapt_cuest_integrals import default_cuda_provider_factory
+                effective_provider_factory = cuda_provider_factory or default_cuda_provider_factory
                 mp2_disp = jk_terms.dispersion0_cuda(
-                    cache, dimer_wfn, provider_factory=cuda_provider_factory,
+                    cache, dimer_wfn, provider_factory=effective_provider_factory,
                     nfrozen_A=nfrozen_A, nfrozen_B=nfrozen_B,
                     block_size=cuda_dispersion_block_size, do_print=True,
                     factor_cache_bytes=cuda_dispersion_factor_cache_bytes)
@@ -2250,7 +2258,7 @@ def sapt_dft(
         if sapt_dft_D4_IE or sapt_dft_D3_IE:
             _set_fsapt_var("FSAPT_EMPIRICAL_DISP", cache["FSAPT_EMPIRICAL_DISP"])
         if use_cuda_dispersion and core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE":
-            jk_terms.fisapt_cuda_drop(cache, dimer_wfn)
+            jk_terms.fisapt_cuda_drop(cache, dimer_wfn, external_potentials=external_potentials)
     if do_fsapt and external_potentials:
         # The fragment analysis uses these centers to include the external
         # row/column in its functional-group totals. Coordinates are in bohr.
