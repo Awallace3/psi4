@@ -62,12 +62,11 @@ run() {
 if [[ $arm == water ]]; then
     rc=0
     for env in iso mm; do
-        run hf "$env" cpu || rc=1
-        run hf "$env" gpu || rc=1
         run pbe0 "$env" gpu || rc=1
     done
     [[ $rc == 0 ]]
 else
+    [[ $6 == pbe0 ]]
     run "$6" "$7" gpu
     [[ -s "$out/$6-$7-gpu/subgroups.json" ]]
 fi

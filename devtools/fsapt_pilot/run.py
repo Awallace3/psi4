@@ -79,7 +79,7 @@ def main():
     psi4.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
     psi4.set_memory("8 GiB" if case == "water" else ("280 GiB" if method == "hf" else "55 GB"))
     paths = {"mixed": "3.46", "aug": "2.31", "plain": "2.31"}
-    if case == "water" and backend == "cpu" and env == "iso":
+    if case == "water" and env == "iso":
         for scheme, radius in paths.items():
             prepare(Path(base) / radius / frame, scheme)
     src = Path(base) / paths.get(case, "") / frame
