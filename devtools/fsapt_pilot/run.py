@@ -8,6 +8,10 @@ import time
 
 import numpy as np
 import psi4
+import qcengine
+import qcelemental
+import dftd4
+from qcengine.programs.empirical_dispersion_resources import dashcoeff
 
 WATER = """0 1
 O -0.702196054 -0.056060256 0.009942262
@@ -77,9 +81,12 @@ def main():
     print(psi4.core.__file__, sys.argv[3:], flush=True)
     psi4.core.set_output_file(str(out / "psi4.out"), False)
     psi4.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
-    assert method == "pbe0" and backend == "gpu"
+    assert method == "hf" and backend == "gpu"
+    fit = dashcoeff["d4bjeeqtwo"]["definitions"]["sapt0-d4(i)"]["params"]
+    assert [fit[k] for k in ("s6","s8","a1","a2","s9")] == [1.,.5606,.6553,1.0645,0.]
     psi4.set_memory("8 GiB" if case == "water" else "55 GB")
-    paths = {"mixed": "3.46", "aug": "2.31", "plain": "2.31"}
+    paths = {"mixed": "3.46"}
+    assert case in ("water", "mixed")
     if case == "water":
         for scheme, radius in paths.items():
             prepare(Path(base) / radius / frame, scheme)
@@ -87,12 +94,22 @@ def main():
     mol, bases, groups, nbf = prepare(src, case)
     opts = dict(**bases, scf_type="df", freeze_core=True, guess="sad", maxiter=500,
                 orbital_optimizer_package="internal", use_cuest=True,
-                cuest_mixed_precision=True, fisapt_fsapt_integral_algorithm="AUTO",
-                fisapt_fsapt_filepath="none", fisapt_fsapt_ind_response=False)
+                cuest_mixed_precision=True, cuest_df_integral_direct=False,
+                cuest_j_build="DF", cuest_k_build="DF", fisapt_link_assignment="C",
+                fisapt_fsapt_integral_algorithm="CUEST_DFMO",
+                fisapt_fsapt_filepath="none", fisapt_fsapt_ind_response=False, fisapt_fsapt_ind_scale=True)
     driver = "sapt(dft)-d4(i)"
-    opts.update(sapt_dft_functional="PBE0", sapt_dft_do_dhf=True, sapt_dft_grac_compute="ITERATIVE",
+    opts.update(sapt_dft_functional="HF", sapt_dft_do_dhf=True, sapt_dft_grac_compute="NONE",
                 sapt_dft_induction_type="CPKS", sapt_dft_do_fsapt="FISAPT", sapt_dft_use_einsums=False)
     psi4.set_options(opts)
+    orbital = psi4.core.BasisSet.build(mol, "ORBITAL", bases["basis"])
+    aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", bases["df_basis_scf"], "JKFIT", bases["basis"])
+    plan = psi4.core.cuest_estimate_df_plan_memory(orbital, aux)
+    required = plan["persistent_device_bytes"] + plan["temporary_device_bytes"]
+    print("Cached DF plan:", plan, flush=True)
+    if case == "mixed":
+        assert aux.nbf() == 11377 and mol.natom() == 239
+        assert plan["free_device_bytes"] > required + 5 * 2**30
     kwargs = {}
     if env == "mm":
         field = ({"B": [[0.12, 9., 2., 1.], [-0.12, 10., -2., 1.]]} if case == "water"
@@ -102,6 +119,9 @@ def main():
     else:
         assert env == "iso"
     meta = dict(case=case, frame=frame, method=method, environment=env, backend=backend,
+                binary_pin=os.environ["BINARY_PIN"], driver_pin=os.environ["DRIVER_PIN"],
+                versions={m.__name__:str(m.__version__) for m in (psi4,qcengine,qcelemental,dftd4)},
+                fit=fit, df_plan=plan, naux=aux.nbf(),
                 job=os.environ["SLURM_JOB_ID"], nbf=nbf, driver=driver, options=opts,
                 inputs={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in src.glob("*")})
 
@@ -115,6 +135,18 @@ def main():
     terms = {key: float(wfn.variable(f"SAPT {key} ENERGY")) for key in ("ELST", "EXCH", "IND", "DISP")}
     meta.update(seconds=time.monotonic() - start, hartree=float(energy), components=terms)
     save("scalar", meta)
+    log = (out/"psi4.out").read_text()
+    for token in ("cuESTJK: GPU-Accelerated J/K", "F-SAPT exchange: tiled cuEST DFMO",
+                  "SAPT0-D4(I)", "F-SAPT reusing scalar cuEST DF integrals"):
+        assert token in log, token
+    if env == "mm":
+        np.testing.assert_allclose(wfn.variable("FSAPT_EXTERN_POTENTIAL_B").np,
+                                   np.asarray(field["B"])[:,1:], atol=1e-8, rtol=0)
+        if case=="water":
+            # Independent native-FP64 CPU reference at this geometry and B field.
+            reference = [-0.01154839008978, 0.00875036248836, -0.00284430307458, -0.00252263506775]
+            np.testing.assert_allclose(list(terms.values()), reference, atol=1e-6, rtol=0)
+    assert np.max(np.abs(wfn.variable("FSAPT_DISP_AB").np)) == 0
     disp = "EMPIRICAL_DISP"
     matrices = {k: np.asarray(wfn.variable("FSAPT_" + k))
                 for k in ("ELST_AB", "EXCH_AB", "INDAB_AB", "INDBA_AB", disp, "QA", "QB")}
