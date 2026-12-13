@@ -34,6 +34,7 @@
 #ifdef USING_cuEST
 
 #include "cuESTCommon.h"
+#include "cuest_response_profile.h"
 
 #include "psi4/libfock/cubature.h"
 #include "psi4/libmints/molecule.h"
@@ -466,8 +467,8 @@ void cuESTJK::build_cuest_plan(const std::string& key) {
         pq_threshold_ = options_.get_str("SCREENING") == "NONE" ? 0.0 : options_.get_double("INTS_TOLERANCE");
     if (pq_threshold_ < 0.0) throw PSIEXCEPTION("cuESTJK pair threshold must be nonnegative.");
 
-    if (integral_direct() && (gridk_ || directj_))
-        throw PSIEXCEPTION("CUEST_DF_INTEGRAL_DIRECT requires DF-JK.");
+    if (integral_direct() && (options_.get_bool("CUEST_DEVICE_CG") || gridk_ || directj_))
+        throw PSIEXCEPTION("CUEST_DF_INTEGRAL_DIRECT requires DF-JK and host-driven response.");
 
     if (needs_df_plan()) {
         if (!has_auxiliary_basis(auxiliary_))
@@ -909,7 +910,10 @@ void cuESTJK::compute_df_jk(cuESTJK& plan) {
             auto tc0 = clock::now();
             cudaMemcpy(d_D, D_ao_[N]->get_pointer(), nbf2_bytes, cudaMemcpyHostToDevice);
             auto tc1 = clock::now();
-            plan.coulomb_->compute(lr_symmetric_, temporaryJKWorkspace.get(), d_D, d_J);
+            {
+                CuestResponseProfile profile(options_.get_bool("CUEST_RESPONSE_PROFILE"), "cuEST response: J");
+                plan.coulomb_->compute(lr_symmetric_, temporaryJKWorkspace.get(), d_D, d_J);
+            }
             cudaDeviceSynchronize();
             auto tc2 = clock::now();
             cudaMemcpy(J_ao_[N]->get_pointer(), d_J, nbf2_bytes, cudaMemcpyDeviceToHost);
@@ -948,16 +952,19 @@ void cuESTJK::compute_df_jk(cuESTJK& plan) {
                 }
                 auto tk1 = clock::now();
 
-                if (direct_df) {
-                    plan.compute_integral_direct_k(nocc, d_C, d_C_right, d_K);
-                } else if (lr_symmetric_) {
-                    CHECK_CUEST(cuestDFSymmetricExchangeCompute(
-                        cuest_handle, plan.df_->plan, plan.cuest_exchange_compute_params_, &variable,
-                        temporaryJKWorkspace.get(), static_cast<uint64_t>(nocc), d_C, d_K));
-                } else {
-                    CHECK_CUEST(cuestDFNonsymmetricExchangeCompute(
-                        cuest_handle, plan.df_->plan, plan.cuest_nonsym_exchange_compute_params_, &variable,
-                        temporaryJKWorkspace.get(), 1, static_cast<uint64_t>(nocc), d_C, d_C_right, d_K));
+                {
+                    CuestResponseProfile profile(options_.get_bool("CUEST_RESPONSE_PROFILE"), "cuEST response: K");
+                    if (direct_df) {
+                        plan.compute_integral_direct_k(nocc, d_C, d_C_right, d_K);
+                    } else if (lr_symmetric_) {
+                        CHECK_CUEST(cuestDFSymmetricExchangeCompute(
+                            cuest_handle, plan.df_->plan, plan.cuest_exchange_compute_params_, &variable,
+                            temporaryJKWorkspace.get(), static_cast<uint64_t>(nocc), d_C, d_K));
+                    } else {
+                        CHECK_CUEST(cuestDFNonsymmetricExchangeCompute(
+                            cuest_handle, plan.df_->plan, plan.cuest_nonsym_exchange_compute_params_, &variable,
+                            temporaryJKWorkspace.get(), 1, static_cast<uint64_t>(nocc), d_C, d_C_right, d_K));
+                    }
                 }
                 cudaDeviceSynchronize();
                 auto tk2 = clock::now();

@@ -195,8 +195,25 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     False forces native FP64; true restores cuEST's default math mode. -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
     /*- Use an integral-direct density-fitting plan for energy calculations on cuEST 0.3+.
-    Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric exchange. -*/
+    Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric exchange.
+    Requires host-driven CPHF/CPKS. -*/
     options.add_bool("CUEST_DF_INTEGRAL_DIRECT", false);
+    /*- Select the separate device-resident conjugate-gradient CPHF/CPKS solver.
+    Iterates, preconditioning, reductions, AO/MO Hessian products and XC response
+    contractions remain on device. Applies to SAPT coupled induction as well. -*/
+    options.add_bool("CUEST_DEVICE_CG", false);
+    /*- Synchronizing cuEST CPHF/CPKS phase profiling, for both host and device CG.
+    Reports J, K, XC, transforms and CG-update wall timers in timer.dat. !expert -*/
+    options.add_bool("CUEST_RESPONSE_PROFILE", false);
+    /*- Maximum simultaneous resident CPHF/CPKS densities per cuEST J/K call.
+    Zero uses the full AO tile; one retains device residency with serial calls. !expert -*/
+    options.add_int("CUEST_RESPONSE_BATCH_SIZE", 0);
+    /*- Maximum RHS per resident CPHF/CPKS AO tile. Zero retains the automatic
+    256 MiB staging bound and maximum of eight RHS. !expert -*/
+    options.add_int("CUEST_RESPONSE_TILE_SIZE", 0);
+    /*- For device CPHF/CPKS only, evaluate the required Hermitian exchange sum
+    using symmetric Grid-K on (D + D.T)/2. !expert -*/
+    options.add_bool("CUEST_RESPONSE_SYMMETRIC_K", true);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/
