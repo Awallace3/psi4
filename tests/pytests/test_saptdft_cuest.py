@@ -272,3 +272,130 @@ def test_saptdft_cuest_upfront_df_memory_estimate_and_switch(tmp_path):
     else:
         psi4.core.close_outfile()
     psi4.core.clean()
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.parametrize("use_einsums", [False, True])
+def test_saptdft_cuest_disp0_matches_cpu_native_and_einsums(use_einsums):
+    """GPU scalar Disp0 matches CPU FISAPT dispersion for both native and Einsums2 caches + extern."""
+    if use_einsums:
+        try:
+            import einsums as ein
+            if not hasattr(ein, "RuntimeTensorD"):
+                pytest.skip("Einsums2 unavailable")
+        except ImportError:
+            pytest.skip("Einsums2 unavailable")
+    ext = {
+        "A": {"points": [[0.25, -3.5, 0.4, 0.3]]},
+        "B": {"points": [[-0.25, 5.5, -0.3, 0.2]]},
+        "C": {"points": [[0.4, 0.0, 4.0, 1.5], [-0.4, 1.0, -4.0, -1.5]]},
+    }
+    results = {}
+    for use_gpu in (False, True):
+        psi4.core.clean(); psi4.core.clean_options(); psi4.core.clean_variables()
+        mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+        psi4.set_options({
+            "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True,
+            "e_convergence": 1e-10, "d_convergence": 1e-10,
+            "sapt_dft_functional": "hf", "sapt_dft_do_disp": True,
+            "sapt_dft_do_dhf": True, "sapt_dft_do_fsapt": "NONE",
+            "sapt_dft_use_einsums": use_einsums,
+            "sapt_dft_mp2_disp_alg": "fisapt",
+            "use_cuest": use_gpu, "cuest_xc": False, "cuest_mixed_precision": False,
+        })
+        _, wfn = psi4.energy("sapt(dft)", molecule=mol, external_potentials=ext, return_wfn=True)
+        results[use_gpu] = (
+            {k: psi4.variable(k) for k in ("SAPT ELST ENERGY", "SAPT EXCH ENERGY", "SAPT IND ENERGY", "SAPT DISP ENERGY", "SAPT TOTAL ENERGY")},
+            getattr(wfn, "_sapt_cuda_disp0_execution", None),
+        )
+    cpu_sc, cpu_ex = results[False]
+    gpu_sc, gpu_ex = results[True]
+    assert cpu_ex is None
+    assert gpu_ex is not None and "pybind11" in gpu_ex["producer"]["producer"]
+    for key in cpu_sc:
+        assert abs(gpu_sc[key] - cpu_sc[key]) < 1e-9, f"{key}: cpu={cpu_sc[key]} gpu={gpu_sc[key]}"
+
+
+@pytest.mark.saptdft
+@pytest.mark.cuest
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_saptdft_cuest_disp0_upfront_direct_and_no_midrun_switch():
+    """Scalar GPU Disp0 switches up-front before SCF and refuses silent mid-run DF flips."""
+    from psi4.driver.procrouting.sapt.sapt_cuda_runtime import (
+        CUDASession, CuESTDFMOProvider, default_cuda_provider_factory,
+    )
+    from psi4.driver.procrouting.sapt.sapt_dispersion_cuda import dispersion0_cuda
+    from psi4.driver.procrouting.sapt import sapt_jk_terms
+
+    def _run_disp0(use_gpu, extra=None, mem_limit=None):
+        psi4.core.clean(); psi4.core.clean_options(); psi4.core.clean_variables()
+        mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+        opts = {
+            "basis": "aug-cc-pvdz", "scf_type": "df", "freeze_core": True,
+            "e_convergence": 1e-10, "d_convergence": 1e-10,
+            "sapt_dft_functional": "hf", "sapt_dft_do_disp": True,
+            "sapt_dft_do_dhf": True, "sapt_dft_do_fsapt": "NONE",
+            "sapt_dft_use_einsums": False, "sapt_dft_mp2_disp_alg": "fisapt",
+            "use_cuest": use_gpu, "cuest_xc": False, "cuest_mixed_precision": False,
+        }
+        if extra:
+            opts.update(extra)
+        psi4.set_options(opts)
+        kw = {"return_wfn": True}
+        if mem_limit is not None:
+            kw["cuda_memory_limit_bytes"] = mem_limit
+        _, wfn = psi4.energy("sapt(dft)", molecule=mol, **kw)
+        return (
+            {k: psi4.variable(k) for k in ("SAPT DISP ENERGY", "SAPT TOTAL ENERGY")},
+            getattr(wfn, "_sapt_cuda_disp0_execution", None),
+        )
+
+    cpu_sc, _ = _run_disp0(False)
+    # 1. Explicit integral-direct DF
+    dir_sc, dir_ex = _run_disp0(True, extra={"cuest_df_integral_direct": True})
+    assert dir_ex["producer"]["three_index_integral_direct"] is True
+    for k in cpu_sc:
+        assert abs(dir_sc[k] - cpu_sc[k]) < 1e-9
+
+    # 2. Up-front memory pre-check switches CUEST_DF_INTEGRAL_DIRECT=True before SCF & restores
+    cap_sc, cap_ex = _run_disp0(True, mem_limit=18 * 1024**2)
+    assert not psi4.core.get_global_option("CUEST_DF_INTEGRAL_DIRECT")
+    assert cap_ex["producer"]["three_index_integral_direct"] is True
+    for k in cpu_sc:
+        assert abs(cap_sc[k] - cpu_sc[k]) < 1e-9
+
+    # 3. Mid-run cached SCF -> integral-direct DFMO switch is explicitly forbidden
+    psi4.core.clean(); psi4.core.clean_options()
+    mol = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "use_cuest": True, "cuest_xc": False,
+        "cuest_mixed_precision": False, "cuest_df_integral_direct": False,
+        "sapt_dft_functional": "hf", "sapt_dft_do_disp": True, "sapt_dft_do_fsapt": "NONE",
+    })
+    sapt_dimer, monA, monB = psi4.proc_util.prepare_sapt_molecule(mol, "dimer")
+    _, wA = psi4.energy("hf", molecule=monA, return_wfn=True)
+    _, wB = psi4.energy("hf", molecule=monB, return_wfn=True)
+    wD = psi4.core.Wavefunction.build(sapt_dimer, "cc-pvdz")
+    jk = psi4.core.JK.build(wD.basisset())
+    jk.set_do_J(True); jk.set_do_K(True); jk.initialize()
+    try:
+        cache = sapt_jk_terms.build_sapt_jk_cache(wD, wA, wB, jk)
+        with pytest.raises(psi4.ValidationError, match="Cannot switch DF algorithm on the fly"):
+            dispersion0_cuda(
+                cache, wD,
+                provider_factory=lambda p, a: default_cuda_provider_factory(p, a, integral_direct=True),
+            )
+    finally:
+        jk.finalize()
+
+    # 4. CuestDFMOPlan refuses silent cached->direct flip on tiny memory limit (raises MemoryError)
+    pri = wD.basisset()
+    ri = psi4.core.BasisSet.build(sapt_dimer, "DF_BASIS_MP2", "", "RIFIT", "cc-pvdz")
+    with CUDASession(memory_limit_bytes=1024) as s:
+        with pytest.raises(MemoryError, match="do not switch mid-run"):
+            CuESTDFMOProvider(s, pri, ri, integral_direct=False)
+    psi4.core.clean()

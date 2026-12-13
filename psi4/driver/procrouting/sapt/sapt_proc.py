@@ -109,6 +109,40 @@ def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
         raise ValidationError("SAPT_DFT_EINSUMS_DISP_BLOCK must be positive.")
 
 
+def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, provider_factory,
+                               block_size, *, factor_cache_bytes=0):
+    """Automatic GPU scalar HF Disp0 when USE_CUEST is enabled (independent of Einsums2)."""
+    if (provider_factory is not None
+            and not (isinstance(provider_factory, str) or callable(provider_factory))):
+        raise ValidationError("CUDA dispersion provider factory must be callable.")
+    if type(factor_cache_bytes) is not int or factor_cache_bytes < 0:
+        raise ValidationError("CUDA dispersion factor cache must be a nonnegative integer byte budget.")
+    requested = provider_factory is not None
+    selected = (
+        requested
+        or (core.get_global_option("USE_CUEST")
+            and core.built_with_cuda()
+            and hasattr(core, "_sapt_cuda")
+            and not do_dft
+            and do_disp
+            and not core.get_option("SAPT", "SAPT_DFT_D3_IE")
+            and not core.get_option("SAPT", "SAPT_DFT_D4_IE")
+            and fsapt_type == "NONE"
+            and core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") != "EINSUMS")
+    )
+    if selected:
+        if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D3_IE")
+                or core.get_option("SAPT", "SAPT_DFT_D4_IE")):
+            raise ValidationError("GPU CUDA dispersion requires SAPT_DFT_FUNCTIONAL=HF with SAPT_DFT_DO_DISP=true.")
+        if fsapt_type != "NONE":
+            raise ValidationError("Scalar GPU dispersion requires SAPT_DFT_DO_FSAPT=NONE.")
+        if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
+            raise ValidationError("GPU CUDA dispersion does not support DO_DISP_EXCH_SINF.")
+        if type(block_size) is not int or block_size < 1:
+            raise ValidationError("CUDA dispersion block size must be a positive integer.")
+    return selected
+
+
 def _select_cuest_df_mode_upfront(
     sapt_dimer, *, do_disp=False, do_fsapt=False, use_cuda_dispersion=False, memory_limit_bytes=None
 ):
@@ -380,14 +414,28 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_D4_IE = core.get_option("SAPT", "SAPT_DFT_D4_IE")
     sapt_dft_D3_IE = core.get_option("SAPT", "SAPT_DFT_D3_IE")
     do_dft = sapt_dft_functional != "HF"
-    _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums)
+    cuda_provider_factory = kwargs.pop("cuda_provider_factory", None)
+    cuda_dispersion_block_size = kwargs.pop("cuda_dispersion_block_size", 24)
+    cuda_dispersion_factor_cache_bytes = kwargs.pop("cuda_dispersion_factor_cache_bytes", 0)
     cuda_memory_limit_bytes = kwargs.pop("cuda_memory_limit_bytes", None)
+    use_cuda_dispersion = _automatic_cuda_dispersion(
+        do_dft, do_disp, fsapt_type, cuda_provider_factory, cuda_dispersion_block_size,
+        factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+    )
+    if use_cuda_dispersion and cuda_provider_factory is None and cuda_memory_limit_bytes is not None:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+
+        def _bounded_factory(pri, aux, _lim=int(cuda_memory_limit_bytes)):
+            return default_cuda_provider_factory(pri, aux, memory_limit_bytes=_lim)
+
+        cuda_provider_factory = _bounded_factory
+    _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums)
     if kwargs.get("jk") is None:
         _select_cuest_df_mode_upfront(
             sapt_dimer,
             do_disp=do_disp and not (sapt_dft_D3_IE or sapt_dft_D4_IE),
             do_fsapt=do_fsapt,
-            use_cuda_dispersion=False,
+            use_cuda_dispersion=use_cuda_dispersion,
             memory_limit_bytes=cuda_memory_limit_bytes,
         )
     if shift_only and grac_compute == "NONE":
@@ -1108,6 +1156,10 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
         do_delta_dft=do_delta_dft,
         do_disp=do_disp,
         fsapt_induction_data=fsapt_induction_data,
+        cuda_provider_factory=cuda_provider_factory,
+        cuda_dispersion_block_size=cuda_dispersion_block_size,
+        cuda_dispersion_factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+        cuda_memory_limit_bytes=cuda_memory_limit_bytes,
     )
 
     # Copy data back into globals
@@ -1530,6 +1582,10 @@ def sapt_dft(
     do_delta_dft: bool = False,
     do_disp: bool = True,
     fsapt_induction_data: tuple | None = None,
+    cuda_provider_factory=None,
+    cuda_dispersion_block_size: int = 24,
+    cuda_dispersion_factor_cache_bytes: int = 0,
+    cuda_memory_limit_bytes: int | None = None,
 ) -> dict:
     """Compute the SAPT(DFT) interaction energy components.
 
@@ -1600,6 +1656,17 @@ def sapt_dft(
 
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
     fsapt_type = core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper()
+    use_cuda_dispersion = _automatic_cuda_dispersion(
+        do_dft, do_disp, fsapt_type, cuda_provider_factory, cuda_dispersion_block_size,
+        factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+    )
+    if use_cuda_dispersion and cuda_provider_factory is None and cuda_memory_limit_bytes is not None:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+
+        def _bounded_factory(pri, aux, _lim=int(cuda_memory_limit_bytes)):
+            return default_cuda_provider_factory(pri, aux, memory_limit_bytes=_lim)
+
+        cuda_provider_factory = _bounded_factory
     _validate_einsums_dispersion(
         do_dft, do_disp, fsapt_type,
         einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS"),
@@ -2003,7 +2070,28 @@ def sapt_dft(
 
         if not do_fsapt:
             core.timer_on("MP2 disp")
-            if core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS":
+            if use_cuda_dispersion:
+                from .sapt_cuda_runtime import default_cuda_provider_factory
+                from .sapt_dispersion_cuda import dispersion0_cuda
+
+                if cleanup_jk and sapt_jk is not None:
+                    sapt_jk.finalize()
+                    core.release_freed_memory()
+                    cleanup_jk = False
+                factory = default_cuda_provider_factory if cuda_provider_factory is None else cuda_provider_factory
+                mp2_disp = dispersion0_cuda(
+                    cache,
+                    dimer_wfn,
+                    provider_factory=factory,
+                    nfrozen_A=nfrozen_A,
+                    nfrozen_B=nfrozen_B,
+                    block_size=cuda_dispersion_block_size,
+                    do_print=True,
+                    factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+                )
+                if "Disp0 execution" in mp2_disp:
+                    dimer_wfn._sapt_cuda_disp0_execution = mp2_disp.pop("Disp0 execution")
+            elif core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS":
                 mp2_disp = sapt_mp2.df_mp2_einsums_dispersion(
                     dimer_wfn, cache, nfrozen_A, nfrozen_B, do_print=True
                 )
