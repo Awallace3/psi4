@@ -58,6 +58,20 @@ from . import otr_proc
 #    self.iterations(e_conv=1.e-5, d_conv=1.e-4)
 
 
+def _release_diis_file(self):
+    """Delete this wavefunction's on-disk DIIS subspace when the SCF fails.
+
+    finalize() normally deletes PSIF_LIBDIIS, but a non-converged SCF never reaches it, so
+    the file stays on disk. The next SCF in the same process reopens it and writes entries
+    with the same names; if its matrices are larger, PSIO refuses to grow an entry into
+    its neighbour and dies with PSIO_ERROR 18 (Incorrect block end address).
+    """
+    if self.initialized_diis_manager_:
+        self.diis_manager_.delete_diis_file()
+        self.diis_manager_ = None
+        self.initialized_diis_manager_ = False
+
+
 def _release_collocation_cache(self):
     """Release this wavefunction's grid cache, including on SCF failure."""
     if self.V_potential():
@@ -76,6 +90,9 @@ def scf_compute_energy(self):
     returns the SCF energy computed by finalize_energy().
 
     """
+    from ..cuest_diis import validate_cuest_diis
+    validate_cuest_diis(self)
+    self._cuest_diis_stats = {}
     if core.get_option('SCF', 'DF_SCF_GUESS') and (core.get_global_option('SCF_TYPE') == 'DIRECT'):
         # speed up DIRECT algorithm (recomputes full (non-DF) integrals
         #   each iter) by first converging via fast DF iterations, then
@@ -88,9 +105,13 @@ def scf_compute_energy(self):
             try:
                 self.iterations()
             except SCFConvergenceError:
+                _release_cuest_diis(self)
                 self.finalize()
                 _release_dft_workspaces(self)
                 raise SCFConvergenceError("""SCF DF preiterations""", self.iteration_, self, 0, 0)
+            except BaseException:
+                _release_cuest_diis(self)
+                raise
         core.print_out("\n  DF guess converged.\n\n")
 
         # reset the DIIS & JK objects in prep for DIRECT
@@ -112,18 +133,27 @@ def scf_compute_energy(self):
             # energy = 0.0
             # A P::e fn to either throw or protest upon nonconvergence
             # die_if_not_converged()
-            # Release the DIIS scratch file, which otherwise outlives this wavefunction and
-            # collides with the next SCF in the process if that one needs larger entries.
-            self.finalize()
+            # Release the DIIS scratch file and DFT workspaces, which otherwise outlive this
+            # wavefunction and collide with the next SCF in the process.
+            _release_cuest_diis(self)
+            _release_diis_file(self)
             _release_dft_workspaces(self)
+            self.finalize()
             raise e
         else:
             core.print_out("  Energy and/or wave function did not converge, but proceeding anyway.\n\n")
+    except BaseException:
+        _release_cuest_diis(self)
+        raise
     else:
         core.print_out("  Energy and wave function converged.\n\n")
 
     _t_final_start = time.perf_counter()
-    scf_energy = self.finalize_energy()
+    try:
+        scf_energy = self.finalize_energy()
+    except BaseException:
+        _release_cuest_diis(self)
+        raise
     _t_final_end = time.perf_counter()
 
     core.print_out("\n  ==> SCF Phase Timing <==\n\n")
@@ -132,6 +162,21 @@ def scf_compute_energy(self):
     core.print_out("\n")
 
     return scf_energy
+
+
+def _release_cuest_diis(self):
+    """Failure cleanup must not leave GPU history pinned by an exception's wfn."""
+    if self.initialized_diis_manager_ and getattr(self.diis_manager_, "is_cuest_diis", False):
+        try:
+            self.diis_manager_.delete_diis_file()
+        except Exception as error:
+            if not hasattr(self, "_cuest_diis_stats"):
+                self._cuest_diis_stats = {}
+            self._cuest_diis_stats["cleanup_failed"] = 1
+            core.print_out(f"\n  Warning: cuEST DIIS cleanup failed: {error}\n")
+        finally:
+            self.diis_manager_ = None
+            self.initialized_diis_manager_ = False
 
 
 def _build_jk(wfn, memory):
@@ -235,6 +280,8 @@ def initialize_jk(self, memory, jk=None):
 
 def scf_initialize(self):
     """Specialized initialization, compute integrals and does everything to prepare for iterations"""
+    from ..cuest_diis import validate_cuest_diis
+    validate_cuest_diis(self)
     _t_init_start = time.perf_counter()
 
     # Figure out memory distributions
@@ -506,6 +553,7 @@ def scf_initialize(self):
 
 
 def scf_iterate(self, e_conv=None, d_conv=None):
+    _validate_ooo_cuest(self)
     # The thresholds this SCF converges to: those handed to iterations(), else the options.
     if e_conv is None:
         e_conv = core.get_option("SCF", "E_CONVERGENCE")
@@ -1458,6 +1506,20 @@ def _python_applied_potentials(wfn):
         "ddx": core.get_option("SCF", "DDX"),
         "pe": core.get_option("SCF", "PE"),
     }
+
+
+def _validate_ooo_cuest(self):
+    """Reject OOO DFT callbacks that do not update cuEST's occupied AO coefficients."""
+    if core.get_option("SCF", "ORBITAL_OPTIMIZER_PACKAGE") not in ["OOO", "OPENORBITALOPTIMIZER"]:
+        return
+    if (core.get_option("SCF", "USE_CUEST") and core.get_option("SCF", "CUEST_XC")
+            and self.functional().needs_xc()):
+        raise ValidationError(
+            "OpenOrbitalOptimizer with cuEST XC is not supported: its DFT callbacks do not update "
+            "the occupied AO coefficients used by the GPU XC evaluator. Set "
+            "ORBITAL_OPTIMIZER_PACKAGE INTERNAL, or set CUEST_XC false to keep cuEST J/K "
+            "with CPU XC."
+        )
 
 
 def _validate_soscf():

@@ -3,6 +3,7 @@ list(APPEND sources
   CompositeJK.cc
   cuESTJK.cc
   cuESTSplit.cc
+  cuest_diis.cc
   cuest_device_response.cc
   cuest_xc_response.cc
   COSK.cc
