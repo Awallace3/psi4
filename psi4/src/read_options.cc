@@ -198,6 +198,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric exchange.
     Requires host-driven CPHF/CPKS. -*/
     options.add_bool("CUEST_DF_INTEGRAL_DIRECT", false);
+    /*- Keep SCF DIIS history and projected error/Gram/extrapolation work on
+    the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
+    optimization, with DIIS_MAX_VECS between 1 and 128. !expert -*/
+    options.add_bool("CUEST_DIIS", false);
+    /*- Maximum explicit device-array storage for cuEST DIIS history and workspaces,
+    in decimal MB. !expert -*/
+    options.add_int("CUEST_DIIS_MAX_MEMORY_MB", 32000);
     /*- Select the separate device-resident conjugate-gradient CPHF/CPKS solver.
     Iterates, preconditioning, reductions, AO/MO Hessian products and XC response
     contractions remain on device. Applies to SAPT coupled induction as well. -*/
