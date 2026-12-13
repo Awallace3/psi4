@@ -1480,22 +1480,7 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
 
     # Set the multitude of SAD basis sets
     if (core.get_option("SCF", "GUESS") in ["SAD", "SADNO", "HUCKEL", "MODHUCKEL"]):
-        sad_basis_list = core.BasisSet.build(wfn.molecule(), "ORBITAL",
-                                             core.get_global_option("BASIS"),
-                                             puream=wfn.basisset().has_puream(),
-                                             return_atomlist=True)
-        wfn.set_sad_basissets(sad_basis_list)
-
-        if ("DF" in core.get_option("SCF", "SAD_SCF_TYPE")):
-            # We need to force this to spherical regardless of any user or other demands.
-            optstash = p4util.OptionsState(['PUREAM'])
-            core.set_global_option('PUREAM', True)
-            sad_fitting_list = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SAD",
-                                                   core.get_option("SCF", "DF_BASIS_SAD"),
-                                                   puream=True,
-                                                   return_atomlist=True)
-            wfn.set_sad_fitting_basissets(sad_fitting_list)
-            optstash.restore()
+        _set_sad_basissets(wfn)
 
     if core.get_option("SCF", "GUESS") == "SAPGAU":
         # Populate sapgau basis
@@ -1512,6 +1497,25 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
         _set_external_potentials_to_wavefunction(ep, wfn)
 
     return wfn
+
+
+def _set_sad_basissets(wfn):
+    """Use identical SAD bases for an explicit guess and a missing READ file."""
+    sad_basis_list = core.BasisSet.build(wfn.molecule(), "ORBITAL",
+                                         core.get_global_option("BASIS"),
+                                         puream=wfn.basisset().has_puream(),
+                                         return_atomlist=True)
+    wfn.set_sad_basissets(sad_basis_list)
+    if "DF" in core.get_option("SCF", "SAD_SCF_TYPE"):
+        # The SAD fit is spherical even for Cartesian orbitals. This also
+        # satisfies the cuEST DF-plan contract when READ falls back to SAD.
+        with p4util.OptionsStateCM(['PUREAM']):
+            core.set_global_option('PUREAM', True)
+            sad_fitting_list = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SAD",
+                                                   core.get_option("SCF", "DF_BASIS_SAD"),
+                                                   puream=True,
+                                                   return_atomlist=True)
+            wfn.set_sad_fitting_basissets(sad_fitting_list)
 
 
 def validate_external_potential(external_potential) -> Dict:
@@ -2003,18 +2007,7 @@ def scf_helper(name, post_scf=True, **kwargs):
     elif (core.get_option('SCF', 'GUESS') == 'READ') and not os.path.isfile(read_filename):
         core.print_out(f"\n !!!  Unable to find file {read_filename}, defaulting to SAD guess. !!!\n\n")
         core.set_local_option('SCF', 'GUESS', 'SAD')
-        sad_basis_list = core.BasisSet.build(scf_wfn.molecule(), "ORBITAL",
-                                             core.get_global_option("BASIS"),
-                                             puream=scf_wfn.basisset().has_puream(),
-                                             return_atomlist=True)
-        scf_wfn.set_sad_basissets(sad_basis_list)
-
-        if ("DF" in core.get_option("SCF", "SAD_SCF_TYPE")):
-            sad_fitting_list = core.BasisSet.build(scf_wfn.molecule(), "DF_BASIS_SAD",
-                                                   core.get_option("SCF", "DF_BASIS_SAD"),
-                                                   puream=scf_wfn.basisset().has_puream(),
-                                                   return_atomlist=True)
-            scf_wfn.set_sad_fitting_basissets(sad_fitting_list)
+        _set_sad_basissets(scf_wfn)
 
 
     if cast:
