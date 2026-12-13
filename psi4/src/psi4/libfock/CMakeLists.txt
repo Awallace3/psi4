@@ -3,6 +3,7 @@ list(APPEND sources
   CompositeJK.cc
   cuESTJK.cc
   cuESTSplit.cc
+  cuest_diis.cc
   COSK.cc
   DirectDFJ.cc
   DirectJK.cc
