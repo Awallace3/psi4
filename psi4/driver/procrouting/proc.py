@@ -1425,6 +1425,7 @@ def build_functional_and_disp(name, restricted, save_pairwise_disp=False, **kwar
     else:
         return superfunc, None
 
+@p4util.timer("SCF: Wfn factory")
 def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
     """Builds the correct (R/U/RO/CU HF/KS) wavefunction from the
     provided information, sets relevant auxiliary basis sets on it,
@@ -1432,20 +1433,22 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
 
     """
     # Figure out functional and dispersion
-    superfunc, _disp_functor = build_functional_and_disp(name, restricted=(reference in ["RKS", "RHF"]), **kwargs)
+    with p4util.timer("SCF: Functional"):
+        superfunc, _disp_functor = build_functional_and_disp(name, restricted=(reference in ["RKS", "RHF"]), **kwargs)
 
     # Build the wavefunction
     core.prepare_options_for_module("SCF")
-    if reference in ["RHF", "RKS"]:
-        wfn = core.RHF(ref_wfn, superfunc)
-    elif reference == "ROHF":
-        wfn = core.ROHF(ref_wfn, superfunc)
-    elif reference in ["UHF", "UKS"]:
-        wfn = core.UHF(ref_wfn, superfunc)
-    elif reference == "CUHF":
-        wfn = core.CUHF(ref_wfn, superfunc)
-    else:
-        raise ValidationError("SCF: Unknown reference (%s) when building the Wavefunction." % reference)
+    with p4util.timer("SCF: Native constructor"):
+        if reference in ["RHF", "RKS"]:
+            wfn = core.RHF(ref_wfn, superfunc)
+        elif reference == "ROHF":
+            wfn = core.ROHF(ref_wfn, superfunc)
+        elif reference in ["UHF", "UKS"]:
+            wfn = core.UHF(ref_wfn, superfunc)
+        elif reference == "CUHF":
+            wfn = core.CUHF(ref_wfn, superfunc)
+        else:
+            raise ValidationError("SCF: Unknown reference (%s) when building the Wavefunction." % reference)
 
     if _disp_functor and _disp_functor.engine != 'nl':
         wfn._disp_functor = _disp_functor
@@ -1456,17 +1459,18 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
     df_needed |= "DFDIRJ" in core.get_global_option("SCF_TYPE")
     df_needed |= (core.get_global_option("SCF_TYPE") == "DIRECT" and core.get_option("SCF", "DF_SCF_GUESS"))
     if df_needed:
-        if (dfbs := kwargs.get("_force_df_basis_scf", False)):
-            key, target, fitrole = dfbs
-            aux_basis = core.BasisSet.build(wfn.molecule(), key, target, fitrole,
-                                        core.get_global_option('BASIS'),
-                                        puream=wfn.basisset().has_puream())
-        else:
-            aux_basis = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SCF",
-                                        core.get_option("SCF", "DF_BASIS_SCF"),
-                                        "JKFIT", core.get_global_option('BASIS'),
-                                        puream=wfn.basisset().has_puream())
-        wfn.set_basisset("DF_BASIS_SCF", aux_basis)
+        with p4util.timer("SCF: Auxiliary basis"):
+            if (dfbs := kwargs.get("_force_df_basis_scf", False)):
+                key, target, fitrole = dfbs
+                aux_basis = core.BasisSet.build(wfn.molecule(), key, target, fitrole,
+                                            core.get_global_option('BASIS'),
+                                            puream=wfn.basisset().has_puream())
+            else:
+                aux_basis = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SCF",
+                                            core.get_option("SCF", "DF_BASIS_SCF"),
+                                            "JKFIT", core.get_global_option('BASIS'),
+                                            puream=wfn.basisset().has_puream())
+            wfn.set_basisset("DF_BASIS_SCF", aux_basis)
     else:
         wfn.set_basisset("DF_BASIS_SCF", core.BasisSet.zero_ao_basis_set())
 
@@ -1499,6 +1503,7 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
     return wfn
 
 
+@p4util.timer("SCF: SAD bases")
 def _set_sad_basissets(wfn):
     """Use identical SAD bases for an explicit guess and a missing READ file."""
     sad_basis_list = core.BasisSet.build(wfn.molecule(), "ORBITAL",
@@ -1753,6 +1758,7 @@ def _seed_scf_orbitals(scf_wfn, old_wfn, scf_molecule, source):
         scf_wfn.reset_occ_ = True
 
 
+@p4util.timer("SCF: Driver")
 def scf_helper(name, post_scf=True, **kwargs):
     """Function serving as helper to SCF, choosing whether to cast
     up or just run SCF with a standard guess. This preserves
@@ -1986,7 +1992,8 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # the SECOND scf call
     _t_driver0 = time.perf_counter()
-    base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
+    with p4util.timer("SCF: Wavefunction build"):
+        base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
     if banner:
         core.print_out("\n         ---------------------------------------------------------\n")
         core.print_out("         " + banner.center(58))
@@ -2082,29 +2089,30 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # We always would like to print a little property information
     if kwargs.get('scf_do_properties', True):
-        oeprop = core.OEProp(scf_wfn)
-        oeprop.set_title("SCF")
+        with p4util.timer("SCF: Properties"):
+            oeprop = core.OEProp(scf_wfn)
+            oeprop.set_title("SCF")
 
-        # Figure our properties, if empty do dipole
-        props = [x.upper() for x in core.get_option("SCF", "SCF_PROPERTIES")]
-        if "DIPOLE" not in props:
-            props.append("DIPOLE")
+            # Figure our properties, if empty do dipole
+            props = [x.upper() for x in core.get_option("SCF", "SCF_PROPERTIES")]
+            if "DIPOLE" not in props:
+                props.append("DIPOLE")
 
-        proc_util.oeprop_validator(props)
-        for x in props:
-            oeprop.add(x)
+            proc_util.oeprop_validator(props)
+            for x in props:
+                oeprop.add(x)
 
-        # Populate free-atom volumes
-        # if we're doing MBIS
-        if 'MBIS_VOLUME_RATIOS' in props:
-            p4util.free_atom_volumes(scf_wfn)
+            # Populate free-atom volumes
+            # if we're doing MBIS
+            if 'MBIS_VOLUME_RATIOS' in props:
+                p4util.free_atom_volumes(scf_wfn)
 
-        # Compute properties
-        oeprop.compute()
-        for obj in [core, scf_wfn]:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-            obj.set_variable("CURRENT DIPOLE", obj.variable("SCF DIPOLE"))  # P::e SCF
+            # Compute properties
+            oeprop.compute()
+            for obj in [core, scf_wfn]:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                obj.set_variable("CURRENT DIPOLE", obj.variable("SCF DIPOLE"))  # P::e SCF
 
     # Write out MO's
     if core.get_option("SCF", "PRINT_MOS"):
@@ -2120,13 +2128,15 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # Write checkpoint file (orbitals and basis); Can be disabled, e.g., for findif displacements
     if write_checkpoint_file and isinstance(_chkfile, str):
-        filename = kwargs['write_orbitals']
-        scf_wfn.to_file(filename)
+        with p4util.timer("SCF: Checkpoint"):
+            filename = kwargs['write_orbitals']
+            scf_wfn.to_file(filename)
         # core.set_local_option("SCF", "ORBITALS_WRITE", filename)
     elif write_checkpoint_file:
-        filename = scf_wfn.get_scratch_filename(180)
-        scf_wfn.to_file(filename)
-        extras.register_numpy_file(filename) # retain with -m (messy) option
+        with p4util.timer("SCF: Checkpoint"):
+            filename = scf_wfn.get_scratch_filename(180)
+            scf_wfn.to_file(filename)
+            extras.register_numpy_file(filename) # retain with -m (messy) option
 
     _t_driver4 = time.perf_counter()
     core.print_out("\n  ==> SCF Driver Timing <==\n\n")

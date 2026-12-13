@@ -2196,6 +2196,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("DFT_SPHERICAL_POINTS", 302);
         /*- Number of radial points. -*/
         options.add_int("DFT_RADIAL_POINTS", 75);
+        /*- Initial SCF radial grid size. Set both this and
+        |scf__dft_spherical_points_initial| to positive values to enable XC grid
+        switching. Zero disables switching. -*/
+        options.add_int("DFT_RADIAL_POINTS_INITIAL", 0);
+        /*- Initial SCF angular grid size (a supported Lebedev number).
+        Used with |scf__dft_radial_points_initial|. -*/
+        options.add_int("DFT_SPHERICAL_POINTS_INITIAL", 0);
+        /*- Switch to the final XC grid when both energy change and orbital
+        residual fall below this multiple of their SCF convergence tolerances.
+        Must be positive. -*/
+        options.add_double("DFT_GRID_SWITCH_FACTOR", 10.0);
         /*- Spherical Scheme. -*/
         options.add_str("DFT_SPHERICAL_SCHEME", "LEBEDEV", "LEBEDEV");
         /*- Radial Scheme. -*/
