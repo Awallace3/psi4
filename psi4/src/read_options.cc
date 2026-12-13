@@ -176,6 +176,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 #endif
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
+    /*- Whether |globals__use_cuest| also uses cuEST for the density-fitted
+    atomic J/K builds in SAD, SADNO, and Huckel guesses. No effect unless
+    |globals__use_cuest| is true. -*/
+    options.add_bool("CUEST_SAD", true);
     /*- Whether |globals__use_cuest| also routes the DFT exchange-correlation
     quadrature through cuEST. When false, cuEST still builds the density-fitted
     J/K matrices while the XC grid and functional workers run on the CPU.
