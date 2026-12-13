@@ -27,6 +27,10 @@
  */
 
 #include "uhf.h"
+#include "cpscf_exchange.h"
+#ifdef USING_cuEST
+#include "psi4/libfock/cuest_response_profile.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -489,7 +493,10 @@ std::vector<SharedMatrix> UHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
     SharedMatrix Fa, Fb, Cao, Cbo, Cav, Cbv;
     std::vector<SharedMatrix> ret;
     for (size_t i = 0; i < x_vec.size() / 2; i++) {
-        if (c1_input_[i]) {
+        if (c1_input_[2 * i] != c1_input_[2 * i + 1]) {
+            throw PSIEXCEPTION("UHF::onel_Hx alpha/beta rotations must use the same basis representation.");
+        }
+        if (c1_input_[2 * i]) {
             if ((x_vec[2 * i]->rowspi() != Caocc_ao->colspi()) || (x_vec[2 * i]->colspi() != Cavir_ao->colspi())) {
                 throw PSIEXCEPTION("SCF::onel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
@@ -536,6 +543,9 @@ std::vector<SharedMatrix> UHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
     return ret;
 }
 std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool combine, std::string return_basis) {
+    if (!jk_) {
+        throw PSIEXCEPTION("UHF::twoel_Hx: JK object is not initialized, please set option SAVE_JK to True.");
+    }
     if ((x_vec.size() % 2) != 0) {
         throw PSIEXCEPTION("UHF::twoel_Hx expect incoming vector to alternate A/B");
     }
@@ -562,7 +572,8 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
         Cavir_ao = Ca_subset("AO", "VIR");
         Cbocc_ao = Cb_subset("AO", "OCC");
         Cbvir_ao = Cb_subset("AO", "VIR");
-    } else {
+    }
+    if (needs_so) {
         Caocc_so = Ca_subset("SO", "OCC");
         Cavir_so = Ca_subset("SO", "VIR");
         Cbocc_so = Cb_subset("SO", "OCC");
@@ -580,7 +591,10 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     // We actually want to compute all alpha then all beta, its smart enough to figure out the half transform
     SharedMatrix Cao, Cbo, Cav, Cbv;
     for (size_t i = 0; i < nvecs; i++) {
-        if (c1_input_[i]) {
+        if (c1_input_[2 * i] != c1_input_[2 * i + 1]) {
+            throw PSIEXCEPTION("UHF::twoel_Hx alpha/beta rotations must use the same basis representation.");
+        }
+        if (c1_input_[2 * i]) {
             if ((x_vec[2 * i]->rowspi() != Caocc_ao->colspi()) || (x_vec[2 * i]->colspi() != Cavir_ao->colspi())) {
                 throw PSIEXCEPTION("SCF::twoel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
@@ -601,7 +615,7 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
         Cr.push_back(R);
     }
     for (size_t i = 0; i < nvecs; i++) {
-        if (c1_input_[i]) {
+        if (c1_input_[2 * i + 1]) {
             if ((x_vec[2 * i + 1]->rowspi() != Cbocc_ao->colspi()) ||
                 (x_vec[2 * i + 1]->colspi() != Cbvir_ao->colspi())) {
                 throw PSIEXCEPTION("SCF::twoel_Hx incoming rotation matrices must have shape (occ x vir).");
@@ -632,7 +646,21 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     const std::vector<SharedMatrix>& wK = jk_->wK();
 
     std::vector<SharedMatrix> Vx;
-    if (functional_->needs_xc()) {
+    if (functional_->needs_xc() && potential_->uses_cuest_xc()) {
+        // J/K holds all alpha factors, then all beta; the XC kernel wants [a0, b0, a1, b1, ...].
+        std::vector<SharedMatrix> left, right;
+        for (size_t i = 0; i < nvecs; i++) {
+            for (size_t spin_offset : {size_t(0), size_t(nvecs)}) {
+                const auto& L = Cl[spin_offset + i];
+                const auto& R = Cr[spin_offset + i];
+                left.push_back(L);
+                right.push_back(R);
+                Vx.push_back(std::make_shared<Matrix>(spin_offset ? "Vbx temp" : "Vax temp", L->rowspi(),
+                                                      R->rowspi(), L->symmetry() ^ R->symmetry()));
+            }
+        }
+        potential_->compute_Vx_factored(left, right, Vx);
+    } else if (functional_->needs_xc()) {
         std::vector<SharedMatrix> Dx;
         // Gotta reorder the wizardry
         for (size_t i = 0; i < nvecs; i++) {
@@ -672,16 +700,18 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     }
 #endif
 
-    // cuEST constructs K & wK at the same time, so we must set them to 1.0 here
-    // as well.  Keyed on the JK object, not on the USE_CUEST option: with a
-    // non-DF SCF_TYPE, USE_CUEST accelerates only the DFT quadrature and J/K
-    // come from an ordinary CPU JK that does need scaling.
-    if (jk_->exchange_is_prescaled()) {
-        alpha = 1.0;
-        beta = 1.0;
+    // cuEST constructs K & wK at the same time; key on the JK object, not on
+    // the USE_CUEST option, and scale if SAPT lent a bare-K plan to a hybrid.
+    const bool prescaled_K = jk_->exchange_is_prescaled();
+    const bool use_k = functional_->is_x_hybrid() ||
+                       (prescaled_K && functional_->is_x_lrc());
+    const bool use_wk = functional_->is_x_lrc() && !prescaled_K;
+    if (prescaled_K) {
+        alpha = cpscf::exchange_scale(*jk_, *functional_);
     }
 
     std::vector<SharedMatrix> ret;
+    std::vector<size_t> ret_input;
     if (combine) {
         for (size_t i = 0; i < nvecs; i++) {
             // Scale the Xa -> alpha Coulomb terms.
@@ -694,14 +724,14 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
                 J[i]->axpy(2.0, Vx[2 * i]);
                 J[nvecs + i]->axpy(2.0, Vx[2 * i + 1]);
             }
-            if (functional_->is_x_hybrid()) {
+            if (use_k) {
                 J[i]->axpy(-alpha, K[i]);
                 J[i]->axpy(-alpha, K[i]->transpose());
 
                 J[nvecs + i]->axpy(-alpha, K[nvecs + i]);
                 J[nvecs + i]->axpy(-alpha, K[nvecs + i]->transpose());
             }
-            if (functional_->is_x_lrc()) {
+            if (use_wk) {
                 J[i]->axpy(-beta, wK[i]);
                 J[i]->axpy(-beta, wK[i]->transpose());
 
@@ -714,6 +744,8 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
             }
             ret.push_back(J[i]);
             ret.push_back(J[nvecs + i]);
+            ret_input.push_back(2 * i);
+            ret_input.push_back(2 * i + 1);
         }
     } else {
         if (jk_->get_wcombine()) {
@@ -737,20 +769,26 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
             }
             ret.push_back(J[i]);
             ret.push_back(J[nvecs + i]);
-            if (functional_->is_x_hybrid()) {
+            ret_input.push_back(2 * i);
+            ret_input.push_back(2 * i + 1);
+            if (use_k) {
                 K[i]->scale(alpha);
                 K[nvecs + i]->scale(alpha);
-                if (functional_->is_x_lrc()) {
+                if (use_wk) {
                     K[i]->axpy(beta, wK[i]);
                     K[nvecs + i]->axpy(beta, wK[nvecs + i]);
                 }
                 ret.push_back(K[i]);
                 ret.push_back(K[nvecs + i]);
-            } else if (functional_->is_x_lrc()) {
+                ret_input.push_back(2 * i);
+                ret_input.push_back(2 * i + 1);
+            } else if (use_wk) {
                 wK[i]->scale(beta);
                 wK[nvecs + i]->scale(beta);
                 ret.push_back(wK[i]);
                 ret.push_back(wK[nvecs + i]);
+                ret_input.push_back(2 * i);
+                ret_input.push_back(2 * i + 1);
             }
         }
     }
@@ -759,13 +797,15 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     if (return_basis == "SO") {
         /* pass */
     } else if (return_basis == "MO") {
-        for (size_t i = 0; i < nvecs; i++) {
-            if (c1_input_[i]) {
-                ret[2 * i] = linalg::triplet(Caocc_ao, ret[2 * i], Cavir_ao, true, false, false);
-                ret[2 * i + 1] = linalg::triplet(Cbocc_ao, ret[2 * i + 1], Cbvir_ao, true, false, false);
+        for (size_t i = 0; i < ret.size(); i++) {
+            const auto input = ret_input[i];
+            const bool alpha_spin = input % 2 == 0;
+            if (c1_input_[input]) {
+                ret[i] = linalg::triplet(alpha_spin ? Caocc_ao : Cbocc_ao, ret[i],
+                                         alpha_spin ? Cavir_ao : Cbvir_ao, true, false, false);
             } else {
-                ret[2 * i] = linalg::triplet(Caocc_so, ret[2 * i], Cavir_so, true, false, false);
-                ret[2 * i + 1] = linalg::triplet(Cbocc_so, ret[2 * i + 1], Cbvir_so, true, false, false);
+                ret[i] = linalg::triplet(alpha_spin ? Caocc_so : Cbocc_so, ret[i],
+                                         alpha_spin ? Cavir_so : Cbvir_so, true, false, false);
             }
         }
     } else {
@@ -775,6 +815,10 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     return ret;
 }
 std::vector<SharedMatrix> UHF::cphf_Hx(std::vector<SharedMatrix> x_vec) {
+#ifdef USING_cuEST
+    CuestResponseProfile profile(options_.get_bool("USE_CUEST") && options_.get_bool("CUEST_RESPONSE_PROFILE"),
+                                 "cuEST response: Hx");
+#endif
     // Compute quantities
     auto onel = onel_Hx(x_vec);
     auto twoel = twoel_Hx(x_vec, true, "MO");
@@ -787,6 +831,9 @@ std::vector<SharedMatrix> UHF::cphf_Hx(std::vector<SharedMatrix> x_vec) {
 }
 std::vector<SharedMatrix> UHF::cphf_solve(std::vector<SharedMatrix> x_vec, double conv_tol, int max_iter,
                                           int print_lvl) {
+    cphf_device_stats_.clear();
+    if (options_.get_bool("CUEST_DEVICE_CG"))
+        return cphf_solve_device(x_vec, conv_tol, max_iter, print_lvl, true);
     if ((x_vec.size() % 2) != 0) {
         throw PSIEXCEPTION("UHF::cphf_solve expect incoming vector to alternate A/B");
     }
@@ -904,7 +951,7 @@ std::vector<SharedMatrix> UHF::cphf_solve(std::vector<SharedMatrix> x_vec, doubl
         ret_vec.push_back(x_vec[2 * i]->clone());
         ret_vec.push_back(x_vec[2 * i + 1]->clone());
 
-        if (c1_input_[i]) {
+        if (c1_input_[2 * i]) {
             ret_vec[2 * i]->apply_denominator(Precon_ao_a);
             ret_vec[2 * i + 1]->apply_denominator(Precon_ao_b);
         } else {
@@ -948,7 +995,7 @@ std::vector<SharedMatrix> UHF::cphf_solve(std::vector<SharedMatrix> x_vec, doubl
         z_vec.push_back(r_vec[2 * i]->clone());
         z_vec.push_back(r_vec[2 * i + 1]->clone());
 
-        if (c1_input_[i]) {
+        if (c1_input_[2 * i]) {
             z_vec[2 * i]->apply_denominator(Precon_ao_a);
             z_vec[2 * i + 1]->apply_denominator(Precon_ao_b);
         } else {
@@ -979,6 +1026,10 @@ std::vector<SharedMatrix> UHF::cphf_solve(std::vector<SharedMatrix> x_vec, doubl
 
         // Calc hessian vector product
         std::vector<SharedMatrix> Ap_vec = cphf_Hx(active_p_vec);
+#ifdef USING_cuEST
+        CuestResponseProfile updates(options_.get_bool("USE_CUEST") && options_.get_bool("CUEST_RESPONSE_PROFILE"),
+                                     "cuEST response: CG updates");
+#endif
 
         max_rms = 0.0;
         mean_rms = 0.0;
@@ -1051,7 +1102,7 @@ std::vector<SharedMatrix> UHF::cphf_solve(std::vector<SharedMatrix> x_vec, doubl
             z_vec[2 * i]->copy(r_vec[2 * i]);
             z_vec[2 * i + 1]->copy(r_vec[2 * i + 1]);
 
-            if (c1_input_[i]) {
+            if (c1_input_[2 * i]) {
                 z_vec[2 * i]->apply_denominator(Precon_ao_a);
                 z_vec[2 * i + 1]->apply_denominator(Precon_ao_b);
             } else {

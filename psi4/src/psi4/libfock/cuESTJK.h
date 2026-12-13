@@ -46,10 +46,12 @@ namespace psi {
 class BasisSet;
 class Options;
 class DFTGrid;
+class CuestJKDeviceResponse;
 
 #ifdef USING_cuEST
 
 class PSI_API cuESTJK : public JK {
+    friend class CuestJKDeviceResponse;
    protected:
     Options& options_;
 

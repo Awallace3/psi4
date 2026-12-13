@@ -369,7 +369,11 @@ void export_wavefunction(py::module& m) {
         .def("cphf_Hx", &scf::HF::cphf_Hx, "CPHF Hessian-vector prodcuts (4 * J - K - K.T).")
         .def("cphf_solve", &scf::HF::cphf_solve, "x_vec"_a, "conv_tol"_a, "max_iter"_a, "print_lvl"_a = 2,
              "Solves the CPHF equations for a given set of x vectors.")
-        .def("cphf_converged", &scf::HF::cphf_converged, "Adds occupied guess alpha orbitals.")
+        .def("cphf_converged", &scf::HF::cphf_converged, "Whether the last coupled-perturbed solve converged.")
+        .def("cphf_nfock_builds", &scf::HF::cphf_nfock_builds,
+             "Number of equation Hessian actions in the last coupled-perturbed solve.")
+        .def("cphf_device_stats", &scf::HF::cphf_device_stats,
+             "Residency counters and timings of the last device CG solve; empty after host CG.")
         .def("guess_Ca", &scf::HF::guess_Ca, "Sets the guess Alpha Orbital Matrix")
         .def("guess_Cb", &scf::HF::guess_Cb, "Sets the guess Beta Orbital Matrix")
         .def_property("reset_occ_", &scf::HF::reset_occ, &scf::HF::set_reset_occ,
