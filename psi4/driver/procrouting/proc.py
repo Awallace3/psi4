@@ -4962,7 +4962,8 @@ def run_sapt(name, **kwargs):
     a SAPT calculation of any level.
 
     """
-    optstash = p4util.OptionsState(['SCF_TYPE'])
+    optstash = p4util.OptionsState(['SCF_TYPE'], ['SAPT', 'SAPT_LEVEL'], ['SAPT', 'SAPT0_E10'],
+                                  ['SAPT', 'SAPT0_E20IND'], ['SAPT', 'SAPT0_E20DISP'])
 
     # Alter default algorithm
     if not core.has_global_option_changed('SCF_TYPE'):
@@ -4990,7 +4991,7 @@ def run_sapt(name, **kwargs):
         raise ValidationError('Only SAPT0 supports a reference different from \"reference rhf\".')
 
     do_delta_mp2 = True if name.endswith('dmp2') else False
-    do_empirical_disp = True if '-d' in name.lower() else False
+    do_empirical_disp = name.lower().startswith('sapt0-d') or name.lower() == 'sapt0-gd4(s)'
 
     if do_empirical_disp:
         ## Make sure we are turning SAPT0 dispersion off
@@ -5073,7 +5074,7 @@ def run_sapt(name, **kwargs):
 
     core.IO.set_default_namespace('dimer')
     # core.set_local_option('SAPT', 'CPHF_R_CONVERGENCE', 10e-10)
-    if name in ['sapt0', 'ssapt0']:
+    if do_empirical_disp or name in ['sapt0', 'ssapt0']:
         core.set_local_option('SAPT', 'SAPT_LEVEL', 'SAPT0')
     elif name == 'sapt2':
         core.set_local_option('SAPT', 'SAPT_LEVEL', 'SAPT2')
@@ -5305,7 +5306,7 @@ def run_fisapt(name, **kwargs):
     an F/ISAPT0 computation
 
     """
-    optstash = p4util.OptionsState(['SCF_TYPE'], ['SCF', 'SAVE_JK'])
+    optstash = p4util.OptionsState(['SCF_TYPE'], ['SCF', 'SAVE_JK'], ['FISAPT', 'FISAPT_DO_FSAPT_DISP'])
     core.timer_on("FISAPT")
 
     # Alter default algorithm
@@ -5360,8 +5361,9 @@ def run_fisapt(name, **kwargs):
     minao = core.BasisSet.build(ref_wfn.molecule(), "BASIS", core.get_global_option("MINAO_BASIS"))
     ref_wfn.set_basisset("MINAO", minao)
 
-    # Turn of dispersion for -d
-    if "-d" in name.lower():
+    # Replace the SAPT dispersion term for both fitted and Grimme variants.
+    do_empirical_disp = name.lower().startswith('fisapt0-d') or name.lower() == 'fisapt0-gd4(s)'
+    if do_empirical_disp:
         core.set_local_option("FISAPT", "FISAPT_DO_FSAPT_DISP", False)
 
     fisapt_wfn = core.FISAPT(ref_wfn)
@@ -5369,7 +5371,7 @@ def run_fisapt(name, **kwargs):
     fisapt_wfn.compute_energy(jk_obj, external_potentials=kwargs.get("external_potentials", None))
 
     # Compute -D dispersion
-    if "-d" in name.lower():
+    if do_empirical_disp:
         proc_util.sapt_empirical_dispersion(name, ref_wfn)
 
     fisapt_wfn.save_variables_to_wfn(ref_wfn, external_potentials=kwargs.get("external_potentials", None))

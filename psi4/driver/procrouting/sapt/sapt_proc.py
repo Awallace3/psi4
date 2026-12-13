@@ -60,6 +60,22 @@ from .sapt_util import (
 import qcelemental as qcel
 from ...p4util.exceptions import ConvergenceError
 
+try:
+    import einsums as ein
+
+    if hasattr(ein, "RuntimeTensorD"):
+        from . import sapt_fsapt_ein, sapt_jk_terms_ein
+
+        einsums_available = True
+    else:
+        sapt_fsapt_ein = None
+        sapt_jk_terms_ein = None
+        einsums_available = False
+except ImportError:
+    sapt_fsapt_ein = None
+    sapt_jk_terms_ein = None
+    einsums_available = False
+
 
 # Only export the run_ scripts
 __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
@@ -69,6 +85,27 @@ __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
 # compute_GRAC_shift unless -1 < shift < 1, so the sentinel cannot collide
 # with a physical value.
 GRAC_SHIFT_DISABLED = -1.0
+
+
+def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
+    """Guard both public entrypoints using their effective computational mode."""
+    python_disp = core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS"
+    if not python_disp:
+        return
+    if not use_einsums:
+        raise ValidationError("Einsums dispersion requires SAPT_DFT_MP2_DISP_ALG=EINSUMS "
+                              "and SAPT_DFT_USE_EINSUMS=true with Einsums2 available.")
+    if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D4_IE")
+            or core.get_option("SAPT", "SAPT_DFT_D3_IE")):
+        raise ValidationError("EINSUMS dispersion requires SAPT_DFT_FUNCTIONAL=HF "
+                              "and ordinary SAPT_DFT_DO_DISP=true (not D3/D4/FDDS).")
+    if fsapt_type != "NONE":
+        raise ValidationError("EINSUMS scalar dispersion does not yet support F-SAPT. "
+                              "Keep the existing CPU fragment route explicitly selected.")
+    if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
+        raise ValidationError("EINSUMS dispersion does not support DO_DISP_EXCH_SINF.")
+    if core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK") < 1:
+        raise ValidationError("SAPT_DFT_EINSUMS_DISP_BLOCK must be positive.")
 
 
 def run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
@@ -155,7 +192,13 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     do_fsapt = fsapt_type != "NONE"
     if induction_type == "NONE" and do_fsapt:
         raise ValidationError("F-SAPT requires induction; SAPT_DFT_INDUCTION_TYPE=NONE is unavailable.")
-    jk_terms = sapt_jk_terms
+    if induction_type == "CPHF" and fsapt_type == "SAPTDFT":
+        raise ValidationError(
+            "SAPTDFT F-SAPT requires SAPT(DFT) fragment induction; "
+            "use SAPT_DFT_DO_FSAPT=FISAPT with SAPT_DFT_INDUCTION_TYPE=CPHF."
+        )
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
 
     # Alter default algorithm
     if not core.has_global_option_changed("SCF_TYPE"):
@@ -223,120 +266,24 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_functional = core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL")
     sapt_sup = build_superfunctional(sapt_dft_functional.lower(), True, npoints=1, deriv=1)[0]
     functional_needs_vv10 = sapt_sup.needs_vv10()
-    e_disp_param_name = None
     do_vv10 = False
-    supported_functionals_edisp = ["hf", "pbe0", "b3lyp"]
-
-    # SAPT_DFT_D4_IE and SAPT_DFT_D3_IE control whether to run -D3/-D4.
-    # Explicit user settings are honored for plain SAPT(DFT); method aliases
-    # below temporarily override them and the public wrapper restores them.
-    # Need to identify which flavor of -D we are using
-    if "-D4" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D4(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(S): -D4(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D4(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(I): -D4(I) for dispersion")
-            # D4(I) uses intermolecular atom-pair summation together with the
-            # SAPT functional's dedicated (I) damping-parameter record.
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D4" in name.upper():
-            core.print_out(r"DFT-D4(SAPT): $\Delta$-DFT+D4 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd4_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D4 must be specified as 'SAPT(DFT)-D4(S)' or "
-                "'SAPT(DFT)-D4(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-    elif "-D3" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D3(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(S): -D3(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D3(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(I): -D3(I) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D3" in name.upper():
-            core.print_out(r"DFT-D3(SAPT): $\Delta$-DFT+D3 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd3_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D3 must be specified as 'SAPT(DFT)-D3(S)' or "
-                "'SAPT(DFT)-D3(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-        # # Re-prepare options after local option changes
-        # core.prepare_options_for_module("SAPT")
+    # Method aliases set the decomposition and summation rule. The shared
+    # interaction helper selects the QCEngine record, including for HF monomers.
+    variants = {
+        "sapt(dft)-d3(i)": ("D3", "intermolecular"),
+        "sapt(dft)-d3(s)": ("D3", "supermolecular"),
+        "sapt(dft)-d4(i)": ("D4", "intermolecular"),
+        "sapt(dft)-d4(s)": ("D4", "supermolecular"),
+        "dft-d3(sapt)": ("D3", "gd3_supermolecular"),
+        "dft-d4(sapt)": ("D4", "gd4_supermolecular"),
+    }
+    if name.lower() in variants:
+        model, mode = variants[name.lower()]
+        core.set_global_option("SAPT_DFT_DO_DISP", False)
+        core.set_global_option("SAPT_DFT_D3_IE", model == "D3")
+        core.set_global_option("SAPT_DFT_D4_IE", model == "D4")
+        core.set_global_option("SAPT_DFT_DO_DDFT", name.lower().startswith("dft-"))
+        core.set_global_option("SAPT_DFT_D_TYPE", mode)
     elif "-VV10" in name.upper():
         core.print_out(r"DFT-VV10(SAPT): $\Delta$-DFT+VV10 for dispersion")
         core.set_global_option("SAPT_DFT_DO_DISP", 0)
@@ -356,6 +303,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_D4_IE = core.get_option("SAPT", "SAPT_DFT_D4_IE")
     sapt_dft_D3_IE = core.get_option("SAPT", "SAPT_DFT_D3_IE")
     do_dft = sapt_dft_functional != "HF"
+    _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums)
     if shift_only and grac_compute == "NONE":
         raise ValidationError("SAPT_DFT_GRAC_SHIFT_ONLY=true contradicts SAPT_DFT_GRAC_COMPUTE=NONE.")
     if shift_only and not do_dft:
@@ -969,7 +917,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd4_functional_name=e_disp_param_name,
+            dftd4_functional_name=sapt_dft_functional,
             d4_type=d4_type,
             data=data,
         )
@@ -991,7 +939,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd3_functional_name=e_disp_param_name,
+            dftd3_functional_name=sapt_dft_functional,
             d3_type=d3_type,
             data=data,
         )
@@ -1553,6 +1501,10 @@ def sapt_dft(
 
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
     fsapt_type = core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper()
+    _validate_einsums_dispersion(
+        do_dft, do_disp, fsapt_type,
+        einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS"),
+    )
     if induction_type == "CPHF" and do_dft and "Ind20,r" not in data:
         raise ValidationError(
             "SAPT_DFT_INDUCTION_TYPE=CPHF reuses the SAPT0 induction terms computed by the "
@@ -1656,7 +1608,8 @@ def sapt_dft(
         sapt_jk_B = _build_sapt_jk(omega_B)
 
     # Build SAPT cache
-    jk_terms = sapt_jk_terms
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
     sapt_mp2 = sapt_mp2_terms
     cache = jk_terms.build_sapt_jk_cache(
         dimer_wfn, wfn_A, wfn_B, sapt_jk, True, external_potentials
@@ -1728,7 +1681,51 @@ def sapt_dft(
 
     core.timer_off("SAPT(DFT):ind")
 
-    if do_fsapt:
+    if do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+        core.timer_on("SAPT(DFT):Localize Orbitals")
+        sapt_fsapt_ein.localization(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT):Localize Orbitals")
+        core.timer_on("SAPT(DFT):Partition")
+        cache = sapt_fsapt_ein.partition(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT):Partition")
+
+        core.timer_on("SAPT(DFT): F-SAPT Localization (IBO)")
+        sapt_fsapt_ein.flocalization(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT): F-SAPT Localization (IBO)")
+        # Primary return is stored as cache['Elst_AB']
+        core.timer_on("SAPT(DFT): F-SAPT Electrostatics")
+        cache = sapt_fsapt_ein.felst(
+            cache,
+            elst["Elst10,r"] + extern_extern_IE,
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            sapt_jk,
+            True,
+        )
+        core.timer_off("SAPT(DFT): F-SAPT Electrostatics")
+        core.timer_on("SAPT(DFT): F-SAPT Exchange")
+        cache = sapt_fsapt_ein.fexch(
+            cache,
+            exch["Exch10(S^2)"],
+            exch["Exch10"],
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            sapt_jk,
+            True,
+        )
+        core.timer_off("SAPT(DFT): F-SAPT Exchange")
+
+        core.timer_on("SAPT(DFT): F-SAPT Induction")
+        cache = sapt_fsapt_ein.find(cache, data, dimer_wfn, wfn_A, wfn_B, sapt_jk, True)
+        core.timer_off("SAPT(DFT): F-SAPT Induction")
+
+    elif do_fsapt:
+        if fsapt_type == "SAPTDFT":
+            core.print_out(
+                "\n  => Einsums is not available, switching to using FISAPT0 object for FSAPT <= \n\n"
+            )
         # Build auxiliary basis for FISAPT
         aux_basis = core.BasisSet.build(
             dimer_wfn.molecule(),
@@ -1874,7 +1871,11 @@ def sapt_dft(
 
         if not do_fsapt:
             core.timer_on("MP2 disp")
-            if core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "FISAPT":
+            if core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS":
+                mp2_disp = sapt_mp2.df_mp2_einsums_dispersion(
+                    dimer_wfn, cache, nfrozen_A, nfrozen_B, do_print=True
+                )
+            elif core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "FISAPT":
                 mp2_disp = sapt_mp2.df_mp2_fisapt_dispersion(
                     wfn_A,
                     primary_basis,
@@ -1927,7 +1928,16 @@ def sapt_dft(
         core.timer_off("SAPT(DFT):disp")
 
     # Now do F-SAPT on dispersion if requested
-    if do_fsapt and do_disp:
+    if do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+        if do_disp:
+            core.timer_on("SAPT(DFT): F-SAPT Dispersion")
+            cache = sapt_fsapt_ein.fdisp0(
+                cache, data, dimer_wfn, wfn_A, wfn_B, sapt_jk, do_print=True
+            )
+            data["Exch-Disp20,u"] = cache["Exch-Disp20,u"]
+            data["Disp20,u"] = cache["Disp20,u"]
+            core.timer_off("SAPT(DFT): F-SAPT Dispersion")
+    elif do_fsapt and do_disp:
         core.timer_on("SAPT(DFT): F-SAPT Dispersion")
         FISAPT_obj.fdisp()
         core.timer_off("SAPT(DFT): F-SAPT Dispersion")

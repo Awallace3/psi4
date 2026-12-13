@@ -1306,6 +1306,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         true), and ``NONE`` omits second-order induction. ``NONE`` is
         unavailable with F-SAPT. -*/
         options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
+        /*- Enables SAPT(DFT) to be run with Einsums v2 if available -*/
+        options.add_bool("SAPT_DFT_USE_EINSUMS", true);
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
         /*- Include the long-range exact exchange (x_beta wK) of a range-separated
@@ -1330,11 +1332,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("SAPT_DFT_D4_IE", false);
         /*- Specify if -D3/-D4 correction for SAPT(DFT)-D3/-D4 should be computed as
          SAPT(DFT)-D3/-D4(I) for intermolecular or SAPT(DFT)-D3/-D4(S) for
-         supermolecular. Note, SAPT(DFT)-D4(S) operationally is identical to
-         SAPT0-D3 and SAPT0-D4; however, SAPT(DFT)-D4 performs better with
-         respect to high-level SAPT dispersion when computed intermolecularly
-         as SAPT(DFT)-D4(I). For SAPT(DFT)-D3, either -D3(I) or -D3(S) can
-         reliably be used. This will be set by SAPT(DFT) based on name of the method.
+         supermolecular. The method name selects the summation rule and
+         corresponding damping record. With HF monomers, the D4 variants
+         use the same parameters as SAPT0-D4(I) and SAPT0-D4(S), respectively.
           !expert -*/
         options.add_str("SAPT_DFT_D_TYPE", "INTERMOLECULAR", "INTERMOLECULAR SUPERMOLECULAR GD3_SUPERMOLECULAR GD4_SUPERMOLECULAR");
         /*- Scheme for approximating exchange-dispersion for SAPT-DFT.
@@ -1355,8 +1355,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("SAPT_FDDS_DISP_LEG_LAMBDA", 0.3);
         /*- Minimum rho cutoff for the in the LDA response for FDDS !expert -*/
         options.add_double("SAPT_FDDS_V2_RHO_CUTOFF", 1.e-6);
-        /*- Which MP2 Exch-Disp module to use? !expert -*/
-        options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT");
+        /*- Which MP2 Exch-Disp module to use? EINSUMS selects the blocked Python
+        Einsums2 SAPT0 implementation for HF, without F-SAPT or S-infinity
+        exchange-dispersion. !expert -*/
+        options.add_str("SAPT_DFT_MP2_DISP_ALG", "SAPT", "FISAPT SAPT EINSUMS");
+        /*- Virtual-orbital compute block edge for EINSUMS MP2 dispersion.
+        Reduced if needed to bound scratch memory. !expert -*/
+        options.add_int("SAPT_DFT_EINSUMS_DISP_BLOCK", 24);
         /*- DFHelper storage algorithm for the FDDS dispersion three-index
         transformations.  STORE keeps the AO integrals in the Schwarz-screened
         sparse layout and folds the fitting metric into them before the MO
@@ -1383,8 +1388,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         DIRECT_IAQ and LEGACY, which do not store the AO integrals. !expert -*/
         options.add_str("SAPT_FDDS_DISP_AO_STORAGE", "AUTO", "AUTO INCORE OUT_OF_CORE");
         /*- Run F-SAPT partitioning on SAPT(DFT)? ``FISAPT`` computes the
-         fragment terms with an FISAPT object (C++ side). -*/
-        options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE FISAPT");
+         fragment terms with an FISAPT object (C++ side); ``SAPTDFT`` uses
+         Einsums v2 Python fragment terms. -*/
+        options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE SAPTDFT FISAPT");
         /*- Interior option to clean up printing !expert -*/
         options.add_bool("SAPT_QUIET", false);
     }
@@ -2143,8 +2149,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DFT_BS_RADIUS_ALPHA", 1.0);
         /*- DFT basis cutoff. -*/
         options.add_double("DFT_BASIS_TOLERANCE", 1.0E-12);
-        /*- grid weight cutoff. Disable with -1.0. !expert -*/
-        options.add_double("DFT_WEIGHTS_TOLERANCE", 1.0E-15);
+        /*- Grid points whose nuclear partition (Becke-type) weight is smaller
+        than this are discarded. The partition weight is a dimensionless number
+        between 0 and 1 that does not depend on the grid size. The default,
+        machine epsilon, discards only points that contribute nothing to the
+        integrals. Disable with 0.0. !expert -*/
+        options.add_double("DFT_WEIGHTS_TOLERANCE", 2.220446049250313E-16);
         /*- density cutoff for LibXC. A negative value turns the feature off and LibXC defaults are used. !expert -*/
         options.add_double("DFT_DENSITY_TOLERANCE", -1.0);
         /*- The DFT grid specification, such as SG1.!expert -*/
@@ -2179,6 +2189,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("DFT_VV10_SPHERICAL_POINTS", 146);
         /*- Number of radial points for VV10 NL integration. -*/
         options.add_int("DFT_VV10_RADIAL_POINTS", 50);
+        /*- Named grid (SG0 or SG1) for VV10 NL integration. If set, it replaces |scf__dft_vv10_radial_points| and
+        |scf__dft_vv10_spherical_points|. The VV10 grid does not inherit |scf__dft_grid_name|. !expert -*/
+        options.add_str("DFT_VV10_GRID_NAME", "", "SG0 SG1");
         /*- Rho cutoff for VV10 NL integration. !expert -*/
         options.add_double("DFT_VV10_RHO_CUTOFF", 1.e-8);
         /*- Define VV10 parameter b -*/
@@ -3348,6 +3361,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("POINTS", 3);  // Can we error check integers?
         /*- Displacement size in au for finite-differences. -*/
         options.add_double("DISP_SIZE", 0.005);
+        /*- Do take |findif__disp_size| steps in mass-weighted coordinates? When true (default),
+        an atom of mass :math:`m` is displaced by |findif__disp_size| :math:`/\sqrt{m}`, so heavy atoms
+        take small Cartesian steps and noise in the energies is amplified by :math:`\sqrt{m}` in their
+        gradient components. When false, all atoms take Cartesian steps of |findif__disp_size|.
+        Presently only affects gradients by finite differences of energies. -*/
+        options.add_bool("DISP_MASS_WEIGHT", true);
         /*- Do write a gradient output file?  If so, the filename will end in
         .grad, and the prefix is determined by |globals__writer_file_label|
         (if set), or else by the name of the output file plus the name of

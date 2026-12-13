@@ -58,20 +58,6 @@ from . import otr_proc
 #    self.iterations(e_conv=1.e-5, d_conv=1.e-4)
 
 
-def _release_diis_file(self):
-    """Delete this wavefunction's on-disk DIIS subspace when the SCF fails.
-
-    finalize() normally deletes PSIF_LIBDIIS, but a non-converged SCF never reaches it, so
-    the file stays on disk. The next SCF in the same process reopens it and writes entries
-    with the same names; if its matrices are larger, PSIO refuses to grow an entry into
-    its neighbour and dies with PSIO_ERROR 18 (Incorrect block end address).
-    """
-    if self.initialized_diis_manager_:
-        self.diis_manager_.delete_diis_file()
-        self.diis_manager_ = None
-        self.initialized_diis_manager_ = False
-
-
 def _release_collocation_cache(self):
     """Release this wavefunction's grid cache, including on SCF failure."""
     if self.V_potential():
@@ -126,11 +112,10 @@ def scf_compute_energy(self):
             # energy = 0.0
             # A P::e fn to either throw or protest upon nonconvergence
             # die_if_not_converged()
-            # Release the DIIS scratch file and DFT workspaces, which otherwise outlive this
-            # wavefunction and collide with the next SCF in the process.
-            _release_diis_file(self)
-            _release_dft_workspaces(self)
+            # Release the DIIS scratch file, which otherwise outlives this wavefunction and
+            # collides with the next SCF in the process if that one needs larger entries.
             self.finalize()
+            _release_dft_workspaces(self)
             raise e
         else:
             core.print_out("  Energy and/or wave function did not converge, but proceeding anyway.\n\n")
