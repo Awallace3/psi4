@@ -176,6 +176,21 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 #endif
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
+    /*- Whether |globals__use_cuest| also routes the DFT exchange-correlation
+    quadrature through cuEST. When false, cuEST still builds the density-fitted
+    J/K matrices while the XC grid and functional workers run on the CPU.
+    No effect unless |globals__use_cuest| is true. -*/
+    options.add_bool("CUEST_XC", true);
+    /*- Enable detailed XC profiling: individual cuEST API calls, workspace
+    allocation, transfers, CUDA XC kernels, and per-component LibXC evaluation.
+    Diagnostic mode only; disable for production speed comparisons. -*/
+    options.add_bool("CUEST_XC_TIMING", false);
+    /*- Diagnostic: evaluate the XC response kernel's functional derivatives with host
+    LibXC on the cuEST grid even when built against a CUDA-enabled LibXC. -*/
+    options.add_bool("CUEST_XC_RESPONSE_HOST_LIBXC", false);
+    /*- Device variable-buffer budget (MB, 10^6 bytes) handed to cuEST for each XC response
+    density and potential call on the cuEST grid. -*/
+    options.add_int("CUEST_XC_RESPONSE_BUDGET_MB", 2000);
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries).
     False forces native FP64; true restores cuEST's default math mode. -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
