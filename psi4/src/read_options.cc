@@ -176,8 +176,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 #endif
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
-    /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries) -*/
+    /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries).
+    False forces native FP64; true restores cuEST's default math mode. -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
+    /*- Use an integral-direct density-fitting plan for energy calculations on cuEST 0.3+.
+    Recompute fitted integrals in occupied tiles for symmetric and nonsymmetric exchange. -*/
+    options.add_bool("CUEST_DF_INTEGRAL_DIRECT", false);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/

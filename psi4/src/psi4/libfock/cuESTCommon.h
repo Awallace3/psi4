@@ -40,10 +40,12 @@
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/molecule.h"
 #include "psi4/libpsi4util/exception.h"
+#include "psi4/libqt/qt.h"
 
 #include <cstdlib>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <vector>
 
 extern cuestHandle_t cuest_handle;
@@ -52,6 +54,27 @@ namespace psi {
 namespace cuest_common {
 
 void ensure_cuest_initialized();
+
+// Opt-in host wall timers, with no extra CUDA synchronization or warm-up.
+// Compute may enqueue work: its wait can appear in freeWorkspace or D2H.
+class SCFProfileTimer {
+    const char* label_;
+    bool enabled_;
+public:
+    explicit SCFProfileTimer(const char* label) : label_(label) {
+        const char* value = std::getenv("PSI4_CUEST_SCF_TIMERS");
+        enabled_ = value && std::string(value) == "1";
+        if (enabled_) timer_on(label_);
+    }
+    ~SCFProfileTimer() { if (enabled_) timer_off(label_); }
+    void next(const char* label) {
+        if (enabled_) timer_off(label_);
+        label_ = label;
+        if (enabled_) timer_on(label_);
+    }
+    SCFProfileTimer(const SCFProfileTimer&) = delete;
+    SCFProfileTimer& operator=(const SCFProfileTimer&) = delete;
+};
 
 inline void check_cuest(cuestStatus_t status, const char* func) {
     if (status != CUEST_STATUS_SUCCESS) {
@@ -62,6 +85,14 @@ inline void check_cuest(cuestStatus_t status, const char* func) {
 }
 
 #define CHECK_CUEST(call) ::psi::cuest_common::check_cuest((call), #call)
+
+constexpr double to_gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+
+/* Free and total device memory, or false if the driver cannot say. */
+inline bool device_memory(size_t* free_bytes, size_t* total_bytes)
+{
+    return cudaMemGetInfo(free_bytes, total_bytes) == cudaSuccess;
+}
 
 inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* workspaceDescriptor)
 {
@@ -86,9 +117,11 @@ inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* wor
 
     /* Allocate the host buffer if the size is non-zero. */
     if (workspace->hostBufferSizeInBytes) {
+        SCFProfileTimer timer("cuEST workspace host malloc");
         void* hostPtr = (void*) malloc(workspace->hostBufferSizeInBytes);
         if (!hostPtr) {
-            fprintf(stderr, "Failed to allocate host buffer\n");
+            fprintf(stderr, "Failed to allocate host buffer of %.3f GiB\n",
+                    workspace->hostBufferSizeInBytes * to_gib);
             free(workspace);
             exit(EXIT_FAILURE);
         }
@@ -97,10 +130,26 @@ inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* wor
 
     /* Allocate the device buffer if the size is non-zero. */
     if (workspace->deviceBufferSizeInBytes) {
+        SCFProfileTimer timer("cuEST workspace cudaMalloc");
         void* devicePtr = NULL;
         cudaError_t err = cudaMalloc(&devicePtr, workspace->deviceBufferSizeInBytes);
         if (err != cudaSuccess) {
+            /* Say how much was wanted and how much the card had.  cuEST sizes
+             * this workspace from its own query and there is no budget to
+             * negotiate against, so a bare "out of memory" leaves no way to
+             * tell a system that will never fit from one that lost the card to
+             * another process.  On a cluster whose GPU partition mixes 40 GB
+             * and 80 GB parts behind one name, that distinction is the whole
+             * diagnosis. */
+            size_t dev_free = 0, dev_total = 0;
+            const bool have_dev = device_memory(&dev_free, &dev_total);
             fprintf(stderr, "Failed to allocate device buffer: %s\n", cudaGetErrorString(err));
+            fprintf(stderr, "  requested %.3f GiB", workspace->deviceBufferSizeInBytes * to_gib);
+            if (have_dev) {
+                fprintf(stderr, "; device has %.3f GiB free of %.3f GiB total",
+                        dev_free * to_gib, dev_total * to_gib);
+            }
+            fprintf(stderr, "\n");
             if (workspace->hostBuffer) free((void*) workspace->hostBuffer);
             free(workspace);
             exit(EXIT_FAILURE);
@@ -123,6 +172,7 @@ inline void freeWorkspace(cuestWorkspace_t* workspace)
 
     /* Free the device buffer if it is not NULL. */
     if (workspace->deviceBuffer) {
+        SCFProfileTimer timer("cuEST workspace cudaFree");
         cudaError_t err = cudaFree((void*) workspace->deviceBuffer);
         if (err != cudaSuccess) {
             fprintf(stderr, "cudaFree failed: %s\n", cudaGetErrorString(err));

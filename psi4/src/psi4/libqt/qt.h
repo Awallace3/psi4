@@ -40,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -97,6 +98,8 @@ struct TimerRecord {
 };
 PSI_API
 std::vector<TimerRecord> get_timer_records();
+PSI_API
+std::map<std::string, std::map<std::string, double>> get_timer_dict();
 
 int cc_excited(const char* wfn);
 int cc_excited(std::string wfn);
