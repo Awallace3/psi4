@@ -84,12 +84,16 @@ def _release_dft_workspaces(self):
         self.V_potential().release_workspaces()
 
 
+@p4util.timer("SCF: Compute energy")
 def scf_compute_energy(self):
     """Base class Wavefunction requires this function. Here it is
     simply a wrapper around initialize(), iterations(), finalize_energy(). It
     returns the SCF energy computed by finalize_energy().
 
     """
+    from ..cuest_diis import validate_cuest_diis
+    validate_cuest_diis(self)
+    self._cuest_diis_stats = {}
     if core.get_option('SCF', 'DF_SCF_GUESS') and (core.get_global_option('SCF_TYPE') == 'DIRECT'):
         # speed up DIRECT algorithm (recomputes full (non-DF) integrals
         #   each iter) by first converging via fast DF iterations, then
@@ -102,9 +106,13 @@ def scf_compute_energy(self):
             try:
                 self.iterations()
             except SCFConvergenceError:
+                _release_cuest_diis(self)
                 self.finalize()
                 _release_dft_workspaces(self)
                 raise SCFConvergenceError("""SCF DF preiterations""", self.iteration_, self, 0, 0)
+            except BaseException:
+                _release_cuest_diis(self)
+                raise
         core.print_out("\n  DF guess converged.\n\n")
 
         # reset the DIIS & JK objects in prep for DIRECT
@@ -121,24 +129,34 @@ def scf_compute_energy(self):
     try:
         self.iterations()
     except SCFConvergenceError as e:
-        if core.get_option("SCF", "FAIL_ON_MAXITER"):
+        if (core.get_option("SCF", "FAIL_ON_MAXITER") or
+                not getattr(self, "_xc_grid_ready_for_finalize", True) or
+                getattr(self, "_xc_grid_switching", False)):
             core.print_out("  Failed to converge.\n")
             # energy = 0.0
             # A P::e fn to either throw or protest upon nonconvergence
             # die_if_not_converged()
             # Release the DIIS scratch file and DFT workspaces, which otherwise outlive this
             # wavefunction and collide with the next SCF in the process.
+            _release_cuest_diis(self)
             _release_diis_file(self)
             _release_dft_workspaces(self)
             self.finalize()
             raise e
         else:
             core.print_out("  Energy and/or wave function did not converge, but proceeding anyway.\n\n")
+    except BaseException:
+        _release_cuest_diis(self)
+        raise
     else:
         core.print_out("  Energy and wave function converged.\n\n")
 
     _t_final_start = time.perf_counter()
-    scf_energy = self.finalize_energy()
+    try:
+        scf_energy = self.finalize_energy()
+    except BaseException:
+        _release_cuest_diis(self)
+        raise
     _t_final_end = time.perf_counter()
 
     core.print_out("\n  ==> SCF Phase Timing <==\n\n")
@@ -149,6 +167,22 @@ def scf_compute_energy(self):
     return scf_energy
 
 
+def _release_cuest_diis(self):
+    """Failure cleanup must not leave GPU history pinned by an exception's wfn."""
+    if self.initialized_diis_manager_ and getattr(self.diis_manager_, "is_cuest_diis", False):
+        try:
+            self.diis_manager_.delete_diis_file()
+        except Exception as error:
+            if not hasattr(self, "_cuest_diis_stats"):
+                self._cuest_diis_stats = {}
+            self._cuest_diis_stats["cleanup_failed"] = 1
+            core.print_out(f"\n  Warning: cuEST DIIS cleanup failed: {error}\n")
+        finally:
+            self.diis_manager_ = None
+            self.initialized_diis_manager_ = False
+
+
+@p4util.timer("SCF: JK factory")
 def _build_jk(wfn, memory):
     jk = core.JK.build(wfn.get_basisset("ORBITAL"),
                        aux=wfn.get_basisset("DF_BASIS_SCF"),
@@ -227,6 +261,7 @@ def _scf_memory_reserve(wfn):
     }
 
 
+@p4util.timer("SCF: JK initialize")
 def initialize_jk(self, memory, jk=None):
 
     functional = self.functional()
@@ -248,8 +283,11 @@ def initialize_jk(self, memory, jk=None):
     jk.print_header()
 
 
+@p4util.timer("SCF: Initialize")
 def scf_initialize(self):
     """Specialized initialization, compute integrals and does everything to prepare for iterations"""
+    from ..cuest_diis import validate_cuest_diis
+    validate_cuest_diis(self)
     _t_init_start = time.perf_counter()
 
     # Figure out memory distributions
@@ -520,7 +558,10 @@ def scf_initialize(self):
     core.print_out("  ==> Iterations <==\n\n")
 
 
-def scf_iterate(self, e_conv=None, d_conv=None):
+@p4util.timer("SCF: Iterations")
+def scf_iterate(self, e_conv=None, d_conv=None, xc_final_min_iterations=1):
+    """Iterate SCF, requiring the requested final-grid evaluations after a switch."""
+    _validate_ooo_cuest(self)
     # The thresholds this SCF converges to: those handed to iterations(), else the options.
     if e_conv is None:
         e_conv = core.get_option("SCF", "E_CONVERGENCE")
@@ -562,6 +603,20 @@ def scf_iterate(self, e_conv=None, d_conv=None):
     potentials = _python_applied_potentials(self)
     efp_enabled = potentials["efp"]
     cosx_enabled = "COSX" in core.get_option('SCF', 'SCF_TYPE')
+    xc_initial = bool(self.V_potential() and self.V_potential().initial_grid())
+    xc_switching = xc_initial
+    self._xc_grid_switching = xc_switching
+    self._xc_grid_ready_for_finalize = not xc_initial
+    if xc_switching and (isinstance(xc_final_min_iterations, bool) or
+                         not isinstance(xc_final_min_iterations, (int, np.integer)) or
+                         xc_final_min_iterations < 1):
+        raise ValidationError("Minimum final XC-grid iterations must be a positive integer.")
+    xc_switch_factor = core.get_option("SCF", "DFT_GRID_SWITCH_FACTOR")
+    if xc_switching and (not np.isfinite(xc_switch_factor) or xc_switch_factor <= 0):
+        raise ValidationError("DFT_GRID_SWITCH_FACTOR must be finite and positive.")
+    xc_e_conv = e_conv * xc_switch_factor
+    xc_d_conv = d_conv * xc_switch_factor
+    xc_initial_iterations = xc_final_iterations = 0
     ooo_scf = core.get_option("SCF", "ORBITAL_OPTIMIZER_PACKAGE") in ["OOO", "OPENORBITALOPTIMIZER"]
     if ooo_scf:
         pcm_enabled, ddx_enabled, pe_enabled = potentials["pcm"], potentials["ddx"], potentials["pe"]
@@ -570,11 +625,11 @@ def scf_iterate(self, e_conv=None, d_conv=None):
         guessmix_enabled = core.get_option("SCF", "GUESS_MIX")
         if (reference in ["ROHF", "CUHF"] or self.MOM_excited_ or frac_enabled or
             efp_enabled or pcm_enabled or ddx_enabled or pe_enabled or autograc_enabled or
-            level_shift_enabled or guessmix_enabled):
+            level_shift_enabled or guessmix_enabled or xc_switching):
             core.print_out(f"    Note: OpenOrbitalOptimizer not compatible with at least one of the following. Falling back to orbital_optimizer_package=internal\n")
             core.print_out(f"          {reference=}, mom={self.MOM_excited_}, frac={frac_enabled}, efp={efp_enabled},\n")
             core.print_out(f"          pcm={pcm_enabled}, ddx={ddx_enabled}, pe={pe_enabled}, autograc={autograc_enabled}, level_shift={level_shift_enabled},\n")
-            core.print_out(f"          guess_mix={guessmix_enabled}\n")
+            core.print_out(f"          guess_mix={guessmix_enabled}, xc_grid_switching={xc_switching}\n")
             ooo_scf = False
 
     # Name the optimizer that will actually drive the SCF. Both fallback guards have run
@@ -717,6 +772,9 @@ def scf_iterate(self, e_conv=None, d_conv=None):
         core.timer_on("HF: Form G")
         self.form_G()
         core.timer_off("HF: Form G")
+        if not xc_initial:
+            self._xc_grid_ready_for_finalize = (
+                not xc_switching or xc_final_iterations + 1 >= xc_final_min_iterations)
         _it1 = time.perf_counter()
 
         # Check if special J/K construction algorithms were used
@@ -796,14 +854,22 @@ def scf_iterate(self, e_conv=None, d_conv=None):
         SCFE_old = SCFE
 
         status = []
+        if xc_switching:
+            status.append("XC-INITIAL" if xc_initial else "XC-FINAL")
+            if xc_initial:
+                xc_initial_iterations += 1
+            else:
+                xc_final_iterations += 1
+            self.set_variable("SCF DFT INITIAL GRID ITERATIONS", xc_initial_iterations)
+            self.set_variable("SCF DFT FINAL GRID ITERATIONS", xc_final_iterations)
 
         # Check if we are doing SOSCF
-        if (soscf_enabled and not dnorm_measured
+        if (soscf_enabled and not xc_initial and not dnorm_measured
                 and self.iteration_ >= core.get_option('SCF', 'SOSCF_START')):
             # Measure the gradient if it has not been measured yet, only relevant for SOSCF_START=1
             Dnorm = self.compute_orbital_gradient(False, core.get_option('SCF', 'DIIS_MAX_VECS'))
             dnorm_measured = True
-        if (soscf_enabled and (self.iteration_ >= core.get_option('SCF', 'SOSCF_START'))
+        if (soscf_enabled and not xc_initial and (self.iteration_ >= core.get_option('SCF', 'SOSCF_START'))
                 and (Dnorm < core.get_option('SCF', 'SOSCF_START_CONVERGENCE'))):
             Dnorm = self.compute_orbital_gradient(False, core.get_option('SCF', 'DIIS_MAX_VECS'))
             diis_performed = False
@@ -987,11 +1053,31 @@ def scf_iterate(self, e_conv=None, d_conv=None):
         # have we completed our post-early screening SCF iterations?
         if early_screening_disabled:
             scf_iter_post_screening += 1
-            if scf_iter_post_screening >= scf_maxiter_post_screening and scf_maxiter_post_screening > 0:
+            if (scf_iter_post_screening >= scf_maxiter_post_screening and scf_maxiter_post_screening > 0
+                    and not xc_switching):
                 break
 
+        # Never accept coarse-grid convergence, even if it jumps below the final
+        # tolerances. The next iteration must form G/V on the final grid.
+        if xc_initial and not ((self.iteration_ == 0) and self.sad_):
+            if _converged(Ediff, Dnorm, e_conv=xc_e_conv, d_conv=xc_d_conv):
+                with p4util.timer("SCF: Switch XC grid"):
+                    self.V_potential().set_grid("Final")
+                    self.V_potential().build_collocation_cache(self.memory_collocation_)
+                xc_initial = False
+                if self.initialized_diis_manager_:
+                    self.diis_manager_.reset_subspace()
+                if hasattr(self.jk(), "clear_D_prev"):
+                    self.jk().clear_D_prev()
+                core.print_out("  Near convergence on initial XC grid; continuing on final XC grid.\n\n")
+            if self.iteration_ >= core.get_option('SCF', 'MAXITER'):
+                raise SCFConvergenceError("SCF iterations (XC grid switching)", self.iteration_, self, Ediff, Dnorm)
+            continue
+
         # Call any postiteration callbacks
-        if not ((self.iteration_ == 0) and self.sad_) and _converged(Ediff, Dnorm, e_conv=e_conv, d_conv=d_conv):
+        if (not ((self.iteration_ == 0) and self.sad_) and
+                (not xc_switching or xc_final_iterations >= xc_final_min_iterations) and
+                _converged(Ediff, Dnorm, e_conv=e_conv, d_conv=d_conv)):
 
             if early_screening:
 
@@ -1004,13 +1090,15 @@ def scf_iterate(self, e_conv=None, d_conv=None):
                 # cosx uses the largest grid for its final SCF iteration(s)
                 if cosx_enabled:
                     self.jk().set_COSX_grid("Final")
+                    if xc_switching and self.initialized_diis_manager_:
+                        self.diis_manager_.reset_subspace()
 
                 # clear any cached matrices associated with incremental fock construction
                 # the change in the screening spoils the linearity in the density matrix
                 if hasattr(self.jk(), 'clear_D_prev'):
                     self.jk().clear_D_prev()
 
-                if scf_maxiter_post_screening == 0:
+                if scf_maxiter_post_screening == 0 and not xc_switching:
                     break
                 else:
                     core.print_out("  Energy and wave function converged with early screening.\n")
@@ -1024,6 +1112,7 @@ def scf_iterate(self, e_conv=None, d_conv=None):
             raise SCFConvergenceError("""SCF iterations""", self.iteration_, self, Ediff, Dnorm)
 
 
+@p4util.timer("SCF: Finalize energy")
 def scf_finalize_energy(self):
     """Performs stability analysis and calls back SCF with new guess
     if needed, Returns the SCF energy. This function should be called
@@ -1208,10 +1297,12 @@ def scf_finalize_energy(self):
     # save_orbitals()
 
     # Shove variables into global space
-    for k, v in self.variables().items():
-        core.set_variable(k, v)
+    with p4util.timer("SCF: Publish variables"):
+        for k, v in self.variables().items():
+            core.set_variable(k, v)
 
-    self.finalize()
+    with p4util.timer("SCF: Native finalize"):
+        self.finalize()
     _release_dft_workspaces(self)
 
     core.print_out("\nComputation Completed\n")
@@ -1473,6 +1564,20 @@ def _python_applied_potentials(wfn):
         "ddx": core.get_option("SCF", "DDX"),
         "pe": core.get_option("SCF", "PE"),
     }
+
+
+def _validate_ooo_cuest(self):
+    """Reject OOO DFT callbacks that do not update cuEST's occupied AO coefficients."""
+    if core.get_option("SCF", "ORBITAL_OPTIMIZER_PACKAGE") not in ["OOO", "OPENORBITALOPTIMIZER"]:
+        return
+    if (core.get_option("SCF", "USE_CUEST") and core.get_option("SCF", "CUEST_XC")
+            and self.functional().needs_xc()):
+        raise ValidationError(
+            "OpenOrbitalOptimizer with cuEST XC is not supported: its DFT callbacks do not update "
+            "the occupied AO coefficients used by the GPU XC evaluator. Set "
+            "ORBITAL_OPTIMIZER_PACKAGE INTERNAL, or set CUEST_XC false to keep cuEST J/K "
+            "with CPU XC."
+        )
 
 
 def _validate_soscf():

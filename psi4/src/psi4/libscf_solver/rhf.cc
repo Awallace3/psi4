@@ -63,6 +63,8 @@
 #endif
 
 #include "rhf.h"
+#include "cpscf_gemm.h"
+#include "cpscf_exchange.h"
 
 #ifdef USING_BrianQC
 
@@ -124,19 +126,31 @@ void RHF::common_init() {
 }
 
 void RHF::finalize() {
-    // Form lagrangian
+    timer_on("RHF: Lagrangian");
+    // X = (C_occ epsilon_occ) C_occ^T. Weight columns by the signed
+    // energies, not sqrt(epsilon): occupied orbital energies can be negative.
+    // Zero first because BLAS need not touch an empty occupied block.
+    Lagrangian_->zero();
     for (int h = 0; h < nirrep_; ++h) {
-        for (int m = 0; m < Lagrangian_->rowdim(h); ++m) {
-            for (int n = 0; n < Lagrangian_->coldim(h); ++n) {
-                double sum = 0.0;
-                for (int i = 0; i < nalphapi_[h]; ++i) {
-                    sum += epsilon_a_->get(h, i) * Ca_->get(h, m, i) * Ca_->get(h, n, i);
-                }
-                Lagrangian_->set(h, m, n, sum);
+        const int nso = Lagrangian_->rowdim(h);
+        const int ncol = Lagrangian_->coldim(h);
+        const int nocc = nalphapi_[h];
+        if (!nso || !ncol || !nocc) continue;
+        auto cp = Ca_->pointer(h);
+        auto ep = epsilon_a_->pointer(h);
+        // One irrep's occupied columns only; no full nmo x nmo temporary.
+        std::vector<double> weighted(static_cast<size_t>(nso) * nocc);
+        for (int m = 0; m < nso; ++m) {
+            for (int i = 0; i < nocc; ++i) {
+                weighted[static_cast<size_t>(m) * nocc + i] = ep[i] * cp[m][i];
             }
         }
+        C_DGEMM('N', 'T', nso, ncol, nocc, 1.0, weighted.data(), nocc,
+                cp[0], Ca_->coldim(h), 0.0, Lagrangian_->pointer(h)[0], ncol);
     }
+    timer_off("RHF: Lagrangian");
 
+    timer_on("RHF: Finalize cleanup");
     Dold_.reset();
     G_.reset();
     J_.reset();
@@ -144,6 +158,7 @@ void RHF::finalize() {
     wK_.reset();
 
     HF::finalize();
+    timer_off("RHF: Finalize cleanup");
 }
 
 void RHF::save_density_and_energy() {
@@ -435,13 +450,7 @@ std::vector<SharedMatrix> RHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
             Cv = Cvir_so;
         }
 
-        auto tmp1 = linalg::triplet(Co, F, Co, true, false, false);
-        auto result = linalg::doublet(tmp1, x_vec[i], false, false);
-
-        auto tmp2 = linalg::triplet(x_vec[i], Cv, F, false, true, false);
-        result->gemm(false, false, -1.0, tmp2, Cv, 1.0);
-
-        ret.push_back(result);
+        ret.push_back(cpscf::onel(options_, Co, Cv, F, x_vec[i]));
     }
 
     return ret;
@@ -501,7 +510,7 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
         }
 
         Cl.push_back(Co);
-        SharedMatrix R = linalg::doublet(Cv, x_vec[i], false, true);
+        SharedMatrix R = cpscf::doublet(options_, Cv, x_vec[i], false, true);
         R->scale(-1.0);
         Cr.push_back(R);
     }
@@ -515,19 +524,30 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
 
     std::vector<SharedMatrix> Vx;
     if (functional_->needs_xc()) {
-        std::vector<SharedMatrix> Dx;
-        for (size_t i = 0; i < x_vec.size(); i++) {
-            Dx.push_back(linalg::doublet(Cl[i], Cr[i], false, true));
-            Vx.push_back(std::make_shared<Matrix>("Vx Temp", Dx[i]->rowspi(), Dx[i]->colspi(), Dx[i]->symmetry()));
+        auto rv = std::dynamic_pointer_cast<RV>(potential_);
+        if (rv && rv->uses_cuest_xc()) {
+            // Contract the J/K factors directly (Cr already carries the response sign);
+            // outputs take the shape and symmetry of Cl Cr^T without forming it.
+            for (size_t i = 0; i < x_vec.size(); i++) {
+                Vx.push_back(std::make_shared<Matrix>("Vx Temp", Cl[i]->rowspi(), Cr[i]->rowspi(),
+                                                      Cl[i]->symmetry() ^ Cr[i]->symmetry()));
+            }
+            rv->compute_Vx_full_factored(Cl, Cr, Vx, singlet);
+        } else {
+            std::vector<SharedMatrix> Dx;
+            for (size_t i = 0; i < x_vec.size(); i++) {
+                Dx.push_back(cpscf::doublet(options_, Cl[i], Cr[i], false, true));
+                Vx.push_back(std::make_shared<Matrix>("Vx Temp", Dx[i]->rowspi(), Dx[i]->colspi(), Dx[i]->symmetry()));
+            }
+            potential_->compute_Vx_full(Dx, Vx, singlet);
         }
-        potential_->compute_Vx_full(Dx, Vx, singlet);
     }
 
     std::vector<SharedMatrix> V_ext_pert;
     for (const auto& pert : external_cpscf_perturbations_) {
         if (print_ > 1) outfile->Printf("Adding external CPSCF contribution %s.\n", pert.first.c_str());
         for (size_t i = 0; i < x_vec.size(); i++) {
-            auto Dx = linalg::doublet(Cl[i], Cr[i], false, true);
+            auto Dx = cpscf::doublet(options_, Cl[i], Cr[i], false, true);
             V_ext_pert.push_back(pert.second(Dx));
         }
     }
@@ -547,16 +567,18 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
     }
 #endif
 
-    // cuEST constructs K & wK at the same time, so we must set them to 1.0 here
-    // as well.  Keyed on the JK object, not on the USE_CUEST option: with a
-    // non-DF SCF_TYPE, USE_CUEST accelerates only the DFT quadrature and J/K
-    // come from an ordinary CPU JK that does need scaling.
-    if (jk_->exchange_is_prescaled()) {
-        alpha = 1.0;
-        beta = 1.0;
+    // cuEST constructs K & wK at the same time; key on the JK object, not on
+    // the USE_CUEST option, and scale if SAPT lent a bare-K plan to a hybrid.
+    const bool prescaled_K = jk_->exchange_is_prescaled();
+    const bool use_k = functional_->is_x_hybrid() ||
+                       (prescaled_K && functional_->is_x_lrc());
+    const bool use_wk = functional_->is_x_lrc() && !prescaled_K;
+    if (prescaled_K) {
+        alpha = cpscf::exchange_scale(*jk_, *functional_);
     }
 
     std::vector<SharedMatrix> ret;
+    std::vector<size_t> ret_input;
     if (!singlet) {
         for (size_t i = 0; i < x_vec.size(); i++) {
             J[i]->zero();
@@ -566,11 +588,11 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
         // Cocc_ni (4 * J[D]_nm - K[D]_nm - K[D]_mn) C_vir_ma
         for (size_t i = 0; i < x_vec.size(); i++) {
             J[i]->scale(4.0);
-            if (functional_->is_x_hybrid()) {
+            if (use_k) {
                 J[i]->axpy(-alpha, K[i]);
                 J[i]->axpy(-alpha, K[i]->transpose());
             }
-            if (functional_->is_x_lrc()) {
+            if (use_wk) {
                 J[i]->axpy(-beta, wK[i]);
                 J[i]->axpy(-beta, wK[i]->transpose());
             }
@@ -581,6 +603,7 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
                 J[i]->axpy(4.0, V_ext_pert[i]);
             }
             ret.push_back(J[i]);
+            ret_input.push_back(i);
         }
     } else {
         if (jk_->get_wcombine()) {
@@ -597,18 +620,21 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
                 J[i]->add(V_ext_pert[i]);
             }
             ret.push_back(J[i]);
+            ret_input.push_back(i);
             // may have K^HF
-            if (functional_->is_x_hybrid()) {
+            if (use_k) {
                 K[i]->scale(alpha);
                 // may have K^HF + wK
-                if (functional_->is_x_lrc()) {
+                if (use_wk) {
                     K[i]->axpy(beta, wK[i]);
                 }
                 ret.push_back(K[i]);
+                ret_input.push_back(i);
                 // could also have just wK
-            } else if (functional_->is_x_lrc()) {
+            } else if (use_wk) {
                 wK[i]->scale(beta);
                 ret.push_back(wK[i]);
+                ret_input.push_back(i);
             }  // also may have not k-like piece
         }
     }
@@ -618,10 +644,10 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
         /* pass */
     } else if (return_basis == "MO") {
         for (size_t i = 0; i < ret.size(); i++) {
-            if (c1_input_[i]) {
-                ret[i] = linalg::triplet(Cocc_ao, ret[i], Cvir_ao, true, false, false);
+            if (c1_input_[ret_input[i]]) {
+                ret[i] = cpscf::triplet(options_, Cocc_ao, ret[i], Cvir_ao, true, false, false);
             } else {
-                ret[i] = linalg::triplet(Cocc_so, ret[i], Cvir_so, true, false, false);
+                ret[i] = cpscf::triplet(options_, Cocc_so, ret[i], Cvir_so, true, false, false);
             }
         }
     } else {
@@ -631,6 +657,10 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
     return ret;
 }
 std::vector<SharedMatrix> RHF::cphf_Hx(std::vector<SharedMatrix> x_vec) {
+#ifdef USING_cuEST
+    CuestResponseProfile profile(options_.get_bool("USE_CUEST") && options_.get_bool("CUEST_RESPONSE_PROFILE"),
+                                 "cuEST response: Hx");
+#endif
     // Compute quantities
     std::vector<SharedMatrix> onel = onel_Hx(x_vec);
     std::vector<SharedMatrix> twoel = twoel_Hx(x_vec, true, "MO");
@@ -643,6 +673,9 @@ std::vector<SharedMatrix> RHF::cphf_Hx(std::vector<SharedMatrix> x_vec) {
 }
 std::vector<SharedMatrix> RHF::cphf_solve(std::vector<SharedMatrix> x_vec, double conv_tol, int max_iter,
                                           int print_lvl) {
+    cphf_device_stats_.clear();
+    if (options_.get_bool("CUEST_DEVICE_CG"))
+        return cphf_solve_device(x_vec, conv_tol, max_iter, print_lvl, false);
     std::time_t start, stop;
     start = std::time(nullptr);
     cphf_converged_ = false;
@@ -787,6 +820,10 @@ std::vector<SharedMatrix> RHF::cphf_solve(std::vector<SharedMatrix> x_vec, doubl
 
         // Calc hessian vector product
         std::vector<SharedMatrix> Ap_vec = cphf_Hx(active_p_vec);
+#ifdef USING_cuEST
+        CuestResponseProfile updates(options_.get_bool("USE_CUEST") && options_.get_bool("CUEST_RESPONSE_PROFILE"),
+                                     "cuEST response: CG updates");
+#endif
 
         max_rms = 0.0;
         mean_rms = 0.0;
@@ -1041,6 +1078,11 @@ bool RHF::stability_analysis() {
 std::shared_ptr<RHF> RHF::c1_deep_copy(std::shared_ptr<BasisSet> basis) {
     auto wfn = Wavefunction::c1_deep_copy(basis);
     auto hf_wfn = std::make_shared<RHF>(wfn, functional_, wfn->options(), wfn->psio());
+    // Construction may select the initial SCF grid. A copy is not a new SCF:
+    // preserve the source phase for subsequent potential/response evaluation.
+    if (potential_ && hf_wfn->potential_ && !potential_->initial_grid()) {
+        hf_wfn->potential_->set_grid("Final");
+    }
     // now just have to copy the matrices that RHF initializes
     // include only those that are not temporary (some deleted in finalize())
     if (Ca_) {
@@ -1070,7 +1112,12 @@ std::shared_ptr<RHF> RHF::c1_deep_copy(std::shared_ptr<BasisSet> basis) {
 void RHF::setup_potential() {
     if (functional_->needs_xc()) {
         potential_ = std::make_shared<RV>(functional_, basisset_, options_);
-        potential_->initialize();
+        if (options_.get_int("DFT_RADIAL_POINTS_INITIAL") != 0 ||
+            options_.get_int("DFT_SPHERICAL_POINTS_INITIAL") != 0) {
+            potential_->set_grid("Initial");
+        } else {
+            potential_->initialize();
+        }
     } else {
         potential_ = nullptr;
     }

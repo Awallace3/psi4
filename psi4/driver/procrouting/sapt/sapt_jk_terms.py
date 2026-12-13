@@ -34,7 +34,7 @@ from psi4 import core
 
 from ...p4util import solvers
 from ...p4util.exceptions import *
-from .sapt_util import _without_vv10_response, print_sapt_var
+from .sapt_util import _without_vv10_response, print_sapt_var, solve_device_sapt_response
 from pprint import pprint as pp
 
 
@@ -111,9 +111,13 @@ def build_sapt_jk_cache(
         if external_potentials.get("A") is not None:
             ext_A = wfn_A.external_pot().computePotentialMatrix(wfn_A.basisset())
             cache["V_A"].add(ext_A)
+            if do_fsapt:
+                cache["VA_extern"] = ext_A
         if external_potentials.get("B") is not None:
             ext_B = wfn_B.external_pot().computePotentialMatrix(wfn_B.basisset())
             cache["V_B"].add(ext_B)
+            if do_fsapt:
+                cache["VB_extern"] = ext_B
 
     # Anything else we might need
     cache["S"] = wfn_A.S().clone()
@@ -833,6 +837,11 @@ def _sapt_cpscf_solve(cache, jk, rhsA, rhsB, maxiter, conv, sapt_jk_B=None):
         cache["wfn_B"].set_jk(sapt_jk_B)
     else:
         cache["wfn_B"].set_jk(jk)
+
+    if core.get_global_option("CUEST_DEVICE_CG"):
+        return solve_device_sapt_response(
+            [cache["wfn_A"], cache["wfn_B"]], [rhsA, rhsB], maxiter, conv
+        )
 
     # Make a preconditioner function
     P_A = core.Matrix(cache["eps_occ_A"].shape[0], cache["eps_vir_A"].shape[0])

@@ -166,6 +166,9 @@ class PointFunctions : public BasisFunctions {
         ansatz_ = ansatz;
         deriv_ = ansatz;
         allocate();
+        // Reallocation changes the owned collocation buffers. Do not retain a
+        // pointer into a cache that the caller may invalidate for the new ansatz.
+        reset_basis_values();
     }
     /// Request the density Hessian (the GRAC switching-gradient term); raises deriv to 2
     void set_density_hessian(bool val) {

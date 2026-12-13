@@ -482,7 +482,7 @@ class PSI_API JK {
     * Set the omega value for wK
     * @param omega range-separation parameter
     */
-    void set_omega(double omega) { omega_ = omega; }
+    virtual void set_omega(double omega) { omega_ = omega; }
     double get_omega() { return omega_; }
 
     /**
