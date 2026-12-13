@@ -730,6 +730,9 @@ void VBase::compute_Vx_cuest(const std::vector<VxDensity>& inputs, std::vector<S
         throw PSIEXCEPTION("GRAC is not implemented for UKS functionals (" +
                            std::string(uks ? "UKS" : "RKS triplet") + " XC response).");
     }
+    if (initial_grid_) {
+        throw PSIEXCEPTION("Vx: the XC response kernel must be built on the final DFT grid, not the initial SCF grid.");
+    }
     if (!grid_ || !cuest_xcint_plan_) {
         throw PSIEXCEPTION(
             "Vx: this potential was not initialized on the cuEST grid (USE_CUEST/CUEST_XC changed after "
@@ -998,6 +1001,7 @@ std::unique_ptr<CuestXCDeviceResponse> VBase::prepare_device_response(const std:
         throw PSIEXCEPTION("cuEST device CG: inconsistent XC reference spin dimensions.");
     if (!grid_ || !cuest_xcint_plan_ || !uses_cuest_xc())
         throw PSIEXCEPTION("CUEST_DEVICE_CG requires CUEST_XC true before SCF for DFT response.");
+    if (initial_grid_) throw PSIEXCEPTION("CUEST_DEVICE_CG requires the final XC grid.");
     if (functional_->needs_vv10() || functional_->ansatz() >= 2)
         throw PSIEXCEPTION("CUEST_DEVICE_CG does not support MGGA or VV10 response kernels.");
     const bool uks = nocc.size() == 2;
@@ -1092,7 +1096,7 @@ std::unique_ptr<CuestXCDeviceResponse> VBase::prepare_device_response(const std:
     const auto epoch = cuest_reference_epoch_;
     const auto plan = cuest_xcint_plan_;
     p->validate = [this, epoch, plan]() {
-        if (epoch != cuest_reference_epoch_ || plan != cuest_xcint_plan_)
+        if (epoch != cuest_reference_epoch_ || plan != cuest_xcint_plan_ || initial_grid_)
             throw PSIEXCEPTION("cuEST device CG: XC reference or grid changed during a resident solve.");
     };
     // Existing CUDA LibXC setup helpers use the default stream. Complete all

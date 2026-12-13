@@ -725,6 +725,35 @@ void VBase::set_D(std::vector<SharedMatrix> Dvec) {
         }
     }
 }
+void VBase::set_grid(const std::string& name) {
+    if (name != "Initial" && name != "Final") {
+        throw PSIEXCEPTION("DFT grid must be Initial or Final.");
+    }
+    const bool initial = name == "Initial";
+    if (initial) {
+        const int radial = options_.get_int("DFT_RADIAL_POINTS_INITIAL");
+        const int angular = options_.get_int("DFT_SPHERICAL_POINTS_INITIAL");
+        if (radial <= 0 || angular <= 0) {
+            throw PSIEXCEPTION("Set both DFT_RADIAL_POINTS_INITIAL and DFT_SPHERICAL_POINTS_INITIAL positive.");
+        }
+        // DFTGrid validates the angular rule against its private Lebedev table.
+        if (options_.get_str("DFT_GRID_NAME").empty() &&
+            (radial > options_.get_int("DFT_RADIAL_POINTS") ||
+             angular > options_.get_int("DFT_SPHERICAL_POINTS") ||
+             (radial == options_.get_int("DFT_RADIAL_POINTS") &&
+              angular == options_.get_int("DFT_SPHERICAL_POINTS")))) {
+            throw PSIEXCEPTION("The initial DFT grid must be smaller than the final grid.");
+        }
+    }
+    if (grid_ && initial_grid_ == initial) return;
+    // Destroy plans before their grids, and discard every grid-indexed worker/cache.
+    VBase::finalize();
+    point_workers_.clear();
+    functional_workers_.clear();
+    quad_values_.clear();
+    initial_grid_ = initial;
+    initialize();  // virtual: RV/UV must resize their point workers as well
+}
 void VBase::initialize() {
     release_workspaces();
 #ifdef USING_cuEST
@@ -739,7 +768,15 @@ void VBase::initialize() {
     // empty blocks() list.
     const bool use_cuest = use_cuest_xc();
     timer_on("V: Grid");
-    grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, use_cuest);
+    if (initial_grid_) {
+        std::map<std::string, int> ints = {
+            {"DFT_RADIAL_POINTS", options_.get_int("DFT_RADIAL_POINTS_INITIAL")},
+            {"DFT_SPHERICAL_POINTS", options_.get_int("DFT_SPHERICAL_POINTS_INITIAL")}};
+        std::map<std::string, std::string> strings = {{"DFT_GRID_NAME", ""}};
+        grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, ints, strings, options_, use_cuest);
+    } else {
+        grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, use_cuest);
+    }
     timer_off("V: Grid");
     // DFT_VV10_POSTSCF temporarily disables evaluation during SCF. A grid
     // transition must still recreate the infrastructure used in finalization.
