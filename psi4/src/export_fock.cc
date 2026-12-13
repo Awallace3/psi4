@@ -29,6 +29,9 @@
 #include "psi4/pybind11.h"
 
 #include "psi4/libfock/jk.h"
+#ifdef USING_cuEST
+#include "psi4/libfock/cuESTJK.h"
+#endif
 #include "psi4/libfock/soscf.h"
 #include "psi4/lib3index/denominator.h"
 #include "psi4/lib3index/dftensor.h"
@@ -60,6 +63,28 @@ void export_fock(py::module &m) {
           "driver that drops a wavefunction or finalizes a JK object sees memory_committed() fall "
           "while the resident set does not move. Call this once after dropping something large; it "
           "walks every arena, so it does not belong in a loop.");
+
+#ifdef USING_cuEST
+    m.def(
+        "cuest_estimate_df_plan_memory",
+        [](const std::shared_ptr<BasisSet>& primary, const std::shared_ptr<BasisSet>& auxiliary,
+           bool integral_direct, double pq_threshold) {
+            auto est = cuESTJK::estimate_df_plan_memory(primary, auxiliary, Process::environment.options,
+                                                        integral_direct, pq_threshold);
+            py::dict d;
+            d["persistent_device_bytes"] = est.persistent_device_bytes;
+            d["temporary_device_bytes"] = est.temporary_device_bytes;
+            d["persistent_host_bytes"] = est.persistent_host_bytes;
+            d["temporary_host_bytes"] = est.temporary_host_bytes;
+            d["free_device_bytes"] = est.free_device_bytes;
+            d["total_device_bytes"] = est.total_device_bytes;
+            d["cuest_version"] = py::make_tuple(est.major, est.minor, est.patch);
+            d["integral_direct_supported"] = est.integral_direct_supported;
+            return d;
+        },
+        "primary"_a, "auxiliary"_a, "integral_direct"_a = false, "pq_threshold"_a = -1.0,
+        "Query exact cuEST DF plan workspace requirements without allocating the DF plan.");
+#endif
 
     py::class_<JK, std::shared_ptr<JK>>(m, "JK", "docstring")
         .def_static("build_JK",

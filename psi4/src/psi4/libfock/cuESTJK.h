@@ -50,6 +50,19 @@ class CuestJKDeviceResponse;
 
 #ifdef USING_cuEST
 
+struct CuestDFPlanMemoryEstimate {
+    size_t persistent_device_bytes = 0;
+    size_t temporary_device_bytes = 0;
+    size_t persistent_host_bytes = 0;
+    size_t temporary_host_bytes = 0;
+    size_t free_device_bytes = 0;
+    size_t total_device_bytes = 0;
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    uint32_t patch = 0;
+    bool integral_direct_supported = false;
+};
+
 class PSI_API cuESTJK : public JK {
     friend class CuestJKDeviceResponse;
    protected:
@@ -106,6 +119,12 @@ class PSI_API cuESTJK : public JK {
 
     /// Request an integral-direct DF plan on this builder only.
     void enable_integral_direct();
+    /// Query exact cuEST DF plan workspace requirements without allocating the DF plan.
+    /// If pq_threshold < 0, uses options' SCREENING / INTS_TOLERANCE.
+    static CuestDFPlanMemoryEstimate estimate_df_plan_memory(const std::shared_ptr<BasisSet>& primary,
+                                                             const std::shared_ptr<BasisSet>& auxiliary,
+                                                             Options& options, bool integral_direct = false,
+                                                             double pq_threshold = -1.0);
     void set_condition(double condition) { condition_ = condition; }
     void set_cutoff(double cutoff) override;
     void set_do_wK(bool do_wK) override {

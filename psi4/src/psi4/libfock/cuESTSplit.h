@@ -57,6 +57,8 @@ struct DFPlan : Operation {
     void compute(bool, cuestWorkspace_t*, const double*, double*) override;
 };
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange, DFOptions = {});
+void query_df_workspace(const std::shared_ptr<Pairs>&, const std::shared_ptr<BasisSet>&, Exchange, DFOptions,
+                        cuestWorkspaceDescriptor_t* persistent, cuestWorkspaceDescriptor_t* temporary);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print);
 size_t gridk_workspace_bytes(Options&);

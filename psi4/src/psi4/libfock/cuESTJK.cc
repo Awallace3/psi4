@@ -224,6 +224,87 @@ cuest_split::DFPlan::~DFPlan() {
     cuest_common::freeWorkspace(workspace);
 }
 
+namespace {
+void configure_dfint_params(cuestDFIntPlanParameters_t params, const cuest_split::Exchange& exchange,
+                            const cuest_split::DFOptions& df_opts) {
+    if (df_opts.integral_direct) {
+#if CUEST_VERSION >= 300
+        const int32_t direct = 1;
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                             CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct,
+                                             sizeof(direct)));
+#else
+        throw PSIEXCEPTION("CUEST_DF_INTEGRAL_DIRECT requires cuEST 0.3 or later.");
+#endif
+    }
+
+    // Match DFHelper's conditioned metric power, including its relative
+    // eigenvalue cutoff. SDK defaults (QR and 1e-12) do not implement
+    // DF_FITTING_CONDITION and can retain different auxiliary modes.
+    const int32_t relative_conditioning = 1;
+    const auto fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &df_opts.condition,
+                                         sizeof(df_opts.condition)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_RELATIVE_CONDITIONING,
+                                         &relative_conditioning, sizeof(relative_conditioning)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM, &fitting_algorithm,
+                                         sizeof(fitting_algorithm)));
+
+    // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
+    // Guard degenerate combinations (omega == 0 with nonzero beta, or beta == 0 with nonzero
+    // omega): passing a nonzero LRC parameter into cuEST activates its LRC DF path even though
+    // beta * erf(omega r) / r == 0, introducing non-deterministic Coulomb noise on non-LRC plans.
+    double exchange_fraction = exchange.alpha;
+    double lrc_exchange_fraction = (exchange.omega == 0.0) ? 0.0 : exchange.beta;
+    double lr_exchange_omega = (lrc_exchange_fraction == 0.0 && std::isfinite(exchange.omega)) ? 0.0 : exchange.omega;
+
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_EXCHANGE_FRACTION, &exchange_fraction,
+                                         sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION, &lrc_exchange_fraction,
+                                         sizeof(double)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &lr_exchange_omega,
+                                         sizeof(double)));
+#ifdef PSI_CUEST_HAS_DF_EMULATION_MODE
+    if (!df_opts.mixed_precision) {
+        const auto emulation_mode = CUEST_EMULATION_USAGE_MODE_OFF;
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS, params,
+            CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_USAGE_MODE,
+            &emulation_mode, sizeof(emulation_mode)));
+    }
+#endif
+}
+}  // namespace
+
+void cuest_split::query_df_workspace(const std::shared_ptr<Pairs>& pairs, const std::shared_ptr<BasisSet>& auxiliary,
+                                     Exchange exchange, DFOptions df_opts, cuestWorkspaceDescriptor_t* persistent,
+                                     cuestWorkspaceDescriptor_t* temporary) {
+    if (!auxiliary || auxiliary->name() == "(Empty Basis Set)")
+        throw PSIEXCEPTION("cuEST DF requires an auxiliary basis.");
+    if (!auxiliary->has_puream()) {
+        throw PSIEXCEPTION(
+            "cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
+            "the auxiliary basis set '" +
+            auxiliary->name() +
+            "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
+            "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
+            "the orbital (primary) basis may remain Cartesian.");
+    }
+    auto primary_basis = pairs->primary->cuest_basis();
+    auto auxiliary_basis = auxiliary->cuest_basis();
+    PlanParameters<cuestDFIntPlanParameters_t> dfint_params(CUEST_DFINTPLAN_PARAMETERS);
+    configure_dfint_params(dfint_params.get(), exchange, df_opts);
+    CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, primary_basis, auxiliary_basis, pairs->list,
+                                                   dfint_params.get(), persistent, temporary, nullptr));
+    dfint_params.close();
+}
+
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
                                                           DFOptions df_opts) {
@@ -246,59 +327,7 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
     auto auxiliary_basis = auxiliary->cuest_basis();
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
     PlanParameters<cuestDFIntPlanParameters_t> dfint_params(CUEST_DFINTPLAN_PARAMETERS);
-
-    if (df_opts.integral_direct) {
-#if CUEST_VERSION >= 300
-        const int32_t direct = 1;
-        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                             CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct,
-                                             sizeof(direct)));
-#else
-        throw PSIEXCEPTION("CUEST_DF_INTEGRAL_DIRECT requires cuEST 0.3 or later.");
-#endif
-    }
-
-    // Match DFHelper's conditioned metric power, including its relative
-    // eigenvalue cutoff. SDK defaults (QR and 1e-12) do not implement
-    // DF_FITTING_CONDITION and can retain different auxiliary modes.
-    const int32_t relative_conditioning = 1;
-    const auto fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &df_opts.condition,
-                                         sizeof(df_opts.condition)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_RELATIVE_CONDITIONING,
-                                         &relative_conditioning, sizeof(relative_conditioning)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM, &fitting_algorithm,
-                                         sizeof(fitting_algorithm)));
-
-    // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
-    // Guard degenerate combinations (omega == 0 with nonzero beta, or beta == 0 with nonzero
-    // omega): passing a nonzero LRC parameter into cuEST activates its LRC DF path even though
-    // beta * erf(omega r) / r == 0, introducing non-deterministic Coulomb noise on non-LRC plans.
-    double exchange_fraction = exchange.alpha;
-    double lrc_exchange_fraction = (exchange.omega == 0.0) ? 0.0 : exchange.beta;
-    double lr_exchange_omega = (lrc_exchange_fraction == 0.0 && std::isfinite(exchange.omega)) ? 0.0 : exchange.omega;
-
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_EXCHANGE_FRACTION, &exchange_fraction,
-                                         sizeof(double)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION, &lrc_exchange_fraction,
-                                         sizeof(double)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &lr_exchange_omega,
-                                         sizeof(double)));
-#ifdef PSI_CUEST_HAS_DF_EMULATION_MODE
-    if (!df_opts.mixed_precision) {
-        const auto emulation_mode = CUEST_EMULATION_USAGE_MODE_OFF;
-        CHECK_CUEST(cuestParametersConfigure(
-            CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-            CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_USAGE_MODE,
-            &emulation_mode, sizeof(emulation_mode)));
-    }
-#endif
+    configure_dfint_params(dfint_params.get(), exchange, df_opts);
 
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, primary_basis, auxiliary_basis, pairs->list,
                                                    dfint_params.get(), &persistent, &temporary, nullptr));
@@ -487,8 +516,35 @@ void cuESTJK::build_cuest_plan(const std::string& key) {
     pairs_ = cuest_split::make_pairs(primary_, pq_threshold_);
     cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
     if (needs_df_plan()) {
+        bool use_direct = integral_direct();
+#if CUEST_VERSION >= 300
+        // Up-front memory check ONLY before the very first plan is created (plan_creations_ == 0)
+        // when the user/driver has not explicitly fixed CUEST_DF_INTEGRAL_DIRECT. Never flips
+        // mid-run after a cached SCF DF plan already exists.
+        if (!use_direct && plan_creations_ == 0 && !options_.get_bool("CUEST_DEVICE_CG") &&
+            !options_["CUEST_DF_INTEGRAL_DIRECT"].has_changed() && !gridk_ && !directj_) {
+            cuest_split::DFOptions probe_opts{condition_, false, options_.get_bool("CUEST_MIXED_PRECISION"), false};
+            cuestWorkspaceDescriptor_t p_desc{}, t_desc{};
+            cuest_split::query_df_workspace(pairs_, auxiliary_, exchange, probe_opts, &p_desc, &t_desc);
+            size_t free_dev = 0, total_dev = 0;
+            if (cuest_common::device_memory(&free_dev, &total_dev) && free_dev > 0) {
+                const size_t p_dev = p_desc.deviceBufferSizeInBytes;
+                const size_t peak = p_dev + t_desc.deviceBufferSizeInBytes;
+                if (peak > static_cast<size_t>(0.85 * static_cast<double>(free_dev)) ||
+                    p_dev > static_cast<size_t>(0.65 * static_cast<double>(free_dev))) {
+                    force_integral_direct_ = true;
+                    use_direct = true;
+                    outfile->Printf(
+                        "    cuESTJK up-front memory estimate: cached DF plan needs %.2f GiB persistent "
+                        "(%.2f GiB creation peak) vs %.2f GiB free GPU VRAM; selecting integral-direct DF up-front.\n",
+                        p_dev * cuest_common::to_gib, peak * cuest_common::to_gib,
+                        free_dev * cuest_common::to_gib);
+                }
+            }
+        }
+#endif
         cuest_split::DFOptions df_opts{
-            condition_, integral_direct(), options_.get_bool("CUEST_MIXED_PRECISION"),
+            condition_, use_direct, options_.get_bool("CUEST_MIXED_PRECISION"),
             print_ >= 3 || force_integral_direct_};
         df_ = cuest_split::make_df(pairs_, auxiliary_, exchange, df_opts);
     }
@@ -511,7 +567,7 @@ void cuESTJK::build_cuest_plan(const std::string& key) {
     if (print_ >= 3)
         outfile->Printf("    cuESTJK plan created #%llu\n", static_cast<unsigned long long>(plan_creations_));
     cuest_split::configure_math(options_);
-    plan_key_ = key;
+    plan_key_ = current_plan_key();
     initialized_ = true;
 }
 
@@ -540,6 +596,38 @@ bool cuESTJK::integral_direct() const {
 void cuESTJK::enable_integral_direct() {
     force_integral_direct_ = true;
     rebuild_cuest_plan();
+}
+
+CuestDFPlanMemoryEstimate cuESTJK::estimate_df_plan_memory(const std::shared_ptr<BasisSet>& primary,
+                                                           const std::shared_ptr<BasisSet>& auxiliary,
+                                                           Options& options, bool integral_direct,
+                                                           double pq_threshold) {
+    cuest_common::ensure_cuest_initialized();
+    CuestDFPlanMemoryEstimate out{};
+    CHECK_CUEST(cuestGetMajorVersion(cuest_handle, &out.major));
+    CHECK_CUEST(cuestGetMinorVersion(cuest_handle, &out.minor));
+    CHECK_CUEST(cuestGetPatchVersion(cuest_handle, &out.patch));
+#if CUEST_VERSION >= 300
+    out.integral_direct_supported = (out.major > 0) || (out.minor >= 3);
+#else
+    out.integral_direct_supported = false;
+#endif
+    cuest_common::device_memory(&out.free_device_bytes, &out.total_device_bytes);
+    const double threshold = (pq_threshold >= 0.0)
+                                 ? pq_threshold
+                                 : (options.get_str("SCREENING") == "NONE" ? 0.0 : options.get_double("INTS_TOLERANCE"));
+    auto pairs = cuest_split::make_pairs(primary, threshold);
+    cuest_split::Exchange exchange{1.0, 0.0, 0.0};
+    cuest_split::DFOptions df_opts{
+        options.get_double("DF_FITTING_CONDITION"), integral_direct,
+        options.get_bool("CUEST_MIXED_PRECISION"), false};
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    cuest_split::query_df_workspace(pairs, auxiliary, exchange, df_opts, &persistent, &temporary);
+    out.persistent_device_bytes = persistent.deviceBufferSizeInBytes;
+    out.temporary_device_bytes = temporary.deviceBufferSizeInBytes;
+    out.persistent_host_bytes = persistent.hostBufferSizeInBytes;
+    out.temporary_host_bytes = temporary.hostBufferSizeInBytes;
+    return out;
 }
 
 void cuESTJK::rebuild_cuest_plan() {
