@@ -485,12 +485,17 @@ def build_sapt_jk_cache(
     # "C" should not be used in this function for SAPT is evaluating the
     # interaction of A-B.
     if external_potentials:
+        do_fsapt = core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper() != "NONE"
         if external_potentials.get("A") is not None:
             ext_A = wfn_A.external_pot().computePotentialMatrix(wfn_A.basisset())
             cache["V_A"].add(ext_A)
+            if do_fsapt:
+                cache["VA_extern"] = ext_A
         if external_potentials.get("B") is not None:
             ext_B = wfn_B.external_pot().computePotentialMatrix(wfn_B.basisset())
             cache["V_B"].add(ext_B)
+            if do_fsapt:
+                cache["VB_extern"] = ext_B
 
     # Anything else we might need
     # S corresponds to the overlap matrix, S^{AO}

@@ -1329,6 +1329,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     not counted twice. Rows shared between A and B are never trimmed, since
     the dimer field must stay the sum of the monomer fields. -*/
     options.add_bool("SAPT_DFT_GRAC_USE_EXT_POT", false);
+    /*- Seed the GRAC electron-removed SCF with the converged given monomer's
+    orbitals instead of a fresh SAD guess. Off by default. -*/
+    options.add_bool("SAPT_DFT_GRAC_SEED_CATION", false);
         /*- To ensure that the GRAC shift is computed with a sufficiently large
           basis set, the user can specify a larger basis set for the GRAC
           calculation, which can be different from the basis set used for the
@@ -1488,6 +1491,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str_i("FISAPT_FSAPT_FILEPATH", "fsapt/"); 
         /*- Do F-SAPT exchange scaling? (ratio of S^\infty to S^2) -*/
         options.add_bool("FISAPT_FSAPT_EXCH_SCALE", true);
+        /*- Algorithm for the three-index contributions to F-SAPT electrostatics,
+        exchange, and induction. DF transforms MO tensors. CUEST_JK builds Coulomb
+        and exchange operators one localized orbital at a time. CUEST_DFMO uses tiled
+        cuEST DFMO integrals for exchange and orbital Coulomb potentials for the other
+        terms. CUEST_DFMO_DIRECT recomputes the three-index integrals for these fragment
+        builds. -*/
+        options.add_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM", "AUTO", "AUTO DF CUEST_JK CUEST_DFMO CUEST_DFMO_DIRECT");
         /*- Do F-SAPT induction scaling? (ratio of HF induction to F-SAPT induction) -*/
         options.add_bool("FISAPT_FSAPT_IND_SCALE", true);
         /*- Do F-SAPT coupled response? In SAPT(DFT) with SAPT_DFT_INDUCTION_TYPE=CPKS this
