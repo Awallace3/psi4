@@ -31,6 +31,8 @@ induction/dispersion remain outside this GPU-XC configuration; these tests use
 delta HF and D4(I) instead.
 """
 
+import contextlib
+
 import numpy as np
 import pytest
 
@@ -263,7 +265,8 @@ _fsapt_mats = ("FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB", "FSAPT_INDBA_
 
 
 def _run_fsapt_hf_extern(use_cuest, *, external_potentials=None, do_fsapt="FISAPT",
-                         fdrop_dir=None, extra_options=None, provider_factory=None):
+                         fdrop_dir=None, extra_options=None, provider_factory=None,
+                         cuda_memory_limit_bytes=None):
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.core.clean_variables()
@@ -294,6 +297,8 @@ def _run_fsapt_hf_extern(use_cuest, *, external_potentials=None, do_fsapt="FISAP
         kw["external_potentials"] = external_potentials
     if provider_factory is not None:
         kw["cuda_provider_factory"] = provider_factory
+    if cuda_memory_limit_bytes is not None:
+        kw["cuda_memory_limit_bytes"] = cuda_memory_limit_bytes
     _, wfn = psi4.energy("sapt(dft)", molecule=mol, return_wfn=True, **kw)
     scalars = {k: psi4.variable(k) for k in _components}
     mats = {k: wfn.variable(k).np.copy() for k in _fsapt_mats} if do_fsapt != "NONE" else {}
@@ -351,14 +356,48 @@ def test_saptdft_cuest_fsapt_hf_integral_direct_and_bounded_vram():
         np.testing.assert_allclose(m_dir[k], m_cpu[k], atol=1e-7, rtol=0)
     assert ex_dir["dispersion"]["producer"]["three_index_integral_direct"] is True
 
-    # 2. Automatic integral-direct plan switch when cached 3-index DF plan exceeds declared VRAM cap.
+    # 2. Up-front memory estimate switches to integral-direct BEFORE SCF when no JK plan
+    #    exists and cached DF exceeds the available VRAM budget, and restores the option after.
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol_dz = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
+    prim_dz = psi4.core.BasisSet.build(mol_dz, "ORBITAL", "aug-cc-pvdz")
+    jkfit_dz = psi4.core.BasisSet.build(mol_dz, "DF_BASIS_SCF", "", "JKFIT", "aug-cc-pvdz", puream=1)
+    est = psi4.core.cuest_estimate_df_plan_memory(prim_dz, jkfit_dz, False, 0.0)
+    assert est["persistent_device_bytes"] > 0 and est["integral_direct_supported"] is True
+    # Set budget below Phase-1 cached peak / 0.80 so up-front estimator selects
+    # CUEST_DF_INTEGRAL_DIRECT=True BEFORE SCF (all stages consistently integral-direct).
+    tight_budget = int(est["persistent_device_bytes"] * 2 + est["temporary_device_bytes"])
+    s_up, m_up, ex_up = _run_fsapt_hf_extern(
+        True, external_potentials=ext,
+        provider_factory=default_cuda_provider_factory,
+        cuda_memory_limit_bytes=tight_budget,
+    )
+    assert not psi4.core.get_global_option("CUEST_DF_INTEGRAL_DIRECT")
+    for k in _components:
+        assert abs(s_up[k] - s_cpu[k]) < 1e-8
+    for k in _fsapt_mats:
+        np.testing.assert_allclose(m_up[k], m_cpu[k], atol=1e-7, rtol=0)
+    assert ex_up["dispersion"]["producer"]["three_index_integral_direct"] is True
+
+    # 2b. On-the-fly switch from cached cuEST DF SCF to integral-direct DFMO is forbidden.
+    @contextlib.contextmanager
+    def mismatched_direct_factory(primary, auxiliary):
+        with default_cuda_provider_factory(primary, auxiliary, integral_direct=True) as prov:
+            yield prov
+
+    with pytest.raises(psi4.ValidationError, match="Cannot switch DF algorithm on the fly"):
+        _run_fsapt_hf_extern(True, external_potentials=ext, provider_factory=mismatched_direct_factory)
+
+    # 2c. DiagnosticPlanOwner never silently switches cached -> integral-direct mid-run.
     psi4.core.clean()
     psi4.core.clean_options()
     mol_tz = psi4.geometry(_water_dimer + "\nsymmetry c1\nno_reorient\nno_com\n")
     prim_tz = psi4.core.BasisSet.build(mol_tz, "ORBITAL", "aug-cc-pvtz")
     rifit_tz = psi4.core.BasisSet.build(mol_tz, "DF_BASIS_MP2", "", "RIFIT", "aug-cc-pvtz", puream=1)
-    with default_cuda_provider_factory(prim_tz, rifit_tz, memory_limit_bytes=48 * 1024**2) as prov_auto:
-        assert prov_auto.report()["three_index_integral_direct"] is True
+    with pytest.raises(MemoryError, match="do not switch mid-run"):
+        with default_cuda_provider_factory(prim_tz, rifit_tz, memory_limit_bytes=48 * 1024**2):
+            pass
 
     # 3. Zero-OO GPU blocked dispersion & VV-free HFResponseOperator match full GPU paths to machine precision.
     from psi4.driver.procrouting.sapt.sapt_fisapt_cuda import HF_FIELDS, HFResponseOperator

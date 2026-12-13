@@ -138,11 +138,87 @@ def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, use_einsums,
     return selected
 
 
+def _select_cuest_df_mode_upfront(
+    sapt_dimer, *, do_disp, do_fsapt, use_cuda_dispersion, memory_limit_bytes=None
+):
+    """Pre-compute cached cuEST DF VRAM requirements BEFORE any SCF/JK plan is built.
+
+    If cached DF will not fit comfortably across all required stages (SCF, Phase 1
+    JKFIT DFMO alongside sapt_jk, and Phase 2 RIFIT DFMO), selects
+    CUEST_DF_INTEGRAL_DIRECT=True up-front so every stage uses integral-direct
+    consistently. Otherwise locks CUEST_DF_INTEGRAL_DIRECT=False up-front so no
+    downstream stage can silently switch mid-run.
+    """
+    if not core.get_global_option("USE_CUEST"):
+        return
+    if (core.get_option("SCF", "CUEST_J_BUILD") != "DF"
+            or core.get_option("SCF", "CUEST_K_BUILD") != "DF"):
+        return
+    if (core.has_global_option_changed("CUEST_DF_INTEGRAL_DIRECT")
+            or core.has_option_changed("SCF", "CUEST_DF_INTEGRAL_DIRECT")):
+        return
+    if core.get_option("SCF", "CUEST_DEVICE_CG"):
+        return
+    if not hasattr(core, "cuest_estimate_df_plan_memory"):
+        return
+    if sapt_dimer.point_group().symbol() != "c1":
+        return
+
+    basis_name = core.get_global_option("BASIS")
+    primary = core.BasisSet.build(sapt_dimer, "ORBITAL", basis_name)
+    jkfit = core.BasisSet.build(
+        sapt_dimer, "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"), "JKFIT", basis_name
+    )
+    if not jkfit.has_puream():
+        return
+    jk_scf = core.cuest_estimate_df_plan_memory(primary, jkfit)
+    if not jk_scf.get("integral_direct_supported") or int(jk_scf.get("free_device_bytes", 0)) <= 0:
+        return
+    avail = int(jk_scf["free_device_bytes"])
+    if memory_limit_bytes is not None:
+        avail = min(avail, int(memory_limit_bytes))
+
+    jk_scf_p = int(jk_scf["persistent_device_bytes"])
+    jk_scf_t = int(jk_scf["temporary_device_bytes"])
+    max_persist = jk_scf_p
+    max_peak = jk_scf_p + jk_scf_t
+
+    if use_cuda_dispersion:
+        if do_fsapt:
+            jk_dfmo = core.cuest_estimate_df_plan_memory(primary, jkfit, False, 0.0)
+            p1_persist = jk_scf_p + int(jk_dfmo["persistent_device_bytes"])
+            p1_peak = p1_persist + int(jk_dfmo["temporary_device_bytes"])
+            max_persist = max(max_persist, p1_persist)
+            max_peak = max(max_peak, p1_peak)
+        if do_disp:
+            rifit = core.BasisSet.build(
+                sapt_dimer, "DF_BASIS_MP2", core.get_option("DFMP2", "DF_BASIS_MP2"), "RIFIT", basis_name
+            )
+            if rifit.has_puream():
+                ri_dfmo = core.cuest_estimate_df_plan_memory(primary, rifit, False, 0.0)
+                p2_persist = int(ri_dfmo["persistent_device_bytes"])
+                p2_peak = p2_persist + int(ri_dfmo["temporary_device_bytes"])
+                max_persist = max(max_persist, p2_persist)
+                max_peak = max(max_peak, p2_peak)
+
+    need_direct = (max_peak > int(0.80 * avail)) or (max_persist > int(0.60 * avail))
+    core.set_global_option("CUEST_DF_INTEGRAL_DIRECT", bool(need_direct))
+    if need_direct:
+        gib = float(1024**3)
+        core.print_out(
+            f"\n   => cuEST DF up-front memory estimate: cached DF needs "
+            f"{max_persist / gib:.2f} GiB persistent ({max_peak / gib:.2f} GiB peak) "
+            f"vs {avail / gib:.2f} GiB available GPU VRAM; "
+            f"selecting CUEST_DF_INTEGRAL_DIRECT=True up-front before SCF <= \n\n"
+        )
+
+
 def run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     """Run SAPT(DFT) while restoring all driver-managed options and timers."""
     optstash = p4util.OptionsState(
         ["DF_INTS_IO"],
         ["SCF_TYPE"],
+        ["CUEST_DF_INTEGRAL_DIRECT"],
         ["SCF", "REFERENCE"],
         ["SCF", "DFT_GRAC_SHIFT"],
         ["SCF", "SAVE_JK"],
@@ -224,6 +300,19 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     cuda_provider_factory = kwargs.pop("cuda_provider_factory", None)
     cuda_dispersion_block_size = kwargs.pop("cuda_dispersion_block_size", 24)
     cuda_dispersion_factor_cache_bytes = kwargs.pop("cuda_dispersion_factor_cache_bytes", 0)
+    cuda_memory_limit_bytes = kwargs.pop("cuda_memory_limit_bytes", None)
+    if cuda_memory_limit_bytes is not None:
+        if isinstance(cuda_memory_limit_bytes, bool) or not isinstance(cuda_memory_limit_bytes, int) or cuda_memory_limit_bytes <= 0:
+            raise ValidationError("cuda_memory_limit_bytes must be a positive integer.")
+        if cuda_provider_factory is None:
+            from .sapt_cuest_integrals import default_cuda_provider_factory
+
+            @contextlib.contextmanager
+            def _bounded_factory(primary, auxiliary, _lim=cuda_memory_limit_bytes):
+                with default_cuda_provider_factory(primary, auxiliary, memory_limit_bytes=_lim) as prov:
+                    yield prov
+
+            cuda_provider_factory = _bounded_factory
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
     do_delta_hf = core.get_option("SAPT", "SAPT_DFT_DO_DHF")
     fsapt_type = core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper()
@@ -447,11 +536,19 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_D4_IE = core.get_option("SAPT", "SAPT_DFT_D4_IE")
     sapt_dft_D3_IE = core.get_option("SAPT", "SAPT_DFT_D3_IE")
     do_dft = sapt_dft_functional != "HF"
-    _automatic_cuda_dispersion(
+    use_cuda_dispersion = _automatic_cuda_dispersion(
         do_dft, do_disp, fsapt_type, einsums_available and use_einsums,
         cuda_provider_factory, kwargs.get("external_potentials"), cuda_dispersion_block_size,
         factor_cache_bytes=cuda_dispersion_factor_cache_bytes)
     _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums)
+    if kwargs.get("jk") is None:
+        _select_cuest_df_mode_upfront(
+            sapt_dimer,
+            do_disp=do_disp and not (sapt_dft_D3_IE or sapt_dft_D4_IE),
+            do_fsapt=do_fsapt,
+            use_cuda_dispersion=use_cuda_dispersion,
+            memory_limit_bytes=cuda_memory_limit_bytes,
+        )
     if shift_only and grac_compute == "NONE":
         raise ValidationError("SAPT_DFT_GRAC_SHIFT_ONLY=true contradicts SAPT_DFT_GRAC_COMPUTE=NONE.")
     if shift_only and not do_dft:

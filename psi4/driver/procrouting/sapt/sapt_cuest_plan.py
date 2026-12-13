@@ -791,10 +791,7 @@ class DiagnosticPlanOwner:
             if want_direct is None:
                 try:
                     from psi4 import core as _p4core
-                    want_direct = bool(
-                        _p4core.get_option("SCF", "CUEST_DF_INTEGRAL_DIRECT")
-                        or _p4core.get_option("FISAPT", "FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO_DIRECT"
-                    )
+                    want_direct = bool(_p4core.get_option("SCF", "CUEST_DF_INTEGRAL_DIRECT"))
                 except Exception:
                     want_direct = False
             dp = self._parameters(5)
@@ -803,37 +800,23 @@ class DiagnosticPlanOwner:
                     self._raw(dp).value, version=self.version, integral_direct=want_direct)
             plan_args = (self._raw(self._context), self._raw(self._primary),
                          self._raw(self._auxiliary), self._raw(self._pairs), self._raw(dp))
-            # In automatic mode on cuEST >= 0.3.0, pre-check whether the cached 3-index DF plan
-            # comfortably fits in single-device VRAM; if not, switch seamlessly to integral-direct
-            # (zero 3-index tensor cached on GPU; DFMO recomputes 3-center integrals on-the-fly).
-            if (not want_direct and self.integral_direct is None
-                    and self.version is not None and tuple(self.version) >= (0, 3, 0)):
-                p_probe, t_probe = _Descriptor(), _Descriptor()
-                self.api.status(
-                    "DF plan cached workspace probe",
-                    native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args, ct.byref(p_probe), ct.byref(t_probe), None),
-                )
-                avail = None
-                if hasattr(self.session, "runtime") and hasattr(self.session.runtime, "cudaMemGetInfo"):
-                    raw_free, _ = self.session.rt(self.session.runtime.cudaMemGetInfo())
-                    avail = int(raw_free)
-                if self.session.limit is not None:
-                    declared = max(0, int(self.session.limit) - int(self.session.live_bytes) - int(self.session.native_bytes))
-                    avail = declared if avail is None else min(avail, declared)
-                p_dev = int(p_probe.device_bytes)
-                t_dev = int(t_probe.device_bytes)
-                if avail is not None and avail > 0 and (p_dev + t_dev > int(0.75 * avail) or p_dev > int(0.45 * avail)):
-                    dp = self._parameters(5)
-                    with self.timings.measure("plan_configuration_direct"):
-                        self.plan_parameters = self.api.configure_df_plan_parameters(
-                            self._raw(dp).value, version=self.version, integral_direct=True)
-                    plan_args = (self._raw(self._context), self._raw(self._primary),
-                                 self._raw(self._auxiliary), self._raw(self._pairs), self._raw(dp))
-            self._plan = self._workspace_object(
-                "DF plan",
-                lambda p, t: native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args, p, t, None),
-                lambda p, t, out: native.cuestDFIntPlanCreate(*plan_args, p, t, out),
-                native.cuestDFIntPlanDestroy)
+            # Never switch cached -> integral-direct on the fly mid-run (mixing cached
+            # cuEST DF SCF with integral-direct DFMO shifts numerics). The choice must be
+            # made up-front before SCF via CUEST_DF_INTEGRAL_DIRECT or the up-front estimator.
+            try:
+                self._plan = self._workspace_object(
+                    "DF plan",
+                    lambda p, t: native.cuestDFIntPlanCreateWorkspaceQuery(*plan_args, p, t, None),
+                    lambda p, t, out: native.cuestDFIntPlanCreate(*plan_args, p, t, out),
+                    native.cuestDFIntPlanDestroy)
+            except MemoryError as err:
+                if not want_direct:
+                    raise MemoryError(
+                        f"{err} (cached cuEST DF plan does not fit in single-device VRAM; "
+                        "do not switch mid-run after a cached cuEST DF SCF — set "
+                        "CUEST_DF_INTEGRAL_DIRECT=True up-front before SCF)"
+                    ) from err
+                raise
             with self.timings.measure("final_synchronize"):
                 self.session.synchronize_device()
             self.built = True

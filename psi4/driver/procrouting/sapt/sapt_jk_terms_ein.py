@@ -2626,6 +2626,22 @@ def dispersion0(cache, dimer_wfn, nfrozen_A=0, nfrozen_B=0, *, block_size=None,
     return result
 
 
+def _check_dfmo_matches_scf_df_mode(provider):
+    """Forbid switching on the fly between cached cuEST DF SCF and integral-direct DFMO."""
+    if (core.get_global_option("USE_CUEST")
+            and core.get_option("SCF", "CUEST_J_BUILD") == "DF"
+            and core.get_option("SCF", "CUEST_K_BUILD") == "DF"):
+        scf_direct = bool(core.get_option("SCF", "CUEST_DF_INTEGRAL_DIRECT"))
+        plan_direct = provider.report().get("three_index_integral_direct")
+        if plan_direct is not None and bool(plan_direct) != scf_direct:
+            from ...p4util.exceptions import ValidationError
+            raise ValidationError(
+                "Cannot switch DF algorithm on the fly between cached cuEST DF SCF and "
+                "integral-direct DFMO (numerics will shift). Set CUEST_DF_INTEGRAL_DIRECT "
+                "up-front before SCF or let the up-front memory check choose it."
+            )
+
+
 def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen_B=0,
                      block_size=24, do_print=True, _localized=None, _return_pairs=False,
                      factor_cache_bytes=0):
@@ -2694,6 +2710,7 @@ def dispersion0_cuda(cache, dimer_wfn, *, provider_factory, nfrozen_A=0, nfrozen
         # its borrowed plan; construction must precede any temporary scope.
         with provider:
             provider.validate_basis(primary, auxiliary)
+            _check_dfmo_matches_scf_df_mode(provider)
             provider.prepare_device_compute()
             with provider.session.scope():
                 spaces,corrections,e = prepare_hf(
@@ -2800,6 +2817,7 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory=None,block_size=2
     with provider_factory(primary,jkfit) as provider:
         with provider:
             provider.validate_basis(primary,jkfit)
+            _check_dfmo_matches_scf_df_mode(provider)
             arrays,data=fragment_terms(
                 provider,rifit,minimal,matrices,energies,xyz,*charges,
                 frozen=frozen,block_size=block_size,scaling=scaling,
@@ -2818,6 +2836,7 @@ def fisapt_cuda(cache,dimer_wfn,wfn_A,wfn_B,*,provider_factory=None,block_size=2
             raise TypeError("Strict owned cuEST DFMO provider required for GPU FISAPT dispersion")
         with ri:
             ri.validate_basis(primary,rifit)
+            _check_dfmo_matches_scf_df_mode(ri)
             ri.prepare_device_compute()
             with ri.session.scope():
                 spaces,corrections,eps=prepare_hf(
