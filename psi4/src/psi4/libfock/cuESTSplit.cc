@@ -94,12 +94,14 @@ std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double thre
 }
 
 void configure_math(Options& options) {
-    if (!options.get_bool("CUEST_MIXED_PRECISION")) {
-        CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE));
-    }
+    // The handle outlives individual JK objects. Always set both directions:
+    // allowing mixed precision must undo native FP64 selected by an earlier build.
+    CHECK_CUEST(cuestSetMathMode(
+        cuest_handle,
+        options.get_bool("CUEST_MIXED_PRECISION") ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
 }
 
-static size_t gridk_workspace_bytes(Options& options) {
+size_t gridk_workspace_bytes(Options& options) {
     const auto mb = options.get_int("CUEST_GRIDK_WORKSPACE_MB");
     if (mb <= 0) throw PSIEXCEPTION("CUEST_GRIDK_WORKSPACE_MB must be positive.");
     return static_cast<size_t>(mb) * size_t(1000000);
@@ -124,15 +126,24 @@ struct Direct final : Operation {
             cuest_directj_plan_ws_ = nullptr;
         }
     }
+    size_t device_bytes() const override {
+        return cuest_directj_plan_ws_ ? cuest_directj_plan_ws_->deviceBufferSizeInBytes : 0;
+    }
     void query(bool symmetric, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
-        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(cuest_handle, cuest_directj_plan_, cuest_directj_params_,
-                                                            desc, 1, d, g));
+        query_batch(symmetric, 1, desc, d, g);
     }
     void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
+        compute_batch(symmetric, 1, 0, scratch, d, g);
+    }
+    void query_batch(bool, size_t count, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
+        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(cuest_handle, cuest_directj_plan_, cuest_directj_params_,
+                                                            desc, count, d, g));
+    }
+    void compute_batch(bool, size_t count, size_t, cuestWorkspace_t* scratch, const double* d, double* g) override {
         // Four-center J sees only the symmetric part of D, so signed and
         // nonsymmetric response densities are passed through unchanged.
         CHECK_CUEST(
-            cuestDirectCoulombCompute(cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, d, g));
+            cuestDirectCoulombCompute(cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, count, d, g));
     }
     void initialize(Options& options) {
         cuestDirectIntPlanParameters_t params = nullptr;
@@ -188,6 +199,7 @@ struct Grid final : Operation {
     cuestOEIntPlan_t cuest_gridk_oeint_plan_ = nullptr;
     cuestWorkspace_t* cuest_gridk_oeint_plan_ws_ = nullptr;
     cuestWorkspaceDescriptor_t variable{};
+    Options* options_ = nullptr;
     ~Grid() override {
         if (cuest_gridk_exchange_params_) {
             cuestParametersDestroy(CUEST_GRIDKSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_gridk_exchange_params_);
@@ -216,27 +228,43 @@ struct Grid final : Operation {
         }
         gridk_grid_.reset();  // only after the plan that references it
     }
+    size_t device_bytes() const override {
+        return (cuest_gridk_plan_ws_ ? cuest_gridk_plan_ws_->deviceBufferSizeInBytes : 0) +
+               (cuest_gridk_oeint_plan_ws_ ? cuest_gridk_oeint_plan_ws_->deviceBufferSizeInBytes : 0);
+    }
     void query(bool symmetric, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
-        if (symmetric) {
-            CHECK_CUEST(cuestGridKSymmetricExchangeComputeWorkspaceQuery(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, desc, 1, d, g));
-        } else {
-            CHECK_CUEST(cuestGridKNonsymmetricExchangeComputeWorkspaceQuery(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, desc, 1, d, g));
-        }
+        query_batch(symmetric, 1, desc, d, g);
     }
     void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
+        compute_batch(symmetric, 1, 0, scratch, d, g);
+    }
+    void query_batch(bool symmetric, size_t count, cuestWorkspaceDescriptor_t* desc, const double* d,
+                     double* g) override {
+        variable.deviceBufferSizeInBytes = gridk_workspace_bytes(*options_);
+        if (symmetric) {
+            CHECK_CUEST(cuestGridKSymmetricExchangeComputeWorkspaceQuery(
+                cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, desc, count, d, g));
+        } else {
+            CHECK_CUEST(cuestGridKNonsymmetricExchangeComputeWorkspaceQuery(
+                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, desc, count, d, g));
+        }
+    }
+    void compute_batch(bool symmetric, size_t count, size_t, cuestWorkspace_t* scratch, const double* d,
+                       double* g) override {
+        variable.deviceBufferSizeInBytes = gridk_workspace_bytes(*options_);
         // Response and SAPT densities are signed and nonsymmetric. Never
         // symmetrize D to reach the cheaper SCF kernel.
         if (symmetric) {
             CHECK_CUEST(cuestGridKSymmetricExchangeCompute(cuest_handle, cuest_gridk_plan_,
-                                                           cuest_gridk_exchange_params_, &variable, scratch, 1, d, g));
+                                                           cuest_gridk_exchange_params_, &variable, scratch, count, d,
+                                                           g));
         } else {
             CHECK_CUEST(cuestGridKNonsymmetricExchangeCompute(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, 1, d, g));
+                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, count, d, g));
         }
     }
     void initialize(Options& options, Exchange exchange, bool fit, int print) {
+        options_ = &options;
         variable.deviceBufferSizeInBytes = gridk_workspace_bytes(options);
         if (!(options.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD") >= 0))
             throw PSIEXCEPTION("CUEST_GRIDK_COLLOCATION_THRESHOLD must be nonnegative.");
@@ -397,7 +425,9 @@ Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::s
 
 void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange, int print) {
     if (type_ == "DFJ")
-        op_ = make_df(pairs, aux, exchange);
+        op_ = make_df(pairs, aux, exchange,
+                      DFOptions{options_.get_double("DF_FITTING_CONDITION"), false,
+                                options_.get_bool("CUEST_MIXED_PRECISION"), false});
     else if (type_ == "DIRECTJ")
         op_ = make_direct(pairs, options_);
     else if (type_ == "GRIDK")
