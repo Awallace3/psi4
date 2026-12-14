@@ -128,7 +128,7 @@ def test_cuest_composite_batch_parity(water, route, mode, do_j, do_k):
 
 
 @pytest.mark.parametrize("route", COMPOSITES)
-@pytest.mark.parametrize("method", ["hf", "pbe0", "wb97x", "lc-wpbe"])
+@pytest.mark.parametrize("method", ["hf", "pbe0", "b3lyp", "wb97x", "lc-wpbe"])
 def test_cuest_composite_scf_parity(water, route, method):
     mol, _, _ = water
     psi4.set_options({"scf_type": route, "save_jk": True, "e_convergence": 1.e-10,
@@ -283,7 +283,7 @@ SCF_ATOL = {"grid_raw": 1.e-5, "grid": 1.e-5}
 # Reference energies are CPU SCF_TYPE PK on the same geometry and basis.
 @pytest.mark.parametrize("k_build", ["grid_raw", "grid"])
 @pytest.mark.parametrize("method,reference", [
-    ("hf", "rhf"), ("hf", "uhf"), ("pbe0", "rks"), ("wb97x", "rks"),
+    ("hf", "rhf"), ("hf", "uhf"), ("pbe0", "rks"), ("b3lyp", "rks"), ("wb97x", "rks"),
 ])
 def test_cuest_directj_gridk_scf_energy(water, method, reference, k_build):
     """Direct-J + Grid-K SCF reproduces the exact-integral (PK) CPU energy."""
