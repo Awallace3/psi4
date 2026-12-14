@@ -1,0 +1,31 @@
+# HCl dimer: one full-system wavefunction, not a counterpoise calculation.
+molecule dimer {
+    0 1
+    Cl   3.516447727679  -0.123608875592  -0.000128501377
+    H    3.314468130212   2.288422433133   0.000644396609
+    Cl  -3.638225458656   0.010527664245  -0.000183303434
+    H   -1.244246703607  -0.366045619680   0.004678961887
+    units bohr
+    symmetry c1
+    no_reorient
+    no_com
+}
+
+set {
+    basis aug-cc-pvdz
+    scf_type df
+    dft_radial_points 99
+    dft_spherical_points 590
+    e_convergence 10
+    d_convergence 10
+}
+
+_, wfn = energy("b3lyp-xdm", molecule=dimer, return_wfn=True)
+c6 = wfn.array_variable("XDM C6 COEFFICIENTS").np
+psi4.core.print_out("\nPair C6 (atomic units)\n")
+for i in range(dimer.natom()):
+    for j in range(i + 1, dimer.natom()):
+        psi4.core.print_out(f"{i+1} {j+1} {c6[i,j]:.9f}\n")
+
+# Reference: postg BJ 0.5294 2.0268 hcl_dimer.molden b3lyp
+psi4.molden(wfn, "hcl_dimer.molden", dovirtual=False)
