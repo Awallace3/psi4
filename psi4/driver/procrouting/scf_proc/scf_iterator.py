@@ -238,15 +238,14 @@ def scf_initialize(self):
         core.print_out("\n  ==> Pre-Iterations <==\n\n")
 
         # force SCF_SUBTYPE to AUTO during SCF guess
-        optstash = p4util.OptionsState(["SCF", "SCF_SUBTYPE"])
-        core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
-
-        core.timer_on("HF: Guess")
-        self.guess()
-        core.timer_off("HF: Guess")
+        with p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]):
+            core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
+            core.timer_on("HF: Guess")
+            try:
+                self.guess()
+            finally:
+                core.timer_off("HF: Guess")
         _t4 = time.perf_counter()
-
-        optstash.restore()
 
         # Print out initial docc/socc/etc data
         if self.get_print():
@@ -1116,6 +1115,9 @@ def _validate_soscf():
     enabled = core.get_option('SCF', 'SOSCF')
 
     if enabled:
+        if core.get_global_option("SCF_TYPE") in ("DFJ+GRIDK", "DIRECTJ+GRIDK"):
+            core.print_out("\nWARNING: SOSCF disabled for cuEST composite JK\n")
+            return False
         if core.get_option('SCF', 'USE_CUEST'):
             core.print_out("\nWARNING: SOSCF disabled because USE_CUEST is enabled\n")
             return False
