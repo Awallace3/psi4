@@ -48,6 +48,11 @@
 #ifdef USING_cuEST
 
 #include <mutex>
+#include <deque>
+#include <charconv>
+#include <cstring>
+#include "psi4/libpsi4util/process.h"
+#include "psi4/liboptions/liboptions.h"
 #include <sstream>
 #include <string>
 
@@ -87,23 +92,16 @@ std::mutex g_cuest_runtime_mutex;
 // Tear down whatever is up, in reverse order of creation, swallowing errors.
 // Used both for the ordinary shutdown path and to unwind a partially completed
 // initialization.
-void cuest_cleanup_noexcept() {
-    if (cuest_handle != 0) {
-        cuestDestroy(cuest_handle);
-        cuest_handle = 0;
-    }
-    if (cusolver_handle != 0) {
-        cusolverDnDestroy(cusolver_handle);
-        cusolver_handle = 0;
-    }
-    if (cublas_handle != 0) {
-        cublasDestroy(cublas_handle);
-        cublas_handle = 0;
-    }
-    if (stream_handle != 0) {
-        cudaStreamDestroy(stream_handle);
-        stream_handle = 0;
-    }
+using cuest_common::DeviceContext;
+std::deque<DeviceContext> contexts;
+std::vector<int> devices;
+bool simulated = false;
+
+void release_context(DeviceContext& ctx) {
+    if (ctx.cuest) cuestDestroy(ctx.cuest);
+    if (ctx.cusolver) cusolverDnDestroy(ctx.cusolver);
+    if (ctx.cublas) cublasDestroy(ctx.cublas);
+    if (ctx.stream) cudaStreamDestroy(ctx.stream);
 }
 
 // Some CUDA status codes mean "this GPU or this node is broken/misprovisioned",
@@ -216,150 +214,139 @@ std::string describe_cuda_device(int device_id, const cudaDeviceProp& props) {
     return desc.str();
 }
 
-// Bring up CUDA/cuBLAS/cuSOLVER/cuEST on the current device. Only ever reached
-// through ensure_cuest_initialized(), i.e. from the first computation that
-// actually wants cuEST -- never at import time.
-void cuest_init() {
-    if (stream_handle != 0) {
-        throw PSIEXCEPTION("Attempting to reinitialize the stream_handle when it hasn't been released\n");
+void discover_devices() {
+    int visible, current;
+    const auto status = cudaGetDeviceCount(&visible);
+    if (status != cudaSuccess)
+        throw PSIEXCEPTION(cuda_failure_message("cuEST requested, but CUDA device discovery failed", status));
+    if (!visible) throw PSIEXCEPTION("cuEST requested, but no CUDA-capable GPU was found.");
+    CHECK_CUDA(cudaGetDevice(&current));
+    std::vector<int> eligible;
+    if (const char* value = std::getenv("PSI4_CUEST_SIMULATE_GPUS")) {
+        int count = 0;
+        const char* end = value + std::strlen(value);
+        auto parsed = std::from_chars(value, end, count);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || count < 2)
+            throw PSIEXCEPTION("PSI4_CUEST_SIMULATE_GPUS must be an integer >= 2");
+        cudaDeviceProp props;
+        CHECK_CUDA(cudaGetDeviceProperties(&props, 0));
+        if (props.major >= 8) eligible.assign(count, 0);
+        simulated = true;
+    } else {
+        for (int i = 0; i < visible; ++i) {
+            int id = (current + i) % visible;
+            cudaDeviceProp props;
+            CHECK_CUDA(cudaGetDeviceProperties(&props, id));
+            if (props.major >= 8) eligible.push_back(id);
+        }
     }
-    if (cublas_handle != 0) {
-        throw PSIEXCEPTION("Attempting to reinitialize the cublas_handle when it hasn't been released\n");
-    }
-    if (cusolver_handle != 0) {
-        throw PSIEXCEPTION("Attempting to reinitialize the cusolver_handle when it hasn't been released\n");
-    }
-    if (cuest_handle != 0) {
-        throw PSIEXCEPTION("Attempting to reinitialize the cuEST module when it hasn't been released\n");
-    }
+    if (eligible.empty()) throw PSIEXCEPTION("cuEST requires an NVIDIA GPU with compute capability 8.0 or higher.");
+    devices.swap(eligible);
+}
 
-    int device_count = 0;
-    cudaError_t cuda_err = cudaGetDeviceCount(&device_count);
-    if (cuda_err != cudaSuccess) {
-        throw PSIEXCEPTION(cuda_failure_message("cuEST requested, but CUDA device discovery failed", cuda_err));
-    }
-    if (device_count == 0) {
-        throw PSIEXCEPTION("cuEST requested, but no CUDA-capable GPU was found.");
-    }
-
-    int device_id = 0;
-    cuda_err = cudaGetDevice(&device_id);
-    if (cuda_err != cudaSuccess) {
-        throw PSIEXCEPTION(cuda_failure_message("cuEST requested, but cudaGetDevice failed", cuda_err));
-    }
-    if (device_id < 0 || device_id >= device_count) {
-        throw PSIEXCEPTION("cuEST requested, but CUDA reported an invalid active device.");
-    }
-
+void initialize_context(DeviceContext& ctx) {
     cudaDeviceProp props;
-    cuda_err = cudaGetDeviceProperties(&props, device_id);
-    if (cuda_err != cudaSuccess) {
-        throw PSIEXCEPTION(cuda_failure_message("cuEST requested, but cudaGetDeviceProperties failed", cuda_err));
-    }
-    if (props.major < 8) {
-        std::ostringstream msg;
-        msg << "cuEST requires an NVIDIA GPU with compute capability 8.0 or higher; device " << device_id << " ("
-            << props.name << ") has compute capability " << props.major << "." << props.minor << ".";
-        throw PSIEXCEPTION(msg.str());
-    }
-
-    // Unlike the failure paths above, nothing previously reported which GPU
-    // was actually selected on success. On a multi-GPU node this is the only
-    // thing that tells a user (short of externally polling nvidia-smi) which
-    // physical device cuEST landed on -- e.g. via CUDA_VISIBLE_DEVICES/the
-    // job scheduler, cuEST always uses whichever is "the current device"
-    // (logical index 0 by default) and never scans device_count for others.
-    outfile->Printf("  cuEST initializing on GPU device %d of %d visible (%s), compute capability %d.%d\n",
-                    device_id, device_count, props.name, props.major, props.minor);
-
-    // Everything below this point can fail partway through (CUDA, cuBLAS,
-    // cuSOLVER, or cuEST's own CHECK_CUEST-wrapped calls). Any such failure
-    // must not leave stream_handle/cublas_handle/cusolver_handle non-null
-    // while cuest_handle stays null -- that combination would permanently
-    // "poison" cuest_init() for the rest of the process, since the
-    // reinitialize guards at the top of this function would trip on the very
-    // next attempt even after what may have been a transient failure.
+    CHECK_CUDA(cudaGetDeviceProperties(&props, ctx.device_id));
+    const auto desc = describe_cuda_device(ctx.device_id, props);
+    const auto status = cudaStreamCreate(&ctx.stream);
+    if (status != cudaSuccess) throw PSIEXCEPTION(cuda_failure_message("cudaStreamCreate failed", status, desc));
+    CHECK_CUBLAS(cublasCreate(&ctx.cublas));
+    CHECK_CUSOLVER(cusolverDnCreate(&ctx.cusolver));
+    CHECK_CUBLAS(cublasSetStream(ctx.cublas, ctx.stream));
+    CHECK_CUSOLVER(cusolverDnSetStream(ctx.cusolver, ctx.stream));
+    cuestHandleParameters_t params{};
+    CHECK_CUEST(cuestParametersCreate(CUEST_HANDLE_PARAMETERS, &params));
     try {
-        // First call that actually establishes a CUDA context on the device, so
-        // this is where a sick GPU (bad ECC, exclusive-mode contention, driver
-        // mismatch) reveals itself -- the pure query calls above can all succeed
-        // on hardware that can no longer run anything.
-        cudaError_t stream_err = cudaStreamCreate(&stream_handle);
-        if (stream_err != cudaSuccess) {
-            throw PSIEXCEPTION(cuda_failure_message("cudaStreamCreate failed in cuest_init", stream_err,
-                                                    describe_cuda_device(device_id, props)));
-        }
-        cublasStatus_t cublas_status = cublasCreate(&cublas_handle);
-        if (cublas_status != CUBLAS_STATUS_SUCCESS) {
-            throw PSIEXCEPTION("cublasCreate failed in cuest_init");
-        }
-
-        cusolverStatus_t cusolver_status = cusolverDnCreate(&cusolver_handle);
-        if (cusolver_status != CUSOLVER_STATUS_SUCCESS) {
-            throw PSIEXCEPTION("cusolverDnCreate failed in cuest_init");
-        }
-        cublasSetStream(cublas_handle, stream_handle);
-        cusolverDnSetStream(cusolver_handle, stream_handle);
-        // Declare & create the cuEST parameters and handle with reasonable defaults. Destroy param promptly.
-        cuestHandleParameters_t handle_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_HANDLE_PARAMETERS, &handle_parameters));
-        CHECK_CUEST(cuestParametersConfigure(
-            CUEST_HANDLE_PARAMETERS,
-            handle_parameters,
-            CUEST_HANDLE_PARAMETERS_CUDASTREAM,
-            &stream_handle,
-            sizeof(stream_handle)
-        ));
-        CHECK_CUEST(cuestParametersConfigure(
-            CUEST_HANDLE_PARAMETERS,
-            handle_parameters,
-            CUEST_HANDLE_PARAMETERS_CUBLAS,
-            &cublas_handle,
-            sizeof(cublas_handle)
-        ));
-        CHECK_CUEST(cuestParametersConfigure(
-            CUEST_HANDLE_PARAMETERS,
-            handle_parameters,
-            CUEST_HANDLE_PARAMETERS_CUSOLVER,
-            &cusolver_handle,
-            sizeof(cusolver_handle)
-        ));
-        CHECK_CUEST(cuestCreate(handle_parameters, &cuest_handle));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_HANDLE_PARAMETERS, handle_parameters));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_HANDLE_PARAMETERS, params, CUEST_HANDLE_PARAMETERS_CUDASTREAM,
+                                             &ctx.stream, sizeof(ctx.stream)));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_HANDLE_PARAMETERS, params, CUEST_HANDLE_PARAMETERS_CUBLAS,
+                                             &ctx.cublas, sizeof(ctx.cublas)));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_HANDLE_PARAMETERS, params, CUEST_HANDLE_PARAMETERS_CUSOLVER,
+                                             &ctx.cusolver, sizeof(ctx.cusolver)));
+        CHECK_CUEST(cuestCreate(params, &ctx.cuest));
     } catch (...) {
-        cuest_cleanup_noexcept();
+        cuestParametersDestroy(CUEST_HANDLE_PARAMETERS, params);
         throw;
     }
+    CHECK_CUEST(cuestParametersDestroy(CUEST_HANDLE_PARAMETERS, params));
+    outfile->Printf("  cuEST slot %d: GPU %s, CC %d.%d%s\n", ctx.slot_index, desc.c_str(),
+                    props.major, props.minor, simulated ? " (simulated slots)" : "");
 }
-
 }  // namespace
 
-namespace psi {
-
-namespace cuest_common {
-
-// Declared in libfock/cuESTCommon.h and called from every cuEST entry point.
-void ensure_cuest_initialized() {
+namespace psi::cuest_common {
+int ensure_cuest_multigpu_initialized(int requested) {
+    if (requested < 0) throw PSIEXCEPTION("CUEST_NUM_GPUS must be nonnegative");
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
-    if (cuest_handle == 0) {
-        cuest_init();
+    if (devices.empty()) discover_devices();
+    int count = devices.size();
+    if (requested) count = std::min(count, requested);
+    while (static_cast<int>(contexts.size()) < count) {
+        int slot = contexts.size();
+        ScopedCudaDevice device(devices[slot]);
+        contexts.push_back({devices[slot], slot});
+        auto& ctx = contexts.back();
+        try {
+            initialize_context(ctx);
+        } catch (...) {
+            release_context(ctx);
+            contexts.pop_back();
+            throw;
+        }
+        if (!slot) {
+            cuest_handle = ctx.cuest;
+            stream_handle = ctx.stream;
+            cublas_handle = ctx.cublas;
+            cusolver_handle = ctx.cusolver;
+        }
+    }
+    // Legacy callers use slot zero's handles with implicit current-device allocations.
+    CHECK_CUDA(cudaSetDevice(devices.front()));
+    return count;
+}
+
+void ensure_cuest_initialized() {
+    ensure_cuest_multigpu_initialized(Process::environment.options.get_int("CUEST_NUM_GPUS"));
+}
+
+int active_device_count(const Options& options) {
+    return ensure_cuest_multigpu_initialized(options.get_int("CUEST_NUM_GPUS"));
+}
+
+int num_devices() {
+    std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
+    return contexts.size();
+}
+
+const DeviceContext& device_context(int slot) {
+    std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
+    return contexts.at(slot);
+}
+
+void configure_math_mode(bool mixed_precision) {
+    if (!cuest_handle) ensure_cuest_initialized();
+    std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
+    for (auto& ctx : contexts) {
+        ScopedCudaDevice device(ctx.device_id);
+        CHECK_CUEST(cuestSetMathMode(ctx.cuest, mixed_precision ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
     }
 }
+}  // namespace psi::cuest_common
 
-}  // namespace cuest_common
-
-namespace cuest_runtime {
-
+namespace psi::cuest_runtime {
 void shutdown() {
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
-    // No-op when cuEST was never brought up: a machine without a GPU, or a run
-    // that simply never asked for cuEST, ends here with all four handles still
-    // zero.
-    if (cuest_handle == 0) return;
-    cuest_cleanup_noexcept();
+    for (auto& ctx : contexts) {
+        cuest_common::ScopedCudaDevice device(ctx.device_id);
+        release_context(ctx);
+    }
+    contexts.clear();
+    devices.clear();
+    simulated = false;
+    cuest_handle = nullptr;
+    cublas_handle = nullptr;
+    cusolver_handle = nullptr;
+    stream_handle = nullptr;
 }
-
-}  // namespace cuest_runtime
-}  // namespace psi
-
-#endif  // USING_cuEST
+}  // namespace psi::cuest_runtime
+#endif

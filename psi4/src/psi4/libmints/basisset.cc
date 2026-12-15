@@ -129,10 +129,6 @@ BasisSet::BasisSet() {
     target_ = "(Empty Basis Set)";
     shells_[0] = GaussianShell(Gaussian, 0, nprimitive_, uoriginal_coefficients_.data(), ucoefficients_.data(),
                                uerd_coefficients_.data(), uexponents_.data(), GaussianType(0), 0, xyz_.data(), 0);
-#ifdef USING_cuEST
-    cuest_basis_ = nullptr;
-    cuest_basis_ws_ptr_ = nullptr;
-#endif
 }
 
 BasisSet::~BasisSet() {
@@ -632,10 +628,6 @@ BasisSet::BasisSet(const std::string &basistype, SharedMolecule mol,
                    std::map<std::string, std::map<std::string, std::vector<ShellInfo>>> &shell_map,
                    std::map<std::string, std::map<std::string, std::vector<ShellInfo>>> &ecp_shell_map)
     : name_(basistype), molecule_(mol) {
-#ifdef USING_cuEST
-    cuest_basis_ = nullptr;
-    cuest_basis_ws_ptr_ = nullptr;
-#endif
 
     // Singletons
     initialize_singletons();
@@ -1309,25 +1301,40 @@ void BasisSet::negative_gaussian_normalization_to_coefficients() {
 }
 
 #ifdef USING_cuEST
-cuestAOBasis_t BasisSet::cuest_basis()
-{
-    if (cuest_basis_ == nullptr) {
-        cuest_common::ensure_cuest_initialized();
-        cuest_initialize();
+struct BasisSet::CuestBasis {
+    int device;
+    cuestAOBasis_t handle{};
+    cuest_common::WorkspacePtr workspace;
+    explicit CuestBasis(int device) : device(device) {}
+    ~CuestBasis() {
+        cuest_common::ScopedCudaDevice guard(device);
+        if (handle) cuestAOBasisDestroy(handle);
+        workspace.reset();
     }
-    return cuest_basis_;
-}
+};
 
-void BasisSet::cuest_initialize()
-{
-    cuest_common::ensure_cuest_initialized();
-
+cuestAOBasis_t BasisSet::cuest_basis(int slot) {
+    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
+    if (slot >= 0 && static_cast<size_t>(slot) < cuest_bases_.size() && cuest_bases_[slot])
+        return cuest_bases_[slot]->handle;
+    if (slot == 0) cuest_common::ensure_cuest_initialized();
+    const auto& ctx = cuest_common::device_context(slot);
+    cuest_common::ScopedCudaDevice guard(ctx.device_id);
+    auto basis = std::make_shared<CuestBasis>(ctx.device_id);
     int natom = molecule_->natom();
 
     cuestAOShellParameters_t shell_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOSHELL_PARAMETERS, reinterpret_cast<void**>(&shell_params)));
 
-    std::vector<cuestAOShell_t> shells_out;
+    struct Shells {
+        cuestAOShellParameters_t params;
+        std::vector<cuestAOShell_t> values;
+        ~Shells() {
+            for (auto shell : values) cuestAOShellDestroy(shell);
+            cuestParametersDestroy(CUEST_AOSHELL_PARAMETERS, params);
+        }
+    } shells{shell_params, {}};
+    shells.values.reserve(nshell());
     std::vector<uint64_t> shells_per_atom(natom);
 
     for (int A = 0; A < natom; A++) {
@@ -1337,48 +1344,37 @@ void BasisSet::cuest_initialize()
             int shell_idx = shell_on_center(A, Q);
             const GaussianShell& gshell = shell(shell_idx);
             cuestAOShell_t cuest_shell;
-            CHECK_CUEST(cuestAOShellCreate(cuest_handle, gshell.is_pure() ? 1 : 0,
+            CHECK_CUEST(cuestAOShellCreate(ctx.cuest, gshell.is_pure() ? 1 : 0,
                                            static_cast<uint64_t>(gshell.am()),
                                            static_cast<uint64_t>(gshell.nprimitive()),
                                            gshell.exps(), gshell.coefs(), shell_params, &cuest_shell));
-            shells_out.push_back(cuest_shell);
+            shells.values.push_back(cuest_shell);
         }
     }
-    cuestParametersDestroy(CUEST_AOSHELL_PARAMETERS, shell_params);
+
 
     cuestAOBasisParameters_t basis_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOBASIS_PARAMETERS, reinterpret_cast<void**>(&basis_params)));
 
-    cuestWorkspaceDescriptor_t* persistentWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    cuestWorkspaceDescriptor_t* temporaryWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-
-    CHECK_CUEST(cuestAOBasisCreateWorkspaceQuery(cuest_handle, static_cast<uint64_t>(natom),
-        shells_per_atom.data(), shells_out.data(), basis_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
-
-    cuest_basis_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
-    cuestWorkspace_t* temporaryBasisWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-    CHECK_CUEST(cuestAOBasisCreate(cuest_handle, static_cast<uint64_t>(natom),
-        shells_per_atom.data(), shells_out.data(), basis_params, cuest_basis_ws_ptr_, temporaryBasisWorkspace, &cuest_basis_));
-
-    cuest_common::freeWorkspace(temporaryBasisWorkspace);
-    cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params);
-
-    free(persistentWorkspaceDescriptor);
-    free(temporaryWorkspaceDescriptor);
-
-    for (auto& s : shells_out) cuestAOShellDestroy(s);
+    try {
+        cuestWorkspaceDescriptor_t persistent{}, temporary{};
+        CHECK_CUEST(cuestAOBasisCreateWorkspaceQuery(ctx.cuest, natom, shells_per_atom.data(), shells.values.data(),
+                                                     basis_params, &persistent, &temporary, nullptr));
+        basis->workspace = cuest_common::allocateWorkspaceSafe(persistent);
+        auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
+        CHECK_CUEST(cuestAOBasisCreate(ctx.cuest, natom, shells_per_atom.data(), shells.values.data(), basis_params,
+                                       basis->workspace.get(), scratch.get(), &basis->handle));
+    } catch (...) {
+        cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params);
+        throw;
+    }
+    CHECK_CUEST(cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params));
+    if (cuest_bases_.size() <= slot) cuest_bases_.resize(slot + 1);
+    cuest_bases_[slot] = basis;
+    return basis->handle;
 }
 
-void BasisSet::cuest_finalize()
-{
-    if (cuest_basis_ != nullptr) {
-        cuestAOBasisDestroy(cuest_basis_);
-        cuest_basis_ = nullptr;
-    }
-    if (cuest_basis_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_basis_ws_ptr_);
-        cuest_basis_ws_ptr_ = nullptr;
-    }
+void BasisSet::cuest_finalize() {
+    cuest_bases_.clear();
 }
 #endif

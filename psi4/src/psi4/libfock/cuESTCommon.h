@@ -45,15 +45,31 @@
 
 #include <cstdlib>
 #include <memory>
+#include <future>
 #include <sstream>
 #include <vector>
 
 extern cuestHandle_t cuest_handle;
 
 namespace psi {
+class Options;
 namespace cuest_common {
 
+struct DeviceContext {
+    int device_id;
+    int slot_index;
+    cudaStream_t stream{};
+    cublasHandle_t cublas{};
+    cusolverDnHandle_t cusolver{};
+    cuestHandle_t cuest{};
+};
+
 void ensure_cuest_initialized();
+int ensure_cuest_multigpu_initialized(int requested_gpus);
+int num_devices();
+const DeviceContext& device_context(int slot);
+int active_device_count(const Options& options);
+void configure_math_mode(bool mixed_precision);
 
 inline void check_cuda(cudaError_t status, const char* func) {
     if (status != cudaSuccess) {
@@ -92,15 +108,39 @@ inline void check_cusolver(cusolverStatus_t status, const char* func) {
 #define CHECK_CUEST(call) ::psi::cuest_common::check_cuest((call), #call)
 #define CHECK_CUSOLVER(call) ::psi::cuest_common::check_cusolver((call), #call)
 
-inline bool device_memory(size_t* free_bytes, size_t* total_bytes) {
-    return cudaMemGetInfo(free_bytes, total_bytes) == cudaSuccess;
+class ScopedCudaDevice {
+    int restore_ = -1;
+   public:
+    explicit ScopedCudaDevice(int device) {
+        if (device < 0) return;
+        int current;
+        CHECK_CUDA(cudaGetDevice(&current));
+        if (current != device) {
+            CHECK_CUDA(cudaSetDevice(device));
+            restore_ = current;
+        }
+    }
+    ~ScopedCudaDevice() { if (restore_ >= 0) cudaSetDevice(restore_); }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
+// Every future joins on destruction, including when another worker throws.
+template <typename Work>
+void parallel_slots(int count, Work work) {
+    std::vector<std::future<void>> workers;
+    for (int slot = 0; slot < count; ++slot) {
+        workers.emplace_back(std::async(std::launch::async, [&, slot] {
+            ScopedCudaDevice device(device_context(slot).device_id);
+            work(slot);
+        }));
+    }
+    for (auto& worker : workers) worker.get();
 }
 
-inline void configure_math_mode(bool mixed_precision) {
-    ensure_cuest_initialized();
-    CHECK_CUEST(cuestSetMathMode(
-        cuest_handle,
-        mixed_precision ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
+inline bool device_memory(size_t* free_bytes, size_t* total_bytes, int device_id = -1) {
+    ScopedCudaDevice device(device_id);
+    return cudaMemGetInfo(free_bytes, total_bytes) == cudaSuccess;
 }
 
 inline bool releaseWorkspaceNoexcept(cuestWorkspace_t* workspace) noexcept {
@@ -126,7 +166,8 @@ using WorkspacePtr = std::unique_ptr<cuestWorkspace_t, WorkspaceDeleter>;
 
 inline WorkspacePtr allocateWorkspaceSafe(const cuestWorkspaceDescriptor_t& desc,
                                           size_t max_device_bytes = 0,
-                                          const char* label = "cuEST workspace") {
+                                          const char* label = "cuEST workspace", int device_id = -1) {
+    ScopedCudaDevice device(device_id);
     if (max_device_bytes > 0 && desc.deviceBufferSizeInBytes > max_device_bytes) {
         std::ostringstream msg;
         msg << label << " requires " << desc.deviceBufferSizeInBytes
@@ -170,76 +211,13 @@ inline WorkspacePtr allocateWorkspaceSafe(const cuestWorkspaceDescriptor_t& desc
     return workspace;
 }
 
-inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* workspaceDescriptor)
-{
-    /* Check that a valid workspace descriptor has been provided. */
-    if (workspaceDescriptor == NULL) {
-        fprintf(stderr, "Invalid argument: workspaceDescriptor must not be NULL\n");
-        exit(EXIT_FAILURE);
-    }
-
-    /* Allocate the workspace structure. */
-    cuestWorkspace_t* workspace = (cuestWorkspace_t*) malloc(sizeof(cuestWorkspace_t));
-    if (!workspace) {
-        fprintf(stderr, "Failed to allocate cuestWorkspace_t struct\n");
-        exit(EXIT_FAILURE);
-    }
-
-    /* Set the length of the host and device buffers. */
-    workspace->hostBufferSizeInBytes   = workspaceDescriptor->hostBufferSizeInBytes;
-    workspace->deviceBufferSizeInBytes = workspaceDescriptor->deviceBufferSizeInBytes;
-    workspace->hostBuffer              = (uintptr_t) NULL;
-    workspace->deviceBuffer            = (uintptr_t) NULL;
-
-    /* Allocate the host buffer if the size is non-zero. */
-    if (workspace->hostBufferSizeInBytes) {
-        void* hostPtr = (void*) malloc(workspace->hostBufferSizeInBytes);
-        if (!hostPtr) {
-            fprintf(stderr, "Failed to allocate host buffer\n");
-            free(workspace);
-            exit(EXIT_FAILURE);
-        }
-        workspace->hostBuffer = (uintptr_t) hostPtr;
-    }
-
-    /* Allocate the device buffer if the size is non-zero. */
-    if (workspace->deviceBufferSizeInBytes) {
-        void* devicePtr = NULL;
-        cudaError_t err = cudaMalloc(&devicePtr, workspace->deviceBufferSizeInBytes);
-        if (err != cudaSuccess) {
-            fprintf(stderr, "Failed to allocate device buffer: %s\n", cudaGetErrorString(err));
-            if (workspace->hostBuffer) free((void*) workspace->hostBuffer);
-            free(workspace);
-            exit(EXIT_FAILURE);
-        }
-        workspace->deviceBuffer = (uintptr_t) devicePtr;
-    }
-
-    /* Return the fully allocated workspace. */
-    return workspace;
+inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* desc, int device_id = -1) {
+    if (!desc) throw PSIEXCEPTION("Missing cuEST workspace descriptor");
+    return allocateWorkspaceSafe(*desc, 0, "cuEST workspace", device_id).release();
 }
 
-inline void freeWorkspace(cuestWorkspace_t* workspace)
-{
-    if (!workspace) return;
-
-    /* Free the host buffer if it is not NULL. */
-    if (workspace->hostBuffer) {
-        free((void*) workspace->hostBuffer);
-    }
-
-    /* Free the device buffer if it is not NULL. */
-    if (workspace->deviceBuffer) {
-        cudaError_t err = cudaFree((void*) workspace->deviceBuffer);
-        if (err != cudaSuccess) {
-            fprintf(stderr, "cudaFree failed: %s\n", cudaGetErrorString(err));
-            free(workspace);
-            exit(EXIT_FAILURE);
-        }
-    }
-
-    /* Free the workspace structure. */
-    free(workspace);
+inline void freeWorkspace(cuestWorkspace_t* workspace) {
+    releaseWorkspaceNoexcept(workspace);
 }
 
 }  // namespace cuest_common

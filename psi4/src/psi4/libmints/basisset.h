@@ -51,6 +51,7 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include <mutex>
 #endif
 
 namespace libint2 {
@@ -179,14 +180,14 @@ class PSI_API BasisSet {
 
 #ifdef USING_cuEST
    protected:
-    cuestAOBasis_t cuest_basis_;
-    cuestWorkspace_t* cuest_basis_ws_ptr_;
+    struct CuestBasis;
+    std::vector<std::shared_ptr<CuestBasis>> cuest_bases_;
+    std::mutex cuest_basis_mutex_;
 
-    void cuest_initialize();
     void cuest_finalize();
 
    public:
-    cuestAOBasis_t cuest_basis();
+    cuestAOBasis_t cuest_basis(int slot = 0);
 #endif
 
    public:
