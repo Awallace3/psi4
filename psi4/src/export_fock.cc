@@ -28,6 +28,9 @@
 
 #include "psi4/pybind11.h"
 
+#ifdef USING_cuEST
+#include "psi4/lib3index/cuESTMOInts.h"
+#endif
 #include "psi4/libfock/jk.h"
 #include "psi4/libfock/soscf.h"
 #include "psi4/lib3index/denominator.h"
@@ -46,6 +49,42 @@ namespace py = pybind11;
 using namespace pybind11::literals;
 
 void export_fock(py::module &m) {
+#ifdef USING_cuEST
+    m.def("cuest_device_count", [] { return cuest_common::active_device_count(Process::environment.options); },
+          "Initialize cuEST and return the number of active slots after applying CUEST_NUM_GPUS.");
+    m.def("_cuest_take_parallel_slots", [] { return std::exchange(cuest_common::last_parallel_slots, 0); });
+    m.def("cuest_mo_integrals", [](std::shared_ptr<BasisSet> basis, std::shared_ptr<BasisSet> aux,
+                                   const Matrix& left, const Matrix& right) {
+        if (!basis || !aux || left.nirrep() != 1 || right.nirrep() != 1 ||
+            left.nrow() != basis->nbf() || right.nrow() != basis->nbf() ||
+            !left.ncol() || !right.ncol() || !aux->nbf())
+            throw PSIEXCEPTION("cuest_mo_integrals requires nonempty AO coefficient matrices and auxiliary basis.");
+        auto& options = Process::environment.options;
+        const int count = cuest_common::active_device_count(options);
+        const size_t nl = left.ncol(), nr = right.ncol();
+        auto result = std::make_shared<Matrix>("B(Q|lr)", aux->nbf(), nl * nr);
+        const size_t bytes = sizeof(double) * aux->nbf() * nl * nr;
+        auto buffer = cuest_common::allocateWorkspaceSafe({0, bytes});
+        auto out = reinterpret_cast<double*>(buffer->deviceBuffer);
+        auto l = left.transpose(), r = right.transpose();
+        if (count > 1 && nl > 1) {
+            cuESTMOInts::compute_sharded(basis, aux, options, nl, nr, l->get_pointer(), r->get_pointer(), out);
+        } else {
+            cuESTMOInts plan(basis, aux, options);
+            auto upload = [](const SharedMatrix& c) {
+                auto buf = cuest_common::allocateWorkspaceSafe({0, sizeof(double) * c->size()});
+                CHECK_CUDA(cudaMemcpy(reinterpret_cast<void*>(buf->deviceBuffer), c->get_pointer(),
+                                      buf->deviceBufferSizeInBytes, cudaMemcpyHostToDevice));
+                return buf;
+            };
+            auto dl = upload(l), dr = upload(r);
+            plan.compute_3c_ints({nl}, {nr}, reinterpret_cast<double*>(dl->deviceBuffer),
+                                 reinterpret_cast<double*>(dr->deviceBuffer), out);
+        }
+        CHECK_CUDA(cudaMemcpy(result->get_pointer(), out, bytes, cudaMemcpyDeviceToHost));
+        return result;
+    }, "Fitted cuEST integrals as [Q, left * nright + right] for two [AO, orbital] matrices.");
+#endif
     py::class_<JK, std::shared_ptr<JK>>(m, "JK", "docstring")
         .def_static("build_JK",
                     [](std::shared_ptr<BasisSet> basis, std::shared_ptr<BasisSet> aux) {

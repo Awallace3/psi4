@@ -125,6 +125,10 @@ class ScopedCudaDevice {
     ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
 };
 
+// Diagnostics for a completed dispatch on the calling thread. Single-device
+// paths do not enter the dispatcher or update the counter.
+inline thread_local int last_parallel_slots = 0;
+
 // Every future joins on destruction, including when another worker throws.
 template <typename Work>
 void parallel_slots(int count, Work work) {
@@ -136,6 +140,7 @@ void parallel_slots(int count, Work work) {
         }));
     }
     for (auto& worker : workers) worker.get();
+    last_parallel_slots = count;
 }
 
 inline bool device_memory(size_t* free_bytes, size_t* total_bytes, int device_id = -1) {
