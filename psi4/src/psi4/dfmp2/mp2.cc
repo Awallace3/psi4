@@ -1033,6 +1033,18 @@ void RDFMP2::form_Bia_cuest() {
 
     cuest_common::print_memory_header();
 
+    if (cuest_common::active_device_count(options_) > 1 && naocc > 1) {
+        auto left = Caocc_->transpose();
+        auto right = Cavir_->transpose();
+        auto buffer = cuest_common::allocateWorkspaceSafe({0, sizeof(double) * naux * naocc * navir});
+        auto result = reinterpret_cast<double*>(buffer->deviceBuffer);
+        cuESTMOInts::compute_sharded(basisset_, ribasis_, options_, naocc, navir, left->get_pointer(),
+                                     right->get_pointer(), result);
+        Bia_ = result;
+        buffer->deviceBuffer = 0;  // Transfer ownership to RDFMP2.
+        return;
+    }
+
     // Most likely to OOM here (DFIntPlanCreate) if NOT using integral direct
     cuESTMOInts mo_ints(basisset_, ribasis_, options_);
 

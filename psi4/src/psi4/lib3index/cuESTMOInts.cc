@@ -106,9 +106,11 @@ void cuest_moints_check_plan_budget(const char* step, size_t already_held, size_
 }  // namespace
 
 cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                         size_t max_device_bytes, double pq_threshold_override)
+                         size_t max_device_bytes, double pq_threshold_override, int slot)
     : primary_(primary),
       auxiliary_(auxiliary),
+      slot_(slot),
+      ctx_((cuest_common::active_device_count(options), cuest_common::device_context(slot))),
       pq_threshold_(1.0E-14),
       condition_(1.0E-12),
       integral_direct_(false),
@@ -125,6 +127,7 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     pq_threshold_ = (pq_threshold_override >= 0.0) ? pq_threshold_override : options.get_double("INTS_TOLERANCE");
     integral_direct_ = options.get_bool("CUEST_INTS_DIRECT");
     condition_ = options.get_double("DF_FITTING_CONDITION");
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     try {
         common_init();
     } catch (...) {
@@ -134,6 +137,7 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
 }
 
 void cuESTMOInts::destroy_cuest_objects() noexcept {
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     if (cuest_df_plan_) {
         cuestDFIntPlanDestroy(cuest_df_plan_);
         cuest_df_plan_ = nullptr;
@@ -150,12 +154,11 @@ void cuESTMOInts::destroy_cuest_objects() noexcept {
 cuESTMOInts::~cuESTMOInts() noexcept { destroy_cuest_objects(); }
 
 void cuESTMOInts::common_init() {
-    cuest_common::ensure_cuest_initialized();
-    cuest_common::configure_math_mode(mixed_precision_);
+    CHECK_CUEST(cuestSetMathMode(ctx_.cuest, mixed_precision_ ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
 
     // basis handles
-    cuest_primary_basis_ = primary_->cuest_basis();
-    cuest_auxiliary_basis_ = auxiliary_->cuest_basis();
+    cuest_primary_basis_ = primary_->cuest_basis(slot_);
+    cuest_auxiliary_basis_ = auxiliary_->cuest_basis(slot_);
 
     cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor{};
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor{};
@@ -167,7 +170,7 @@ void cuESTMOInts::common_init() {
     cuESTMOIntsParamGuard<cuestAOPairListParameters_t> pair_params(CUEST_AOPAIRLIST_PARAMETERS);
 
     CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(
-        cuest_handle,
+        ctx_.cuest,
         cuest_primary_basis_,
         static_cast<uint64_t>(natom),
         mol->geometry().pointer()[0],
@@ -189,7 +192,7 @@ void cuESTMOInts::common_init() {
             temporaryWorkspaceDescriptor, max_device_bytes_, "cuEST AO pair list scratch");
 
         CHECK_CUEST(cuestAOPairListCreate(
-            cuest_handle,
+            ctx_.cuest,
             cuest_primary_basis_,
             static_cast<uint64_t>(natom),
             mol->geometry().pointer()[0],
@@ -239,7 +242,7 @@ void cuESTMOInts::common_init() {
     persistentWorkspaceDescriptor = {};
     temporaryWorkspaceDescriptor = {};
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(
-        cuest_handle,
+        ctx_.cuest,
         cuest_primary_basis_,
         cuest_auxiliary_basis_,
         cuest_pair_list_,
@@ -270,7 +273,7 @@ void cuESTMOInts::common_init() {
         persistentWorkspaceDescriptor = {};
         temporaryWorkspaceDescriptor = {};
         CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(
-            cuest_handle,
+            ctx_.cuest,
             cuest_primary_basis_,
             cuest_auxiliary_basis_,
             cuest_pair_list_,
@@ -293,7 +296,7 @@ void cuESTMOInts::common_init() {
             temporaryWorkspaceDescriptor, max_device_bytes_, "cuEST DF plan scratch");
 
         CHECK_CUEST(cuestDFIntPlanCreate(
-            cuest_handle,
+            ctx_.cuest,
             cuest_primary_basis_,
             cuest_auxiliary_basis_,
             cuest_pair_list_,
@@ -308,6 +311,7 @@ void cuESTMOInts::common_init() {
 cuestWorkspaceDescriptor_t cuESTMOInts::query_3c_ints_workspace(const std::vector<uint64_t>& nleft,
                                                                 const std::vector<uint64_t>& nright,
                                                                 size_t variable_device_bytes) const {
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     if (nleft.empty() || nleft.size() != nright.size()) {
         throw PSIEXCEPTION("cuESTMOInts::query_3c_ints_workspace: need one or more (left, right) coefficient pairs.");
     }
@@ -324,7 +328,7 @@ cuestWorkspaceDescriptor_t cuESTMOInts::query_3c_ints_workspace(const std::vecto
 
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor{};
     CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(
-        cuest_handle,
+        ctx_.cuest,
         cuest_df_plan_,
         params.get(),
         &variableBufferSize,
@@ -342,6 +346,7 @@ bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft
                                               const std::vector<uint64_t>& nright,
                                               size_t variable_device_bytes,
                                               cuestWorkspaceDescriptor_t* out_desc) const {
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     if (!out_desc) {
         throw PSIEXCEPTION("cuESTMOInts::try_query_3c_ints_workspace: out_desc must not be null.");
     }
@@ -366,7 +371,7 @@ bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft
 
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor{};
     cuestStatus_t status = cuestDFMOIntegralsComputeWorkspaceQuery(
-        cuest_handle,
+        ctx_.cuest,
         cuest_df_plan_,
         params.get(),
         &variableBufferSize,
@@ -391,6 +396,7 @@ bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft
 
 void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                   const double* d_Cleft, const double* d_Cright, double* d_out) {
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     size_t variable_device_bytes = 2000000000ULL;
     size_t free_bytes = 0, total_bytes = 0;
     if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
@@ -405,6 +411,7 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
 void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                   const double* d_Cleft, const double* d_Cright, double* d_out,
                                   size_t variable_device_bytes, size_t max_temp_device_bytes) {
+    cuest_common::ScopedCudaDevice device(ctx_.device_id);
     if (nleft.empty() || nleft.size() != nright.size()) {
         throw PSIEXCEPTION("cuESTMOInts::compute_3c_ints: need one or more (left, right) coefficient pairs.");
     }
@@ -414,7 +421,7 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         }
     }
 
-    cuest_common::configure_math_mode(mixed_precision_);
+    CHECK_CUEST(cuestSetMathMode(ctx_.cuest, mixed_precision_ ? CUEST_DEFAULT_MATH_MODE : CUEST_NATIVE_FP64_MATH_MODE));
 
     // each (left, right) pair -> a [naux, nleft, nright] tensor, concatenated in d_out
     const uint64_t num_matrices = nleft.size();
@@ -428,7 +435,7 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor{};
 
     CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(
-        cuest_handle,
+        ctx_.cuest,
         cuest_df_plan_,
         params.get(),
         &variableBufferSize,
@@ -440,14 +447,14 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         d_Cright,
         d_out));
 
-    cuest_common::print_memory_row("AO->MO transform", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
+    if (slot_ == 0) cuest_common::print_memory_row("AO->MO transform", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     // peak memory usage is bound by the allocation of this workspace + the size of the output & MO coefficient buffers if using integral direct
     auto temporaryDFMOWorkspace = cuest_common::allocateWorkspaceSafe(
         temporaryWorkspaceDescriptor, max_temp_device_bytes, "cuEST DFMO transform scratch");
 
     CHECK_CUEST(cuestDFMOIntegralsCompute(
-        cuest_handle,
+        ctx_.cuest,
         cuest_df_plan_,
         params.get(),
         &variableBufferSize,
@@ -458,6 +465,43 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         d_Cleft,
         d_Cright,
         d_out));
+}
+
+void cuESTMOInts::compute_sharded(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
+                                  Options& options, size_t nleft, size_t nright, const double* left,
+                                  const double* right, double* d_out) {
+    if (!nleft || !nright) return;
+    const int count = std::min<size_t>(cuest_common::active_device_count(options), nleft);
+    const size_t nao = primary->nbf(), naux = auxiliary->nbf();
+    std::vector<std::unique_ptr<cuESTMOInts>> plans;
+    for (int slot = 0; slot < count; ++slot)
+        plans.emplace_back(std::make_unique<cuESTMOInts>(primary, auxiliary, options, 0, -1.0, slot));
+
+    // Peer access is optional. Stage individual slabs through host memory and
+    // scatter their Q rows into the caller's slot-zero tensor.
+    std::vector<std::vector<double>> slabs(count);
+    cuest_common::parallel_slots(count, [&](int slot) {
+        size_t first = nleft * slot / count, end = nleft * (slot + 1) / count;
+        size_t rows = end - first;
+        auto l = cuest_common::allocateWorkspaceSafe({0, sizeof(double) * rows * nao});
+        auto r = cuest_common::allocateWorkspaceSafe({0, sizeof(double) * nright * nao});
+        auto out = cuest_common::allocateWorkspaceSafe({0, sizeof(double) * naux * rows * nright});
+        auto dl = reinterpret_cast<double*>(l->deviceBuffer);
+        auto dr = reinterpret_cast<double*>(r->deviceBuffer);
+        auto dout = reinterpret_cast<double*>(out->deviceBuffer);
+        CHECK_CUDA(cudaMemcpy(dl, left + first * nao, l->deviceBufferSizeInBytes, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dr, right, r->deviceBufferSizeInBytes, cudaMemcpyHostToDevice));
+        plans[slot]->compute_3c_ints({rows}, {nright}, dl, dr, dout);
+        CHECK_CUDA(cudaStreamSynchronize(plans[slot]->ctx_.stream));
+        slabs[slot].resize(naux * rows * nright);
+        CHECK_CUDA(cudaMemcpy(slabs[slot].data(), dout, out->deviceBufferSizeInBytes, cudaMemcpyDeviceToHost));
+    });
+    for (int slot = 0; slot < count; ++slot) {
+        size_t first = nleft * slot / count, end = nleft * (slot + 1) / count;
+        size_t width = (end - first) * nright * sizeof(double);
+        CHECK_CUDA(cudaMemcpy2D(d_out + first * nright, nleft * nright * sizeof(double),
+                                slabs[slot].data(), width, width, naux, cudaMemcpyHostToDevice));
+    }
 }
 
 }  // namespace psi
