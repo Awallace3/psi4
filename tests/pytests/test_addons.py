@@ -1476,35 +1476,21 @@ def test_dftd4():
     psi4.energy('wb97x-d')
     assert psi4.compare_values(-0.000834247063, psi4.variable('DISPERSION CORRECTION ENERGY'), 7, 'Ethene wb97x-d (chg)')
 
+
 @pytest.mark.smoke
 @uusing("dftd4")
-@pytest.mark.parametrize("dftd4_params", [
-     {
-        's8':1.61679827,
-        'a1':0.44959224,
-        'a2':3.35743605,
-        's6': 1.000,
-        's9': 1.000,
-        "d4_variant": "d4",
-        "disp_energy": -0.0018586253175000003
-    },
-    {
-        's8': 0.738,
-        'a1': 0.095,
-        'a2': 3.637,
-        's6': 1.000,
-        's9': 0.000,
-        "d4_variant": "d4bj2b",
-        "disp_energy": -0.0017167422058899998,
-    },
+@pytest.mark.parametrize("variant,fit,level,target_disp_energy", [
+    ("d4", "hf", "d4bjeeqatm", -0.0018586253175),
+    ("d4bj2b", "sapt0-d4(s)", "d4bj2b", -0.00165099933444),
 ])
-def test_sapt0d4(dftd4_params):
+def test_sapt0d4(variant, fit, level, target_disp_energy):
     """
-    Testing SAPT0-D4 and SAPT0-D4M to ensure dispersion energy is calculated correctly
+    Compare both supermolecular routes against explicit dftd4 CLI parameters.
     """
     import subprocess
     import os
-    target_disp_energy = dftd4_params.pop("disp_energy")
+    dftd4_params = qcng.programs.empirical_dispersion_resources.from_arrays(
+        name_hint=fit, level_hint=level)["dashparams"]
     eneyne = psi4.geometry("""
     C   0.000000  -0.667578  -2.124659
     C   0.000000   0.667578  -2.124659
@@ -1554,11 +1540,126 @@ def test_sapt0d4(dftd4_params):
         disp_energies.append(e)
         os.remove(i)
         os.remove(".EDISP")
-    psi4.energy(f'SAPT0-{dftd4_params["d4_variant"]}/cc-pvdz')
+    psi4.energy(f'SAPT0-{variant}/cc-pvdz')
     d4_interaction_energy = (disp_energies[0] - disp_energies[1] - disp_energies[2])
     print(d4_interaction_energy)
-    assert psi4.compare_values(d4_interaction_energy, psi4.variable('DISPERSION CORRECTION ENERGY'), 5, f'ethene-ethyne sapt0-{dftd4_params["d4_variant"]}')
-    assert psi4.compare_values(d4_interaction_energy, target_disp_energy, 5, f'ethene-ethyne sapt0-{dftd4_params["d4_variant"]} fixed value')
+    assert psi4.compare_values(d4_interaction_energy, psi4.variable('DISPERSION CORRECTION ENERGY'), 8, f'ethene-ethyne sapt0-{variant}')
+    assert psi4.compare_values(d4_interaction_energy, target_disp_energy, 8, f'ethene-ethyne sapt0-{variant} fixed value')
+
+
+@pytest.fixture
+def ion43_anions8():
+    """LoS_full_4558.csv, Ion43 anions8 (id 120), Cl- ... HCl."""
+    return psi4.geometry("""
+        -1 1
+        Cl -1.08432469784666 -0.37737497005140  0.80154746743157
+        --
+        0 1
+        H  -0.91892476195686  0.27674121818753 -0.59444772174478
+        Cl -0.75489014031300  0.93320944037473 -1.99831452776529
+        units angstrom
+        symmetry c1
+    """)
+
+
+@uusing("dftd4")
+@pytest.mark.parametrize("method", ["sapt0", "fisapt0"])
+@pytest.mark.parametrize("variant,reference", [
+    ("d4(i)", -0.00785036785835),
+    ("d4bj2b(i)", -0.00785036785835),
+    ("d4(s)", -0.00747193143897),
+    ("d4bj2b(s)", -0.00747193143897),
+    ("d4bj2b", -0.00747193143897),
+    ("d4bjeeqtwo", -0.00747193143897),
+    ("d4", -0.00468938139599169),
+    ("d4bj", -0.00468938139599169),
+    ("GD4(S)", -0.00468938139599169),
+    ("d4bjeeqatm(s)", -0.00468938139599169),
+    ("d4bjeeqatm", -0.00468938139599169),
+])
+def test_sapt0_d4_ion43(ion43_anions8, method, variant, reference, tmp_path):
+    """Dispersion in Eh on the SI geometry, using QCEngine's intentionally rounded fits."""
+    psi4.set_options({"basis": "cc-pvdz"})
+    if method == "fisapt0":
+        # Keep the SI fragments: automatic link detection splits the shared proton.
+        psi4.set_options({"fisapt_link_selection": "manual", "fisapt_fsapt_filepath": str(tmp_path)})
+    energy = psi4.energy(f"{method}-{variant}", molecule=ion43_anions8)
+    for key in ("DISPERSION CORRECTION ENERGY", "SAPT DISP ENERGY", f"{method}-D DISP ENERGY"):
+        assert psi4.variable(key) == pytest.approx(reference, abs=1.e-9)
+    nondisp = sum(psi4.variable(f"SAPT {term} ENERGY") for term in ("ELST", "EXCH", "IND"))
+    assert energy == pytest.approx(nondisp + reference, abs=1.e-9)
+
+
+@uusing("dftd4")
+def test_sapt0_d4_registration(ion43_anions8):
+    methods = psi4.driver.procedures["energy"]
+    assert methods["hf-d4"] is methods["hf"]
+    assert "hf-d4(s)" not in methods
+    assert "hf-d4(i)" not in methods
+    for method in ("sapt0", "fisapt0"):
+        assert f"{method}-gd4(s)" in methods
+        assert f"{method}-gd4" not in methods
+        assert f"{method}-gd4(i)" not in methods
+        assert f"{method}-d4bjeeqatm(i)" not in methods
+
+    # Ordinary HF-D4 gives the full dimer correction, not the SAPT interaction.
+    psi4.energy("hf-d4/cc-pvdz", molecule=ion43_anions8)
+    assert psi4.variable("DISPERSION CORRECTION ENERGY") == pytest.approx(-0.00568170262481, abs=1.e-9)
+
+
+@uusing("dftd4")
+def test_sapt0_d4_missing_fit(ion43_anions8, monkeypatch):
+    from psi4.driver.procrouting.proc_util import sapt_empirical_dispersion
+
+    definitions = qcng.programs.empirical_dispersion_resources.dashcoeff["d4bjeeqtwo"]["definitions"]
+    monkeypatch.delitem(definitions, "sapt0-d4(s)", raising=False)
+    wfn = psi4.core.Wavefunction.build(ion43_anions8, "cc-pvdz")
+    with pytest.raises(psi4.ValidationError, match="requires a QCEngine version"):
+        sapt_empirical_dispersion("sapt0-d4(s)", wfn)
+
+
+@pytest.mark.parametrize("model,functional,mode,name,level", [
+    ("D4", "HF", "intermolecular", "sapt0-d4(i)", "d4bjeeqtwo"),
+    ("D4", "HF", "supermolecular", "sapt0-d4(s)", "d4bjeeqtwo"),
+    ("D4", "HF", "gd4_supermolecular", "hf", "d4bjeeqatm"),
+    ("D4", "PBE0", "intermolecular", "sapt(pbe0)(i)", "d4bjeeqtwo"),
+    ("D4", "PBE0", "supermolecular", "sapt(pbe0)(s)", "d4bjeeqtwo"),
+    ("D4", "PBE0", "gd4_supermolecular", "pbe0", "d4bjeeqatm"),
+    ("D4", "B3LYP", "intermolecular", "sapt(b3lyp)(i)", "d4bjeeqtwo"),
+    ("D3", "HF", "supermolecular", "hf", "d3mbj2b"),
+    ("D3", "PBE0", "intermolecular", "sapt(pbe0)(i)", "d3mbj2b"),
+    ("D3", "B3LYP", "supermolecular", "sapt(b3lyp)(s)", "d3mbj2b"),
+    ("D3", "B3LYP", "gd3_supermolecular", "b3lyp", "d3bj2b"),
+])
+def test_sapt_dispersion_parameters(model, functional, mode, name, level):
+    from psi4.driver.procrouting.empirical_disp.edisp_interaction_energy import _sapt_dispersion_parameters
+
+    assert _sapt_dispersion_parameters(model, functional, mode) == (name, level)
+
+
+@uusing("dftd4")
+@pytest.mark.parametrize("variant,reference", [
+    ("d4(i)", -0.01911212874252),
+    ("d4(s)", -0.02558351522420),
+])
+def test_sapt0_d4_override(ion43_anions8, variant, reference):
+    # Explicit DFT-D4 runs with a1 changed to 0.5, retaining the rest of each fit.
+    psi4.set_options({"dft_dispersion_parameters": [0.5]})
+    psi4.energy(f"sapt0-{variant}/cc-pvdz", molecule=ion43_anions8)
+    assert psi4.variable("SAPT DISP ENERGY") == pytest.approx(reference, abs=1.e-9)
+
+
+@uusing("s-dftd3")
+@pytest.mark.parametrize("functional,reference", [("pbe0", -0.00104376868184374), ("b3lyp", -0.00216403892525037)])
+def test_sapt_gd3_ion43(ion43_anions8, functional, reference):
+    """The deposited SAPT_DFT_*_adz_D3_IE columns use standard BJ without ATM."""
+    from psi4.driver.procrouting.empirical_disp.edisp_interaction_energy import sapt_dft_d3_interaction_energy
+    from psi4.driver.procrouting.proc_util import prepare_sapt_molecule
+
+    dimer, mon_a, mon_b = prepare_sapt_molecule(ion43_anions8, "dimer")
+    wfn = psi4.core.Wavefunction.build(dimer, "cc-pvdz")
+    result = sapt_dft_d3_interaction_energy(dimer, mon_a, mon_b, wfn, functional, "gd3_supermolecular", {})
+    assert result["D3 IE"] == pytest.approx(reference, abs=1.e-9)
 
 
 @uusing("einsums")
