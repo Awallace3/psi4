@@ -65,7 +65,7 @@ def bases(mol, cart=False):
 @pytest.mark.parametrize("route,mode", ROUTES)
 @pytest.mark.parametrize("cart", [False, True])
 def test_fixed_jk(slots, route, mode, cart):
-    mol = psi4.geometry(WATER + ("@He 3 0 0\n" if cart else ""))
+    mol = psi4.geometry(WATER + ("@H 3 0 0\n" if cart else ""))
     primary, aux = bases(mol, cart)
     psi4.set_options({"scf_type": route, "cuest_k_build": mode})
     rng = np.random.default_rng(427)
@@ -168,7 +168,7 @@ def test_scf(slots, method, route, mode, unrestricted):
     compare_energy_and_fock(slots, mol, method, route)
 
 
-def compare_energy_and_fock(slots, mol, method, route):
+def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_tol=1.e-10):
     def run(limit):
         select(limit, limit or slots)
         energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
@@ -181,14 +181,15 @@ def compare_energy_and_fock(slots, mol, method, route):
 
     ref, fref = run(1)
     energy, fock = run(0)
-    check("energy", energy, ref, 1.e-11)
-    check("Fock", fock, fref)
+    check("energy", energy, ref, energy_tol)
+    check("Fock", fock, fref, fock_tol)
 
 
-@pytest.mark.parametrize("method", ["hf", "pbe"])
+@pytest.mark.parametrize("method", ["hf", "pbe", "b3lyp"])
 def test_mixed(slots, method):
-    psi4.set_options({"cuest_mixed_precision": True})
-    compare_energy_and_fock(slots, psi4.geometry(WATER), method, "DF")
+    # The default emulated DF-K loses digits even in the unpartitioned calculation.
+    psi4.set_options(dict(cuest_mixed_precision=True, e_convergence=1.e-8, d_convergence=1.e-8))
+    compare_energy_and_fock(slots, psi4.geometry(WATER), method, "DF", 5.e-8, 5.e-8)
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -202,3 +203,49 @@ def test_dfmp2(slots, direct):
     energy = psi4.energy("mp2", molecule=mol)
     assert core._cuest_take_parallel_slots() == min(slots, 5)
     check("mp2", energy, ref, 1.e-11)
+
+
+def test_single_atom_and_caps(slots):
+    select(slots + 1, slots)
+    select(2, 2)
+    psi4.set_options({"cuest_num_gpus": -1})
+    with pytest.raises(RuntimeError, match="CUEST_NUM_GPUS"):
+        core.cuest_device_count()
+    select(0, slots)
+    mol = psi4.geometry("Ne 0 0 0\nsymmetry c1")
+    # No atom splitting is possible. DF-J still runs on the active pool.
+    compare_energy_and_fock(slots, mol, "pbe", "DF")
+
+
+def test_direct_j_shell_pairs(slots):
+    """Check the experimental split via the existing signed density batch interface."""
+    mol = psi4.geometry(WATER)
+    basis, aux = bases(mol)
+    psi4.set_options({"scf_type": "DIRECTJ+GRIDK", "cuest_directj_density_threshold": 1.e-14})
+    n = basis.nbf()
+    shell = np.array([basis.function_to_shell(i) for i in range(n)])
+    owner = np.add.outer(shell, shell) % slots
+    coeff = np.random.default_rng(9).normal(size=(n, 5)) / np.sqrt(n)
+    density = coeff @ coeff.T
+    select(0, slots)
+    jk = core.JK.build_JK(basis, aux)
+    jk.set_do_J(True)
+    jk.set_do_K(False)
+    jk.initialize()
+
+    def coulomb(batch):
+        jk.C_clear()
+        for d in batch:
+            jk.C_left_add(core.Matrix.from_array(d))
+            jk.C_right_add(core.Matrix.from_array(np.eye(n)))
+        jk.compute()
+        return sum(j.np for j in jk.J())
+
+    try:
+        full = coulomb([density])
+        split = coulomb([density * (owner == i) for i in range(slots)])
+        assert core._cuest_take_parallel_slots() == slots
+        check("split_J", split, full)
+        check("split_E", 2 * np.sum(density * (split - full)), 0, 1.e-12)
+    finally:
+        jk.finalize()
