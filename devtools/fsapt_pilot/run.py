@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -38,6 +39,13 @@ def prepare(src, scheme):
         groups = json.loads((src / "groups.json").read_text())
     targets = {i for name, ids in groups["B"].items()
                if name.split()[1:2] in (["ASP"], ["GLU"]) for i in ids}
+    if scheme == "mixed":
+        spec = json.loads((src / "basis.json").read_text())
+        ligand = set(spec["ligand_aug"])
+        assert ligand <= {i for ids in groups["A"].values() for i in ids}
+        assert len(ligand) == max(0, -int(text.split()[0])) * 3
+        targets |= ligand
+        assert sorted(targets) == spec["all_aug"]
     elements = set()
     lines = text.splitlines()
     coords = []
@@ -49,9 +57,7 @@ def prepare(src, scheme):
                 elements.add(fields[0])
                 lines[i] = line.replace(fields[0], fields[0] + "_AN", 1)
     if scheme == "mixed":
-        assert elements
-    if scheme == "plain":
-        assert not targets
+        assert elements and max(targets) <= len(coords)
     bases = {}
     for key, suffix in (("BASIS", ""), ("DF_BASIS_SCF", "-jkfit"),
                         ("DF_BASIS_MP2", "-ri"), ("DF_BASIS_SAPT", "-ri")):
@@ -67,13 +73,27 @@ def prepare(src, scheme):
     np.testing.assert_allclose(mol.geometry().np * psi4.constants.bohr2angstroms, coords, rtol=0, atol=1e-7)
     nbf = psi4.core.BasisSet.build(mol, "ORBITAL", bases["basis"]).nbf()
     print(scheme, nbf, bases, flush=True)
-    if scheme != "water":
-        assert nbf == {"mixed": 2384, "aug": 2367, "plain": 1406}[scheme]
+    if scheme == "mixed":
+        assert nbf == spec["nbf"], (nbf, spec)
     return mol, bases, groups, nbf
 
 
+def check_cached():
+    key = "CUEST_DF_INTEGRAL_DIRECT"
+    # An unchanged default false is not sufficient: it permits automatic direct selection.
+    assert psi4.core.has_global_option_changed(key) and not psi4.core.get_global_option(key)
+    assert psi4.core.has_option_changed("SCF", key) and not psi4.core.get_option("SCF", key)
+    for key in ("CUEST_J_BUILD", "CUEST_K_BUILD"):
+        assert psi4.core.get_option("SCF", key) == "DF"
+    assert psi4.core.get_option("FISAPT", "FISAPT_FSAPT_INTEGRAL_ALGORITHM") == "CUEST_DFMO"
+
+
 def main():
-    base, dest, case, frame, method, env, backend = sys.argv[1:]
+    if not __debug__:
+        raise RuntimeError("validation requires assertions enabled")
+    base, dest, case, method = sys.argv[1:]
+    src = Path(base)
+    frame, env, backend = src.name, "mm", "gpu"
     out = Path(dest)
     out.mkdir()
     assert Path(psi4.core.__file__).resolve().is_relative_to(Path(os.environ["STAGE"]).resolve())
@@ -81,17 +101,14 @@ def main():
     print(psi4.core.__file__, sys.argv[3:], flush=True)
     psi4.core.set_output_file(str(out / "psi4.out"), False)
     psi4.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
-    assert method == "hf" and backend == "gpu"
-    fit = dashcoeff["d4bjeeqtwo"]["definitions"]["sapt0-d4(i)"]["params"]
-    assert [fit[k] for k in ("s6","s8","a1","a2","s9")] == [1.,.5606,.6553,1.0645,0.]
+    assert method in ("hf", "pbe0")
+    fit_name = "sapt0-d4(i)" if method == "hf" else "sapt(pbe0)(i)"
+    fit = dashcoeff["d4bjeeqtwo"]["definitions"][fit_name]["params"]
+    expected = [1.,.5606,.6553,1.0645,0.] if method == "hf" else [1.,.9029,.8067,0.,0.]
+    assert [fit[k] for k in ("s6","s8","a1","a2","s9")] == expected, fit
     psi4.set_memory("8 GiB" if case == "water" else "55 GB")
-    paths = {"mixed": "3.46"}
-    assert case in ("water", "mixed")
-    if case == "water":
-        for scheme, radius in paths.items():
-            prepare(Path(base) / radius / frame, scheme)
-    src = Path(base) / paths.get(case, "") / frame
-    mol, bases, groups, nbf = prepare(src, case)
+    assert case in ("water", "mixed", "screen")
+    mol, bases, groups, nbf = prepare(src, "water" if case == "water" else "mixed")
     opts = dict(**bases, scf_type="df", freeze_core=True, guess="sad", maxiter=500,
                 orbital_optimizer_package="internal", use_cuest=True,
                 cuest_mixed_precision=True, cuest_df_integral_direct=False,
@@ -99,17 +116,17 @@ def main():
                 fisapt_fsapt_integral_algorithm="CUEST_DFMO",
                 fisapt_fsapt_filepath="none", fisapt_fsapt_ind_response=False, fisapt_fsapt_ind_scale=True)
     driver = "sapt(dft)-d4(i)"
-    opts.update(sapt_dft_functional="HF", sapt_dft_do_dhf=True, sapt_dft_grac_compute="NONE",
+    opts.update(sapt_dft_functional=method.upper(), sapt_dft_do_dhf=True,
+                sapt_dft_grac_compute="NONE" if method == "hf" else "ITERATIVE",
                 sapt_dft_induction_type="CPKS", sapt_dft_do_fsapt="FISAPT", sapt_dft_use_einsums=False)
     psi4.set_options(opts)
+    psi4.core.set_local_option("SCF", "CUEST_DF_INTEGRAL_DIRECT", False)
+    check_cached()
     orbital = psi4.core.BasisSet.build(mol, "ORBITAL", bases["basis"])
     aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", bases["df_basis_scf"], "JKFIT", bases["basis"])
-    plan = psi4.core.cuest_estimate_df_plan_memory(orbital, aux)
+    plan = psi4.core.cuest_estimate_df_plan_memory(orbital, aux, False)
     required = plan["persistent_device_bytes"] + plan["temporary_device_bytes"]
     print("Cached DF plan:", plan, flush=True)
-    if case == "mixed":
-        assert aux.nbf() == 11377 and mol.natom() == 239
-        assert plan["free_device_bytes"] > required + 5 * 2**30
     kwargs = {}
     if env == "mm":
         field = ({"B": [[0.12, 9., 2., 1.], [-0.12, 10., -2., 1.]]} if case == "water"
@@ -129,6 +146,11 @@ def main():
         (out / (name + ".json")).write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n")
 
     save("settings", meta)
+    if case == "screen":
+        return
+    if plan["free_device_bytes"] <= required + 5 * 2**30:
+        raise MemoryError("Insufficient cached DF workspace plus 5 GiB reserve; no fallback")
+    check_cached()
     start = time.monotonic()
     energy, wfn = psi4.energy(driver, molecule=mol, return_wfn=True, **kwargs)
     psi4.core.flush_outfile()
@@ -136,13 +158,19 @@ def main():
     meta.update(seconds=time.monotonic() - start, hartree=float(energy), components=terms)
     save("scalar", meta)
     log = (out/"psi4.out").read_text()
+    check_cached()
+    assert not re.search(r"integral[-_ ]direct|grid-k|direct-j", log, re.I)
     for token in ("cuESTJK: GPU-Accelerated J/K", "F-SAPT exchange: tiled cuEST DFMO",
-                  "SAPT0-D4(I)", "F-SAPT reusing scalar cuEST DF integrals"):
+                  fit_name.upper(), "F-SAPT reusing scalar cuEST DF integrals"):
         assert token in log, token
+    if method == "pbe0":
+        shifts = dict(re.findall(r"GRAC shift Monomer ([AB]):\s+([-+.\dEe]+)", log))
+        assert set(shifts) == {"A", "B"}
+        meta["grac"] = {k: float(v) for k, v in shifts.items()}
     if env == "mm":
         np.testing.assert_allclose(wfn.variable("FSAPT_EXTERN_POTENTIAL_B").np,
                                    np.asarray(field["B"])[:,1:], atol=1e-8, rtol=0)
-        if case=="water":
+        if case=="water" and method == "hf":
             # Independent native-FP64 CPU reference at this geometry and B field.
             reference = [-0.01154839008978, 0.00875036248836, -0.00284430307458, -0.00252263506775]
             np.testing.assert_allclose(list(terms.values()), reference, atol=1e-6, rtol=0)
@@ -156,8 +184,6 @@ def main():
     errors = np.abs(np.array([sums[0], sums[1], sums[2]+sums[3], sums[4]]) - list(terms.values())) * kcal
     meta["closure_kcal"] = errors.tolist()
     partitions = {"groups": groups}
-    if case != "water":
-        partitions["subgroups"] = json.loads((src / "subgroups.json").read_text())
     for name, split in partitions.items():
         table = psi4.fsapt_analysis(source=wfn, fragments_a=split["A"], fragments_b=split["B"], print_output=False)
         save(name, table)
