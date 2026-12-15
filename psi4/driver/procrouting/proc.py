@@ -1386,7 +1386,7 @@ def select_mrcc(name, **kwargs):
         return func(name, **kwargs)
 
 
-def build_functional_and_disp(name, restricted, save_pairwise_disp=False, **kwargs):
+def build_functional_and_disp(name, restricted, save_pairwise_disp=False, *, is_sapt0=False, **kwargs):
 
     if core.has_option_changed("SCF", "DFT_DISPERSION_PARAMETERS"):
         modified_disp_params = core.get_option("SCF", "DFT_DISPERSION_PARAMETERS")
@@ -1407,7 +1407,9 @@ def build_functional_and_disp(name, restricted, save_pairwise_disp=False, **kwar
                                                                      engine=kwargs.get('engine', None))
         else:
             # dft/*functionals.py spec - name & type for lookup, option val for param tweaks
-            _disp_functor = empirical_dispersion.EmpiricalDispersion(name_hint=superfunc.name(),
+            # Only two-body SAPT0-D4(S) has a separate fit. Bare SAPT0-D4 uses HF with ATM.
+            name_hint = 'sapt0' if is_sapt0 and disp_type["type"] == 'd4bjeeqtwo' else superfunc.name()
+            _disp_functor = empirical_dispersion.EmpiricalDispersion(name_hint=name_hint,
                                                                      level_hint=disp_type["type"],
                                                                      param_tweaks=modified_disp_params,
                                                                      save_pairwise_disp=save_pairwise_disp,

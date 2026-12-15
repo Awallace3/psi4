@@ -1,10 +1,12 @@
 #! Tests SAPT0-D corrections, with a variety of damping functions/parameters
 
-# ref values are [disp, total]
 memory 1 GB
 
+from qcengine.programs.empirical_dispersion_resources import dashcoeff
+
+# Supermolecular dispersion (kcal/mol). QCEngine 0.52.0 predates the corrected (S) fit.
 ref_d4     = -0.0341589
-ref_d4m    = -0.0306317
+ref_d4m    = -0.0309437386 if "sapt0-d4(s)" in dashcoeff["d4bjeeqtwo"]["definitions"] else -0.0306317100
 
 molecule eneyne {
 0 1
@@ -78,8 +80,8 @@ fEref = {               #TEST
     'fEindAB': -0.000,  #TEST 
     'fEindBA': -0.000,  #TEST 
     'fEdisp' :  0.000,  #TEST 
-    'fEedisp': -0.03063170995242843,  #TEST 
-    'fEtot'  : -0.03293010952987361 #TEST,
+    'fEedisp': -0.031,  #TEST
+    'fEtot'  : -0.033,  #TEST
     }  #TEST
 
 # compare_values(fEref['fEedisp'])
