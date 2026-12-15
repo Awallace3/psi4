@@ -137,7 +137,7 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
 }
 
 void cuESTMOInts::destroy_cuest_objects() noexcept {
-    cuest_common::ScopedCudaDevice device(ctx_.device_id);
+    cuest_common::ScopedCudaDevice device(ctx_.device_id, std::nothrow);
     if (cuest_df_plan_) {
         cuestDFIntPlanDestroy(cuest_df_plan_);
         cuest_df_plan_ = nullptr;

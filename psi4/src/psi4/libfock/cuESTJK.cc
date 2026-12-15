@@ -73,7 +73,7 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
 }
 
 cuest_split::DFPlan::~DFPlan() {
-    cuest_common::ScopedCudaDevice device(pairs->device_id);
+    cuest_common::ScopedCudaDevice device(pairs->device_id, std::nothrow);
     if (params) cuestParametersDestroy(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, params);
     if (plan) cuestDFIntPlanDestroy(plan);
     cuest_common::freeWorkspace(workspace);
@@ -259,7 +259,7 @@ void cuESTJK::compute_distributed_df() {
                 d.push_back(D_ao_[i]);
                 j.push_back(J_ao_[i]);
             }
-            cuest_split::build(d, lr_symmetric_, coulomb_[slot].get(), j, nullptr, unused, false);
+            cuest_split::build(d, lr_symmetric_, coulomb_[slot].get(), j, nullptr, unused, false, slot);
         }
         if (!do_K_) return;
         for (const auto& c : C_left_ao_) {
@@ -282,7 +282,7 @@ void cuESTJK::compute_distributed_df() {
             size_t free, total;
             CHECK_CUDA(cudaMemGetInfo(&free, &total));
             // Logical slots can share physical VRAM.
-            cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(8000000000ULL, free / (2 * count))}, scratch{};
+            cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(8000000000ULL, free / (2 * cuest_common::slots_on_device(count)))}, scratch{};
             CHECK_CUEST(cuestDFSymmetricExchangeComputeWorkspaceQuery(ctx.cuest, df_[slot]->plan,
                 cuest_exchange_compute_params_, &variable, &scratch, rows, dc, dk));
             auto workspace = cuest_common::allocateWorkspaceSafe(scratch);

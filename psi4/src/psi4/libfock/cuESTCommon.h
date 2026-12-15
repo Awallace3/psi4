@@ -67,6 +67,7 @@ struct DeviceContext {
 void ensure_cuest_initialized();
 int ensure_cuest_multigpu_initialized(int requested_gpus);
 int num_devices();
+int slots_on_device(int active);
 const DeviceContext& device_context(int slot);
 int active_device_count(const Options& options);
 void configure_math_mode(bool mixed_precision);
@@ -120,6 +121,13 @@ class ScopedCudaDevice {
             restore_ = current;
         }
     }
+    // Cleanup must never throw while unwinding an earlier CUDA failure.
+    ScopedCudaDevice(int device, std::nothrow_t) noexcept {
+        int current;
+        if (device >= 0 && cudaGetDevice(&current) == cudaSuccess && current != device &&
+            cudaSetDevice(device) == cudaSuccess)
+            restore_ = current;
+    }
     ~ScopedCudaDevice() { if (restore_ >= 0) cudaSetDevice(restore_); }
     ScopedCudaDevice(const ScopedCudaDevice&) = delete;
     ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
@@ -132,6 +140,11 @@ inline thread_local int last_parallel_slots = 0;
 // Every future joins on destruction, including when another worker throws.
 template <typename Work>
 void parallel_slots(int count, Work work) {
+    if (count == 1) {
+        ScopedCudaDevice device(device_context(0).device_id);
+        work(0);
+        return;
+    }
     std::vector<std::future<void>> workers;
     for (int slot = 0; slot < count; ++slot) {
         workers.emplace_back(std::async(std::launch::async, [&, slot] {
@@ -162,7 +175,9 @@ inline bool releaseWorkspaceNoexcept(cuestWorkspace_t* workspace) noexcept {
 }
 
 struct WorkspaceDeleter {
+    int device_id = -1;
     void operator()(cuestWorkspace_t* workspace) const noexcept {
+        ScopedCudaDevice device(device_id, std::nothrow);
         releaseWorkspaceNoexcept(workspace);
     }
 };
@@ -180,7 +195,8 @@ inline WorkspacePtr allocateWorkspaceSafe(const cuestWorkspaceDescriptor_t& desc
         throw PsiException(msg.str(), __FILE__, __LINE__);
     }
 
-    WorkspacePtr workspace(static_cast<cuestWorkspace_t*>(std::calloc(1, sizeof(cuestWorkspace_t))));
+    WorkspacePtr workspace(static_cast<cuestWorkspace_t*>(std::calloc(1, sizeof(cuestWorkspace_t))),
+                           WorkspaceDeleter{device_id});
     if (!workspace) {
         throw PsiException(std::string(label) + ": failed to allocate cuestWorkspace_t struct.", __FILE__, __LINE__);
     }
@@ -221,7 +237,8 @@ inline cuestWorkspace_t* allocateWorkspace(const cuestWorkspaceDescriptor_t* des
     return allocateWorkspaceSafe(*desc, 0, "cuEST workspace", device_id).release();
 }
 
-inline void freeWorkspace(cuestWorkspace_t* workspace) {
+inline void freeWorkspace(cuestWorkspace_t* workspace, int device_id = -1) {
+    ScopedCudaDevice device(device_id, std::nothrow);
     releaseWorkspaceNoexcept(workspace);
 }
 

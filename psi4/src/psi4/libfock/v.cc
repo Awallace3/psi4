@@ -275,7 +275,7 @@ struct VBase::CuestShard {
     cuestXCIntPlan_t plan{};
     explicit CuestShard(int device) : device(device) {}
     ~CuestShard() {
-        cuest_common::ScopedCudaDevice guard(device);
+        cuest_common::ScopedCudaDevice guard(device, std::nothrow);
         if (plan) cuestXCIntPlanDestroy(plan);
         workspace.reset();
         coefficients.reset();
@@ -485,6 +485,7 @@ void VBase::initialize() {
             cuest_common::freeWorkspace(temporary_workspace);
         }
         const int shards = std::min(cuest_common::active_device_count(options_), primary_->molecule()->natom());
+        cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
         for (int slot = 0; shards > 1 && slot < shards; ++slot) {
             const auto& ctx = cuest_common::device_context(slot);
             cuest_common::ScopedCudaDevice device(ctx.device_id);

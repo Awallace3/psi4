@@ -4800,9 +4800,9 @@ MolecularGrid::MolecularGrid(std::shared_ptr<Molecule> molecule)
     : debug_(0), molecule_(molecule), npoints_(0), max_points_(0), max_functions_(0) {}
 MolecularGrid::~MolecularGrid() {
 #ifdef USING_cuEST
-    cuest_common::ScopedCudaDevice device(cuest_device_);
+    cuest_common::ScopedCudaDevice device(cuest_device_, std::nothrow);
     if (cuest_molecular_grid_) {
-        CHECK_CUEST(cuestMolecularGridDestroy(cuest_molecular_grid_));
+        cuestMolecularGridDestroy(cuest_molecular_grid_);
         cuest_molecular_grid_ = nullptr;
     }
     if (cuest_molecular_grid_ws_ptr_) {

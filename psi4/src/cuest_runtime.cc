@@ -51,7 +51,6 @@
 #include <deque>
 #include <charconv>
 #include <cstring>
-#include "psi4/libpsi4util/process.h"
 #include "psi4/liboptions/liboptions.h"
 #include <sstream>
 #include <string>
@@ -231,7 +230,7 @@ void discover_devices() {
         cudaDeviceProp props;
         CHECK_CUDA(cudaGetDeviceProperties(&props, 0));
         if (props.major >= 8) eligible.assign(count, 0);
-        simulated = true;
+        simulated = !eligible.empty();
     } else {
         for (int i = 0; i < visible; ++i) {
             int id = (current + i) % visible;
@@ -301,16 +300,24 @@ int ensure_cuest_multigpu_initialized(int requested) {
         }
     }
     // Legacy callers use slot zero's handles with implicit current-device allocations.
-    CHECK_CUDA(cudaSetDevice(devices.front()));
+    int current;
+    CHECK_CUDA(cudaGetDevice(&current));
+    if (current != devices.front()) CHECK_CUDA(cudaSetDevice(devices.front()));
     return count;
 }
 
 void ensure_cuest_initialized() {
-    ensure_cuest_multigpu_initialized(Process::environment.options.get_int("CUEST_NUM_GPUS"));
+    // Multi-device backends explicitly request their pool with active_device_count.
+    ensure_cuest_multigpu_initialized(1);
 }
 
 int active_device_count(const Options& options) {
     return ensure_cuest_multigpu_initialized(options.get_int("CUEST_NUM_GPUS"));
+}
+
+int slots_on_device(int active) {
+    // Simulation is the only case where workers compete for the same VRAM.
+    return simulated ? active : 1;
 }
 
 int num_devices() {
@@ -337,7 +344,7 @@ namespace psi::cuest_runtime {
 void shutdown() {
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     for (auto& ctx : contexts) {
-        cuest_common::ScopedCudaDevice device(ctx.device_id);
+        cuest_common::ScopedCudaDevice device(ctx.device_id, std::nothrow);
         release_context(ctx);
     }
     contexts.clear();

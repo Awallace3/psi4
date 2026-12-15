@@ -49,7 +49,7 @@ void configure_math(Options&);
 // Execute sequential operators on the same uploaded density and max(J,K) scratch.
 using Matrices = std::vector<SharedMatrix>;
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
-           bool bench);
+           bool bench, int slot = 0);
 
 using Operations = std::vector<std::shared_ptr<Operation>>;
 void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,

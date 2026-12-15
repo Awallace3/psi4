@@ -62,7 +62,7 @@ Workspace make_workspace(const cuestWorkspaceDescriptor_t& desc) {
 }  // namespace
 
 Pairs::~Pairs() {
-    cuest_common::ScopedCudaDevice device(device_id);
+    cuest_common::ScopedCudaDevice device(device_id, std::nothrow);
     if (list) cuestAOPairListDestroy(list);
     cuest_common::freeWorkspace(workspace);
 }
@@ -116,7 +116,7 @@ struct Direct final : Operation {
     cuestDirectCoulombComputeParameters_t cuest_directj_params_ = nullptr;
     cuestWorkspace_t* cuest_directj_plan_ws_ = nullptr;
     ~Direct() override {
-        cuest_common::ScopedCudaDevice device(pairs->device_id);
+        cuest_common::ScopedCudaDevice device(pairs->device_id, std::nothrow);
         if (cuest_directj_params_) {
             cuestParametersDestroy(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_);
             cuest_directj_params_ = nullptr;
@@ -196,7 +196,7 @@ struct Grid final : Operation {
     cuestWorkspace_t* cuest_gridk_oeint_plan_ws_ = nullptr;
     cuestWorkspaceDescriptor_t variable{};
     ~Grid() override {
-        cuest_common::ScopedCudaDevice device(pairs->device_id);
+        cuest_common::ScopedCudaDevice device(pairs->device_id, std::nothrow);
         if (cuest_gridk_exchange_params_) {
             cuestParametersDestroy(CUEST_GRIDKSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_gridk_exchange_params_);
             cuest_gridk_exchange_params_ = nullptr;
@@ -354,8 +354,9 @@ std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& opti
 }
 
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
-           bool bench) {
+           bool bench, int slot) {
     if (densities.empty() || (!j && !k)) return;
+    const auto stream = cuest_common::device_context(slot).stream;
     const size_t nbf = densities.front()->nrow();
     const size_t bytes = nbf * nbf * sizeof(double);
     const auto check_cuda = [](cudaError_t status) {
@@ -385,17 +386,15 @@ void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& co
         check_cuda(cudaMemcpy(d_D, densities[n]->get_pointer(), bytes, cudaMemcpyHostToDevice));
         if (j) {
             j->compute(symmetric, scratch.get(), d_D, d_J);
-            check_cuda(cudaDeviceSynchronize());
+            check_cuda(cudaStreamSynchronize(stream));
             check_cuda(cudaMemcpy(coulomb[n]->get_pointer(), d_J, bytes, cudaMemcpyDeviceToHost));
         }
         if (k) {
             k->compute(symmetric, scratch.get(), d_D, d_K);
-            check_cuda(cudaDeviceSynchronize());
+            check_cuda(cudaStreamSynchronize(stream));
             check_cuda(cudaMemcpy(exchange[n]->get_pointer(), d_K, bytes, cudaMemcpyDeviceToHost));
         }
     }
-    // Surface asynchronous kernel errors before the buffers are released.
-    check_cuda(cudaDeviceSynchronize());
     if (bench)
         outfile->Printf("    cuEST density batch: %zu H2D, %zu bytes per density; shared device scratch %zu bytes\n",
                         densities.size(), bytes, total.deviceBufferSizeInBytes);
@@ -438,7 +437,7 @@ void build_distributed(const Matrices& densities, bool symmetric, const Operatio
             auto* j_op = !slot && !j.empty() ? j[slot].get() : nullptr;
             auto* k_op = raw ? raw_shards[slot].get() : !k.empty() && slot == k_slot ? k[slot].get() : nullptr;
             Matrices out = raw ? Matrices{partial[slot]} : exchange;
-            build(densities, symmetric, j_op, coulomb, k_op, out, false);
+            build(densities, symmetric, j_op, coulomb, k_op, out, false, slot);
         });
         if (raw) {
             exchange.front()->copy(partial.front());
@@ -454,7 +453,7 @@ void build_distributed(const Matrices& densities, bool symmetric, const Operatio
             if (!j.empty()) js.push_back(coulomb[i]);
             if (!k.empty()) ks.push_back(exchange[i]);
         }
-        build(d, symmetric, j.empty() ? nullptr : j[slot].get(), js, k.empty() ? nullptr : k[slot].get(), ks, false);
+        build(d, symmetric, j.empty() ? nullptr : j[slot].get(), js, k.empty() ? nullptr : k[slot].get(), ks, false, slot);
     });
 }
 

@@ -1307,7 +1307,7 @@ struct BasisSet::CuestBasis {
     cuest_common::WorkspacePtr workspace;
     explicit CuestBasis(int device) : device(device) {}
     ~CuestBasis() {
-        cuest_common::ScopedCudaDevice guard(device);
+        cuest_common::ScopedCudaDevice guard(device, std::nothrow);
         if (handle) cuestAOBasisDestroy(handle);
         workspace.reset();
     }
@@ -1375,6 +1375,7 @@ cuestAOBasis_t BasisSet::cuest_basis(int slot) {
 }
 
 void BasisSet::cuest_finalize() {
+    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
     cuest_bases_.clear();
 }
 #endif
