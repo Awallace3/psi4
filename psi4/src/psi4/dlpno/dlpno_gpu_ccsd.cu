@@ -3713,9 +3713,98 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             sizeof(int) +
         (3 * static_cast<size_t>(naux) + static_cast<size_t>(natom)) * sizeof(size_t);
 
+    // Pre-compute extended PAO domains and ij_in_ext in parallel for all strong unique pairs so we
+    // can size the exact single-pair minimum working set before deciding DF GPU residency.
+    std::vector<std::vector<int>> u_ext_paos(n_upairs);
+    std::vector<std::vector<int>> u_ij_in_ext(n_upairs);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int u = 0; u < n_upairs; ++u) {
+        const int ij = unique_pairs[u];
+        const int i = args.ij_to_i_j[ij].first;
+        const int j = args.ij_to_i_j[ij].second;
+        if (args.i_j_to_ij_strong[i][j] == -1) continue;
+        const auto& pair_paos = args.lmopair_to_paos[ij];
+        const auto& pair_lmos = args.lmopair_to_lmos[ij];
+        std::vector<int> ext = pair_paos;
+        for (int k : pair_lmos) {
+            ext = merge_lists(ext, args.lmo_to_paos[k]);
+        }
+        u_ij_in_ext[u] = index_list(ext, pair_paos);
+        u_ext_paos[u] = std::move(ext);
+    }
+
+    size_t single_pair_bytes = 0;
+    {
+        size_t sp_max_A = 0, sp_max_naux = 0, sp_max_n_io = 0, sp_max_n_iv_pao = 0, sp_max_n_iv = 0;
+        size_t sp_max_ov_q = 0, sp_max_vv_q = 0, sp_max_k_ov = 0, sp_max_k_io = 0;
+        size_t sp_max_ov_el = 0, sp_max_vvv_el = 0, sp_max_np_in = 0, sp_max_np_out = 0;
+        size_t sp_max_1slice_ov = 0, sp_max_1slice_vv = 0;
+        bool sp_any_od = false;
+        for (int u = 0; u < n_upairs; ++u) {
+            const int ij = unique_pairs[u];
+            const int i = args.ij_to_i_j[ij].first;
+            const int j = args.ij_to_i_j[ij].second;
+            const bool od = (i != j);
+            if (od) sp_any_od = true;
+            const bool is_s = (args.i_j_to_ij_strong[i][j] != -1);
+            const size_t na = args.lmopair_to_ribfs[ij].size();
+            const size_t nl = args.lmopair_to_lmos[ij].size();
+            const size_t npa = args.lmopair_to_paos[ij].size();
+            const size_t npn = static_cast<size_t>(args.n_pno[ij]);
+            if (na == 0 || nl == 0 || npa == 0 || npn == 0) continue;
+
+            const size_t Aq = static_cast<size_t>(ccsd_quantize_dim(static_cast<int>(na)));
+            sp_max_A = std::max(sp_max_A, Aq);
+            sp_max_naux = std::max(sp_max_naux, na);
+            sp_max_n_io = std::max(sp_max_n_io, na * nl);
+            sp_max_n_iv_pao = std::max(sp_max_n_iv_pao, na * npa);
+            sp_max_n_iv = std::max(sp_max_n_iv, na * npn);
+            sp_max_ov_el = std::max(sp_max_ov_el, nl * npn);
+            sp_max_vvv_el = std::max(sp_max_vvv_el, npn * npn * npn);
+            sp_max_ov_q = std::max(sp_max_ov_q, na * nl * npn);
+            sp_max_vv_q = std::max(sp_max_vv_q, na * npn * npn);
+            if (!is_s) {
+                sp_max_1slice_ov = std::max(sp_max_1slice_ov, nl * npa);
+                sp_max_1slice_vv = std::max(sp_max_1slice_vv, npa * npa + npa * npn);
+            } else {
+                const size_t npe = u_ext_paos[u].size();
+                sp_max_k_ov = std::max(sp_max_k_ov, nl * npe * npn);
+                sp_max_k_io = std::max(sp_max_k_io, nl * npn * npe);
+                sp_max_1slice_ov = std::max(sp_max_1slice_ov, nl * (npe + npa));
+                sp_max_1slice_vv = std::max(sp_max_1slice_vv, npa * npe + npn * npe + npn * npa);
+                size_t np_in = 0, np_out = 0;
+                for (int k : args.lmopair_to_lmos[ij]) {
+                    const int kj = args.i_j_to_ij[k][j];
+                    np_in += 2 * npn * args.lmopair_to_paos[kj].size();
+                    np_out += 2 * npn * static_cast<size_t>(args.n_pno[kj]);
+                    if (od) {
+                        const int ik = args.i_j_to_ij[i][k];
+                        np_in += 2 * npn * args.lmopair_to_paos[ik].size();
+                        np_out += 2 * npn * static_cast<size_t>(args.n_pno[ik]);
+                    }
+                }
+                sp_max_np_in = std::max(sp_max_np_in, np_in);
+                sp_max_np_out = std::max(sp_max_np_out, np_out);
+            }
+        }
+        const size_t mul_od = sp_any_od ? 2 : 1;
+        const size_t ints_tmp = ints_resident ? 0 : ((mul_od + 1) * sp_max_ov_el + mul_od * sp_max_vvv_el);
+        single_pair_bytes =
+            (sp_max_A * sp_max_A + sp_max_naux + mul_od * (2 * sp_max_n_io + sp_max_n_iv_pao + 2 * sp_max_n_iv) +
+             sp_max_ov_q + sp_max_vv_q + sp_max_1slice_ov + sp_max_1slice_vv + mul_od * (sp_max_k_ov + sp_max_k_io) +
+             sp_max_np_in + sp_max_np_out + ints_tmp) *
+            sizeof(double);
+    }
+
     const size_t rem_after_q = rem_after_q_raw - (ints_resident ? ints_total_bytes : 0);
-    const bool df_on_gpu = (df_resident_bytes <= rem_after_q / 2) &&
-                           (rem_after_q - df_resident_bytes >= std::min<size_t>(64ULL << 20, rem_after_q / 2));
+    // DF buffers (d_qij/d_qia/d_qab) are transient to compute_pno_integrals_gpu() and freed before
+    // compute_pno_overlaps_gpu() / solve_lccsd_gpu(). Keep DF GPU-resident whenever the remaining
+    // headroom safely covers the single-pair working set plus tile/Cholesky scratch.
+    const size_t min_df_work_bytes =
+        single_pair_bytes + (single_pair_bytes / 2) +
+        std::max<size_t>(std::min<size_t>(64ULL << 20, rem_after_q / 4),
+                         std::min<size_t>(1536ULL << 20, rem_after_q / 8));
+    const bool df_on_gpu = (df_resident_bytes + min_df_work_bytes <= rem_after_q);
 
     CcsdGpuBuf<int> d_q_to_center, d_atom_nlmo, d_atom_npao, d_atom_lmo_dense, d_atom_pao_dense, d_atom_uv_map;
     CcsdGpuBuf<size_t> d_atom_uv_off, d_qij_off, d_qia_off, d_qab_off;
@@ -3824,11 +3913,12 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     const double t_upload_s = secs_since(t_upload0);
 
     const size_t work_budget = rem_after_q - (df_on_gpu ? df_resident_bytes : 0);
-    const size_t max_L_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20) : (256ULL << 20);
-    const size_t max_L_chunk_bytes = std::max<size_t>(16ULL << 20, std::min<size_t>(max_L_cap, work_budget / 6));
-    const size_t tile_scr_cap = (work_budget > (16ULL << 30)) ? (2048ULL << 20) : (512ULL << 20);
+    const size_t tile_work_avail = (work_budget > single_pair_bytes) ? (work_budget - single_pair_bytes) : (16ULL << 20);
+    const size_t max_L_cap = (tile_work_avail > (16ULL << 30)) ? (2048ULL << 20) : (256ULL << 20);
+    const size_t max_L_chunk_bytes = std::max<size_t>(8ULL << 20, std::min<size_t>(max_L_cap, tile_work_avail / 5));
+    const size_t tile_scr_cap = (tile_work_avail > (16ULL << 30)) ? (2048ULL << 20) : (512ULL << 20);
     const size_t tile_scratch_budget =
-        std::max<size_t>(16ULL << 20, std::min<size_t>(tile_scr_cap, (work_budget * 2) / 5));
+        std::max<size_t>(8ULL << 20, std::min<size_t>(tile_scr_cap, tile_work_avail / 4));
 
     const bool use_flat_host_q = (!q_resident && args.options.get_bool("DLPNO_CUEST_CCSD"));
     if (use_flat_host_q) {
@@ -3841,25 +3931,6 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     std::sort(sorted_upairs.begin(), sorted_upairs.end(), [&](int a, int b) {
         return args.lmopair_to_ribfs[a].size() < args.lmopair_to_ribfs[b].size();
     });
-
-    // Pre-compute extended PAO domains and ij_in_ext in parallel for all strong unique pairs.
-    std::vector<std::vector<int>> u_ext_paos(n_upairs);
-    std::vector<std::vector<int>> u_ij_in_ext(n_upairs);
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int u = 0; u < n_upairs; ++u) {
-        const int ij = unique_pairs[u];
-        const int i = args.ij_to_i_j[ij].first;
-        const int j = args.ij_to_i_j[ij].second;
-        if (args.i_j_to_ij_strong[i][j] == -1) continue;
-        const auto& pair_paos = args.lmopair_to_paos[ij];
-        const auto& pair_lmos = args.lmopair_to_lmos[ij];
-        std::vector<int> ext = pair_paos;
-        for (int k : pair_lmos) {
-            ext = merge_lists(ext, args.lmo_to_paos[k]);
-        }
-        u_ij_in_ext[u] = index_list(ext, pair_paos);
-        u_ext_paos[u] = std::move(ext);
-    }
 
     // Reusable chunk & per-pair GPU & pinned host buffers (pre-sized once -> zero mid-loop cudaFree stalls!).
     CcsdGpuBuf<CcsdMetricPairSpan> d_spans;
