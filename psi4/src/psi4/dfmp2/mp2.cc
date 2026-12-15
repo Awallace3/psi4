@@ -213,7 +213,10 @@ double DFMP2::compute_energy() {
         return variables_["MP2 TOTAL ENERGY"];
     }
 
-    if (!use_cuest_) {
+#ifdef USING_cuEST
+    if (!use_cuest_)
+#endif
+    {
         timer_on("DFMP2 Singles");
         form_singles();
         timer_off("DFMP2 Singles");
