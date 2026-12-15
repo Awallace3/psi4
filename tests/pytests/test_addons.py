@@ -1488,7 +1488,6 @@ def test_dftd4():
         "d4_variant": "d4",
         "disp_energy": -0.0018586253175000003
     },
-    # The explicit (S) key marks the corrected SAPT0 fit; QCEngine 0.52.0 still has the D3 fit.
     {
         's8': 0.8306,
         'a1': 0.7063,
@@ -1497,14 +1496,6 @@ def test_dftd4():
         's9': 0.000,
         "d4_variant": "d4bj2b",
         "disp_energy": -0.00165099933444,
-    } if "sapt0-d4(s)" in qcng.programs.empirical_dispersion_resources.dashcoeff["d4bjeeqtwo"]["definitions"] else {
-        's8': 0.738,
-        'a1': 0.095,
-        'a2': 3.637,
-        's6': 1.000,
-        's9': 0.000,
-        "d4_variant": "d4bj2b",
-        "disp_energy": -0.0017167422058899998,
     },
 ])
 def test_sapt0d4(dftd4_params):

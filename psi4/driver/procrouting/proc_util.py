@@ -276,6 +276,10 @@ def prepare_sapt_molecule(sapt_dimer: core.Molecule, sapt_basis: str) -> Tuple[c
 
 
 def sapt_empirical_dispersion(name, dimer_wfn, **kwargs):
+    from qcengine.programs.empirical_dispersion_resources import dashcoeff, get_dispersion_aliases
+
+    from .empirical_dispersion import EmpiricalDispersion
+    from .proc import build_functional_and_disp
     from .sapt import fisapt_proc
 
     sapt_dimer = dimer_wfn.molecule()
@@ -291,9 +295,19 @@ def sapt_empirical_dispersion(name, dimer_wfn, **kwargs):
 
     save_pair = (saptd_name == "FISAPT0")
 
-    from .proc import build_functional_and_disp
-    _, _disp_functor = build_functional_and_disp('hf-' + disp_name, restricted=True, save_pairwise_disp=save_pair,
-                                                is_sapt0=True, **kwargs)
+    level = get_dispersion_aliases().get(disp_name.lower())
+    if level == "d4bjeeqtwo":
+        # Request the explicit supermolecular fit, never the legacy HF or SAPT0 parameters.
+        if "sapt0-d4(s)" not in dashcoeff[level]["definitions"]:
+            raise ValidationError("Two-body SAPT0-D4 requires QCEngine with the corrected SAPT0-D4(S) fit.")
+        tweaks = None
+        if core.has_option_changed("SCF", "DFT_DISPERSION_PARAMETERS"):
+            tweaks = core.get_option("SCF", "DFT_DISPERSION_PARAMETERS")
+        _disp_functor = EmpiricalDispersion(name_hint="sapt0-d4(s)", level_hint=level, param_tweaks=tweaks,
+                                           save_pairwise_disp=save_pair, engine=kwargs.get("engine"))
+        _disp_functor.print_out()
+    else:
+        _, _disp_functor = build_functional_and_disp('hf-' + disp_name, restricted=True, save_pairwise_disp=save_pair, **kwargs)
 
     ## Dimer dispersion
     dimer_disp_energy = _disp_functor.compute_energy(dimer_wfn.molecule(), dimer_wfn)

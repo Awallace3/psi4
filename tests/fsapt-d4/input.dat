@@ -2,11 +2,9 @@
 
 memory 1 GB
 
-from qcengine.programs.empirical_dispersion_resources import dashcoeff
-
-# Supermolecular dispersion (kcal/mol). QCEngine 0.52.0 predates the corrected (S) fit.
+# Supermolecular dispersion (kcal/mol)
 ref_d4     = -0.0341589
-ref_d4m    = -0.0309437386 if "sapt0-d4(s)" in dashcoeff["d4bjeeqtwo"]["definitions"] else -0.0306317100
+ref_d4m    = -0.0309437386
 
 molecule eneyne {
 0 1

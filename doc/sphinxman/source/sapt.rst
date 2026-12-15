@@ -1048,10 +1048,9 @@ computation using SAPT0-D may look like::
     set basis aug-cc-pvdz
     energy('sapt0-d4bjeeqtwo') # runs the recommended -D4 dispersion correction
 
-``SAPT0-D4BJ2B`` and ``FISAPT0-D4BJ2B`` use the two-body ``sapt0`` parameters
-from QCEngine and subtract the two monomer dispersion energies from the dimer
-energy. For the corrected SAPT0-D4(S) fit, use a QCEngine release with the
-``sapt0-d4(s)`` record. QCEngine 0.52.0 still supplies the earlier parameters.
+``SAPT0-D4BJ2B`` and ``FISAPT0-D4BJ2B`` require the ``sapt0-d4(s)`` fit
+from QCEngine. They subtract the two monomer dispersion energies from the
+dimer dispersion energy. QCEngine 0.52.0 does not contain this fit.
 Bare ``SAPT0-D4`` continues to use HF-D4 including the three-body term.
 
 Given the naturally pairwise-atomic nature of these empirical dispersion corrections,
