@@ -1045,32 +1045,29 @@ computation using SAPT0-D may look like::
     energy('sapt0-d3') # tests an alternative damping scheme/parameterization
 
     set basis aug-cc-pvdz
-    energy('sapt0-d4') # fitted intermolecular two-body correction
+    energy('sapt0-d4bj2b') # SAPT0-D4(S) fit of Wallace and Sherrill
+    energy('sapt0-d4(i)')  # fitted intermolecular two-body correction
 
 The D4 suffix selects **both** the damping parameters and the way atomic
 contributions are summed:
 
-* ``sapt0-d4`` (equivalently ``sapt0-d4(i)``, ``sapt0-d4bj2b`` or
-  ``sapt0-d4bjeeqtwo``) uses the intermolecular fit. Only cross-fragment
-  pairs from the dimer contribute. This avoids including changes to
-  intramonomer dispersion from charge equilibration at long range.
-* ``sapt0-d4(s)`` and ``sapt0-d4bj2b(s)`` use the supermolecular fit for
+* ``sapt0-d4`` retains standard Grimme HF-D4(BJ) with the three-body ATM
+  term and supermolecular subtraction. ``sapt0-d4bj``, ``sapt0-gd4(s)``
+  and ``sapt0-d4bjeeqatm`` give the same result. An explicit ATM suffix
+  cannot be combined with ``(i)``.
+* ``sapt0-d4bj2b`` (equivalently ``sapt0-d4bjeeqtwo``, ``sapt0-d4(s)``
+  or ``sapt0-d4bj2b(s)``) uses the two-body supermolecular fit for
   the main SAPT0-D4 results of [Wallace:2024:114115]_. Dispersion is
   :math:`E_{AB}-E_A-E_B`, with charges and coefficients recalculated for
-  each monomer. Neither fitted model includes the three-body ATM term.
+  each monomer, without ATM.
   The supermolecular fit requires the explicit ``sapt0-d4(s)`` record in
   QCEngine, which is not available in releases through 0.52.0.
-* ``SAPT0-GD4(S)`` (also ``sapt0-d4bjeeqatm`` or ``sapt0-d4bjeeqatm(s)``)
-  uses standard Grimme HF-D4(BJ) including ATM and supermolecular subtraction.
-  An explicit ATM suffix cannot be combined with ``(i)``.
-
-.. note::
-
-   Earlier releases used the Grimme correction for bare ``sapt0-d4``.
-   Use ``SAPT0-GD4(S)`` to reproduce that behavior. ``hf-d4`` remains a
-   Hartree--Fock calculation, not SAPT.
+* ``sapt0-d4(i)`` and ``sapt0-d4bj2b(i)`` select the intermolecular fit.
+  Only cross-fragment pairs from the dimer contribute, without ATM.
+  This avoids including changes to intramonomer dispersion from charge
+  equilibration at long range.
 
 The same suffixes apply to :ref:`F-SAPT <sec:fisapt>`, for example
-``energy("fisapt0-d4")`` or ``energy("FISAPT0-GD4(S)")``. The functional-group
+``energy("fisapt0-d4bj2b")`` or ``energy("fisapt0-d4(i)")``. The functional-group
 analysis sums only two-body cross-fragment pairs. Its dispersion sum therefore
 matches the intermolecular model but need not equal a supermolecular correction.

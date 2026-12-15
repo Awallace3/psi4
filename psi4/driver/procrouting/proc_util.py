@@ -293,14 +293,17 @@ def sapt_empirical_dispersion(name, dimer_wfn, **kwargs):
     save_pair = (saptd_name == "FISAPT0")
 
     if disp_name.startswith('d4') or disp_name == 'gd4(s)':
-        # Explicit ATM names and GD4(S) use the standard HF parametrization.
-        # The two SAPT0 fits differ in both damping and summation rule.
-        if disp_name == 'gd4(s)' or disp_name.removesuffix('(s)').endswith('atm'):
-            mode = 'gd4_supermolecular'
-        elif disp_name.endswith('(s)'):
-            mode = 'supermolecular'
-        else:
+        from qcengine.programs.empirical_dispersion_resources import get_dispersion_aliases
+
+        # Preserve unsuffixed D4 (HF + ATM) and two-body D4 (SAPT0 supermolecular).
+        # Only an explicit (I) requests the intermolecular fit and cross-pair sum.
+        if disp_name.endswith('(i)'):
             mode = 'intermolecular'
+        elif (disp_name == 'gd4(s)' or disp_name.endswith('atm(s)')
+              or get_dispersion_aliases().get(disp_name) == 'd4bjeeqatm'):
+            mode = 'gd4_supermolecular'
+        else:
+            mode = 'supermolecular'
 
         result = edisp_interaction_energy.sapt_dft_d4_interaction_energy(
             sapt_dimer=sapt_dimer,

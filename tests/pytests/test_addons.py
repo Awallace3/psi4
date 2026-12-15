@@ -1476,17 +1476,12 @@ def test_dftd4():
     psi4.energy('wb97x-d')
     assert psi4.compare_values(-0.000834247063, psi4.variable('DISPERSION CORRECTION ENERGY'), 7, 'Ethene wb97x-d (chg)')
 
-requires_sapt0_d4s = pytest.mark.skipif(
-    "sapt0-d4(s)" not in qcng.programs.empirical_dispersion_resources.dashcoeff["d4bjeeqtwo"]["definitions"],
-    reason="QCEngine lacks the SAPT0-D4(S) two-body fit",
-)
-
 
 @pytest.mark.smoke
 @uusing("dftd4")
 @pytest.mark.parametrize("variant,fit,level,target_disp_energy", [
-    ("GD4(S)", "hf", "d4bjeeqatm", -0.0018586253175),
-    pytest.param("d4bj2b(s)", "sapt0-d4(s)", "d4bj2b", -0.0016509993344, marks=requires_sapt0_d4s),
+    ("d4", "hf", "d4bjeeqatm", -0.0018586253175),
+    ("d4bj2b", "sapt0-d4(s)", "d4bj2b", -0.00165099933444),
 ])
 def test_sapt0d4(variant, fit, level, target_disp_energy):
     """
@@ -1570,10 +1565,14 @@ def ion43_anions8():
 @uusing("dftd4")
 @pytest.mark.parametrize("method", ["sapt0", "fisapt0"])
 @pytest.mark.parametrize("variant,reference", [
-    ("d4", -0.00785036785835),
     ("d4(i)", -0.00785036785835),
-    pytest.param("d4(s)", -0.00747193143897, marks=requires_sapt0_d4s),
-    pytest.param("d4bj2b(s)", -0.00747193143897, marks=requires_sapt0_d4s),
+    ("d4bj2b(i)", -0.00785036785835),
+    ("d4(s)", -0.00747193143897),
+    ("d4bj2b(s)", -0.00747193143897),
+    ("d4bj2b", -0.00747193143897),
+    ("d4bjeeqtwo", -0.00747193143897),
+    ("d4", -0.00468938139599169),
+    ("d4bj", -0.00468938139599169),
     ("GD4(S)", -0.00468938139599169),
     ("d4bjeeqatm(s)", -0.00468938139599169),
     ("d4bjeeqatm", -0.00468938139599169),
@@ -1621,7 +1620,7 @@ def test_sapt0_d4_missing_fit(ion43_anions8, monkeypatch):
 
 @pytest.mark.parametrize("model,functional,mode,name,level", [
     ("D4", "HF", "intermolecular", "sapt0-d4(i)", "d4bjeeqtwo"),
-    pytest.param("D4", "HF", "supermolecular", "sapt0-d4(s)", "d4bjeeqtwo", marks=requires_sapt0_d4s),
+    ("D4", "HF", "supermolecular", "sapt0-d4(s)", "d4bjeeqtwo"),
     ("D4", "HF", "gd4_supermolecular", "hf", "d4bjeeqatm"),
     ("D4", "PBE0", "intermolecular", "sapt(pbe0)(i)", "d4bjeeqtwo"),
     ("D4", "PBE0", "supermolecular", "sapt(pbe0)(s)", "d4bjeeqtwo"),
@@ -1641,7 +1640,7 @@ def test_sapt_dispersion_parameters(model, functional, mode, name, level):
 @uusing("dftd4")
 @pytest.mark.parametrize("variant,reference", [
     ("d4(i)", -0.01911212874252),
-    pytest.param("d4(s)", -0.02558351522420, marks=requires_sapt0_d4s),
+    ("d4(s)", -0.02558351522420),
 ])
 def test_sapt0_d4_override(ion43_anions8, variant, reference):
     # Explicit DFT-D4 runs with a1 changed to 0.5, retaining the rest of each fit.

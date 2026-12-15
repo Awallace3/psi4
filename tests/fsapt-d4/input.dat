@@ -40,9 +40,9 @@ au2kcal = qcel.constants.conversion_factor('hartree', 'kcal/mol')
 energy('fisapt0-d4(i)')
 compare_values(ref_d4i, core.variable('FISAPT0-D DISP ENERGY') * au2kcal, 7, 'Methane dimer D4(I)') #TEST
 
-energy('FISAPT0-GD4(S)')
+energy('fisapt0-d4')
 disp_s = core.variable('FISAPT0-D DISP ENERGY') * au2kcal
-compare_values(ref_gd4, disp_s, 7, 'Methane dimer GD4(S)') #TEST
+compare_values(ref_gd4, disp_s, 7, 'Methane dimer D4 (HF + ATM)') #TEST
 
 # F-SAPT reduces only two-body A-B pairs of the dimer. Unlike E(AB)-E(A)-E(B),
 # this excludes ATM and changes to intramonomer energies on forming the dimer.
