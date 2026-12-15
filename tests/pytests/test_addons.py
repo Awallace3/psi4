@@ -1489,22 +1489,22 @@ def test_dftd4():
         "disp_energy": -0.0018586253175000003
     },
     {
-        's8': 0.738,
-        'a1': 0.095,
-        'a2': 3.637,
+        's8': 0.8306,
+        'a1': 0.7063,
+        'a2': 1.1238,
         's6': 1.000,
         's9': 0.000,
         "d4_variant": "d4bj2b",
-        "disp_energy": -0.0017167422058899998,
+        "disp_energy": -0.00165099933444,
     },
 ])
 def test_sapt0d4(dftd4_params):
     """
-    Testing SAPT0-D4 and SAPT0-D4M to ensure dispersion energy is calculated correctly
+    Compare HF-D4 with ATM and the two-body SAPT0-D4(S) fit against standalone DFT-D4.
     """
     import subprocess
     import os
-    target_disp_energy = dftd4_params.pop("disp_energy")
+    target_disp_energy = dftd4_params["disp_energy"]
     eneyne = psi4.geometry("""
     C   0.000000  -0.667578  -2.124659
     C   0.000000   0.667578  -2.124659
