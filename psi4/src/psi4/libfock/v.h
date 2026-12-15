@@ -41,6 +41,7 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include <functional>
 #endif
 
 namespace psi {
@@ -89,6 +90,18 @@ class PSI_API VBase {
     /// VV10 Grid
     std::shared_ptr<DFTGrid> vv10_grid_;
 #ifdef USING_cuEST
+    struct CuestShard;
+    std::vector<std::shared_ptr<CuestShard>> cuest_shards_;
+    struct CuestTile {
+        int slot, threads;
+        cuestHandle_t handle;
+        cuestMolecularGrid_t grid;
+        cuestXCIntPlan_t plan;
+        double* coefficients;
+    };
+    using CuestValues = std::map<std::string, double>;
+    using CuestMatrices = std::vector<SharedMatrix>;
+    template<class Evaluate> void compute_cuest_tiles(CuestMatrices& ret, Evaluate evaluate);
     /// XC Integral Plan
     cuestXCIntPlan_t cuest_xcint_plan_ = nullptr;
     /// XC Integral Plan Persistent Workspace
@@ -200,6 +213,9 @@ class SAP : public VBase {
 };
 
 class RV : public VBase {
+#ifdef USING_cuEST
+    void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
+#endif
    protected:
    public:
     RV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);
@@ -228,6 +244,9 @@ class RV : public VBase {
 };
 
 class UV : public VBase {
+#ifdef USING_cuEST
+    void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
+#endif
    protected:
    public:
     UV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);
