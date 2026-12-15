@@ -196,6 +196,15 @@ def report():
     if len({(r["host"], r["job"], r["core"], r["pin"]) for r in rows.values()}) != 1:
         raise ValueError("Cannot combine different nodes, allocations or builds")
 
+    # GPU and CPU masks must be nested so the reference uses the same hardware.
+    pci = max((r["pci"] for r in rows.values()), key=len)
+    cores = max((r["affinity"] for r in rows.values()), key=len)
+    for key, r in rows.items():
+        if len(set(r["pci"])) != r["gpus"] or r["pci"] != pci[:r["gpus"]]:
+            raise ValueError(f"Inconsistent GPU selection for {key}")
+        if len(set(r["affinity"])) != r["cpus"] or r["affinity"] != cores[:r["cpus"]]:
+            raise ValueError(f"Inconsistent CPU affinity for {key}")
+
     def median(r):
         return statistics.median(r["seconds"])
 
@@ -276,6 +285,8 @@ def main():
         parser.error("Counts must be positive")
     if args.gpus != [0] and (min(args.gpus) != 1 or min(args.waters) * 3 < max(args.gpus)):
         parser.error("Use 0 for CPU only or include a one-GPU baseline and at least one atom per GPU")
+    if max(args.gpus) > max(args.cpus):
+        parser.error("Include enough physical cores for the largest requested GPU count")
     if Path("samples.jsonl").exists() or list(Path(".").glob("occupied-w*.npy")):
         parser.error("Run in a fresh directory")
     for waters in sorted(set(args.waters)):
@@ -290,4 +301,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
