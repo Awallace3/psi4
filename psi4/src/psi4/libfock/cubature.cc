@@ -30,6 +30,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
 #include "cubature.h"
+#include <numeric>
 #include "gridblocker.h"
 
 #include "psi4/libciomr/libciomr.h"
@@ -4016,7 +4017,12 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
 
 #ifdef USING_cuEST
     if (is_cuest) {
-        cuest_common::ensure_cuest_initialized();
+        if (cuest_slot_ == 0) cuest_common::ensure_cuest_initialized();
+        const auto& context = cuest_common::device_context(cuest_slot_);
+        cuest_device_ = context.device_id;
+        cuest_common::ScopedCudaDevice device(cuest_device_);
+        const auto handle = context.cuest;
+        std::vector<uint64_t> assigned_points(cuest_shards_, 0);
         cuestAtomGridParameters_t atom_grid_params;
         CHECK_CUEST(cuestParametersCreate(CUEST_ATOMGRID_PARAMETERS, &atom_grid_params));
         uint64_t natom = molecule_->natom();
@@ -4073,11 +4079,22 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
                     nangpts = StandardGridMgr::GetSG1npoints(Z);
                     break;
             }
+            // All nuclear centers take part in partitioning on every slot.
+            // A zero-weight shell removes only this atom's integration points.
+            if (cuest_shards_ > 1) {
+                auto lightest = std::min_element(assigned_points.begin(), assigned_points.end());
+                *lightest += std::accumulate(nangpts.begin(), nangpts.end(), uint64_t{0});
+                if (lightest - assigned_points.begin() != cuest_slot_) {
+                    rvalues = {1.0};
+                    wvalues = {0.0};
+                    nangpts = {6};
+                }
+            }
             uint64_t nradial = rvalues.size();
             // Record the nominal quadrature size for reporting; see cuest_npoints_.
             for (uint64_t i = 0; i < nradial; i++) cuest_npoints_ += nangpts[i];
             CHECK_CUEST(cuestAtomGridCreate(
-                cuest_handle,
+                handle,
                 nradial,
                 rvalues.data(),
                 wvalues.data(),
@@ -4092,7 +4109,7 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
         std::unique_ptr<cuestWorkspaceDescriptor_t> tmp_workspace_descriptor(new cuestWorkspaceDescriptor_t);
         std::unique_ptr<cuestWorkspaceDescriptor_t> persistent_workspace_descriptor(new cuestWorkspaceDescriptor_t);
         CHECK_CUEST(cuestMolecularGridCreateWorkspaceQuery(
-            cuest_handle,
+            handle,
             natom,
             atom_grids.data(),
             geom.pointer()[0],
@@ -4105,7 +4122,7 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
         cuest_molecular_grid_ws_ptr_ = cuest_common::allocateWorkspace(persistent_workspace_descriptor.get());
 
         CHECK_CUEST(cuestMolecularGridCreate(
-            cuest_handle,
+            handle,
             natom,
             atom_grids.data(),
             geom.pointer()[0],
@@ -4597,8 +4614,12 @@ void BlockOPoints::print(std::string out, int print) {
     }
 }
 DFTGrid::DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options &options,
-                 bool use_cuest)
+                 bool use_cuest, int slot, int shards)
     : MolecularGrid(molecule), primary_(primary), options_(options) {
+#ifdef USING_cuEST
+    cuest_slot_ = slot;
+    cuest_shards_ = shards;
+#endif
     std::map<std::string, std::string> str_opts_map;
     std::map<std::string, int> int_opts_map;
     std::map<std::string, double> float_opts_map;
@@ -4779,6 +4800,7 @@ MolecularGrid::MolecularGrid(std::shared_ptr<Molecule> molecule)
     : debug_(0), molecule_(molecule), npoints_(0), max_points_(0), max_functions_(0) {}
 MolecularGrid::~MolecularGrid() {
 #ifdef USING_cuEST
+    cuest_common::ScopedCudaDevice device(cuest_device_);
     if (cuest_molecular_grid_) {
         CHECK_CUEST(cuestMolecularGridDestroy(cuest_molecular_grid_));
         cuest_molecular_grid_ = nullptr;

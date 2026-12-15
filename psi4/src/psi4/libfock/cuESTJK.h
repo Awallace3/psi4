@@ -59,8 +59,9 @@ class PSI_API cuESTJK : public JK {
     uint64_t dfk_slices_;
     uint64_t dfk_moduli_;
 
-    std::shared_ptr<cuest_split::DFPlan> df_;
-    std::shared_ptr<cuest_split::Operation> coulomb_, grid_;
+    std::vector<std::shared_ptr<cuest_split::DFPlan>> df_;
+    cuest_split::Operations coulomb_, grid_, raw_shards_;
+    void compute_distributed_df();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
     bool gridk_ = false, directj_ = false;
 
@@ -94,7 +95,7 @@ class PSI_API cuESTJK : public JK {
     /// Is J built by integral-direct four-center Coulomb (CUEST_J_BUILD DIRECT) rather than DF?
     bool uses_directj() const { return directj_; }
 
-    cuestDFIntPlan_t cuest_df_plan() { return df_ ? df_->plan : nullptr; }
+    cuestDFIntPlan_t cuest_df_plan() { return !df_.empty() && df_.front() ? df_.front()->plan : nullptr; }
 };
 
 #endif // USING_cuEST

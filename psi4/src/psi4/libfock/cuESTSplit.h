@@ -13,12 +13,14 @@ struct Exchange {
 
 // Shared by all integral plans of one JK initialization, never process-global.
 struct Pairs {
+    int slot = 0, device_id = -1;
+    cuestHandle_t handle = nullptr;
     std::shared_ptr<BasisSet> primary;
     cuestAOPairList_t list = nullptr;
     cuestWorkspace_t* workspace = nullptr;
     ~Pairs();
 };
-std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold);
+std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot = 0);
 
 // Both operands and the caller-provided scratch live on the device.
 struct Operation {
@@ -41,7 +43,7 @@ struct DFPlan : Operation {
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange,
                                 double condition = 1.0e-12);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
-std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print);
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
 void configure_math(Options&);
 
 // Execute sequential operators on the same uploaded density and max(J,K) scratch.
@@ -49,16 +51,21 @@ using Matrices = std::vector<SharedMatrix>;
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
            bool bench);
 
+using Operations = std::vector<std::shared_ptr<Operation>>;
+void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
+                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench);
+
 class Component final : public SplitJK {
     std::string type_;
     bool fit_;
-    std::shared_ptr<Operation> op_;
+    Operations ops_, raw_shards_;
 
    public:
     Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit);
-    void initialize(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet> aux, Exchange, int print);
-    void finalize() { op_.reset(); }
-    Operation* operation() const;
+    void initialize(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet> aux, Exchange, int print, int count);
+    void finalize() { ops_.clear(); raw_shards_.clear(); }
+    const Operations& operations() const { return ops_; }
+    const Operations& raw_shards() const { return raw_shards_; }
     std::string name() override { return type_; }
     void print_header() const override;
     void build_G_component(Matrices&, Matrices&, std::vector<std::shared_ptr<TwoBodyAOInt>>&) override;

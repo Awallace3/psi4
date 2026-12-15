@@ -28,6 +28,7 @@
 
 #include "jk.h"
 #include "cuESTSplit.h"
+#include "cuESTCommon.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/libfock/cubature.h"
 #include "psi4/libfock/points.h"
@@ -258,10 +259,13 @@ void CompositeJK::print_header() const {
 void CompositeJK::preiterations() {
 #ifdef USING_cuEST
     if (cuest_components_ && (do_J_ || do_K_)) {
-        auto pairs = cuest_split::make_pairs(primary_, cutoff_);
+        const int count = cuest_common::active_device_count(options_);
         cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
-        if (do_J_) static_cast<cuest_split::Component&>(*j_algo_).initialize(pairs, auxiliary_, exchange, print_);
-        if (do_K_) static_cast<cuest_split::Component&>(*k_algo_).initialize(pairs, nullptr, exchange, print_);
+        for (int slot = 0; slot < count; ++slot) {
+            auto pairs = cuest_split::make_pairs(primary_, cutoff_, slot);
+            if (do_J_) static_cast<cuest_split::Component&>(*j_algo_).initialize(pairs, auxiliary_, exchange, print_, count);
+            if (do_K_) static_cast<cuest_split::Component&>(*k_algo_).initialize(pairs, nullptr, exchange, print_, count);
+        }
         cuest_split::configure_math(options_);
     }
 #endif
@@ -301,9 +305,11 @@ void CompositeJK::compute_JK() {
 #ifdef USING_cuEST
     if (cuest_components_) {
         // Grid-K already includes alpha K + beta wK. It writes K, not wK.
-        auto* j = do_J_ ? static_cast<cuest_split::Component&>(*j_algo_).operation() : nullptr;
-        auto* k = do_K_ ? static_cast<cuest_split::Component&>(*k_algo_).operation() : nullptr;
-        cuest_split::build(D_ao_, lr_symmetric_, j, J_ao_, k, K_ao_, bench_);
+        const auto& j = static_cast<cuest_split::Component&>(*j_algo_);
+        const auto& k = static_cast<cuest_split::Component&>(*k_algo_);
+        const cuest_split::Operations empty;
+        cuest_split::build_distributed(D_ao_, lr_symmetric_, do_J_ ? j.operations() : empty, J_ao_,
+                                       do_K_ ? k.operations() : empty, K_ao_, k.raw_shards(), bench_);
         return;
     }
 #endif
