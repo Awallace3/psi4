@@ -1011,18 +1011,32 @@ dispersion terms with the empirical D3 and D4 corrections developed by Grimme.
   
 :ref:`Grimme's dispersion corrections are discussed here. <sec:dftd3>`
 
-The corresponding method, termed SAPT0-D, thus relies on empirically fit
-parameters specific to SAPT0-D3/jun-cc-pVDZ or SAPT0-D4/aug-cc-pVDZ. While
-SAPT0-D can be used with any of the -D variants using default parameters
-optimized for Hartee--Fock interaction energies, we recommend using the refit
-parameters with Becke-Johnson damping, as described in [Schriber:2021:234107]_
-or [Wallace:2024:114115]_. While SAPT0-D3 and SAPT0-D4 do have minor damping
-function parameter adjustments with respect to basis set, the parameters are
-quite transferable at least between cc-pVDZ to aug-cc-pVTZ (see Fig S1 and S2
-from [Wallace:2024:114115]_ for more information). However, recommended usage
-is with the following levels of theory: SAPT0-D3/jun-cc-pVDZ,
-SAPT0-D3/aug-cc-pVDZ, and SAPT0-D4/aug-cc-pVDZ. A simple water dimer
-computation using SAPT0-D may look like::
+For SAPT0-D, we recommend the Becke--Johnson damping parameters fitted
+specifically for SAPT0. In SAPT0-D3(S) and SAPT0-D4(S), (S) denotes the
+supermolecular approach: subtract the dispersion energies of the two isolated
+monomers from the dimer dispersion energy. The |PSIfour| input names for
+these fits are:
+
+* For SAPT0-D3(S) [Schriber:2021:234107]_, use ``SAPT0-D3MBJ`` with
+  jun-cc-pVDZ or aug-cc-pVDZ. Bare ``SAPT0-D3`` uses zero damping instead.
+* For SAPT0-D4(S) [Wallace:2024:114115]_, use ``SAPT0-D4BJ2B`` (alias
+  ``SAPT0-D4BJEEQTWO``) with aug-cc-pVDZ. This two-body correction requires
+  the ``sapt0-d4(s)`` parameter record in QCEngine version>=0.52.0. Bare
+  ``SAPT0-D4`` retains Grimme's Hartree--Fock parameters and includes the
+  three-body Axilrod--Teller--Muto (ATM) term.
+
+The fitted parameters vary slightly with basis set but are transferable
+from cc-pVDZ to aug-cc-pVTZ (see Figs. S1 and S2 of [Wallace:2024:114115]_).
+
+For :ref:`F-SAPT <sec:fisapt>`, use ``FISAPT0-D3MBJ`` or ``FISAPT0-D4BJ2B`` for
+the same fits. The fragment analysis sums only two-body pairs between the
+monomers. Especialliy in D4, this sum can differ from the supermolecular
+correction because the intramonomer dispersion changes significantly due to the
+charge-equlibration scheme. In D3, no charge equilibration scheme exists,
+leading to very similar intramonomer dispersion that nearly cancels. For bare
+``FISAPT0-D4``, the fragment sum also excludes the ATM term.
+
+A simple water dimer computation using SAPT0-D may look like::
 
     molecule water_dimer {
          0 1
@@ -1042,19 +1056,7 @@ computation using SAPT0-D may look like::
 
     set basis jun-cc-pvdz
 
-    energy('sapt0-d3mbj') # runs the recommended -D3 dispersion correction
-    energy('sapt0-d3') # tests an alternative damping scheme/parameterization
+    energy('sapt0-d3mbj') # SAPT0-D3(S)
 
     set basis aug-cc-pvdz
-    energy('sapt0-d4bjeeqtwo') # runs the recommended -D4 dispersion correction
-
-``SAPT0-D4BJ2B`` and ``FISAPT0-D4BJ2B`` require the ``sapt0-d4(s)`` fit
-from QCEngine. They subtract the two monomer dispersion energies from the
-dimer dispersion energy. QCEngine 0.52.0 does not contain this fit.
-Bare ``SAPT0-D4`` continues to use HF-D4 including the three-body term.
-
-Given the naturally pairwise-atomic nature of these empirical dispersion corrections,
-integration with existing FSAPT functionality is also available simply by calling
-``energy("fsapt0-d3mbj")`` or ``energy("fsapt0-d4bj2b")`` (alias to ``energy("fsapt0-d4bjeeqtwo")``). See :ref:`FSAPT
-<sec:fisapt>` documentation for more details on using FSAPT for functional
-group analyses.
+    energy('sapt0-d4bj2b') # SAPT0-D4(S)
