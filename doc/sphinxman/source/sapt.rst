@@ -1021,18 +1021,18 @@ these fits are:
   jun-cc-pVDZ or aug-cc-pVDZ. Bare ``SAPT0-D3`` uses zero damping instead.
 * For SAPT0-D4(S) [Wallace:2024:114115]_, use ``SAPT0-D4BJ2B`` (alias
   ``SAPT0-D4BJEEQTWO``) with aug-cc-pVDZ. This two-body correction requires
-  the ``sapt0-d4(s)`` parameter record in QCEngine version>=0.52.0. Bare
-  ``SAPT0-D4`` retains Grimme's Hartree--Fock parameters and includes the
-  three-body Axilrod--Teller--Muto (ATM) term.
+  the ``sapt0-d4(s)`` parameter record, which is absent from QCEngine
+  0.52.0 and earlier. Bare ``SAPT0-D4`` retains Grimme's Hartree--Fock
+  parameters and includes the three-body Axilrod--Teller--Muto (ATM) term.
 
 The fitted parameters vary slightly with basis set but are transferable
 from cc-pVDZ to aug-cc-pVTZ (see Figs. S1 and S2 of [Wallace:2024:114115]_).
 
 For :ref:`F-SAPT <sec:fisapt>`, use ``FISAPT0-D3MBJ`` or ``FISAPT0-D4BJ2B`` for
 the same fits. The fragment analysis sums only two-body pairs between the
-monomers. Especialliy in D4, this sum can differ from the supermolecular
+monomers. Especially in D4, this sum can differ from the supermolecular
 correction because the intramonomer dispersion changes significantly due to the
-charge-equlibration scheme. In D3, no charge equilibration scheme exists,
+charge-equilibration scheme. In D3, no charge equilibration scheme exists,
 leading to very similar intramonomer dispersion that nearly cancels. For bare
 ``FISAPT0-D4``, the fragment sum also excludes the ATM term.
 
