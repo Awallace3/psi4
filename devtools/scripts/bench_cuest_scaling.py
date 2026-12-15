@@ -1,0 +1,293 @@
+"""Strong scaling for Psi4 SCF. Run from a new directory after setting up --psiapi.
+
+python bench_cuest_scaling.py --gpus 0 --waters 8                 # CPU only
+python bench_cuest_scaling.py --gpus 1 2 4 --waters 8 24         # within one allocation
+python bench_cuest_scaling.py --report                          # regenerate from samples
+
+Use a fresh Python process and fixed physical cores per configuration. The GPU
+runs require distinct CUDA PCI addresses. Never count simulated slots as GPUs.
+"""
+import argparse
+import csv
+import ctypes
+import json
+import os
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import sys
+import time
+
+
+def physical_cores():
+    cores = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        key = (topology / "thread_siblings_list").read_text().strip()
+        cores.setdefault(key, cpu)
+    return list(cores.values())
+
+
+def water_box(count):
+    # 2 x 2 x L array, identical geometry and AO ordering in every process.
+    lines = ["0 1", "symmetry c1", "no_com", "no_reorient", "units angstrom"]
+    for i in range(count):
+        x, y, z = 3.2 * (i % 2), 3.2 * ((i // 2) % 2), 3.2 * (i // 4)
+        lines.extend([f"O {x} {y} {z}", f"H {x} {y + .78} {z + .6}", f"H {x} {y - .78} {z + .6}"])
+    return "\n".join(lines)
+
+
+def devices(count):
+    if not count:
+        return []
+    runtime = ctypes.CDLL("libcudart.so.13")
+    addresses = []
+    for i in range(count):
+        address = ctypes.create_string_buffer(32)
+        if runtime.cudaDeviceGetPCIBusId(address, len(address), i):
+            raise RuntimeError(f"CUDA device {i} is unavailable")
+        addresses.append(address.value.decode())
+    if len(set(addresses)) != count:
+        raise RuntimeError(f"Expected {count} distinct PCI addresses, got {addresses}")
+    return addresses
+
+
+def measure(args):
+    waters, gpus, cpus = args.worker
+    mask = physical_cores()[:cpus]
+    if len(mask) < cpus:
+        raise RuntimeError(f"Only {len(mask)} physical cores available")
+    os.sched_setaffinity(0, mask)
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[name] = str(cpus)
+    os.environ.update(OMP_DYNAMIC="FALSE", MKL_DYNAMIC="FALSE")
+    import numpy as np
+    import psi4
+
+    core = psi4.core
+    tag = f"w{waters}-g{gpus}-c{cpus}"
+    core.set_output_file(tag + ".out", False)
+    psi4.set_memory("6 GB")
+    psi4.set_num_threads(cpus)
+    if core.get_num_threads() != cpus:
+        raise RuntimeError("Unexpected Psi4 thread count")
+    mol = psi4.geometry(water_box(waters))
+    psi4.set_options(dict(basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit", scf_type="df",
+                          use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
+                          e_convergence=1.e-10, d_convergence=1.e-9, save_jk=True, guess="sad",
+                          dft_radial_points=50, dft_spherical_points=194))
+    if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
+        raise RuntimeError("The requested device count was not activated")
+    meta = dict(waters=waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
+                host=platform.node(), job=os.getenv("SLURM_JOB_ID"), core=core.__file__,
+                psi4=psi4.__version__, pin=os.getenv("MG_PIN"))
+    print(json.dumps(meta), flush=True)
+
+    def dispatch(expected):
+        if gpus:
+            used = core._cuest_take_parallel_slots()
+            if used != (expected if expected > 1 else 0):
+                raise RuntimeError(f"Expected {expected} devices, parallel dispatch recorded {used}")
+
+    def save(label, samples, **extra):
+        row = dict(meta, operation=label, seconds=samples, **extra)
+        with open("samples.jsonl", "a") as out:
+            print(json.dumps(row, allow_nan=False), file=out)
+        print(label, statistics.median(samples), flush=True)
+
+    def stage(label, compute, output, expected):
+        samples = []
+        for i in range(args.calls + 2):
+            start = time.perf_counter()
+            compute()
+            elapsed = time.perf_counter() - start
+            dispatch(expected)
+            if i >= 2:
+                samples.append(elapsed)
+        path = Path(f"reference-w{waters}-{label}.npy")
+        value = np.asarray(output())
+        if not np.isfinite(value).all() or np.max(abs(value)) == 0:
+            raise ValueError(f"Bad output for {label}")
+        if not path.exists():
+            np.save(path, value)
+        error = float(np.max(np.abs(value - np.load(path))))
+        if error > 1.e-10:
+            raise ValueError(f"{label} max absolute error {error}")
+        save(label, samples, max_abs=error, workers=expected)
+
+    for method in ("hf", "b3lyp"):
+        samples, iterations, energies = [], [], []
+        for i in range(args.repeats + 1):
+            core.clean()
+            core.clean_variables()
+            start = time.perf_counter()
+            energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+            elapsed = time.perf_counter() - start
+            dispatch(gpus)
+            if (wfn.jk().name() == "cuESTJK") != bool(gpus):
+                raise RuntimeError(f"Incorrect backend {wfn.jk().name()}")
+            if i:
+                samples.append(elapsed)
+                iterations.append(int(wfn.variable("SCF ITERATIONS")))
+                energies.append(energy)
+            if i == args.repeats and method == "b3lyp":
+                basis = wfn.basisset()
+                coeff_path = Path(f"occupied-w{waters}.npy")
+                if not coeff_path.exists():
+                    np.save(coeff_path, wfn.Ca_subset("AO", "OCC").np)
+                coeff = np.load(coeff_path)
+            nbf = wfn.basisset().nbf()
+            backend = wfn.jk().name()
+            del wfn
+        save(method, samples, energies=energies, iterations=iterations, nbf=nbf, backend=backend)
+
+    # Timed calls start with the same occupied orbitals from the baseline.
+    # Each returns host matrices, so its elapsed time includes the device work.
+    core.clean()
+    occ = core.Matrix.from_array(coeff)
+    density = core.Matrix.from_array(coeff @ coeff.T)
+    func, _ = psi4.driver.dft.build_superfunctional("b3lyp", True)
+    v = core.VBase.build(basis, func, "RV")
+    v.initialize()
+    out = [core.Matrix(nbf, nbf)]
+
+    def xc():
+        v.set_D([density])
+        if gpus:
+            v.set_Cocc([occ])
+        v.compute_V(out)
+
+    try:
+        stage("XC", xc, lambda: out[0].np, gpus)
+    finally:
+        v.finalize()
+    aux = core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz")
+    routes = [("DF-JK", "DF", "DF")]
+    if gpus and args.grid:
+        routes.extend([("DirectJ-rawK", "DIRECTJ+GRIDK", "GRID_RAW"),
+                       ("DirectJ-fitK", "DIRECTJ+GRIDK", "GRID_FIT")])
+    for label, route, mode in routes:
+        psi4.set_options({"scf_type": route, "cuest_k_build": mode})
+        jk = core.JK.build_JK(basis, aux, False, core.get_memory() // 8)
+        jk.set_memory(core.get_memory() // 8)
+        if gpus and jk.name() != ("cuESTJK" if route == "DF" else route):
+            raise RuntimeError(jk.name())
+        jk.set_do_J(True)
+        jk.set_do_K(True)
+        jk.initialize()
+        try:
+            jk.C_left_add(occ)
+            expected = min(2, gpus) if mode == "GRID_FIT" else gpus
+            stage(label, jk.compute, lambda: [jk.J()[0].np, jk.K()[0].np], expected)
+        finally:
+            jk.finalize()
+    core.clean()
+
+
+def report():
+    rows = {}
+    for line in Path("samples.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        key = (r["waters"], r["operation"], r["gpus"], r["cpus"])
+        if key in rows:
+            raise ValueError(f"Duplicate configuration {key}")
+        rows[key] = r
+    if len({(r["host"], r["job"], r["core"], r["pin"]) for r in rows.values()}) != 1:
+        raise ValueError("Cannot combine different nodes, allocations or builds")
+
+    def median(r):
+        return statistics.median(r["seconds"])
+
+    data = []
+    for (waters, op, g, c), row in sorted(rows.items()):
+        elapsed = median(row)
+        prefix = (waters, op)
+        # A core per worker is required. Use the smallest tested CPU allocation
+        # for this GPU count as the CPU scaling reference.
+        base_c = min(k[3] for k in rows if k[:3] == (*prefix, g))
+        base_g = int(g > 0)
+        base = rows[(*prefix, base_g, c)]
+        ref = rows[(*prefix, base_g, min(k[3] for k in rows if k[:2] == prefix))]
+        energy_error = ""
+        if "energies" in row:
+            e0 = statistics.median(ref["energies"])
+            energy_error = max(abs(e - e0) for e in row["energies"])
+            if energy_error > 1.e-8:
+                raise ValueError(f"SCF energy disagreement for {prefix}: {energy_error} Eh")
+        cpu_speedup = median(rows[(*prefix, g, base_c)]) / elapsed
+        gpu_speedup = median(base) / elapsed
+        paired = rows.get((*prefix, 1, c // g)) if g and c % g == 0 else None
+        paired_speedup = median(paired) / elapsed if paired else None
+        data.append(dict(waters=waters, operation=op, gpus=g, cores=c, workers=row.get("workers", ""),
+                         samples=len(row["seconds"]), median_s=elapsed,
+                         mad_s=statistics.median(abs(t - elapsed) for t in row["seconds"]),
+                         iterations="/".join(map(str, row.get("iterations", []))),
+                         energy_error_eh=energy_error, matrix_error=row.get("max_abs", ""),
+                         gpu_speedup=gpu_speedup if g else "", gpu_eff_pct=100 * gpu_speedup / g if g else "",
+                         cpu_baseline=base_c, cpu_speedup=cpu_speedup, cpu_eff_pct=100 * cpu_speedup * base_c / c,
+                         paired_speedup=paired_speedup or "",
+                         paired_eff_pct=100 * paired_speedup / g if paired else ""))
+    with open("scaling.csv", "w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(data[0]))
+        writer.writeheader()
+        writer.writerows(data)
+
+    def fmt(value):
+        return "—" if value == "" else f"{value:.2f}"
+
+    with open("scaling.md", "w") as out:
+        print("# Strong scaling of SCF and fixed-density calls\n", file=out)
+        print(f"Host {ref['host']}, job {ref['job'] or 'local'}, build {ref['pin'] or ref['psi4']}.\n", file=out)
+        print("All times are medians in seconds. GPU scaling holds CPU cores fixed. CPU scaling holds GPUs fixed. "
+              "Paired scaling increases GPUs and cores in the same proportion from one GPU. "
+              "Efficiencies use the allocated resource ratio, including idle devices. "
+              "The CSV includes median absolute deviations and parity checks.\n", file=out)
+        print("| Waters | Operation | GPUs | Cores | Time | Iterations | GPU × | GPU % | CPU base | CPU × | CPU % | Paired × | Paired % |",
+              file=out)
+        print("|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|", file=out)
+        for d in data:
+            print(f"| {d['waters']} | {d['operation']} | {d['gpus']} | {d['cores']} | {d['median_s']:.5f} | "
+                  f"{d['iterations']} | {fmt(d['gpu_speedup'])} | {fmt(d['gpu_eff_pct'])} | "
+                  f"{d['cpu_baseline']} | {fmt(d['cpu_speedup'])} | {fmt(d['cpu_eff_pct'])} | "
+                  f"{fmt(d['paired_speedup'])} | {fmt(d['paired_eff_pct'])} |", file=out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--waters", nargs="+", type=int, default=[8])
+    parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2, 4])
+    parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--calls", type=int, default=7)
+    parser.add_argument("--grid", action="store_true", help="Include raw and fitted Direct-J/Grid-K")
+    parser.add_argument("--worker", nargs=3, type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--report", action="store_true")
+    args = parser.parse_args()
+    if args.report:
+        report()
+        return
+    if "PSI4_CUEST_SIMULATE_GPUS" in os.environ:
+        parser.error("Unset PSI4_CUEST_SIMULATE_GPUS for physical scaling")
+    if args.worker:
+        measure(args)
+        return
+    if min(args.waters + args.cpus + [args.repeats, args.calls]) < 1:
+        parser.error("Counts must be positive")
+    if args.gpus != [0] and (min(args.gpus) != 1 or min(args.waters) * 3 < max(args.gpus)):
+        parser.error("Use 0 for CPU only or include a one-GPU baseline and at least one atom per GPU")
+    if Path("samples.jsonl").exists() or list(Path(".").glob("occupied-w*.npy")):
+        parser.error("Run in a fresh directory")
+    for waters in sorted(set(args.waters)):
+        for gpus in sorted(set(args.gpus)):
+            for cpus in sorted(set(args.cpus)):
+                if cpus < gpus:
+                    continue
+                subprocess.run([sys.executable, __file__, *sys.argv[1:], "--worker", str(waters),
+                                str(gpus), str(cpus)], check=True)
+                report()
+
+
+if __name__ == "__main__":
+    main()
+
