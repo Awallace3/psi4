@@ -110,6 +110,21 @@ namespace psi {
 #ifdef USING_cuEST
 namespace {
 
+// Tile-local resources are released before the worker restores its CUDA device,
+// including on failure of a later allocation or cuEST call.
+auto xc_buffer(size_t elements) {
+    double* ptr = nullptr;
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&ptr), elements * sizeof(double)));
+    return std::unique_ptr<double, decltype(&cudaFree)>(ptr, cudaFree);
+}
+
+auto xc_parameters(cuestParametersType_t type) {
+    void* ptr = nullptr;
+    CHECK_CUEST(cuestParametersCreate(type, &ptr));
+    auto destroy = [type](void* handle) { cuestParametersDestroy(type, handle); };
+    return std::unique_ptr<void, decltype(destroy)>(ptr, destroy);
+}
+
 struct CuestXCField {
     const double* component_values;
     double* accumulated_values;
@@ -208,8 +223,7 @@ VBase::~VBase() {
     // finalize() is not (and per the empty RV/UV overrides below, need not be)
     // virtually dispatched here -- it releases the cuEST GPU resources
     // (d_Coccs_AO_, cuest_xcint_plan_/_ws_ptr_, VV10 equivalents) that
-    // otherwise leak permanently, since nothing else ever calls finalize()
-    // on a VBase/RV/UV object (it isn't even exposed to Python). Safe to
+    // would otherwise leak when finalize() was not called explicitly. Safe to
     // call unconditionally: every branch inside is null-checked already.
     VBase::finalize();
 }
@@ -321,6 +335,8 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
         std::vector<uint64_t> d_Cocc_noccs_provided;
         uint64_t d_Cocc_size_needed = 0;
         for (SharedMatrix Cocc : Coccs) {
+            if (!Cocc || Cocc->nrow() != primary_->nbf())
+                throw PSIEXCEPTION("cuEST occupied coefficients must have one row per AO.");
             if (Cocc->nirrep() != 1) {
                 // This shouldn't be needed, as we call with the AO basis subset.  But just in case..
                 throw PSIEXCEPTION("cuEST V code doesn't support symmetric Cocc yet.");
@@ -329,11 +345,9 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
             d_Cocc_size_needed += Cocc->size();
         }
         if (d_Cocc_noccs_provided != d_Cocc_noccs_) {
+            auto replacement = xc_buffer(d_Cocc_size_needed);
             cudaFree(d_Coccs_AO_);
-            cudaError_t err = cudaMalloc((void**)&d_Coccs_AO_, d_Cocc_size_needed * sizeof(double));
-            if (err != cudaSuccess) {
-                throw PSIEXCEPTION("cudaMalloc failed in VBase::set_Cocc");
-            }
+            d_Coccs_AO_ = replacement.release();
             d_Cocc_noccs_ = d_Cocc_noccs_provided;
         }
         for (size_t slot = 1; slot < cuest_shards_.size(); ++slot) {
@@ -427,8 +441,8 @@ void VBase::initialize() {
         validate_cuest_xc_components(functional_);
         cuest_common::ensure_cuest_initialized();
 
-        cuestXCIntPlanParameters_t xcint_params;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTPLAN_PARAMETERS, reinterpret_cast<void**>(&xcint_params)));
+        auto params = xc_parameters(CUEST_XCINTPLAN_PARAMETERS);
+        auto xcint_params = params.get();
 
         cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor {};
         cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor {};
@@ -448,7 +462,7 @@ void VBase::initialize() {
             nullptr));
 
         cuest_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+        auto temporary_workspace = cuest_common::allocateWorkspaceSafe(temporaryWorkspaceDescriptor);
 
         CHECK_CUEST(cuestXCIntPlanCreate(
             cuest_handle,
@@ -457,9 +471,9 @@ void VBase::initialize() {
             CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
             xcint_params,
             cuest_xcint_ws_ptr_,
-            temporary_workspace,
+            temporary_workspace.get(),
             &cuest_xcint_plan_));
-        cuest_common::freeWorkspace(temporary_workspace);
+        temporary_workspace.reset();
 
         if (functional_->needs_vv10()) {
             CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
@@ -471,7 +485,7 @@ void VBase::initialize() {
                 &persistentWorkspaceDescriptor,
                 &temporaryWorkspaceDescriptor,
                 nullptr));
-            temporary_workspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+            temporary_workspace = cuest_common::allocateWorkspaceSafe(temporaryWorkspaceDescriptor);
             cuest_vv10_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
             CHECK_CUEST(cuestXCIntPlanCreate(
                 cuest_handle,
@@ -480,9 +494,9 @@ void VBase::initialize() {
                 CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
                 xcint_params,
                 cuest_vv10_xcint_ws_ptr_,
-                temporary_workspace,
+                temporary_workspace.get(),
                 &cuest_vv10_xcint_plan_));
-            cuest_common::freeWorkspace(temporary_workspace);
+            temporary_workspace.reset();
         }
         const int shards = std::min(cuest_common::active_device_count(options_), primary_->molecule()->natom());
         cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
@@ -502,7 +516,6 @@ void VBase::initialize() {
                 xcint_params, shard->workspace.get(), scratch.get(), &shard->plan));
             cuest_shards_.push_back(std::move(shard));
         }
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTPLAN_PARAMETERS, xcint_params));
         return;
     }
 #endif
@@ -1061,8 +1074,11 @@ void VBase::print_header() const {
 }
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
-void VBase::finalize() { grid_.reset();
+void VBase::finalize() {
 #ifdef USING_cuEST
+    const bool allocated = d_Coccs_AO_ || cuest_xcint_ws_ptr_ || cuest_vv10_xcint_ws_ptr_;
+    const int device = allocated && cuest_handle ? cuest_common::device_context(0).device_id : -1;
+    cuest_common::ScopedCudaDevice guard(device, std::nothrow);
     cuest_shards_.clear();
     if (d_Coccs_AO_ != nullptr) {
         cudaFree(d_Coccs_AO_);
@@ -1070,7 +1086,7 @@ void VBase::finalize() { grid_.reset();
         d_Cocc_noccs_.clear();
     }
     if (cuest_xcint_plan_ != nullptr) {
-        CHECK_CUEST(cuestXCIntPlanDestroy(cuest_xcint_plan_));
+        cuestXCIntPlanDestroy(cuest_xcint_plan_);
         cuest_xcint_plan_ = nullptr;
     }
     if (cuest_xcint_ws_ptr_ != nullptr) {
@@ -1078,7 +1094,7 @@ void VBase::finalize() { grid_.reset();
         cuest_xcint_ws_ptr_ = nullptr;
     }
     if (cuest_vv10_xcint_plan_ != nullptr) {
-        CHECK_CUEST(cuestXCIntPlanDestroy(cuest_vv10_xcint_plan_));
+        cuestXCIntPlanDestroy(cuest_vv10_xcint_plan_);
         cuest_vv10_xcint_plan_ = nullptr;
     }
     if (cuest_vv10_xcint_ws_ptr_ != nullptr) {
@@ -1086,6 +1102,8 @@ void VBase::finalize() { grid_.reset();
         cuest_vv10_xcint_ws_ptr_ = nullptr;
     }
 #endif
+    grid_.reset();
+    vv10_grid_.reset();
 }
 void VBase::build_collocation_cache(size_t memory) {
     // No cuEST guard here, deliberately: this is called on every SCF init
@@ -1617,11 +1635,7 @@ void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
     // dimension set by set_D) rather than out[0]->size(), which is Matrix::size(h=0)
     // -- i.e. just the first irrep block -- and back-transform AO -> SO at the end.
     const size_t nbf2 = (size_t)nbf_ * (size_t)nbf_;
-    double *d_Vxc = nullptr;
-    cudaError_t err = cudaMalloc((void**)&d_Vxc, nbf2 * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-    }
+    auto d_Vxc = xc_buffer(nbf2);
 
     cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
     cuestWorkspaceDescriptor_t variable_buffersize_descriptor {
@@ -1658,41 +1672,32 @@ void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
     }
 
     // => Compute integration weights <= //
-    double *d_weights = nullptr;
-    if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-    }
-    cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+    auto d_weights = xc_buffer(npoints);
+    auto weight_compute_parameters = xc_parameters(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS);
     CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
-        weight_compute_parameters,
+        weight_compute_parameters.get(),
         &temporary_workspace_descriptor,
-        d_weights
+        d_weights.get()
         ));
-    cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    auto temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCIntegrationWeightCompute(
         tile.handle,
         tile.plan,
         CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
-        weight_compute_parameters,
-        temporary_workspace,
-        d_weights
+        weight_compute_parameters.get(),
+        temporary_workspace.get(),
+        d_weights.get()
         ));
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-    cuest_common::freeWorkspace(temporary_workspace);
+    temporary_workspace.reset();
     SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
     double *p_weights = h_weights->pointer()[0];
-    err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(h_weights->pointer()[0], d_weights.get(), npoints * sizeof(double), cudaMemcpyDeviceToHost));
 
     // => Compute grid density (and derivatives) <= //
-    cuestXCDensityComputeParameters_t density_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+    auto density_compute_parameters = xc_parameters(CUEST_XCDENSITYCOMPUTE_PARAMETERS);
     cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
         CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
         CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -1707,49 +1712,39 @@ void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
         };
     uint64_t ncomponents = ncomponents_by_ansatz[functional_->ansatz()];
 
-    double *d_rho = nullptr;
-    err = cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-    }
+    auto d_rho = xc_buffer(npoints * ncomponents);
     CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
         d_Cocc_noccs_[0],
         tile.coefficients,
-        d_rho
+        d_rho.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCDensityCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
+        temporary_workspace.get(),
         d_Cocc_noccs_[0],
         tile.coefficients,
-        d_rho
+        d_rho.get()
         ));
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
-    cuest_common::freeWorkspace(temporary_workspace);
-    temporary_workspace = nullptr;
+    temporary_workspace.reset();
 
     // Copy the density and its derivatives to host, then transpose it for easier access.
     SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
-    err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(h_rho_matrix->pointer()[0], d_rho.get(), npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
     SharedMatrix h_rho_matrixT = h_rho_matrix->transpose();
 
     SharedMatrix h_Vxc_grid = std::make_shared<Matrix>("Vxc_grid", npoints, ncomponents);
     double* p_Vxc_grid = h_Vxc_grid->pointer()[0];
-    double* d_Vxc_grid;
     SharedMatrix rho, gamma, tau;
     double* p_rho, *p_gamma, *p_tau;
     SharedMatrix f, f_rho, f_gamma, f_tau;
@@ -1948,52 +1943,39 @@ void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
             throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
     }
 
-    err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-    }
-    err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-    }
+    auto d_Vxc_grid = xc_buffer(npoints * ncomponents);
+    CHECK_CUDA(cudaMemcpy(d_Vxc_grid.get(), p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
 
     // => Compute the potential matrix from its grid representation <= //
-    cuestXCPotentialComputeParameters_t potential_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
+    auto potential_compute_parameters = xc_parameters(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS);
     CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
-        d_Vxc_grid,
-        d_Vxc
+        d_Vxc_grid.get(),
+        d_Vxc.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCPotentialCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
-        d_Vxc_grid,
-        d_Vxc
+        temporary_workspace.get(),
+        d_Vxc_grid.get(),
+        d_Vxc.get()
     ));
-    cuest_common::freeWorkspace(temporary_workspace);
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
-    cudaFree(d_rho);
-    cudaFree(d_weights);
+    temporary_workspace.reset();
+    d_weights.reset();
+    d_rho.reset();
+    d_Vxc_grid.reset();
 
-
-    cudaFree(d_Vxc_grid);
     auto V_AO = std::make_shared<Matrix>("V AO Temp", nbf_, nbf_);
-    err = cudaMemcpy(V_AO->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        cudaFree(d_Vxc);
-        throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(V_AO->get_pointer(0), d_Vxc.get(), nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
 
     double Exc = 0.0;
     double integrated_density = 0.0;
@@ -2008,69 +1990,61 @@ void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
 
     if (tile.slot == 0 && functional_->needs_vv10()) {
 
-        cuestNonlocalXCPotentialRKSComputeParameters_t vv10_potential_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
+        auto vv10_potential_compute_parameters = xc_parameters(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS);
 
         double vv10_scale = 1.0;
         double vv10_C = functional_->vv10_c();
         double vv10_b = functional_->vv10_b();
-        cuestParametersConfigure(
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
-            CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_SCALE,
+            vv10_potential_compute_parameters.get(),
+            CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS_VV10_SCALE,
             &vv10_scale,
-            sizeof(double));
-        cuestParametersConfigure(
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
-            CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_C,
+            vv10_potential_compute_parameters.get(),
+            CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS_VV10_C,
             &vv10_C,
-            sizeof(double));
-        cuestParametersConfigure(
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
-            CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_B,
+            vv10_potential_compute_parameters.get(),
+            CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS_VV10_B,
             &vv10_b,
-            sizeof(double));
+            sizeof(double)));
         double Evv10 = 0.0;
         CHECK_CUEST(cuestNonlocalXCPotentialRKSComputeWorkspaceQuery(
             tile.handle,
             cuest_vv10_xcint_plan_,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             &variable_buffersize_descriptor,
             &temporary_workspace_descriptor,
             d_Cocc_noccs_[0],
             tile.coefficients,
             &Evv10,
-            d_Vxc));
+            d_Vxc.get()));
 
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+        temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
         CHECK_CUEST(cuestNonlocalXCPotentialRKSCompute(
             tile.handle,
             cuest_vv10_xcint_plan_,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             &variable_buffersize_descriptor,
-            temporary_workspace,
+            temporary_workspace.get(),
             d_Cocc_noccs_[0],
             tile.coefficients,
             &Evv10,
-            d_Vxc
+            d_Vxc.get()
         ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
+        temporary_workspace.reset();
 
         // Add the VV10 contribution to Vxc
         auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
-        err = cudaMemcpy(VV10->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            cudaFree(d_Vxc);
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-        }
+        CHECK_CUDA(cudaMemcpy(VV10->get_pointer(0), d_Vxc.get(), nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
         V_AO->add(VV10);
         values["VV10"] = Evv10;
     }
-
-    cudaFree(d_Vxc);
 
     // Fold the dense AO-basis potential back into out[0]'s (possibly
     // symmetry-blocked) SO storage, exactly as the CPU path below does.
@@ -3945,16 +3919,8 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
     // Matrix::size(h=0) -- i.e. just the first irrep block -- and back-transform
     // AO -> SO at the end.
     const size_t nbf2 = (size_t)nbf_ * (size_t)nbf_;
-    double *d_Vxc_a = nullptr;
-    cudaError_t err = cudaMalloc((void**)&d_Vxc_a, nbf2 * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
-    double *d_Vxc_b = nullptr;
-    err = cudaMalloc((void**)&d_Vxc_b, nbf2 * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
+    auto d_Vxc_a = xc_buffer(nbf2);
+    auto d_Vxc_b = xc_buffer(nbf2);
 
     cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
     cuestWorkspaceDescriptor_t variable_buffersize_descriptor {
@@ -3991,41 +3957,32 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
     }
 
     // => Compute integration weights <= //
-    double *d_weights = nullptr;
-    if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
-    cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+    auto d_weights = xc_buffer(npoints);
+    auto weight_compute_parameters = xc_parameters(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS);
     CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
-        weight_compute_parameters,
+        weight_compute_parameters.get(),
         &temporary_workspace_descriptor,
-        d_weights
+        d_weights.get()
         ));
-    cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    auto temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCIntegrationWeightCompute(
         tile.handle,
         tile.plan,
         CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
-        weight_compute_parameters,
-        temporary_workspace,
-        d_weights
+        weight_compute_parameters.get(),
+        temporary_workspace.get(),
+        d_weights.get()
         ));
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-    cuest_common::freeWorkspace(temporary_workspace);
+    temporary_workspace.reset();
     SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
     double *p_weights = h_weights->pointer()[0];
-    err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(h_weights->pointer()[0], d_weights.get(), npoints * sizeof(double), cudaMemcpyDeviceToHost));
 
     // => Compute grid density (and derivatives) <= //
-    cuestXCDensityComputeParameters_t density_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+    auto density_compute_parameters = xc_parameters(CUEST_XCDENSITYCOMPUTE_PARAMETERS);
     cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
         CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
         CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -4040,16 +3997,8 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
         };
     uint64_t ncomponents = ncomponents_by_ansatz[functional_->ansatz()];
 
-    double *d_rho_a = nullptr;
-    double *d_rho_b = nullptr;
-    err = cudaMalloc((void**)&d_rho_a, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
-    err = cudaMalloc((void**)&d_rho_b, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
+    auto d_rho_a = xc_buffer(npoints * ncomponents);
+    auto d_rho_b = xc_buffer(npoints * ncomponents);
 
     int nbf = primary_->nbf();
     // NB: compare against nbf_ (the AO dimension), NOT out[i]->colspi()[0], which is
@@ -4060,66 +4009,57 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
         d_Cocc_noccs_[0],
         tile.coefficients,
-        d_rho_a
+        d_rho_a.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCDensityCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
+        temporary_workspace.get(),
         d_Cocc_noccs_[0],
         tile.coefficients,
-        d_rho_a
+        d_rho_a.get()
         ));
-    cuest_common::freeWorkspace(temporary_workspace);
-    temporary_workspace = nullptr;
+    temporary_workspace.reset();
 
     CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
         d_Cocc_noccs_[1],
         tile.coefficients + d_Cocc_noccs_[0] * nbf,
-        d_rho_b
+        d_rho_b.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCDensityCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        density_compute_parameters,
+        density_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
+        temporary_workspace.get(),
         d_Cocc_noccs_[1],
         tile.coefficients + d_Cocc_noccs_[0] * nbf,
-        d_rho_b
+        d_rho_b.get()
         ));
-    cuest_common::freeWorkspace(temporary_workspace);
-    temporary_workspace = nullptr;
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
+    temporary_workspace.reset();
 
     // Copy the density and its derivatives to host, then transpose it for easier access.
     SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
     SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
-    err = cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
-    err = cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a.get(), npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b.get(), npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
     SharedMatrix h_rho_a_matrixT = h_rho_a_matrix->transpose();
     SharedMatrix h_rho_b_matrixT = h_rho_b_matrix->transpose();
 
@@ -4127,8 +4067,6 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
     SharedMatrix h_Vxc_grid_b = std::make_shared<Matrix>("Vxc_grid_b", npoints, ncomponents);
     double* p_Vxc_grid_a = h_Vxc_grid_a->pointer()[0];
     double* p_Vxc_grid_b = h_Vxc_grid_b->pointer()[0];
-    double* d_Vxc_grid_a;
-    double* d_Vxc_grid_b;
     SharedMatrix rho, gamma, tau;
     double* p_rho, *p_gamma, *p_tau;
     SharedMatrix f, f_rho, f_gamma, f_tau;
@@ -4386,90 +4324,68 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
             throw PSIEXCEPTION("UV::compute_V: Invalid ansatz type.");
     }
 
-    err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
-    err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
-    err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-    }
-    err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) {
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
+    auto d_Vxc_grid_a = xc_buffer(npoints * ncomponents);
+    CHECK_CUDA(cudaMemcpy(d_Vxc_grid_a.get(), p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
+    auto d_Vxc_grid_b = xc_buffer(npoints * ncomponents);
+    CHECK_CUDA(cudaMemcpy(d_Vxc_grid_b.get(), p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
 
     // => Compute the potential matrix from its grid representation <= //
-    cuestXCPotentialComputeParameters_t potential_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
+    auto potential_compute_parameters = xc_parameters(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS);
     CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
-        d_Vxc_grid_a,
-        d_Vxc_a
+        d_Vxc_grid_a.get(),
+        d_Vxc_a.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCPotentialCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
-        d_Vxc_grid_a,
-        d_Vxc_a
+        temporary_workspace.get(),
+        d_Vxc_grid_a.get(),
+        d_Vxc_a.get()
     ));
-    cuest_common::freeWorkspace(temporary_workspace);
+    temporary_workspace.reset();
 
     CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
         &temporary_workspace_descriptor,
-        d_Vxc_grid_b,
-        d_Vxc_b
+        d_Vxc_grid_b.get(),
+        d_Vxc_b.get()
         ));
-    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
     CHECK_CUEST(cuestXCPotentialCompute(
         tile.handle,
         tile.plan,
         ansatz_type,
-        potential_compute_parameters,
+        potential_compute_parameters.get(),
         &variable_buffersize_descriptor,
-        temporary_workspace,
-        d_Vxc_grid_b,
-        d_Vxc_b
+        temporary_workspace.get(),
+        d_Vxc_grid_b.get(),
+        d_Vxc_b.get()
     ));
-    cuest_common::freeWorkspace(temporary_workspace);
-    CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
+    temporary_workspace.reset();
+    d_weights.reset();
+    d_rho_a.reset();
+    d_rho_b.reset();
+    d_Vxc_grid_a.reset();
+    d_Vxc_grid_b.reset();
 
-    cudaFree(d_rho_a);
-    cudaFree(d_rho_b);
-    cudaFree(d_weights);
-    cudaFree(d_Vxc_grid_a);
-    cudaFree(d_Vxc_grid_b);
     auto Va_AO = std::make_shared<Matrix>("Va AO Temp", nbf_, nbf_);
     auto Vb_AO = std::make_shared<Matrix>("Vb AO Temp", nbf_, nbf_);
-    err = cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        cudaFree(d_Vxc_a);
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
-    err = cudaMemcpy(Vb_AO->get_pointer(0), d_Vxc_b, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        cudaFree(d_Vxc_b);
-        throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-    }
+    CHECK_CUDA(cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a.get(), nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(Vb_AO->get_pointer(0), d_Vxc_b.get(), nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
 
     double Exc = 0.0;
     double integrated_density_a = 0.0;
@@ -4486,35 +4402,34 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
 
     if (tile.slot == 0 && functional_->needs_vv10()) {
 
-        cuestNonlocalXCPotentialUKSComputeParameters_t vv10_potential_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
+        auto vv10_potential_compute_parameters = xc_parameters(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS);
 
         double vv10_scale = 1.0;
         double vv10_C = functional_->vv10_c();
         double vv10_b = functional_->vv10_b();
-        cuestParametersConfigure(
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_SCALE,
             &vv10_scale,
-            sizeof(double));
-        cuestParametersConfigure(
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_C,
             &vv10_C,
-            sizeof(double));
-        cuestParametersConfigure(
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_B,
             &vv10_b,
-            sizeof(double));
+            sizeof(double)));
         double Evv10 = 0.0;
         CHECK_CUEST(cuestNonlocalXCPotentialUKSComputeWorkspaceQuery(
             tile.handle,
             cuest_vv10_xcint_plan_,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             &variable_buffersize_descriptor,
             &temporary_workspace_descriptor,
             d_Cocc_noccs_[0],
@@ -4522,38 +4437,31 @@ void UV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValu
             tile.coefficients,
             tile.coefficients + nbf_ * d_Cocc_noccs_[0],
             &Evv10,
-            d_Vxc_a));
+            d_Vxc_a.get()));
 
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+        temporary_workspace = cuest_common::allocateWorkspaceSafe(temporary_workspace_descriptor);
         CHECK_CUEST(cuestNonlocalXCPotentialUKSCompute(
             tile.handle,
             cuest_vv10_xcint_plan_,
-            vv10_potential_compute_parameters,
+            vv10_potential_compute_parameters.get(),
             &variable_buffersize_descriptor,
-            temporary_workspace,
+            temporary_workspace.get(),
             d_Cocc_noccs_[0],
             d_Cocc_noccs_[1],
             tile.coefficients,
             tile.coefficients + nbf_ * d_Cocc_noccs_[0],
             &Evv10,
-            d_Vxc_a));
+            d_Vxc_a.get()));
 
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
+        temporary_workspace.reset();
 
         // Add the VV10 contribution to Vxc
         auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
-        err = cudaMemcpy(VV10->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
+        CHECK_CUDA(cudaMemcpy(VV10->get_pointer(0), d_Vxc_a.get(), nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
         Va_AO->add(VV10);
         Vb_AO->add(VV10);
         values["VV10"] = Evv10;
     }
-
-    cudaFree(d_Vxc_a);
-    cudaFree(d_Vxc_b);
 
     // Fold the dense AO-basis potentials back into out[0]/out[1]'s (possibly
     // symmetry-blocked) SO storage, exactly as the CPU path below does.
