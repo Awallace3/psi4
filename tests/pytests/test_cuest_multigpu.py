@@ -1,0 +1,204 @@
+"""Run in separate processes with PSI4_CUEST_SIMULATE_GPUS=2, =3 or unset for native CUDA."""
+import os
+
+import numpy as np
+import psi4
+import pytest
+
+from addons import using
+
+pytestmark = [pytest.mark.psi, pytest.mark.api, *using("cuest"), *using("cuda_cc8")]
+core = psi4.core
+WATER = """
+O 0 0 0
+H 0 0.78 0.6
+H 0 -0.78 0.6
+symmetry c1
+no_reorient
+no_com
+"""
+ROUTES = [("DF", "DF")] + [(j + "+GRIDK", k) for j in ("DFJ", "DIRECTJ") for k in ("GRID_RAW", "GRID_FIT")]
+FUNCTIONALS = ["pbe", "b3lyp", "r2scan", "wb97m-v"]
+
+
+@pytest.fixture
+def slots():
+    core.clean()
+    core.clean_options()
+    core.clean_variables()
+    psi4.set_num_threads(4)
+    psi4.set_options(dict(use_cuest=True, basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit",
+                          scf_type="df", guess="core", save_jk=True, e_convergence=1.e-12,
+                          d_convergence=1.e-11, dft_radial_points=50, dft_spherical_points=194))
+    assert core.get_global_option("CUEST_NUM_GPUS") == 0
+    assert core.get_global_option("CUEST_MIXED_PRECISION")
+    count = core.cuest_device_count()
+    if "PSI4_CUEST_SIMULATE_GPUS" in os.environ:
+        assert count == int(os.environ["PSI4_CUEST_SIMULATE_GPUS"])
+    if count < 2:
+        pytest.skip("Requires multiple CC8+ devices or PSI4_CUEST_SIMULATE_GPUS")
+    psi4.set_options({"cuest_mixed_precision": False})
+    yield count
+    core.clean()
+    core.clean_options()
+
+
+def select(limit, expected):
+    psi4.set_options({"cuest_num_gpus": limit})
+    assert core.cuest_device_count() == expected
+    core._cuest_take_parallel_slots()
+
+
+def check(label, got, ref, atol=1.e-10):
+    error = np.max(np.abs(np.asarray(got) - np.asarray(ref)))
+    print(f" {label}={error:.16e}", flush=True)
+    assert error <= atol, label
+
+
+def bases(mol, cart=False):
+    primary = core.BasisSet.build(mol, "ORBITAL", "cc-pvdz", puream=int(not cart))
+    aux = core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz", puream=1)
+    assert primary.has_puream() != cart
+    return primary, aux
+
+
+@pytest.mark.parametrize("route,mode", ROUTES)
+@pytest.mark.parametrize("cart", [False, True])
+def test_fixed_jk(slots, route, mode, cart):
+    mol = psi4.geometry(WATER + ("@He 3 0 0\n" if cart else ""))
+    primary, aux = bases(mol, cart)
+    psi4.set_options({"scf_type": route, "cuest_k_build": mode})
+    rng = np.random.default_rng(427)
+    coeff = [core.Matrix.from_array(rng.normal(size=(primary.nbf(), n)) / np.sqrt(primary.nbf()))
+             for n in (5, 1, 4)]
+
+    def run(limit):
+        select(limit, limit or slots)
+        jk = core.JK.build_JK(primary, aux)
+        assert jk.name() == ("cuESTJK" if route == "DF" else route)
+        jk.set_do_J(True)
+        jk.set_do_K(True)
+        jk.initialize()
+        result = []
+        try:
+            for batch in (coeff[:1], coeff, coeff[1:2]):
+                jk.C_clear()
+                for c in batch:
+                    jk.C_left_add(c)
+                jk.compute()
+                used = core._cuest_take_parallel_slots()
+                if limit == 1:
+                    assert used == 0
+                elif route == "DF":
+                    assert used == slots
+                elif len(batch) == 1 and mode == "GRID_FIT":
+                    assert used == 2
+                else:
+                    assert used == min(slots, mol.natom() if len(batch) == 1 else len(batch))
+                result.append([[a.np.copy() for a in matrices] for matrices in (jk.J(), jk.K())])
+        finally:
+            jk.finalize()
+        return result
+
+    ref = run(1)
+    for actual, expected in zip(run(0), ref):
+        for label, got, want in zip(("J", "K"), actual, expected):
+            check(label, got, want)
+
+
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("method", FUNCTIONALS)
+def test_fixed_xc(slots, method, unrestricted):
+    mol = psi4.geometry(("1 2\n" if unrestricted else "") + WATER)
+    basis, _ = bases(mol)
+    rng = np.random.default_rng(113)
+    coeff = [rng.normal(size=(basis.nbf(), n)) / np.sqrt(basis.nbf())
+             for n in ([5, 4] if unrestricted else [5])]
+    func, _ = psi4.driver.dft.build_superfunctional(method, not unrestricted)
+
+    def run(limit):
+        select(limit, limit or slots)
+        v = core.VBase.build(basis, func, "UV" if unrestricted else "RV")
+        v.initialize()
+        try:
+            v.set_D([core.Matrix.from_array(c @ c.T) for c in coeff])
+            v.set_Cocc([core.Matrix.from_array(c) for c in coeff])
+            out = [core.Matrix(basis.nbf(), basis.nbf()) for c in coeff]
+            v.compute_V(out)
+            assert core._cuest_take_parallel_slots() == (0 if limit else min(slots, mol.natom()))
+            return v.quadrature_values(), [m.np.copy() for m in out]
+        finally:
+            v.finalize()
+
+    ref, vref = run(1)
+    quad, potentials = run(0)
+    assert abs(ref["FUNCTIONAL"]) > 0.1
+    if method == "wb97m-v":
+        assert abs(ref["VV10"]) > 1.e-6
+    for key in ("FUNCTIONAL", "RHO_A", "RHO_B", "VV10"):
+        check(key, quad[key], ref[key], 1.e-11)
+    for label, got, want in zip(("Va", "Vb"), potentials, vref):
+        check(label, got, want, 1.e-11)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_fixed_mo(slots, direct):
+    basis, aux = bases(psi4.geometry(WATER))
+    psi4.set_options({"cuest_ints_direct": direct})
+    rng = np.random.default_rng(17)
+    left, right = [core.Matrix.from_array(rng.normal(size=(basis.nbf(), n))) for n in (5, 7)]
+
+    def run(limit):
+        select(limit, limit or slots)
+        tensor = core.cuest_mo_integrals(basis, aux, left, right)
+        assert core._cuest_take_parallel_slots() == (0 if limit else min(5, slots))
+        return tensor.np.copy().reshape(aux.nbf(), 5, 7)
+
+    ref = run(1)
+    assert np.linalg.norm(ref) > 1.e-5
+    check("Qlr", run(0), ref)
+
+
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("method,route,mode", [("hf", *r) for r in ROUTES] + [(m, "DF", "DF") for m in FUNCTIONALS])
+def test_scf(slots, method, route, mode, unrestricted):
+    mol = psi4.geometry(("1 2\n" if unrestricted else "") + WATER)
+    reference = ("u" if unrestricted else "r") + ("hf" if method == "hf" else "ks")
+    psi4.set_options({"reference": reference, "scf_type": route, "cuest_k_build": mode})
+    compare_energy_and_fock(slots, mol, method, route)
+
+
+def compare_energy_and_fock(slots, mol, method, route):
+    def run(limit):
+        select(limit, limit or slots)
+        energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+        assert wfn.jk().name() == ("cuESTJK" if route == "DF" else route)
+        assert (core._cuest_take_parallel_slots() > 1) == (limit == 0)
+        fock = [m.np.copy() for m in (wfn.Fa(), wfn.Fb())]
+        del wfn
+        core.clean()
+        return energy, fock
+
+    ref, fref = run(1)
+    energy, fock = run(0)
+    check("energy", energy, ref, 1.e-11)
+    check("Fock", fock, fref)
+
+
+@pytest.mark.parametrize("method", ["hf", "pbe"])
+def test_mixed(slots, method):
+    psi4.set_options({"cuest_mixed_precision": True})
+    compare_energy_and_fock(slots, psi4.geometry(WATER), method, "DF")
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_dfmp2(slots, direct):
+    mol = psi4.geometry(WATER)
+    psi4.set_options(dict(mp2_type="df", qc_module="dfmp2", df_basis_mp2="cc-pvdz-ri", cuest_ints_direct=direct))
+    select(1, 1)
+    ref = psi4.energy("mp2", molecule=mol)
+    core.clean()
+    select(0, slots)
+    energy = psi4.energy("mp2", molecule=mol)
+    assert core._cuest_take_parallel_slots() == min(slots, 5)
+    check("mp2", energy, ref, 1.e-11)
