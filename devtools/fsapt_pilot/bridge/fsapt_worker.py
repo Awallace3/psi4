@@ -24,7 +24,10 @@ def unpack(inp, src):
     field = kw.pop("function_kwargs")["external_potentials"]
     groups, basis = kw.pop("groups"), kw.pop("basis_assignment")
     fn = kw["sapt_dft_functional"]
-    if os.environ["FSAPT_GATE"].startswith("amw_j8_"):
+    if os.environ["FSAPT_GATE"] == "amw_j8_pool_d2b_v1":
+        if basis["name"] not in ("thrombin_0008","tyk2_0010","cdk2_0010","ptp1b_0018"):
+            raise InputError("Outside the approved four-entry pilot")
+    elif os.environ["FSAPT_GATE"].startswith("amw_j8_"):
         if os.environ["FSAPT_GATE"] != f'amw_j8_{basis["name"].split("_")[0]}_{fn}_v1':
             raise InputError("Wrong target or method for this worker")
     if not (fn in ("hf","pbe0") and kw == settings(fn) and inp.model.method == METHOD
@@ -78,6 +81,8 @@ class CachedFSAPT(ProgramHarness):
             except (AssertionError, KeyError, ValueError, AttributeError) as exc:
                 raise InputError(f"Unsupported F-SAPT task: {exc}") from exc
             env = dict(os.environ, TMPDIR=d, SCRATCH=d, PSI_SCRATCH=d, OMP_NUM_THREADS=str(config.ncores))
+            if env["FSAPT_GATE"] == "amw_j8_pool_d2b_v1" and not env.get("FSAPT_LOG_DIR"):
+                raise InputError("Missing GPU worker initialization")
             if os.environ.get("FSAPT_LOG_DIR"):
                 if config.memory < 52 or not env.get("CUDA_VISIBLE_DEVICES") or "," in env["CUDA_VISIBLE_DEVICES"]:
                     raise InputError("Expected a dedicated GPU and 55 GB of host workspace")
