@@ -126,7 +126,8 @@ def main():
     check_cached()
     orbital = psi4.core.BasisSet.build(mol, "ORBITAL", bases["basis"])
     aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", bases["df_basis_scf"], "JKFIT", bases["basis"])
-    plan = psi4.core.cuest_estimate_df_plan_memory(orbital, aux, False)
+    from df_workspace import cached_plan
+    plan = cached_plan(psi4.core, orbital, aux)
     required = plan["persistent_device_bytes"] + plan["temporary_device_bytes"]
     print("Cached DF plan:", plan, flush=True)
     kwargs = {}
@@ -138,7 +139,8 @@ def main():
     else:
         assert env == "iso"
     meta = dict(case=case, frame=frame, method=method, environment=env, backend=backend,
-                binary_pin=os.environ["BINARY_PIN"], driver_pin=os.environ["DRIVER_PIN"],
+                binary_pin=os.environ["BINARY_PIN"], driver_pin=os.environ["TRANSPORT_PIN"],
+                input_driver_pin=os.environ["DRIVER_PIN"],
                 versions={m.__name__:str(m.__version__) for m in (psi4,qcengine,qcelemental,dftd4)},
                 fit=fit, df_plan=plan, naux=aux.nbf(),
                 job=os.environ["SLURM_JOB_ID"], nbf=nbf, driver=driver, options=opts,

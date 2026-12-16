@@ -81,12 +81,26 @@ class CachedFSAPT(ProgramHarness):
             if os.environ.get("FSAPT_LOG_DIR"):
                 if config.memory < 52 or not env.get("CUDA_VISIBLE_DEVICES") or "," in env["CUDA_VISIBLE_DEVICES"]:
                     raise InputError("Expected a dedicated GPU and 55 GB of host workspace")
-                out = Path(os.environ["FSAPT_LOG_DIR"]) / "calculation"
+                # The server auto-resets even input_error. Do not pay for
+                # another failed Psi4 call for this exact input on this GPU.
+                fingerprint = hashlib.sha256(fn.encode())
+                for item in sorted(src.iterdir()):
+                    fingerprint.update(hashlib.sha256(item.read_bytes()).digest())
+                failure = Path(os.environ["FSAPT_LOG_DIR"]) / (fingerprint.hexdigest() + ".failed")
+                if failure.exists():
+                    raise InputError("Prior failure in this allocation; not rerunning: " + failure.read_text())
+                # QCFractal may send the same input back to this manager after
+                # failure. Preserve every attempt, including partial diagnostics.
+                parent = tempfile.mkdtemp(prefix="attempt-", dir=os.environ["FSAPT_LOG_DIR"])
+                out = Path(parent) / "calculation"
             run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),"mixed",fn],
                                  cwd=d, env=env, capture_output=True, text=True)
             if run.returncode:
                 log = (out/"psi4.out").read_text()[-1600:] if (out/"psi4.out").exists() else ""
-                raise InputError(f"Cached DF validation failed: {run.stderr[-2000:]} {log}")
+                message = f"Cached DF validation failed: {run.stderr[-2000:]} {log}"
+                if os.environ.get("FSAPT_LOG_DIR"):
+                    failure.write_text(message)
+                raise InputError(message)
             meta = json.loads((out/"result.json").read_text())
             meta["transport_pin"] = os.environ["TRANSPORT_PIN"]
             meta["worker_schema_version"] = original.schema_version

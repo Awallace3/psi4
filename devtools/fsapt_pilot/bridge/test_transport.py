@@ -10,6 +10,23 @@ import qcelemental as qcel
 import pytest
 import fsapt_worker as worker
 import water
+from df_workspace import cached_plan
+
+
+def test_preflight_uses_scf_screening_only():
+    queries = []
+    def query(a, b, direct, threshold):
+        queries.append((a, b, direct, threshold))
+        return {"persistent_device_bytes": 123}
+    options = {("SCF", "SCREENING"): "CSAM", ("SCF", "INTS_TOLERANCE"): 1e-12,
+               ("FISAPT", "INTS_TOLERANCE"): 0.0}
+    core = SimpleNamespace(get_option=lambda m, k: options[m, k], cuest_estimate_df_plan_memory=query)
+    result = cached_plan(core, "primary", "jkfit")
+    assert result["scf_pq_threshold"] == 1e-12 and result["persistent_device_bytes"] == 123
+    options["SCF", "SCREENING"] = "NONE"
+    with pytest.raises(ValueError):
+        cached_plan(core, "primary", "jkfit")
+    assert queries == [("primary", "jkfit", False, 1e-12)]
 
 
 def test_transport(tmp_path, monkeypatch):
@@ -37,9 +54,13 @@ def test_transport(tmp_path, monkeypatch):
         (out/"psi4.out").write_text("mock")
         return SimpleNamespace(returncode=0)
 
+    monkeypatch.setenv("FSAPT_LOG_DIR",str(tmp_path))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES","0")
     with patch.object(worker,"subprocess",SimpleNamespace(run=dummy_driver)):
-        result = qcengine.compute(inp,water.PROGRAM,task_config={"memory":12,"ncores":1,
-            "scratch_directory":str(tmp_path)},raise_error=True)
+        for attempt in range(2):
+            result = qcengine.compute(inp,water.PROGRAM,task_config={"memory":60,"ncores":1,
+                "scratch_directory":str(tmp_path)},raise_error=True)
+    assert len(list(tmp_path.glob("attempt-*/calculation/result.json"))) == 2
     response = result.dict(encoding="json")
     assert response["native_files"]["fragments.npz.b64"]=="YWJj"
     assert response["extras"]["fsapt"]["nbf"]==65
@@ -47,3 +68,13 @@ def test_transport(tmp_path, monkeypatch):
     assert response["extras"]["qcvars"]=={"SAPT IND ENERGY":-.001}
     assert response["stdout"]=="mock"
     assert response["return_result"]==-.01
+    calls = []
+    def failed_driver(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1, stderr="workspace rejected")
+    with patch.object(worker,"subprocess",SimpleNamespace(run=failed_driver)):
+        for _ in range(2):
+            with pytest.raises(worker.InputError, match="workspace rejected"):
+                qcengine.compute(inp,water.PROGRAM,task_config={"memory":60,"ncores":1,
+                    "scratch_directory":str(tmp_path)},raise_error=True)
+    assert len(calls)==1

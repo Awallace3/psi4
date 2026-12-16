@@ -5,7 +5,10 @@ set -euo pipefail
 umask 077
 tree=$1 pin=$2 root=$3 target=$4 hop=$5 runtime=$6
 [[ $target =~ ^(thrombin|tyk2|cdk2|ptp1b)$ ]]
-[[ $(date +%s) -lt $(date -d '2026-12-16 06:59 EST' +%s) ]]
+# A new submission must specify a new, explicit cutoff (epoch seconds).
+cutoff=${7:?latest approved end time}
+[[ $cutoff =~ ^[0-9]+$ && ${SLURM_JOB_END_TIME:-} =~ ^[0-9]+$ ]]
+(( $(date +%s) < SLURM_JOB_END_TIME && SLURM_JOB_END_TIME <= cutoff ))
 IFS=, read -ra gpus <<< "$CUDA_VISIBLE_DEVICES"
 [[ ${#gpus[@]} == 2 && ${gpus[0]} != "${gpus[1]}" ]]
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
