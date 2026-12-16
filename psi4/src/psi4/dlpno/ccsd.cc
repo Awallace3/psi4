@@ -3538,6 +3538,8 @@ double DLPNOCCSD::compute_energy() {
     timer_off("Compute Metric");
 
     // Adjust parameters for "crude" prescreening
+    const double t_cut_mkn_ref = T_CUT_MKN_;
+    const double t_cut_do_ref = T_CUT_DO_;
     T_CUT_MKN_ *= 100;
     T_CUT_DO_ *= 2;
 
@@ -3548,6 +3550,12 @@ double DLPNOCCSD::compute_energy() {
     timer_on("Sparsity");
     prep_sparsity(true, false);
     timer_off("Sparsity");
+
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
+        prepare_qia_host_superset(t_cut_mkn_ref, t_cut_do_ref);
+    }
+#endif
 
     timer_on("Crude DF Ints");
     compute_qia();
