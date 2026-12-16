@@ -1,5 +1,6 @@
 """Strong scaling for Psi4 SCF. Run from a new directory after setting up --psiapi.
 
+python bench_cuest_scaling.py --check-gpus 4                   # allocation preflight
 python bench_cuest_scaling.py --gpus 0 --waters 8                 # CPU only
 python bench_cuest_scaling.py --gpus 1 2 4 --waters 8 24         # within one allocation
 python bench_cuest_scaling.py --report                          # regenerate from samples
@@ -51,6 +52,35 @@ def devices(count):
     if len(set(addresses)) != count:
         raise RuntimeError(f"Expected {count} distinct PCI addresses, got {addresses}")
     return addresses
+
+
+def check_gpus(expected):
+    """Compare the CUDA runtime with cuEST before running parity or timing."""
+    env = ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
+    print(json.dumps(dict(host=platform.node(), cores=physical_cores(),
+                          **{k: os.getenv(k) for k in env})), flush=True)
+    runtime = ctypes.CDLL("libcudart.so.13")
+    count = ctypes.c_int()
+    status = runtime.cudaGetDeviceCount(ctypes.byref(count))
+    if status:
+        runtime.cudaGetErrorString.restype = ctypes.c_char_p
+        raise RuntimeError(f"cudaGetDeviceCount failed ({status}): {runtime.cudaGetErrorString(status).decode()}")
+    print(f"CUDA visible GPUs = {count.value}, expected = {expected}", flush=True)
+    print(f"CUDA PCI addresses = {devices(count.value)}", flush=True)
+    if count.value != expected:
+        raise RuntimeError(f"CUDA enumerated {count.value} GPUs for a {expected}-GPU allocation")
+
+    import psi4
+
+    print(f"Psi4 core = {psi4.core.__file__}", flush=True)
+    if not psi4.addons("cuest"):
+        raise RuntimeError("Psi4 lacks cuEST support")
+    print(f"Initial CUEST_NUM_GPUS = {psi4.core.get_global_option('CUEST_NUM_GPUS')}", flush=True)
+    psi4.set_options(dict(use_cuest=True, cuest_num_gpus=0))
+    active = psi4.core.cuest_device_count()
+    print(f"cuEST active GPUs with automatic selection = {active}", flush=True)
+    if active != expected:
+        raise RuntimeError(f"CUDA enumerated {count.value} GPUs but cuEST activated {active}")
 
 
 def measure(args):
@@ -263,7 +293,7 @@ def report():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--waters", nargs="+", type=int, default=[8])
     parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2, 4])
     parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
@@ -271,6 +301,7 @@ def main():
     parser.add_argument("--calls", type=int, default=7)
     parser.add_argument("--grid", action="store_true", help="Include raw and fitted Direct-J/Grid-K")
     parser.add_argument("--worker", nargs=3, type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--check-gpus", type=int, metavar="N", help="Require exactly N visible CUDA and cuEST devices, then exit")
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args()
     if args.report:
@@ -278,6 +309,11 @@ def main():
         return
     if "PSI4_CUEST_SIMULATE_GPUS" in os.environ:
         parser.error("Unset PSI4_CUEST_SIMULATE_GPUS for physical scaling")
+    if args.check_gpus is not None:
+        if args.check_gpus < 1:
+            parser.error("Expected GPU count must be positive")
+        check_gpus(args.check_gpus)
+        return
     if args.worker:
         measure(args)
         return
