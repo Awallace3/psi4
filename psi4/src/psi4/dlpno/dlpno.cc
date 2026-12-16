@@ -1289,11 +1289,12 @@ void DLPNO::compute_qia() {
                 "\n  ==> Reusing GPU-resident 3-Index Integrals (Q|iu) from Crude Prescreening <==\n\n");
             return;
         }
-        if (qia_host_superset_ && qia_host_superset_->populated &&
-            slice_qia_from_host_superset(/*consume=*/true)) {
-            return;
+        if (qia_host_superset_ && qia_host_superset_->populated) {
+            if (slice_qia_from_host_superset(/*consume=*/true)) {
+                return;
+            }
+            clear_qia_host_superset();
         }
-        clear_qia_host_superset();
         compute_qia_cuest();
         return;
 #else
@@ -2040,8 +2041,6 @@ void DLPNO::compute_qia_cuest() {
         out_min_temp = std::numeric_limits<size_t>::max();
         if (avail_rem < 2 * per_lmo_bytes) return false;
 
-        const size_t slab_budget = std::min<size_t>(1ULL << 30, avail_rem / 4);
-        const size_t max_slab_i = std::min(max_tile_by_int, std::max<size_t>(1, slab_budget / per_lmo_bytes));
         const size_t max_tile_by_dev = std::max<size_t>(1, (avail_rem / per_lmo_bytes) - 1);
         const size_t init_tile = std::min({naocc, max_tile_by_int, max_tile_by_dev});
 
@@ -2066,10 +2065,8 @@ void DLPNO::compute_qia_cuest() {
         }
 
         for (size_t var_try : var_candidates) {
-            auto fits = [&](size_t cand, size_t& req_temp_out) -> bool {
-                const size_t s_i = std::min(cand, max_slab_i);
-                const size_t tile_dev_bytes = (cand + s_i) * per_lmo_bytes;
-                if (tile_dev_bytes > avail_rem) return false;
+            auto fits = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
+                if ((cand + 1) * per_lmo_bytes > avail_rem) return false;
                 cuestWorkspaceDescriptor_t desc{};
                 bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
@@ -2082,39 +2079,48 @@ void DLPNO::compute_qia_cuest() {
                 }
                 if (!ok) return false;
                 out_min_temp = std::min(out_min_temp, req_temp);
-                if (tile_dev_bytes + req_temp <= avail_rem) {
+                if (req_temp >= avail_rem) return false;
+                const size_t post_ws = avail_rem - req_temp;
+                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
+                const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_lmo_bytes)});
+                const size_t tile_dev_bytes = (cand + s_i) * per_lmo_bytes;
+                if (tile_dev_bytes <= post_ws) {
                     req_temp_out = req_temp;
+                    slab_out = s_i;
                     return true;
                 }
                 return false;
             };
 
-            size_t best_tile = 0, best_temp = 0;
-            size_t rt = 0;
-            if (fits(init_tile, rt)) {
+            size_t best_tile = 0, best_temp = 0, best_slab = 0;
+            size_t rt = 0, sl = 0;
+            if (fits(init_tile, rt, sl)) {
                 best_tile = init_tile;
                 best_temp = rt;
+                best_slab = sl;
             } else if (init_tile > 1) {
                 size_t lo = 1, hi = init_tile - 1;
                 while (lo <= hi) {
                     const size_t mid = lo + (hi - lo) / 2;
-                    if (fits(mid, rt)) {
+                    if (fits(mid, rt, sl)) {
                         best_tile = mid;
                         best_temp = rt;
+                        best_slab = sl;
                         lo = mid + 1;
                     } else {
                         if (mid == 1) break;
                         hi = mid - 1;
                     }
                 }
-                if (best_tile == 0 && fits(1, rt)) {
+                if (best_tile == 0 && fits(1, rt, sl)) {
                     best_tile = 1;
                     best_temp = rt;
+                    best_slab = sl;
                 }
             }
             if (best_tile > 0) {
                 out_tile = best_tile;
-                out_slab = std::min(best_tile, max_slab_i);
+                out_slab = best_slab;
                 out_var = var_try;
                 out_temp = best_temp;
                 return true;
@@ -2591,17 +2597,13 @@ void DLPNO::compute_qij_qab_cuest() {
 
         const size_t rem_ij = budget - fixed_ij;
         const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, naocc));
-        const size_t slab_budget_ij = std::min<size_t>(1ULL << 30, rem_ij / 4);
-        const size_t max_slab_i = std::min(max_tile_by_int, std::max<size_t>(1, slab_budget_ij / per_i_bytes));
         const size_t max_tile_by_dev = std::max<size_t>(1, (rem_ij / per_i_bytes) - 1);
         const size_t init_tile_i = std::min({naocc, max_tile_by_dev, max_tile_by_int});
 
         size_t tile_i = 0, slab_i = 0, chosen_var_ij = 0, queried_temp_ij = 0;
         for (size_t var_try : build_var_candidates(rem_ij)) {
-            auto fits_ij = [&](size_t cand, size_t& req_temp_out) -> bool {
-                const size_t s_i = std::min(cand, max_slab_i);
-                const size_t tile_bytes = (cand + s_i) * per_i_bytes;
-                if (tile_bytes > rem_ij) return false;
+            auto fits_ij = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
+                if ((cand + 1) * per_i_bytes > rem_ij) return false;
                 cuestWorkspaceDescriptor_t desc{};
                 bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {naocc}, var_try, &desc);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
@@ -2610,37 +2612,45 @@ void DLPNO::compute_qij_qab_cuest() {
                     ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {naocc}, var_try, &last_desc);
                     if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
                 }
-                if (ok && tile_bytes + req_temp <= rem_ij) {
+                if (!ok || req_temp >= rem_ij) return false;
+                const size_t post_ws = rem_ij - req_temp;
+                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
+                const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_i_bytes)});
+                if ((cand + s_i) * per_i_bytes <= post_ws) {
                     req_temp_out = req_temp;
+                    slab_out = s_i;
                     return true;
                 }
                 return false;
             };
-            size_t best_t = 0, best_rt = 0, rt = 0;
-            if (fits_ij(init_tile_i, rt)) {
+            size_t best_t = 0, best_rt = 0, best_sl = 0, rt = 0, sl = 0;
+            if (fits_ij(init_tile_i, rt, sl)) {
                 best_t = init_tile_i;
                 best_rt = rt;
+                best_sl = sl;
             } else if (init_tile_i > 1) {
                 size_t lo = 1, hi = init_tile_i - 1;
                 while (lo <= hi) {
                     const size_t mid = lo + (hi - lo) / 2;
-                    if (fits_ij(mid, rt)) {
+                    if (fits_ij(mid, rt, sl)) {
                         best_t = mid;
                         best_rt = rt;
+                        best_sl = sl;
                         lo = mid + 1;
                     } else {
                         if (mid == 1) break;
                         hi = mid - 1;
                     }
                 }
-                if (best_t == 0 && fits_ij(1, rt)) {
+                if (best_t == 0 && fits_ij(1, rt, sl)) {
                     best_t = 1;
                     best_rt = rt;
+                    best_sl = sl;
                 }
             }
             if (best_t > 0) {
                 tile_i = best_t;
-                slab_i = std::min(best_t, max_slab_i);
+                slab_i = best_sl;
                 chosen_var_ij = var_try;
                 queried_temp_ij = best_rt;
                 break;
@@ -2784,18 +2794,13 @@ void DLPNO::compute_qij_qab_cuest() {
 
         const size_t rem_ab = budget - fixed_ab;
         const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, nbf));
-        const size_t slab_budget_ab = std::min<size_t>(1ULL << 30, rem_ab / 4);
-        const size_t max_slab_u = std::min(max_tile_by_int, std::max<size_t>(1, slab_budget_ab / per_u_b_bytes));
         const size_t max_tile_by_dev = std::max<size_t>(1, (rem_ab / per_u_b_bytes) - 1);
         const size_t init_tile_u = std::min({nbf, max_tile_by_dev, max_tile_by_int});
 
         size_t tile_u = 0, slab_u = 0, chosen_var_ab = 0, queried_temp_ab = 0, max_compact_elems = 0;
         for (size_t var_try : build_var_candidates(rem_ab)) {
-            auto fits_ab = [&](size_t cand, size_t& req_temp_out, size_t& c_elems_out) -> bool {
-                const size_t s_u = std::min(cand, max_slab_u);
-                const size_t c_elems = max_compact_elems_for_schedule(cand, s_u);
-                const size_t tile_bytes = (cand + s_u) * per_u_b_bytes + c_elems * sizeof(double) + (8ULL << 20);
-                if (tile_bytes > rem_ab) return false;
+            auto fits_ab = [&](size_t cand, size_t& req_temp_out, size_t& c_elems_out, size_t& slab_out) -> bool {
+                if ((cand + 1) * per_u_b_bytes + (8ULL << 20) > rem_ab) return false;
                 cuestWorkspaceDescriptor_t desc{};
                 bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
@@ -2804,43 +2809,53 @@ void DLPNO::compute_qij_qab_cuest() {
                     ok = mo_ints.try_query_3c_ints_workspace({nbf % cand}, {nbf}, var_try, &last_desc);
                     if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
                 }
-                if (ok && tile_bytes + req_temp <= rem_ab) {
+                if (!ok || req_temp + (8ULL << 20) >= rem_ab) return false;
+                const size_t post_ws = rem_ab - req_temp - (8ULL << 20);
+                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
+                const size_t s_u = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_u_b_bytes)});
+                const size_t c_elems = max_compact_elems_for_schedule(cand, s_u);
+                const size_t tile_bytes = (cand + s_u) * per_u_b_bytes + c_elems * sizeof(double);
+                if (tile_bytes <= post_ws) {
                     req_temp_out = req_temp;
                     c_elems_out = c_elems;
+                    slab_out = s_u;
                     return true;
                 }
                 return false;
             };
 
-            size_t best_u = 0, best_rt = 0, best_ce = 0;
-            size_t rt = 0, ce = 0;
-            if (fits_ab(init_tile_u, rt, ce)) {
+            size_t best_u = 0, best_rt = 0, best_ce = 0, best_su = 0;
+            size_t rt = 0, ce = 0, su = 0;
+            if (fits_ab(init_tile_u, rt, ce, su)) {
                 best_u = init_tile_u;
                 best_rt = rt;
                 best_ce = ce;
+                best_su = su;
             } else if (init_tile_u > 1) {
                 size_t lo = 1, hi = init_tile_u - 1;
                 while (lo <= hi) {
                     const size_t mid = lo + (hi - lo) / 2;
-                    if (fits_ab(mid, rt, ce)) {
+                    if (fits_ab(mid, rt, ce, su)) {
                         best_u = mid;
                         best_rt = rt;
                         best_ce = ce;
+                        best_su = su;
                         lo = mid + 1;
                     } else {
                         if (mid == 1) break;
                         hi = mid - 1;
                     }
                 }
-                if (best_u == 0 && fits_ab(1, rt, ce)) {
+                if (best_u == 0 && fits_ab(1, rt, ce, su)) {
                     best_u = 1;
                     best_rt = rt;
                     best_ce = ce;
+                    best_su = su;
                 }
             }
             if (best_u > 0) {
                 tile_u = best_u;
-                slab_u = std::min(best_u, max_slab_u);
+                slab_u = best_su;
                 chosen_var_ab = var_try;
                 queried_temp_ab = best_rt;
                 max_compact_elems = best_ce;
