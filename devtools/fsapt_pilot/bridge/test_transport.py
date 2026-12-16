@@ -13,7 +13,7 @@ import water
 
 
 def test_transport(tmp_path, monkeypatch):
-    for key in ("DRIVER_PIN","BINARY_PIN","FSAPT_GATE"):
+    for key in ("DRIVER_PIN","BINARY_PIN","FSAPT_GATE","TRANSPORT_PIN"):
         monkeypatch.setenv(key,"offline")
     qcengine.register_program(worker.CachedFSAPT())
     atoms = [line.split() for line in water.GEOM.splitlines() if len(line.split())==4]
@@ -43,4 +43,7 @@ def test_transport(tmp_path, monkeypatch):
     response = result.dict(encoding="json")
     assert response["native_files"]["fragments.npz.b64"]=="YWJj"
     assert response["extras"]["fsapt"]["nbf"]==65
+    assert response["extras"]["fsapt"]["transport_pin"]=="offline"
+    assert response["extras"]["qcvars"]=={"SAPT IND ENERGY":-.001}
+    assert response["stdout"]=="mock"
     assert response["return_result"]==-.01

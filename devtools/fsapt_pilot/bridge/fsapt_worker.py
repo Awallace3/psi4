@@ -1,4 +1,4 @@
-"""QCSchema v1 adapter for the pinned Psi4 F-SAPT driver, not a global Psi4 override."""
+"""QCSchema v1/v2 adapter for the pinned Psi4 F-SAPT driver, not a global Psi4 override."""
 import base64
 import hashlib
 import json
@@ -62,10 +62,18 @@ class CachedFSAPT(ProgramHarness):
     def compute(self, input_data, config):
         if not __debug__ or config.memory < 8:
             raise InputError("Need assertions and >=8 GiB")
+        # QCFractal 0.63 submits v1, but QCEngine >=0.50 always passes v2
+        # to the harness and converts the returned model back for the caller.
+        original = input_data
+        if original.schema_version == 2:
+            input_data = original.convert_v(1)
         with tempfile.TemporaryDirectory(dir=config.scratch_directory) as d:
             work = Path(d)
             src, out = work/"inputs", work/"result"
-            fn = unpack(input_data, src)
+            try:
+                fn = unpack(input_data, src)
+            except (AssertionError, KeyError, ValueError, AttributeError) as exc:
+                raise InputError(f"Unsupported F-SAPT task: {exc}") from exc
             env = dict(os.environ, TMPDIR=d, SCRATCH=d, PSI_SCRATCH=d, OMP_NUM_THREADS=str(config.ncores))
             run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),"mixed",fn],
                                  cwd=d, env=env, capture_output=True, text=True)
@@ -73,6 +81,8 @@ class CachedFSAPT(ProgramHarness):
                 log = (out/"psi4.out").read_text()[-1600:] if (out/"psi4.out").exists() else ""
                 raise InputError(f"Cached DF validation failed: {run.stderr[-2000:]} {log}")
             meta = json.loads((out/"result.json").read_text())
+            meta["transport_pin"] = os.environ["TRANSPORT_PIN"]
+            meta["worker_schema_version"] = original.schema_version
             meta["groups_kcal_mol"] = json.loads((out/"groups.json").read_text())
             raw = (out/"fragments.npz").read_bytes()
             meta["sha256"] = hashlib.sha256(raw).hexdigest()
@@ -86,4 +96,7 @@ class CachedFSAPT(ProgramHarness):
                            native_files={"fragments.npz.b64":base64.b64encode(raw).decode("ascii")},
                            stdout=(out/"psi4.out").read_text(),
                            provenance=dict(creator="Psi4", version=meta["versions"]["psi4"], routine=PROGRAM))
-            return qcel.models.AtomicResult(**payload)
+            result = qcel.models.AtomicResult(**payload)
+            if original.schema_version == 2:
+                return result.convert_v(2, external_input_data=original)
+            return result

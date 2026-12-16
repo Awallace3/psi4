@@ -21,7 +21,9 @@ grep -q 'QOS=embers ' job.txt
 build="$p/runs/xgl-hfd4-3a7c83f0d0-v1/build/17104289"
 [[ -f $build/BUILD_COMPILED_OK && $(<"$build/BUILT_FROM") == "$binary_pin" && -x $build/obj/stage/bin/psi4 ]]
 [[ $(git -C "$src" rev-parse HEAD) == "$binary_pin" && -z $(git -C "$src" status --porcelain) ]]
-export DRIVER_PIN=$pin BINARY_PIN=$binary_pin
+export DRIVER_PIN=4f00b256fa7dc29cf8d7f00a3cfaf47698b69ce4 BINARY_PIN=$binary_pin TRANSPORT_PIN=$pin
+git -C "$tree" diff --exit-code "$DRIVER_PIN" "$pin" -- devtools/fsapt_pilot/run.py devtools/fsapt_pilot/bridge/water.py
+[[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == 068ce39d892e5db752fac1594c36cbbd07f86054a2c7b5f52a3b77139d206e6a ]]
 export STAGE="$build/obj/stage"
 gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader)
 ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')
@@ -65,6 +67,7 @@ api=$("$STAGE/bin/psi4" --psiapi)
 eval "$api"
 cd "$TMPDIR"
 export PYTHONPATH="$driver/bridge:$PYTHONPATH"
+"$envp/bin/python" -P -m pytest --noconftest -p no:cacheprovider -q -c /dev/null "$driver/bridge/test_transport.py"
 "$envp/bin/python" -P "$driver/bridge/water.py" "$TMPDIR/inputs"
 "$envp/bin/python" -P "$driver/manager.py" "$out"
 run() {
