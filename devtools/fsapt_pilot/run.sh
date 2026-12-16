@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 #SBATCH --signal=TERM@90
 #SBATCH --qos=embers
-# Pass worktree, commit, private run root, target, checksum of input manifest, runtime file.
+# One allocation: direct water reference then real QCFractal local worker.
 set -euo pipefail
 umask 077
-tree=$1 pin=$2 root=$3 target=$4 manifest_hash=$5
-[[ $target =~ ^(ptp1b|thrombin|tyk2|cdk2)$ ]]
+tree=$1 pin=$2 root=$3 tag=$4 hop=$5
+[[ $tag =~ ^amw_fsapt_water_[a-z0-9_]+$ ]]
+export FSAPT_GATE=$tag
+driver=$tree/devtools/fsapt_pilot
 out="$root/results/$SLURM_JOB_ID"
 mkdir "$out"
 cd "$out"
@@ -34,6 +36,7 @@ df -h "$TMPDIR"
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total --format=csv,nounits -lms 500 > gpu.csv &
 sampler=$!
 cleanup() {
+    if [[ -n ${tunnel:-} ]]; then kill "$tunnel" 2>/dev/null || :; fi
     kill "$sampler" 2>/dev/null || :
     rm -rf -- "$TMPDIR"
 }
@@ -43,10 +46,11 @@ stop() {
     exit 143
 }
 trap stop TERM INT
-cp -r "$root/inputs/$target" "$TMPDIR/inputs"
-cp "$TMPDIR/inputs/SHA256SUMS" inputs.sha256
-[[ $(sha256sum inputs.sha256 | cut -d' ' -f1) == "$manifest_hash" ]]
-(cd "$TMPDIR/inputs" && sha256sum -c "$out/inputs.sha256")
+port=$((20000+RANDOM%10000))
+export QCA_URI=http://127.0.0.1:$port
+ssh -nNT -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -L "127.0.0.1:$port:127.0.0.1:27777" "$hop" &
+tunnel=$!
 [[ $(sha256sum "$cuda/lib/libcuest.so.0.3.0" | cut -d' ' -f1) == "$cuest_hash" ]]
 export PATH="$envp/bin:$cuda/bin:/usr/bin:/bin"
 export LD_PRELOAD="$xc/lib64/libxc.so.15"
@@ -60,28 +64,29 @@ export PSI4_CUEST_SCF_TIMERS=1 OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THRE
 api=$("$STAGE/bin/psi4" --psiapi)
 eval "$api"
 cd "$TMPDIR"
+export PYTHONPATH="$driver/bridge:$PYTHONPATH"
+"$envp/bin/python" -P "$driver/bridge/water.py" "$TMPDIR/inputs"
+"$envp/bin/python" -P "$driver/manager.py" "$out"
 run() {
-    local dest="$out/$1-$2" src="$TMPDIR/inputs/$3"
+    local dest="$out/$1-$2" src="$TMPDIR/inputs/$1"
     mkdir "$TMPDIR/$1-$2"
     cd "$TMPDIR/$1-$2"
-    "$envp/bin/python" -u -P "$tree/devtools/fsapt_pilot/run.py" "$src" "$dest" "$1" "$2" &
+    "$envp/bin/python" -u -P "$driver/run.py" "$src" "$dest" mixed "$2" &
     child=$!
     wait "$child" || return $?
     child=
-    if [[ $1 == screen ]]; then
-        [[ -s "$dest/settings.json" ]]
-    else
-        [[ -s "$dest/result.json" && -s "$dest/groups.json" && -s "$dest/fragments.npz" ]]
-    fi
+    [[ -s "$dest/result.json" && -s "$dest/groups.json" && -s "$dest/fragments.npz" ]]
 }
-for method in hf pbe0; do
-    run water "$method" main
+for field in forward reverse; do
+    for method in hf pbe0; do
+        run "$field" "$method"
+    done
 done
-if [[ -d "$TMPDIR/inputs/expanded" ]]; then
-    run screen hf expanded
-fi
-for method in hf pbe0; do
-    run mixed "$method" main
-    touch "$out/mixed-$method/COMPLETED"
-done
-touch "$out/COMPLETED"
+touch "$out/DIRECT_OK"
+cd "$TMPDIR"
+"$envp/bin/qcfractal-compute-manager" --config="$TMPDIR/manager.yml" &
+child=$!
+wait "$child"
+child=
+touch "$out/MANAGER_EXITED"
+# Final PASS requires independent retrieval via QCPortal and numerical comparison.

@@ -1,0 +1,89 @@
+"""QCSchema v1 adapter for the pinned Psi4 F-SAPT driver, not a global Psi4 override."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import qcelemental as qcel
+from qcengine.exceptions import InputError
+from qcengine.programs.model import ProgramHarness
+
+from water import PROGRAM, METHOD, BASIS, settings
+
+DRIVER = Path(__file__).resolve().parents[1] / "run.py"
+
+
+def unpack(inp, src):
+    """Reconstruct solely from the server-supplied task, never the reference files."""
+    kw = dict(inp.keywords)
+    field = kw.pop("function_kwargs")["external_potentials"]
+    groups, basis = kw.pop("groups"), kw.pop("basis_assignment")
+    fn = kw["sapt_dft_functional"]
+    if not (fn in ("hf","pbe0") and kw == settings(fn) and inp.model.method == METHOD
+            and inp.model.basis == BASIS and inp.driver.value == "energy"):
+        raise InputError("The task does not match the pinned cached DF specification")
+    mol = inp.molecule
+    assert mol.fix_com and mol.fix_orientation and len(mol.fragments) == 2
+    assert list(field)==["B"] and np.isfinite(field["B"]).all()
+    assert np.array_equal(np.concatenate(mol.fragments), np.arange(len(mol.symbols)))
+    lines = []
+    for k, frag in enumerate(mol.fragments):
+        if k:
+            lines.append("--")
+        assert mol.fragment_multiplicities[k] == 1
+        lines.append(f"{int(mol.fragment_charges[k])} 1")
+        assert sorted(i for g in groups["AB"[k]].values() for i in g)==[int(i)+1 for i in frag]
+        for i in frag:
+            xyz = mol.geometry[i]*qcel.constants.bohr2angstroms
+            lines.append(str(mol.symbols[i])+" "+" ".join(f"{x:.12f}" for x in xyz))
+    src.mkdir()
+    (src/"dimer.geometry").write_text("\n".join(lines+["units angstrom","symmetry c1","no_reorient","no_com",""]))
+    for name, obj in [("groups",groups), ("basis",basis), ("field",field)]:
+        (src/f"{name}.json").write_text(json.dumps(obj,allow_nan=False))
+    return fn
+
+
+class CachedFSAPT(ProgramHarness):
+    _defaults = dict(name=PROGRAM, scratch=True, thread_safe=False, thread_parallel=True,
+                     node_parallel=False, managed_memory=True)
+
+    @staticmethod
+    def found(raise_error=False):
+        return bool(os.environ.get("FSAPT_GATE")) and DRIVER.is_file()
+
+    def get_version(self):
+        return "1.0"
+
+    def compute(self, input_data, config):
+        if not __debug__ or config.memory < 8:
+            raise InputError("Need assertions and >=8 GiB")
+        with tempfile.TemporaryDirectory(dir=config.scratch_directory) as d:
+            work = Path(d)
+            src, out = work/"inputs", work/"result"
+            fn = unpack(input_data, src)
+            env = dict(os.environ, TMPDIR=d, SCRATCH=d, PSI_SCRATCH=d, OMP_NUM_THREADS=str(config.ncores))
+            run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),"mixed",fn],
+                                 cwd=d, env=env, capture_output=True, text=True)
+            if run.returncode:
+                log = (out/"psi4.out").read_text()[-1600:] if (out/"psi4.out").exists() else ""
+                raise InputError(f"Cached DF validation failed: {run.stderr[-2000:]} {log}")
+            meta = json.loads((out/"result.json").read_text())
+            meta["groups_kcal_mol"] = json.loads((out/"groups.json").read_text())
+            raw = (out/"fragments.npz").read_bytes()
+            meta["sha256"] = hashlib.sha256(raw).hexdigest()
+            meta["units"] = {"components":"hartree","pair_matrices":"hartree","QA_QB":"population",
+                             "groups":"kcal/mol","external_positions":"bohr"}
+            assert meta["method"]==fn and not meta["options"]["cuest_df_integral_direct"]
+            payload = input_data.dict()
+            payload.update(schema_name="qcschema_output", success=True, return_result=meta["hartree"],
+                           properties=dict(return_energy=meta["hartree"],calcinfo_nbasis=meta["nbf"]),
+                           extras={"fsapt":meta,"qcvars":{f"SAPT {k} ENERGY":v for k,v in meta["components"].items()}},
+                           native_files={"fragments.npz.b64":base64.b64encode(raw).decode("ascii")},
+                           stdout=(out/"psi4.out").read_text(),
+                           provenance=dict(creator="Psi4", version=meta["versions"]["psi4"], routine=PROGRAM))
+            return qcel.models.AtomicResult(**payload)
