@@ -7020,8 +7020,13 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
 
     const size_t rem_chunk_budget =
         triples_compute_gpu_budget(args.options, st.static_held_bytes + st.iter_held_bytes + (s_edges_cached ? s_edges_bytes : 0));
-    const size_t r_chunk_budget = std::max<size_t>(8ULL << 20, std::min<size_t>(8192ULL << 20, rem_chunk_budget / 4));
-    const size_t task_buf_budget = std::max<size_t>(16ULL << 20, std::min<size_t>(49152ULL << 20, (rem_chunk_budget * 2) / 3));
+    // Cap d_R_chunk (<=17-20%) and each of d_bufA, d_bufB independently (<=25% each) so that
+    // high-water marks d_R_chunk + d_bufA + d_bufB never exceed 70% of rem_chunk_budget,
+    // leaving >=30% headroom for on-the-fly d_S_chunk, grouped-GEMM pointer arrays, and cuBLAS workspace.
+    const size_t r_chunk_budget =
+        std::max<size_t>(8ULL << 20, std::min<size_t>(8192ULL << 20, rem_chunk_budget / (s_edges_cached ? 5 : 6)));
+    const size_t task_buf_each =
+        std::max<size_t>(8ULL << 20, std::min<size_t>(24576ULL << 20, rem_chunk_budget / 4));
 
     // Reusable per-chunk / per-sub-batch GPU buffers
     TriplesGpuBuf<TriplesIterChunkTriplet> d_tr;
@@ -7164,7 +7169,7 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
                     compute_s_edges(chunk_eids, chunk_s_offs, d_S_chunk.get());
                 }
 
-                // Sub-batch chunk_tasks so d_bufA + d_bufB stays strictly within task_buf_budget (and <= 65000 < gridDim.y limit 65535).
+                // Sub-batch chunk_tasks so d_bufA and d_bufB each stay strictly within task_buf_each (and <= 65000 < gridDim.y limit 65535).
                 constexpr int MAX_SUB_TASKS = 65000;
                 const int n_ctasks = static_cast<int>(chunk_tasks.size());
                 int ts = 0;
@@ -7182,7 +7187,7 @@ double DlpnoGpuTriplesState::lccsd_t_iterations_gpu(DlpnoGpuTriplesIterArgs& arg
                         const size_t add_m3 = nn * nn * nn;
                         const size_t try_A = std::max({sum_p0 + add_p0, sum_m2 + add_m2, sum_m3 + add_m3});
                         const size_t try_B = std::max(sum_m1 + add_m1, sum_at + add_at);
-                        if (te > ts && (try_A + try_B) * sizeof(double) > task_buf_budget) break;
+                        if (te > ts && (try_A * sizeof(double) > task_buf_each || try_B * sizeof(double) > task_buf_each)) break;
                         sum_p0 += add_p0;
                         sum_m1 += add_m1;
                         sum_m2 += add_m2;
