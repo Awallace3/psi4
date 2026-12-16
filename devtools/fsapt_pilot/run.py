@@ -108,7 +108,7 @@ def main():
     fit = dashcoeff["d4bjeeqtwo"]["definitions"][fit_name]["params"]
     expected = [1.,.5606,.6553,1.0645,0.] if method == "hf" else [1.,.9029,.8067,0.,0.]
     assert [fit[k] for k in ("s6","s8","a1","a2","s9")] == expected, fit
-    psi4.set_memory("8 GiB" if case == "water" or os.environ.get("FSAPT_GATE") else "55 GB")
+    psi4.set_memory("8 GiB" if case == "water" else "55 GB")
     assert case in ("water", "mixed", "screen")
     mol, bases, groups, nbf = prepare(src, "water" if case == "water" else "mixed")
     opts = dict(**bases, scf_type="df", freeze_core=True, guess="sad", maxiter=500,

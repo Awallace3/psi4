@@ -24,6 +24,9 @@ def unpack(inp, src):
     field = kw.pop("function_kwargs")["external_potentials"]
     groups, basis = kw.pop("groups"), kw.pop("basis_assignment")
     fn = kw["sapt_dft_functional"]
+    if os.environ["FSAPT_GATE"].startswith("amw_j8_"):
+        if os.environ["FSAPT_GATE"] != f'amw_j8_{basis["name"].split("_")[0]}_{fn}_v1':
+            raise InputError("Wrong target or method for this worker")
     if not (fn in ("hf","pbe0") and kw == settings(fn) and inp.model.method == METHOD
             and inp.model.basis == BASIS and inp.driver.value == "energy"):
         raise InputError("The task does not match the pinned cached DF specification")
@@ -75,6 +78,10 @@ class CachedFSAPT(ProgramHarness):
             except (AssertionError, KeyError, ValueError, AttributeError) as exc:
                 raise InputError(f"Unsupported F-SAPT task: {exc}") from exc
             env = dict(os.environ, TMPDIR=d, SCRATCH=d, PSI_SCRATCH=d, OMP_NUM_THREADS=str(config.ncores))
+            if os.environ.get("FSAPT_LOG_DIR"):
+                if config.memory < 52 or not env.get("CUDA_VISIBLE_DEVICES") or "," in env["CUDA_VISIBLE_DEVICES"]:
+                    raise InputError("Expected a dedicated GPU and 55 GB of host workspace")
+                out = Path(os.environ["FSAPT_LOG_DIR"]) / "calculation"
             run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),"mixed",fn],
                                  cwd=d, env=env, capture_output=True, text=True)
             if run.returncode:

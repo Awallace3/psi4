@@ -11,12 +11,12 @@ tmp = Path(os.environ["TMPDIR"])
 source = Path.home() / "qca/pdb13k_saptpbe0/resources_pdb13k_large.yml"
 server = yaml.safe_load(source.read_text())["server"]
 server["fractal_uri"] = os.environ["QCA_URI"]
-config = dict(cluster="amw_water_"+os.environ["SLURM_JOB_ID"], base_folder=str(tmp),
+config = dict(cluster=os.environ["FSAPT_GATE"]+"_"+os.environ["SLURM_JOB_ID"], base_folder=str(tmp),
               logfile=str(out/"manager.log"), loglevel="INFO", update_frequency=10,
               max_idle_time=60, parsl_run_dir=str(tmp/"parsl"), server=server,
               executors={"local":dict(type="local", max_workers=1, compute_tags=[os.environ["FSAPT_GATE"]],
                                       cores_per_worker=int(os.environ["SLURM_CPUS_PER_TASK"]),
-                                      memory_per_worker=12, scratch_directory=str(tmp),
+                                      memory_per_worker=60, scratch_directory=str(tmp),
                                       environments={"use_manager_environment":True})})
 path = tmp / "manager.yml"
 with os.fdopen(os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600), "w") as stream:

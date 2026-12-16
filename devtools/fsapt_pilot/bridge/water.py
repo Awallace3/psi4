@@ -34,7 +34,7 @@ def settings(fn):
                 fisapt_fsapt_ind_scale=True, sapt_dft_functional=fn, sapt_dft_do_dhf=True,
                 sapt_dft_grac_compute="iterative" if fn=="pbe0" else "none", sapt_dft_induction_type="cpks",
                 sapt_dft_do_fsapt="fisapt", sapt_dft_use_einsums=False, driver_pin=os.environ["DRIVER_PIN"],
-                binary_pin=os.environ["BINARY_PIN"], test_id=os.environ["FSAPT_GATE"])
+                binary_pin=os.environ["BINARY_PIN"], protocol_id="jacs8-sparcle-brc-d2b-v1")
 
 
 def per_entry(name):

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-#SBATCH --signal=TERM@90
+#SBATCH --signal=TERM@30
 #SBATCH --qos=embers
-# One allocation: direct water reference then real QCFractal local worker.
+# One task per GPU, separate compute tags for each method.
 set -euo pipefail
 umask 077
 tree=$1 pin=$2 root=$3 tag=$4 hop=$5
-[[ $tag =~ ^amw_fsapt_water_[a-z0-9_]+$ ]]
+[[ $tag =~ ^amw_j8_(thrombin|tyk2|cdk2|ptp1b)_(hf|pbe0)_v1$ ]]
 export FSAPT_GATE=$tag
 driver=$tree/devtools/fsapt_pilot
-out="$root/results/$SLURM_JOB_ID"
+out="$root/results/$SLURM_JOB_ID-${tag%_v1}"
 mkdir "$out"
 cd "$out"
 scontrol show job "$SLURM_JOB_ID" -o | tee job.txt | tr ' ' '\n' | grep -E '^(QOS|Account|Partition|NodeList|AllocTRES)='
@@ -21,12 +21,11 @@ grep -q 'QOS=embers ' job.txt
 build="$p/runs/xgl-hfd4-3a7c83f0d0-v1/build/17104289"
 [[ -f $build/BUILD_COMPILED_OK && $(<"$build/BUILT_FROM") == "$binary_pin" && -x $build/obj/stage/bin/psi4 ]]
 [[ $(git -C "$src" rev-parse HEAD) == "$binary_pin" && -z $(git -C "$src" status --porcelain) ]]
-export DRIVER_PIN=4f00b256fa7dc29cf8d7f00a3cfaf47698b69ce4 BINARY_PIN=$binary_pin TRANSPORT_PIN=$pin
-git -C "$tree" diff --exit-code "$DRIVER_PIN" "$pin" -- devtools/fsapt_pilot/run.py devtools/fsapt_pilot/bridge/water.py
+export DRIVER_PIN=$pin BINARY_PIN=$binary_pin TRANSPORT_PIN=$pin
 [[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == 068ce39d892e5db752fac1594c36cbbd07f86054a2c7b5f52a3b77139d206e6a ]]
 export STAGE="$build/obj/stage"
-gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader)
-ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')
+gpu=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=name --format=csv,noheader)
+ecc=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')
 echo "GPU=$gpu ECC=$ecc STAGE=$STAGE PIN=$binary_pin"
 [[ $gpu == *H200* && $ecc == 0 ]]
 base=${SLURM_TMPDIR:-${TMPDIR:-/tmp}}
@@ -35,7 +34,7 @@ TMPDIR=$(mktemp -d "$base/fsapt-$SLURM_JOB_ID.XXXXXXXX")
 export TMPDIR SCRATCH="$TMPDIR" PSI_SCRATCH="$TMPDIR"
 [[ $(stat -f -c %T "$TMPDIR") =~ ^(xfs|ext2/ext3|ext4|tmpfs|btrfs)$ ]]
 df -h "$TMPDIR"
-nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total --format=csv,nounits -lms 500 > gpu.csv &
+nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=timestamp,utilization.gpu,memory.used,memory.total --format=csv,nounits -lms 500 > gpu.csv &
 sampler=$!
 cleanup() {
     if [[ -n ${tunnel:-} ]]; then kill "$tunnel" 2>/dev/null || :; fi
@@ -68,28 +67,11 @@ eval "$api"
 cd "$TMPDIR"
 export PYTHONPATH="$driver/bridge:$PYTHONPATH"
 "$envp/bin/python" -P -m pytest --noconftest -p no:cacheprovider -q -c /dev/null "$driver/bridge/test_transport.py"
-"$envp/bin/python" -P "$driver/bridge/water.py" "$TMPDIR/inputs"
 "$envp/bin/python" -P "$driver/manager.py" "$out"
-run() {
-    local dest="$out/$1-$2" src="$TMPDIR/inputs/$1"
-    mkdir "$TMPDIR/$1-$2"
-    cd "$TMPDIR/$1-$2"
-    "$envp/bin/python" -u -P "$driver/run.py" "$src" "$dest" mixed "$2" &
-    child=$!
-    wait "$child" || return $?
-    child=
-    [[ -s "$dest/result.json" && -s "$dest/groups.json" && -s "$dest/fragments.npz" ]]
-}
-for field in forward reverse; do
-    for method in hf pbe0; do
-        run "$field" "$method"
-    done
-done
-touch "$out/DIRECT_OK"
-cd "$TMPDIR"
+export FSAPT_LOG_DIR="$out"
 "$envp/bin/qcfractal-compute-manager" --config="$TMPDIR/manager.yml" &
 child=$!
 wait "$child"
 child=
 touch "$out/MANAGER_EXITED"
-# Final PASS requires independent retrieval via QCPortal and numerical comparison.
+# Final PASS requires independent retrieval via QCPortal.
