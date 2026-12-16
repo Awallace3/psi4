@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #SBATCH --signal=TERM@30
 #SBATCH --qos=embers
-# One task per GPU, separate compute tags for each method.
+# Workspace diagnosis only: no QCArchive manager, SCF or energy calls.
 set -euo pipefail
 umask 077
 tree=$1 pin=$2 root=$3 tag=$4 hop=$5
-[[ $tag =~ ^amw_j8_(thrombin|tyk2|cdk2|ptp1b)_(hf|pbe0)_v1$ ]]
+[[ $tag == workspace ]]
 export FSAPT_GATE=$tag
 driver=$tree/devtools/fsapt_pilot
 out="$root/results/$SLURM_JOB_ID-${tag%_v1}"
@@ -47,11 +47,6 @@ stop() {
     exit 143
 }
 trap stop TERM INT
-port=$((20000+RANDOM%10000))
-export QCA_URI=http://127.0.0.1:$port
-ssh -nNT -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 -L "127.0.0.1:$port:127.0.0.1:27777" "$hop" &
-tunnel=$!
 [[ $(sha256sum "$cuda/lib/libcuest.so.0.3.0" | cut -d' ' -f1) == "$cuest_hash" ]]
 export PATH="$envp/bin:$cuda/bin:/usr/bin:/bin"
 export LD_PRELOAD="$xc/lib64/libxc.so.15"
@@ -65,13 +60,13 @@ export PSI4_CUEST_SCF_TIMERS=1 OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THRE
 api=$("$STAGE/bin/psi4" --psiapi)
 eval "$api"
 cd "$TMPDIR"
-export PYTHONPATH="$driver/bridge:$PYTHONPATH"
-"$envp/bin/python" -P -m pytest --noconftest -p no:cacheprovider -q -c /dev/null "$driver/bridge/test_transport.py"
-"$envp/bin/python" -P "$driver/manager.py" "$out"
-export FSAPT_LOG_DIR="$out"
-"$envp/bin/qcfractal-compute-manager" --config="$TMPDIR/manager.yml" &
-child=$!
-wait "$child"
-child=
-touch "$out/MANAGER_EXITED"
-# Final PASS requires independent retrieval via QCPortal.
+for t in thrombin tyk2 cdk2 ptp1b; do
+    src="$hop/$t"
+    (cd "$src" && sha256sum --quiet -c SHA256SUMS)
+    echo "Plan $t"
+    "$envp/bin/python" -u -P "$driver/run.py" "$src/main" "$out/$t" screen hf &
+    child=$!
+    wait "$child"
+    child=
+done
+touch "$out/PROBED"

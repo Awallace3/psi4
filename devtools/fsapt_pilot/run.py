@@ -149,7 +149,19 @@ def main():
 
     save("settings", meta)
     if case == "screen":
+        results = {"default": plan}
+        for key in ("INTS_TOLERANCE", "SCREENING", "CUEST_MIXED_PRECISION"):
+            print("Option", key, psi4.core.get_global_option(key), psi4.core.get_option("SCF", key))
+        for threshold in (0., 1.e-14, 1.e-12):
+            results[str(threshold)] = psi4.core.cuest_estimate_df_plan_memory(orbital, aux, False, threshold)
+        psi4.core.set_global_option("INTS_TOLERANCE", 1.e-12)
+        psi4.core.set_local_option("SCF", "INTS_TOLERANCE", 1.e-12)
+        results["pinned"] = psi4.core.cuest_estimate_df_plan_memory(orbital, aux, False)
+        for key, val in results.items():
+            print("Workspace", key, *(round(val[k+"_device_bytes"]/2**30, 3) for k in ("persistent","temporary")))
+        save("queries", results)
         return
+    raise RuntimeError("Workspace diagnostic must not run energies")
     if plan["free_device_bytes"] <= required + 5 * 2**30:
         raise MemoryError("Insufficient cached DF workspace plus 5 GiB reserve; no fallback")
     check_cached()
