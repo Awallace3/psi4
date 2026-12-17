@@ -395,7 +395,8 @@ Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::s
 
 void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange, int print) {
     if (type_ == "DFJ")
-        op_ = make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION"));
+        op_ = make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION"), /*allow_direct=*/true,
+                      options_.get_bool("CUEST_INTS_DIRECT"), print);
     else if (type_ == "DIRECTJ")
         op_ = make_direct(pairs, options_);
     else if (type_ == "GRIDK")
@@ -413,6 +414,9 @@ void Component::print_header() const {
     if (type_ == "GRIDK")
         outfile->Printf("    cuEST Grid-K: %s; scratch budget %d MB\n", fit_ ? "overlap fit" : "raw",
                         options_.get_int("CUEST_GRIDK_WORKSPACE_MB"));
+    else if (type_ == "DFJ")
+        outfile->Printf("    cuEST DF-J: %s 3-center integrals\n",
+                        options_.get_bool("CUEST_INTS_DIRECT") ? "integral-direct" : "stored (auto-direct fallback)");
 }
 
 void Component::build_G_component(Matrices& densities, Matrices& result, std::vector<std::shared_ptr<TwoBodyAOInt>>&) {

@@ -34,12 +34,14 @@ struct DFPlan : Operation {
     cuestDFIntPlan_t plan = nullptr;
     cuestWorkspace_t* workspace = nullptr;
     cuestDFCoulombComputeParameters_t params = nullptr;
+    bool integral_direct = false;
     ~DFPlan() override;
     void query(bool, cuestWorkspaceDescriptor_t*, const double*, double*) override;
     void compute(bool, cuestWorkspace_t*, const double*, double*) override;
 };
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange,
-                                double condition = 1.0e-12);
+                                double condition = 1.0e-12, bool allow_direct = false,
+                                bool request_direct = false, int print = 1);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print);
 void configure_math(Options&);

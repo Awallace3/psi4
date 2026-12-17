@@ -441,3 +441,40 @@ def test_cuest_gridk_workspace_does_not_change_result(water):
         results.extend(_run_batches(primary, aux, [pairs]))
     for small, large in zip(results[0][0] + results[0][1], results[1][0] + results[1][1]):
         np.testing.assert_allclose(small, large, atol=1.e-12, rtol=0)
+
+
+@pytest.mark.parametrize("route,name", [("dfj+gridk", "DFJ+GRIDK"), ("df", "cuESTJK")])
+@pytest.mark.parametrize("operator", [(1.0, 0.0, 0.0), (0.2, 0.6, 0.3)])
+def test_cuest_dfj_ints_direct_parity(water, route, name, operator):
+    """Integral-direct 3-center DF-J matches stored DF-J across symmetric and nonsymmetric batches."""
+    _, primary, aux = water
+    batches = [_pairs(primary.nbf(), sym) for sym in (True, False)]
+    out = {}
+    for direct in (False, True):
+        psi4.set_options({
+            "scf_type": route, "use_cuest": True, "cuest_j_build": "df", "cuest_k_build": "grid_fit",
+            "cuest_ints_direct": direct,
+        })
+        out[direct] = _run_batches(primary, aux, batches, operator=operator, do_j=True, do_k=True, name=name)
+    for (j_stored, k_stored), (j_direct, k_direct) in zip(out[False], out[True]):
+        for a, b in zip(j_stored, j_direct):
+            np.testing.assert_allclose(b, a, atol=1.e-11, rtol=0)
+        for a, b in zip(k_stored, k_direct):
+            np.testing.assert_allclose(b, a, atol=1.e-11, rtol=0)
+
+
+@pytest.mark.parametrize("method,opts", [
+    ("hf", {"scf_type": "dfj+gridk", "cuest_k_build": "grid_fit"}),
+    ("hf", {"scf_type": "df", "cuest_j_build": "df", "cuest_k_build": "df"}),
+    ("pbe", {"scf_type": "df", "cuest_j_build": "df", "cuest_k_build": "df"}),
+])
+def test_cuest_ints_direct_scf_parity_and_dfk_guard(water, method, opts):
+    """CUEST_INTS_DIRECT works for DFJ+GridK and pure DFT, and never breaks DF-K."""
+    mol, _, _ = water
+    energies = {}
+    for direct in (False, True):
+        psi4.core.clean()
+        psi4.set_options({**opts, "use_cuest": True, "cuest_ints_direct": direct,
+                          "cuest_mixed_precision": False, "e_convergence": 1.e-10, "d_convergence": 1.e-10})
+        energies[direct] = psi4.energy(method, molecule=mol)
+    assert energies[True] == pytest.approx(energies[False], abs=1.e-10)

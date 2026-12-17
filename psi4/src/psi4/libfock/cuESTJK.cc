@@ -80,7 +80,8 @@ cuest_split::DFPlan::~DFPlan() {
 
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
-                                                          double condition) {
+                                                          double condition, bool allow_direct, bool request_direct,
+                                                          int print) {
     auto df = std::make_shared<DFPlan>();
     df->pairs = pairs;
     df->auxiliary = auxiliary;
@@ -99,8 +100,17 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
     auto primary_basis = pairs->primary->cuest_basis();
     auto auxiliary_basis = auxiliary->cuest_basis();
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
-    cuestDFIntPlanParameters_t dfint_params;
+    cuestDFIntPlanParameters_t dfint_params = nullptr;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
+    struct DFParamsGuard {
+        cuestDFIntPlanParameters_t& params;
+        ~DFParamsGuard() noexcept {
+            if (params) {
+                cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, params);
+                params = nullptr;
+            }
+        }
+    } params_guard{dfint_params};
 
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
     // Guard degenerate combinations (omega == 0 with nonzero beta, or beta == 0 with nonzero
@@ -149,17 +159,59 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
         &fitting_cutoff,
         sizeof(double)));
 
+    // cuEST supports THREE_INDEX_INTEGRAL_DIRECT for DF-Coulomb (and pure-Coulomb derivatives),
+    // but not for cuestDFSymmetricExchangeCompute (DF-K), so only enable when caller permits.
+    int32_t integral_direct = (allow_direct && request_direct) ? 1 : 0;
+    if (integral_direct) {
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS,
+            dfint_params,
+            CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT,
+            &integral_direct,
+            sizeof(int32_t)));
+    }
+
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, primary_basis, auxiliary_basis, pairs->list,
                                                    dfint_params, &persistent, &temporary, nullptr));
 
-    df->workspace = cuest_common::allocateWorkspace(&persistent);
-    cuestWorkspace_t* temporaryDFIntPlanWorkspace = cuest_common::allocateWorkspace(&temporary);
+    size_t free_bytes = 0, total_bytes = 0;
+    if (allow_direct && !integral_direct && cuest_common::device_memory(&free_bytes, &total_bytes)) {
+        const size_t peak = persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes;
+        const bool exceeds_headroom =
+            (peak > (free_bytes / 8) * 7) || (persistent.deviceBufferSizeInBytes > (free_bytes / 4) * 3);
+        if (exceeds_headroom) {
+            if (print) {
+                const double gib = 1024.0 * 1024.0 * 1024.0;
+                outfile->Printf(
+                    "    cuEST DF-J: stored 3-center plan (persistent=%.3f GiB, temp=%.3f GiB) exceeds GPU headroom\n"
+                    "      (free=%.3f GiB); automatically switching to integral-direct 3-center mode.\n\n",
+                    static_cast<double>(persistent.deviceBufferSizeInBytes) / gib,
+                    static_cast<double>(temporary.deviceBufferSizeInBytes) / gib,
+                    static_cast<double>(free_bytes) / gib);
+            }
+            integral_direct = 1;
+            CHECK_CUEST(cuestParametersConfigure(
+                CUEST_DFINTPLAN_PARAMETERS,
+                dfint_params,
+                CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT,
+                &integral_direct,
+                sizeof(int32_t)));
+            persistent = {};
+            temporary = {};
+            CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, primary_basis, auxiliary_basis, pairs->list,
+                                                           dfint_params, &persistent, &temporary, nullptr));
+        }
+    }
+
+    df->integral_direct = (integral_direct != 0);
+    df->workspace = cuest_common::allocateWorkspaceSafe(persistent, 0, "cuEST DF plan").release();
+    auto temporaryDFIntPlanWorkspace =
+        cuest_common::allocateWorkspaceSafe(temporary, 0, "cuEST DF plan scratch");
 
     CHECK_CUEST(cuestDFIntPlanCreate(cuest_handle, primary_basis, auxiliary_basis, pairs->list, dfint_params,
-                                     df->workspace, temporaryDFIntPlanWorkspace, &df->plan));
+                                     df->workspace, temporaryDFIntPlanWorkspace.get(), &df->plan));
 
-    cuest_common::freeWorkspace(temporaryDFIntPlanWorkspace);
-    CHECK_CUEST(cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, dfint_params));
+    temporaryDFIntPlanWorkspace.reset();
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&df->params)));
     return df;
 }
@@ -179,7 +231,10 @@ void cuESTJK::preiterations() {
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_);
     cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
-    if ((do_J_ && !directj_) || (do_K_ && !gridk_)) df_ = cuest_split::make_df(pairs, auxiliary_, exchange, condition_);
+    const bool needs_df_k = (do_K_ && !gridk_);
+    if ((do_J_ && !directj_) || needs_df_k)
+        df_ = cuest_split::make_df(pairs, auxiliary_, exchange, condition_, /*allow_direct=*/!needs_df_k,
+                                   options_.get_bool("CUEST_INTS_DIRECT"), print_);
     if (do_J_) coulomb_ = directj_ ? cuest_split::make_direct(pairs, options_) : df_;
     if (do_K_ && gridk_)
         grid_ = cuest_split::make_grid(pairs, options_, exchange, uses_overlap_fit(options_.get_str("CUEST_K_BUILD")),
@@ -220,8 +275,9 @@ void cuESTJK::print_header() const {
         const bool directj = options_.get_str("CUEST_J_BUILD") == "DIRECT";
         const auto k_build = options_.get_str("CUEST_K_BUILD");
         const bool gridk = k_build != "DF";
+        const bool direct_dfj = !directj && (!do_K_ || gridk) && options_.get_bool("CUEST_INTS_DIRECT");
         outfile->Printf("  ==> cuESTJK: GPU-Accelerated J/K Matrices <==\n\n");
-        outfile->Printf("    J algorithm:           %11s\n", (directj ? "Direct" : "DF"));
+        outfile->Printf("    J algorithm:           %11s\n", (directj ? "Direct" : direct_dfj ? "DF (direct)" : "DF"));
         outfile->Printf("    K algorithm:           %11s\n", (uses_overlap_fit(k_build) ? "Grid (fit)" : gridk ? "Grid (raw)" : "DF"));
         outfile->Printf("    J tasked:              %11s\n", (do_J_ ? "Yes" : "No"));
         outfile->Printf("    K tasked:              %11s\n", (do_K_ ? "Yes" : "No"));
