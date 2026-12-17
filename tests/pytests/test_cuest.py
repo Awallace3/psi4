@@ -966,6 +966,40 @@ __grid_base = {
 @pytest.mark.quick
 @uusing("cuest")
 @uusing("cuda_cc8")
+@pytest.mark.parametrize("reference", ["rhf", "uhf"])
+@pytest.mark.parametrize("method", ["svwn", "b3lyp", "tpss", "wb97x"])
+def test_cuest_libxc_device(tmp_path, reference, method):
+    """Switch only the Libxc backend; compare energies and both spin Fock matrices."""
+    def run(device):
+        outfile = tmp_path / f"libxc-{device}.out"
+        psi4.set_output_file(str(outfile), False)
+        try:
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.set_options({**__grid_base, "reference": reference, "use_cuest": True,
+                              "dft_nuclear_scheme": "stratmann", "cuest_xc_device": device})
+            if method == "wb97x":
+                psi4.set_options({"dft_omega": 0.25})  # nondefault Libxc parameters
+            # Use NH2 rather than OH to avoid degenerate open-shell solutions.
+            energy, wfn = psi4.energy(method, molecule=psi4.geometry(__ooo_geoms[reference]), return_wfn=True)
+            result = energy, wfn.variable("DFT XC ENERGY"), wfn.Fa().np.copy(), wfn.Fb().np.copy()
+        finally:
+            psi4.set_output_file(str(tmp_path / "unused.out"), False)
+        text = outfile.read_text()
+        if "built without CUDA Libxc" in text:
+            pytest.skip("cuEST build without CUDA Libxc")
+        backend = "CUDA" if device else "host"
+        assert f"cuEST XC potential: {backend} Libxc" in text
+        return result
+
+    host, device = run(False), run(True)
+    np.testing.assert_allclose(device[:2], host[:2], rtol=0, atol=1e-8)
+    np.testing.assert_allclose(device[2:], host[2:], rtol=0, atol=1e-7)
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
 def test_cuest_nuclear_scheme_defaults_to_stratmann(tmp_path):
     """Unrequested, the scheme falls back to cuEST's Stratmann, with a notice."""
     outfile = tmp_path / "nucscheme_default.out"

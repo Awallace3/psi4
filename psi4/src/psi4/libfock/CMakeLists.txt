@@ -27,6 +27,12 @@ list(APPEND sources
   )
 
 psi4_add_module(lib fock sources)
+if(Libxc_ENABLE_CUDA AND TARGET cuEST::cuEST)
+    # Keep nvcc separate from the C++ unity build, PCH and OpenMP flags.
+    add_library(cuest_xc_gpu OBJECT cuest_xc_gpu.cu)
+    set_target_properties(cuest_xc_gpu PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
+    target_link_libraries(fock PRIVATE cuest_xc_gpu)
+endif()
 if (psi4_ENABLE_PRECOMPILE_HEADERS)
     target_precompile_headers(fock REUSE_FROM psio)
 endif()

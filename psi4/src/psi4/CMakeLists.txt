@@ -89,6 +89,10 @@ if(TARGET cuEST::cuEST)
 
   # cuEST adds members to public Psi4 classes, so plugins must use the same ABI.
   target_compile_definitions(core INTERFACE USING_cuEST)
+  if(Libxc_ENABLE_CUDA)
+    target_compile_definitions(psi4_required_deps INTERFACE USING_Libxc_CUDA)
+    target_compile_definitions(core INTERFACE USING_Libxc_CUDA)
+  endif()
 endif()
 
 foreach(dir_name
