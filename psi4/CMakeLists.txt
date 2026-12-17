@@ -278,18 +278,22 @@ if(NOT ${Libxc_FOUND})
     find_package( Libxc 6.1.0 COMPONENTS C CONFIG REQUIRED)
 endif()
 get_property(_loc TARGET Libxc::xc PROPERTY LOCATION)
-list(APPEND _addons ${_loc})
 message(STATUS "${Cyan}Using Libxc${ColourReset}: ${_loc} (version ${Libxc_VERSION})")
 if(Libxc_ENABLE_CUDA)
     if(Libxc_VERSION VERSION_LESS 7.1.0)
         message(FATAL_ERROR "CUDA Libxc requires Libxc >= 7.1.0 for explicit host/device selection")
     endif()
-    # An older CPU xc.h in the environment must not shadow this Libxc.
+    # A CPU Libxc in the environment may have the same SONAME but lack
+    # xc_func_init_flags. Prefer the selected CUDA build in both the header
+    # search and core's runtime search path (derived from _addons).
     set_target_properties(Libxc::xc PROPERTIES SYSTEM FALSE)
+    list(PREPEND _addons ${_loc})
     if(TARGET cuEST::cuEST)
         enable_language(CUDA)
         message(STATUS "Enabling cuEST device XC with CUDA Libxc")
     endif()
+else()
+    list(APPEND _addons ${_loc})
 endif()
 
 if(APPLE)
@@ -515,4 +519,3 @@ configure_package_config_file(
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${psi4_INSTALL_CMAKEDIR}/psi4Config.cmake
               ${CMAKE_CURRENT_BINARY_DIR}/${psi4_INSTALL_CMAKEDIR}/psi4ConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKECONFIG_INSTALL_DIR})
-
