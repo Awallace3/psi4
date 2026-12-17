@@ -41,6 +41,11 @@ def test_transport(tmp_path, monkeypatch):
         keywords={**water.settings("hf"),**water.per_entry("forward")},protocols={"native_files":"all"})
     with pytest.raises(worker.InputError):
         worker.unpack(inp.copy(update={"keywords":dict(inp.keywords,cuest_df_integral_direct=True)}),tmp_path/"bad")
+    with monkeypatch.context() as ctx:
+        ctx.setenv("FSAPT_GATE","amw_j8_pool_d2b_v1")
+        for name in ("a-new-target_0333", "tyk2_0014", "thrombin_0000"):
+            kw = dict(inp.keywords,basis_assignment=dict(water.ASSIGNMENT,name=name))
+            assert worker.unpack(inp.copy(update={"keywords":kw}),tmp_path/name)=="hf"
 
     def dummy_driver(argv,**kwargs):
         src, out = map(Path,argv[3:5])

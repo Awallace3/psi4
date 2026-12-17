@@ -18,7 +18,7 @@ build=$p/runs/xgl-hfd4-3a7c83f0d0-v1/build/17104289
 export PSIPATH="$root/basis" STAGE="$build/obj/stage" FSAPT_GATE=amw_j8_pool_d2b_v1
 [[ -f $build/BUILD_COMPILED_OK && $(<"$build/BUILT_FROM") == "$binary_pin" && -x $STAGE/bin/psi4 ]]
 [[ $(git -C "$src" rev-parse HEAD) == "$binary_pin" && -z $(git -C "$src" status --porcelain) ]]
-[[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == 068ce39d892e5db752fac1594c36cbbd07f86054a2c7b5f52a3b77139d206e6a ]]
+[[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == beea77c838008369b21ef544fcc9bc62102604eaf205950badfc73c4890ad727 ]]
 [[ $(sha256sum "$cuda/lib/libcuest.so.0.3.0" | cut -d' ' -f1) == "$cuest_hash" ]]
 if [[ $role == worker ]]; then
     [[ ${SLURM_CPUS_PER_TASK:?} == 8 && ${CUDA_VISIBLE_DEVICES:?} != *,* ]]
