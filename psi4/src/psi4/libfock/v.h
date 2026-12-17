@@ -41,6 +41,9 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#ifdef USING_Libxc_CUDA
+#include "cuest_xc_gpu.h"
+#endif
 #endif
 
 namespace psi {
@@ -100,6 +103,9 @@ class PSI_API VBase {
     /// Vector of GPU matrices of occupied orbitals
     double* d_Coccs_AO_ = nullptr;
     std::vector<uint64_t> d_Cocc_noccs_;
+#ifdef USING_Libxc_CUDA
+    CuestXCWorkspace xc_workspace_;
+#endif
 #endif
     /// Quadrature values obtained during integration
     std::map<std::string, double> quad_values_;

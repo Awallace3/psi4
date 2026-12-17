@@ -47,6 +47,12 @@ class LibXCFunctional : public Functional {
    private:
     std::string xc_func_name_;
     std::unique_ptr<xc_func_type> xc_functional_;
+#ifdef USING_Libxc_CUDA
+    struct DeviceDeleter {
+        void operator()(xc_func_type* func) const;
+    };
+    std::unique_ptr<xc_func_type, DeviceDeleter> device_;
+#endif
     int func_id_;
     bool user_omega_;
     bool exc_; // Can we compute functional at a point?
@@ -111,6 +117,9 @@ class LibXCFunctional : public Functional {
     // Get libxc provenance stamp
     static std::string xclib_description();
     const xc_func_type* xc_functional() { return xc_functional_.get(); }
+#ifdef USING_Libxc_CUDA
+    const xc_func_type* xc_functional_device();
+#endif
 };
 }  // namespace psi
 

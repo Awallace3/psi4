@@ -240,6 +240,13 @@ find_package(Python 3.11 COMPONENTS Interpreter Development NumPy REQUIRED)
 message(STATUS "${Cyan}Found Python ${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}${ColourReset}: ${Python_EXECUTABLE} (found version ${Python_VERSION}; NumPy version: ${Python_NumPy_VERSION})")
 if (ENABLE_cuEST)
     find_package(CUDAToolkit REQUIRED)
+    # Don't override CUDA compiler defaults with empty cache entries.
+    foreach(var CUDAToolkit_ROOT CMAKE_CUDA_COMPILER CMAKE_CUDA_HOST_COMPILER CMAKE_CUDA_ARCHITECTURES CMAKE_CUDA_FLAGS)
+        if(DEFINED ${var} AND NOT "${${var}}" STREQUAL "")
+            string(REPLACE ";" "|" value "${${var}}")
+            list(APPEND _cuest_cuda_args "-D${var}=${value}")
+        endif()
+    endforeach()
 endif()
 set(STAGED_INSTALL_PREFIX ${CMAKE_BINARY_DIR}/stage)
 message(STATUS "Psi4 staging: ${STAGED_INSTALL_PREFIX}")
@@ -256,6 +263,7 @@ file(TO_CMAKE_PATH "${CMAKE_PREFIX_PATH}" _cmake_CMAKE_PREFIX_PATH)
 
 include(ExternalProject)
 ExternalProject_Add(psi4-core
+   LIST_SEPARATOR "|"
    DEPENDS lapack_external
            hdf5_external
            ambit_external
@@ -348,6 +356,7 @@ ExternalProject_Add(psi4-core
               -DENABLE_mdi=${ENABLE_mdi}
               -DENABLE_BrianQC=${ENABLE_BrianQC}
               -DENABLE_cuEST=${ENABLE_cuEST}
+              ${_cuest_cuda_args}
               -DENABLE_OpenOrbitalOptimizer=${ENABLE_OpenOrbitalOptimizer}
               -DENABLE_OPENMP=${ENABLE_OPENMP}
               -DENABLE_OpenTrustRegion=${ENABLE_OpenTrustRegion}

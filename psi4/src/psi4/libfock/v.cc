@@ -375,9 +375,12 @@ void VBase::initialize() {
         cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor {};
 
         // We're going to use the native Functional objects to figure out the x/c scale factors, omegas, etc.
-        // This involves using the advanced cuEST interface, wherein the rate-limiting collocation steps are done
-        // on the GPU, and the functional evaluation is done on the CPU using LibXC engines exracted from the Psi4
-        // functional objects.  Defined the plan's functional as HF here, just as an unused placeholder.
+        // Libxc evaluates the functional, so the cuEST plan's HF functional is a placeholder.
+#ifdef USING_Libxc_CUDA
+        outfile->Printf("    cuEST XC potential: %s Libxc\n", options_.get_bool("CUEST_XC_DEVICE") ? "CUDA" : "host");
+#else
+        outfile->Printf("    cuEST XC potential: host Libxc (built without CUDA Libxc)\n");
+#endif
         CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
             cuest_handle,
             primary_->cuest_basis(),
@@ -986,6 +989,9 @@ void VBase::print_header() const {
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
 void VBase::finalize() { grid_.reset();
+#ifdef USING_Libxc_CUDA
+    xc_workspace_ = {};
+#endif
 #ifdef USING_cuEST
     if (d_Coccs_AO_ != nullptr) {
         cudaFree(d_Coccs_AO_);
@@ -1619,12 +1625,6 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             ));
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
         cuest_common::freeWorkspace(temporary_workspace);
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-        }
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
@@ -1675,6 +1675,39 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         cuest_common::freeWorkspace(temporary_workspace);
         temporary_workspace = nullptr;
 
+        double Exc = 0.0, integrated_density = 0.0;
+        double* d_Vxc_grid;
+        err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
+        if (err != cudaSuccess) {
+            throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
+        }
+#ifdef USING_Libxc_CUDA
+        if (options_.get_bool("CUEST_XC_DEVICE")) {
+            timer_on("cuEST XC: CUDA Libxc");
+            try {
+                const auto q = evaluate_device_xc(xc_workspace_, *functional_, npoints, ncomponents, d_weights,
+                                                  d_rho, d_Vxc_grid);
+                Exc = q.energy;
+                integrated_density = q.rho_a;
+            } catch (...) {
+                cudaFree(d_Vxc_grid);
+                cudaFree(d_rho);
+                cudaFree(d_weights);
+                cudaFree(d_Vxc);
+                timer_off("cuEST XC: CUDA Libxc");
+                throw;
+            }
+            timer_off("cuEST XC: CUDA Libxc");
+        } else {
+#endif
+        timer_on("cuEST XC: Host Libxc");
+        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+        double *p_weights = h_weights->pointer()[0];
+        err = cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) {
+            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+        }
+
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
         err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
@@ -1685,7 +1718,6 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 
         SharedMatrix h_Vxc_grid = std::make_shared<Matrix>("Vxc_grid", npoints, ncomponents);
         double* p_Vxc_grid = h_Vxc_grid->pointer()[0];
-        double* d_Vxc_grid;
         SharedMatrix rho, gamma, tau;
         double* p_rho, *p_gamma, *p_tau;
         SharedMatrix f, f_rho, f_gamma, f_tau;
@@ -1884,14 +1916,18 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-        }
         err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
+        for (int point = 0; point < npoints; point++) {
+            Exc += 2 * p_weights[point] * p_full_f[point] * rho_0[point];
+            integrated_density += 2 * p_weights[point] * rho_0[point];
+        }
+        timer_off("cuEST XC: Host Libxc");
+#ifdef USING_Libxc_CUDA
+        }
+#endif
 
         // => Compute the potential matrix from its grid representation <= //
         cuestXCPotentialComputeParameters_t potential_compute_parameters;
@@ -1931,12 +1967,6 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
-        double Exc = 0.0;
-        double integrated_density = 0.0;
-        for (int point = 0; point < npoints; point++) {
-            Exc += 2 * p_weights[point] * p_full_f[point] * rho_0[point];
-            integrated_density += 2 * p_weights[point] * rho_0[point];
-        }  
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density;
         quad_values_["RHO_B"] = integrated_density;
@@ -3948,12 +3978,6 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             ));
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
         cuest_common::freeWorkspace(temporary_workspace);
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
@@ -4041,6 +4065,49 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         temporary_workspace = nullptr;
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
 
+        double Exc = 0.0, integrated_density_a = 0.0, integrated_density_b = 0.0;
+        double* d_Vxc_grid_a;
+        double* d_Vxc_grid_b;
+        err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
+        if (err != cudaSuccess) {
+            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
+        }
+        err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
+        if (err != cudaSuccess) {
+            cudaFree(d_Vxc_grid_a);
+            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
+        }
+#ifdef USING_Libxc_CUDA
+        if (options_.get_bool("CUEST_XC_DEVICE")) {
+            timer_on("cuEST XC: CUDA Libxc");
+            try {
+                const auto q = evaluate_device_xc(xc_workspace_, *functional_, npoints, ncomponents, d_weights,
+                                                  d_rho_a, d_Vxc_grid_a, d_rho_b, d_Vxc_grid_b);
+                Exc = q.energy;
+                integrated_density_a = q.rho_a;
+                integrated_density_b = q.rho_b;
+            } catch (...) {
+                cudaFree(d_Vxc_grid_a);
+                cudaFree(d_Vxc_grid_b);
+                cudaFree(d_rho_a);
+                cudaFree(d_rho_b);
+                cudaFree(d_weights);
+                cudaFree(d_Vxc_a);
+                cudaFree(d_Vxc_b);
+                timer_off("cuEST XC: CUDA Libxc");
+                throw;
+            }
+            timer_off("cuEST XC: CUDA Libxc");
+        } else {
+#endif
+        timer_on("cuEST XC: Host Libxc");
+        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+        double *p_weights = h_weights->pointer()[0];
+        err = cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) {
+            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+        }
+
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
         SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
@@ -4059,8 +4126,6 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         SharedMatrix h_Vxc_grid_b = std::make_shared<Matrix>("Vxc_grid_b", npoints, ncomponents);
         double* p_Vxc_grid_a = h_Vxc_grid_a->pointer()[0];
         double* p_Vxc_grid_b = h_Vxc_grid_b->pointer()[0];
-        double* d_Vxc_grid_a;
-        double* d_Vxc_grid_b;
         SharedMatrix rho, gamma, tau;
         double* p_rho, *p_gamma, *p_tau;
         SharedMatrix f, f_rho, f_gamma, f_tau;
@@ -4318,22 +4383,23 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 throw PSIEXCEPTION("UV::compute_V: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-        }
         err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-        err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
         err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
+        for (int point = 0; point < npoints; point++) {
+            Exc += p_weights[point] * p_full_f[point] * (rho_0_a[point] + rho_0_b[point]);
+            integrated_density_a += p_weights[point] * rho_0_a[point];
+            integrated_density_b += p_weights[point] * rho_0_b[point];
+        }
+        timer_off("cuEST XC: Host Libxc");
+#ifdef USING_Libxc_CUDA
+        }
+#endif
 
         // => Compute the potential matrix from its grid representation <= //
         cuestXCPotentialComputeParameters_t potential_compute_parameters;
@@ -4403,14 +4469,6 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
 
-        double Exc = 0.0;
-        double integrated_density_a = 0.0;
-        double integrated_density_b = 0.0;
-        for (int point = 0; point < npoints; point++) {
-            Exc += p_weights[point] * p_full_f[point] * (rho_0_a[point] + rho_0_b[point]);
-            integrated_density_a += p_weights[point] * rho_0_a[point];
-            integrated_density_b += p_weights[point] * rho_0_b[point];
-        }        
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density_a;
         quad_values_["RHO_B"] = integrated_density_b;

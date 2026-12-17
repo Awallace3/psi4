@@ -76,7 +76,12 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
 
     xc_functional_ = std::make_unique<xc_func_type>();
 
+    // CUDA Libxc can default to device pointers even for an ordinary CPU job.
+#ifdef XC_FLAGS_ON_HOST
+    if (xc_func_init_flags(xc_functional_.get(), func_id_, polar_value, XC_FLAGS_ON_HOST) != 0) {
+#else
     if (xc_func_init(xc_functional_.get(), func_id_, polar_value) != 0) {
+#endif
         outfile->Printf("Functional '%s' not found\n", xc_name.c_str());
         throw PSIEXCEPTION("Could not find required LibXC functional");
     }
@@ -201,6 +206,31 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
     }
 }  // namespace psi
 LibXCFunctional::~LibXCFunctional() { xc_func_end(xc_functional_.get()); }
+
+#ifdef USING_Libxc_CUDA
+void LibXCFunctional::DeviceDeleter::operator()(xc_func_type* func) const {
+    xc_func_end(func);
+    delete func;
+}
+
+const xc_func_type* LibXCFunctional::xc_functional_device() {
+    if (device_) return device_.get();
+
+    // Only touch the CUDA driver on the first device evaluation. Copy the
+    // effective parameters, including any omega override or custom tweaks.
+    const auto* host = xc_functional_.get();
+    std::vector<double> params(xc_func_info_get_n_ext_params(host->info));
+    if (!params.empty()) xc_func_get_ext_params(host, params.data());
+    auto device = std::make_unique<xc_func_type>();
+    if (xc_func_init_flags(device.get(), func_id_, host->nspin, XC_FLAGS_ON_DEVICE) != 0)
+        throw PSIEXCEPTION("Could not initialize CUDA Libxc functional " + xc_func_name_);
+    device_.reset(device.release());
+    if (!params.empty()) xc_func_set_ext_params(device_.get(), params.data());
+    xc_func_set_dens_threshold(device_.get(), host->dens_threshold);
+    return device_.get();
+}
+#endif
+
 std::shared_ptr<Functional> LibXCFunctional::build_polarized() {
     if (!unpolarized_) {
         throw PSIEXCEPTION("LibXCFunctional: Trying to build_polarized_functional from a polarized functional. Are you sure you meant to?");
@@ -270,6 +300,9 @@ void LibXCFunctional::set_density_cutoff(double cut) {
     density_cutoff_ = cut;
     if (density_cutoff_ > 0) {
         xc_func_set_dens_threshold(xc_functional_.get(), cut);
+#ifdef USING_Libxc_CUDA
+        device_.reset();
+#endif
     }
 }
 double LibXCFunctional::query_density_cutoff() { return xc_functional_->dens_threshold; }
@@ -287,6 +320,9 @@ void LibXCFunctional::set_omega(double omega) {
 
     if (match) {
         xc_func_set_ext_params_name(xc_functional_.get(), "_omega", omega);
+#ifdef USING_Libxc_CUDA
+        device_.reset();
+#endif
     } else {
         std::ostringstream oss;
         oss << "LibXCfunctional: set_omega is not defined for functional " << xc_func_name_ << "!\n";
@@ -363,6 +399,9 @@ void LibXCFunctional::set_tweak(std::map<std::string, double> values, bool quiet
     }
 
     xc_func_set_ext_params(xc_functional_.get(), tweakers_list.data());
+#ifdef USING_Libxc_CUDA
+    device_.reset();
+#endif
     user_tweakers_ = tweakers_dict;
 }
 std::vector<std::tuple<std::string, int, double>> LibXCFunctional::get_mix_data() {

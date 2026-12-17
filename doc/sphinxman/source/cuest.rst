@@ -47,6 +47,21 @@ moves parts of an SCF or DFT computation onto the GPU.
    routes exercised by the test suite should be considered supported; others
    raise an error rather than fall back to the CPU.
 
+XC functional evaluation
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+With cuEST and a CUDA-enabled Libxc (7.1 or newer), RKS and UKS evaluate
+the semilocal XC energy and potential on the GPU by default. This keeps the
+grid densities, functional derivatives and quadrature weights on the device.
+The build requires a CUDA compiler; point ``Libxc_DIR`` at the CUDA Libxc
+CMake package when configuring |PSIfour|.
+
+With a CPU-only Libxc, or with |globals__cuest_xc_device| set to ``false``,
+Libxc evaluates the functional on the host. The cuEST grid, density and
+potential contractions are unchanged. Look for ``cuEST XC potential:`` in
+the output to verify which backend ran. This option does not select a
+gradient or response implementation.
+
 .. _`sec:cuest_grid`:
 
 The DFT quadrature grid
