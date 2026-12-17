@@ -18,11 +18,20 @@
 
 #include <cmath>
 
+// These kernels replace the host loops in RV/UV::compute_V, not Libxc itself.
+// evaluate_device_xc in cuest_xc_gpu.cc calls them around xc_*_exc_vxc:
+//   cuEST densities -> prepare -> [Libxc -> accumulate] per component
+//     -> pack weighted derivatives for cuEST and reduce scalar quadratures.
+// The launch wrappers below expose ordinary C++ calls to the non-CUDA build
+// units; they check launch errors without synchronizing between stages.
+
 namespace psi {
 namespace {
 
 constexpr int block_size = 256;
 
+// RKS has two identical spin channels. Doubling the density and tau doubles
+// the gradient too, so the squared gradient passed to Libxc scales by four.
 __global__ void prepare_inputs_kernel(std::size_t npoints, std::size_t ncomponents, const double* density,
                                       double* rho, double* gamma, double* tau) {
     const std::size_t point = blockIdx.x * blockDim.x + threadIdx.x;
@@ -37,6 +46,8 @@ __global__ void prepare_inputs_kernel(std::size_t npoints, std::size_t ncomponen
     if (ncomponents >= 5) tau[point] = 2.0 * values[4];
 }
 
+// UKS keeps the spins distinct. One thread reads both cuEST records to form
+// all three gradient invariants in Libxc order: aa, ab and bb.
 __global__ void prepare_inputs_polarized_kernel(std::size_t npoints, std::size_t ncomponents,
                                                 const double* density_a, const double* density_b, double* rho,
                                                 double* gamma, double* tau) {
@@ -58,9 +69,9 @@ __global__ void prepare_inputs_polarized_kernel(std::size_t npoints, std::size_t
     }
 }
 
-// One thread per grid point, so the all-or-nothing finiteness rule of the host
-// path -- reject a point outright rather than accumulate half of it -- carries
-// over unchanged across however many spin components the field has.
+// Mix one functional component into the sums using its Psi4 coefficient.
+// As on the host, reject this component at this point if any requested
+// derivative or energy is nonfinite; never keep only one spin's contribution.
 __global__ void accumulate_kernel(std::size_t npoints, double scale, bool has_exc, std::size_t nrho,
                                   std::size_t ngamma, std::size_t ntau, const double* f, const double* f_rho,
                                   const double* f_gamma, const double* f_tau, double* full_f, double* full_f_rho,
@@ -82,6 +93,9 @@ __global__ void accumulate_kernel(std::size_t npoints, double scale, bool has_ex
     for (std::size_t i = 0; i < ntau; ++i) full_f_tau[ntau * point + i] += scale * f_tau[ntau * point + i];
 }
 
+// Convert Libxc's derivative with respect to sigma back to the three gradient
+// entries cuEST contracts. The chain rule gives 2 * grad(rho_total), i.e.
+// 4 * grad(rho_alpha) for the single RKS density record available here.
 __global__ void pack_potential_kernel(std::size_t npoints, std::size_t ncomponents, const double* density,
                                       const double* weights, const double* v_rho, const double* v_gamma,
                                       const double* v_tau, double* potential) {
@@ -100,6 +114,8 @@ __global__ void pack_potential_kernel(std::size_t npoints, std::size_t ncomponen
     if (ncomponents >= 5) values[4] = weight * v_tau[point];
 }
 
+// Differentiate the aa, ab, bb invariants with respect to each spin gradient.
+// The same-spin square contributes a factor of two; the cross product does not.
 __global__ void pack_potential_polarized_kernel(std::size_t npoints, std::size_t ncomponents,
                                                 const double* density_a, const double* density_b,
                                                 const double* weights, const double* v_rho, const double* v_gamma,
@@ -115,8 +131,6 @@ __global__ void pack_potential_polarized_kernel(std::size_t npoints, std::size_t
     out_a[0] = weight * v_rho[2 * point + 0];
     out_b[0] = weight * v_rho[2 * point + 1];
     if (ncomponents >= 4) {
-        // The cross term sigma_ab is shared, so each spin's gradient potential
-        // picks up the other spin's density gradient.
         const double v_aa = v_gamma[3 * point + 0];
         const double v_ab = v_gamma[3 * point + 1];
         const double v_bb = v_gamma[3 * point + 2];
@@ -131,6 +145,7 @@ __global__ void pack_potential_polarized_kernel(std::size_t npoints, std::size_t
     }
 }
 
+// Pointwise kernels need one thread per grid point, unlike the reductions below.
 inline int blocks(std::size_t npoints) { return static_cast<int>((npoints + block_size - 1) / block_size); }
 
 // A fixed launch shape for the quadrature reduction: the partial count does not
@@ -142,6 +157,8 @@ constexpr int reduce_nblocks = 256;
 // block has to be wide enough to hold them all.
 static_assert(reduce_nblocks <= reduce_block_size, "the final reduction would drop partials");
 
+// Sum NV independent quantities in shared memory. Each block writes a single
+// tuple, avoiding atomic updates whose order can vary between SCF iterations.
 template <int NV>
 __device__ void reduce_within_block(double (&acc)[NV], double* out_base) {
     __shared__ double shared[NV][reduce_block_size];
@@ -158,6 +175,8 @@ __device__ void reduce_within_block(double (&acc)[NV], double* out_base) {
     }
 }
 
+// RKS first pass: Libxc returns energy per electron, so multiply by w * rho.
+// rho is already spin-summed by prepare_inputs_kernel; do not double it again.
 __global__ void reduce_rks_kernel(std::size_t npoints, const double* weights, const double* full_f,
                                   const double* rho, double* partials) {
     double acc[2] = {0.0, 0.0};
@@ -170,6 +189,8 @@ __global__ void reduce_rks_kernel(std::size_t npoints, const double* weights, co
     reduce_within_block<2>(acc, partials);
 }
 
+// UKS first pass: weight the energy by total density, keeping separate
+// alpha and beta electron counts for UV's RHO_A and RHO_B quadratures.
 __global__ void reduce_uks_kernel(std::size_t npoints, const double* weights, const double* full_f,
                                   const double* rho, double* partials) {
     double acc[3] = {0.0, 0.0, 0.0};
@@ -185,6 +206,8 @@ __global__ void reduce_uks_kernel(std::size_t npoints, const double* weights, co
     reduce_within_block<3>(acc, partials);
 }
 
+// Second pass for either spin case: one block combines the partial tuples.
+// Only this final two- or three-double result needs a device-to-host copy.
 template <int NV>
 __global__ void reduce_finish_kernel(const double* partials, double* out) {
     double acc[NV];
@@ -196,12 +219,14 @@ __global__ void reduce_finish_kernel(const double* partials, double* out) {
 
 }  // namespace
 
+// Launch the one-spin to spin-summed conversion before the RKS Libxc calls.
 cudaError_t cuest_xc_prepare_inputs(std::size_t npoints, std::size_t ncomponents, const double* density,
                                     double* rho, double* gamma, double* tau) {
     prepare_inputs_kernel<<<blocks(npoints), block_size>>>(npoints, ncomponents, density, rho, gamma, tau);
     return cudaGetLastError();
 }
 
+// Interleave the two cuEST arrays once for all UKS functional components.
 cudaError_t cuest_xc_prepare_inputs_polarized(std::size_t npoints, std::size_t ncomponents,
                                               const double* density_a, const double* density_b, double* rho,
                                               double* gamma, double* tau) {
@@ -210,6 +235,7 @@ cudaError_t cuest_xc_prepare_inputs_polarized(std::size_t npoints, std::size_t n
     return cudaGetLastError();
 }
 
+// Consume this component's scratch arrays before Libxc reuses them for the next.
 cudaError_t cuest_xc_accumulate(std::size_t npoints, double scale, bool has_exc, std::size_t nrho,
                                 std::size_t ngamma, std::size_t ntau, const double* f, const double* f_rho,
                                 const double* f_gamma, const double* f_tau, double* full_f, double* full_f_rho,
@@ -220,6 +246,7 @@ cudaError_t cuest_xc_accumulate(std::size_t npoints, double scale, bool has_exc,
     return cudaGetLastError();
 }
 
+// Prepare a single weighted grid for the RKS potential contraction.
 cudaError_t cuest_xc_pack_potential(std::size_t npoints, std::size_t ncomponents, const double* density,
                                    const double* weights, const double* v_rho, const double* v_gamma,
                                    const double* v_tau, double* potential) {
@@ -228,6 +255,7 @@ cudaError_t cuest_xc_pack_potential(std::size_t npoints, std::size_t ncomponents
     return cudaGetLastError();
 }
 
+// Prepare both UKS potential grids together so they share the cross derivative.
 cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t ncomponents, const double* density_a,
                                               const double* density_b, const double* weights, const double* v_rho,
                                               const double* v_gamma, const double* v_tau, double* potential_a,
@@ -238,8 +266,10 @@ cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t n
     return cudaGetLastError();
 }
 
+// Reserve one tuple per first-pass block, independent of molecular grid size.
 std::size_t cuest_xc_reduce_scratch(std::size_t nvalues) { return nvalues * reduce_nblocks; }
 
+// Reduce (Exc, N) in two launches; do not consume partials if the first launch fails.
 cudaError_t cuest_xc_reduce_rks(std::size_t npoints, const double* weights, const double* full_f, const double* rho,
                                 double* scratch, double* out) {
     reduce_rks_kernel<<<reduce_nblocks, reduce_block_size>>>(npoints, weights, full_f, rho, scratch);
@@ -249,6 +279,7 @@ cudaError_t cuest_xc_reduce_rks(std::size_t npoints, const double* weights, cons
     return cudaGetLastError();
 }
 
+// The UKS reduction uses the same tree but carries (Exc, N_alpha, N_beta).
 cudaError_t cuest_xc_reduce_uks(std::size_t npoints, const double* weights, const double* full_f, const double* rho,
                                 double* scratch, double* out) {
     reduce_uks_kernel<<<reduce_nblocks, reduce_block_size>>>(npoints, weights, full_f, rho, scratch);
