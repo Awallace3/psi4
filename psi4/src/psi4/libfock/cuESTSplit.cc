@@ -396,7 +396,7 @@ Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::s
 void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange, int print) {
     if (type_ == "DFJ")
         op_ = make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION"), /*allow_direct=*/true,
-                      options_.get_bool("CUEST_INTS_DIRECT"), print);
+                      options_.get_bool("CUEST_INTS_DIRECT"), options_.get_bool("CUEST_MIXED_PRECISION"), print);
     else if (type_ == "DIRECTJ")
         op_ = make_direct(pairs, options_);
     else if (type_ == "GRIDK")

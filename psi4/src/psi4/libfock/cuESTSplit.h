@@ -41,7 +41,7 @@ struct DFPlan : Operation {
 };
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange,
                                 double condition = 1.0e-12, bool allow_direct = false,
-                                bool request_direct = false, int print = 1);
+                                bool request_direct = false, bool mixed_precision = true, int print = 1);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print);
 void configure_math(Options&);

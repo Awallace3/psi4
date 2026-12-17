@@ -258,11 +258,11 @@ void CompositeJK::print_header() const {
 void CompositeJK::preiterations() {
 #ifdef USING_cuEST
     if (cuest_components_ && (do_J_ || do_K_)) {
+        cuest_split::configure_math(options_);
         auto pairs = cuest_split::make_pairs(primary_, cutoff_);
         cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
         if (do_J_) static_cast<cuest_split::Component&>(*j_algo_).initialize(pairs, auxiliary_, exchange, print_);
         if (do_K_) static_cast<cuest_split::Component&>(*k_algo_).initialize(pairs, nullptr, exchange, print_);
-        cuest_split::configure_math(options_);
     }
 #endif
 }
@@ -300,6 +300,7 @@ void CompositeJK::incfock_postiter() {
 void CompositeJK::compute_JK() {
 #ifdef USING_cuEST
     if (cuest_components_) {
+        cuest_split::configure_math(options_);
         // Grid-K already includes alpha K + beta wK. It writes K, not wK.
         auto* j = do_J_ ? static_cast<cuest_split::Component&>(*j_algo_).operation() : nullptr;
         auto* k = do_K_ ? static_cast<cuest_split::Component&>(*k_algo_).operation() : nullptr;

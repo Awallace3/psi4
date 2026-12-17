@@ -81,7 +81,7 @@ cuest_split::DFPlan::~DFPlan() {
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
                                                           double condition, bool allow_direct, bool request_direct,
-                                                          int print) {
+                                                          bool mixed_precision, int print) {
     auto df = std::make_shared<DFPlan>();
     df->pairs = pairs;
     df->auxiliary = auxiliary;
@@ -213,6 +213,11 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
 
     temporaryDFIntPlanWorkspace.reset();
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&df->params)));
+    const cuestFfloatUsageMode_t ffloat_mode =
+        mixed_precision ? CUEST_FFLOAT_USAGE_MODE_DEFAULT : CUEST_FFLOAT_USAGE_MODE_OFF;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, df->params,
+                                         CUEST_DFCOULOMBCOMPUTE_PARAMETERS_FFLOAT_USAGE_MODE, &ffloat_mode,
+                                         sizeof(ffloat_mode)));
     return df;
 }
 
@@ -227,6 +232,7 @@ void cuest_split::DFPlan::compute(bool, cuestWorkspace_t* scratch, const double*
 cuESTJK::~cuESTJK() { destroy_cuest_objects(); }
 
 void cuESTJK::preiterations() {
+    cuest_split::configure_math(options_);
     gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_);
@@ -234,7 +240,8 @@ void cuESTJK::preiterations() {
     const bool needs_df_k = (do_K_ && !gridk_);
     if ((do_J_ && !directj_) || needs_df_k)
         df_ = cuest_split::make_df(pairs, auxiliary_, exchange, condition_, /*allow_direct=*/!needs_df_k,
-                                   options_.get_bool("CUEST_INTS_DIRECT"), print_);
+                                   options_.get_bool("CUEST_INTS_DIRECT"), options_.get_bool("CUEST_MIXED_PRECISION"),
+                                   print_);
     if (do_J_) coulomb_ = directj_ ? cuest_split::make_direct(pairs, options_) : df_;
     if (do_K_ && gridk_)
         grid_ = cuest_split::make_grid(pairs, options_, exchange, uses_overlap_fit(options_.get_str("CUEST_K_BUILD")),
