@@ -68,9 +68,6 @@
 #include <xc.h>
 #include <cublas_v2.h>
 #include "psi4/libfock/cuESTCommon.h"
-#ifdef USING_Libxc_CUDA
-#include "cuest_xc_gpu.h"
-#endif
 extern cublasHandle_t cublas_handle;
 extern cuestHandle_t cuest_handle;
 #endif
@@ -992,6 +989,9 @@ void VBase::print_header() const {
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
 void VBase::finalize() { grid_.reset();
+#ifdef USING_Libxc_CUDA
+    xc_workspace_ = {};
+#endif
 #ifdef USING_cuEST
     if (d_Coccs_AO_ != nullptr) {
         cudaFree(d_Coccs_AO_);
@@ -1685,7 +1685,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         if (options_.get_bool("CUEST_XC_DEVICE")) {
             timer_on("cuEST XC: CUDA Libxc");
             try {
-                const auto q = evaluate_device_xc(*functional_, npoints, ncomponents, d_weights, d_rho, d_Vxc_grid);
+                const auto q = evaluate_device_xc(xc_workspace_, *functional_, npoints, ncomponents, d_weights,
+                                                  d_rho, d_Vxc_grid);
                 Exc = q.energy;
                 integrated_density = q.rho_a;
             } catch (...) {
@@ -4080,8 +4081,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         if (options_.get_bool("CUEST_XC_DEVICE")) {
             timer_on("cuEST XC: CUDA Libxc");
             try {
-                const auto q = evaluate_device_xc(*functional_, npoints, ncomponents, d_weights, d_rho_a, d_Vxc_grid_a,
-                                                  d_rho_b, d_Vxc_grid_b);
+                const auto q = evaluate_device_xc(xc_workspace_, *functional_, npoints, ncomponents, d_weights,
+                                                  d_rho_a, d_Vxc_grid_a, d_rho_b, d_Vxc_grid_b);
                 Exc = q.energy;
                 integrated_density_a = q.rho_a;
                 integrated_density_b = q.rho_b;

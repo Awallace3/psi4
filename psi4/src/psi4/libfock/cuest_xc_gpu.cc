@@ -35,9 +35,24 @@ void check_xc_cuda(cudaError_t status) {
 
 }  // namespace
 
+double* CuestXCWorkspace::reserve(size_t count) {
+    if (count > capacity_) {
+        // No values need preserving. Release the smaller grid before growing
+        // so the two workspaces never compete for device memory.
+        data_.reset();
+        capacity_ = 0;
+        double* ptr = nullptr;
+        check_xc_cuda(cudaMalloc(&ptr, count * sizeof(double)));
+        data_.reset(ptr);
+        capacity_ = count;
+    }
+    return data_.get();
+}
+
 // Libxc takes spin-summed inputs for RKS and interleaved spin channels
 // (including sigma_ab) for UKS. Only the quadrature sums return to the host.
-CuestXCQuadrature evaluate_device_xc(SuperFunctional& functional, size_t n, size_t components,
+CuestXCQuadrature evaluate_device_xc(CuestXCWorkspace& workspace, SuperFunctional& functional,
+                                     size_t n, size_t components,
                                      const double* weights, const double* da, double* va,
                                      const double* db, double* vb) {
     const bool uks = db != nullptr;
@@ -50,9 +65,7 @@ CuestXCQuadrature evaluate_device_xc(SuperFunctional& functional, size_t n, size
     const size_t scratch = cuest_xc_reduce_scratch(nvalues);
 
     // One allocation: inputs, one component, weighted sums, reduction.
-    double* rho = nullptr;
-    check_xc_cuda(cudaMalloc(&rho, (fields + 2 * output + scratch + nvalues) * sizeof(double)));
-    std::unique_ptr<double, decltype(&cudaFree)> storage(rho, cudaFree);
+    double* rho = workspace.reserve(fields + 2 * output + scratch + nvalues);
     double* gamma = ng ? rho + nr * n : nullptr;
     double* tau = nt ? rho + (nr + ng) * n : nullptr;
     double* f = rho + fields;

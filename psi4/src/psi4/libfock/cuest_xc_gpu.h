@@ -11,10 +11,21 @@
 
 #include <cstddef>
 #include <cuda_runtime_api.h>
+#include <memory>
 
 namespace psi {
 
 class SuperFunctional;
+
+// Owned by one VBase, not shared across SCFs. Only the allocation survives
+// between calls; the field layout and all values are rebuilt for each grid.
+class CuestXCWorkspace {
+    std::unique_ptr<double, decltype(&cudaFree)> data_{nullptr, cudaFree};
+    std::size_t capacity_ = 0;
+
+   public:
+    double* reserve(std::size_t count);
+};
 
 struct CuestXCQuadrature {
     double energy;
@@ -25,7 +36,8 @@ struct CuestXCQuadrature {
 // Evaluate and sum the functional components, write weighted grid derivatives
 // to va/vb for cuEST's AO contraction, and return only the quadrature sums.
 // For RKS omit db/vb; both density sums follow RV's total-density convention.
-CuestXCQuadrature evaluate_device_xc(SuperFunctional& functional, std::size_t npoints, std::size_t ncomponents,
+CuestXCQuadrature evaluate_device_xc(CuestXCWorkspace& workspace, SuperFunctional& functional,
+                                     std::size_t npoints, std::size_t ncomponents,
                                      const double* weights, const double* da, double* va,
                                      const double* db = nullptr, double* vb = nullptr);
 
