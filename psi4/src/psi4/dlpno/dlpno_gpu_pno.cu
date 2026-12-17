@@ -929,6 +929,78 @@ int pno_host_orthocanonicalize_submatrix(
     return n_mo;
 }
 
+// Host LAPACK fallback for a single padded symmetric matrix when cusolverDnXsyevBatched fails to converge.
+// Symmetrizes M_active (na x na), diagonalizes via LAPACK DSYEV (ascending), and packs into col-major [N, N] / [N]
+// matching pad_sym_diag_kernel's sentinel layout:
+//   - pad_at_bottom=true  (sign_dir=-1, D_ij): physical eigenvalues at [N-na .. N-1] (ascending)
+//   - pad_at_bottom=false (sign_dir=+1, F_pno): physical eigenvalues at [0 .. na-1] (ascending)
+void pno_host_syev_padded_colmaj(
+    const Matrix& M_active,
+    int N,
+    bool pad_at_bottom,
+    double base_offset,
+    double* out_U_colmaj,
+    double* out_W) {
+    const size_t nn = static_cast<size_t>(N) * static_cast<size_t>(N);
+    std::memset(out_U_colmaj, 0, nn * sizeof(double));
+    std::memset(out_W, 0, static_cast<size_t>(N) * sizeof(double));
+    const int na = M_active.nrow();
+    if (na <= 0) {
+        for (int p = 0; p < N; ++p) {
+            out_U_colmaj[p + static_cast<size_t>(p) * N] = 1.0;
+            out_W[p] = (pad_at_bottom ? -1.0 : 1.0) * base_offset;
+        }
+        return;
+    }
+
+    auto M_sym = std::make_shared<Matrix>("pno_syev_fb_M", na, na);
+    double** mp = M_sym->pointer();
+    double** sp = M_active.pointer();
+    double frob2 = 0.0;
+    for (int r = 0; r < na; ++r) {
+        for (int c = 0; c <= r; ++c) {
+            const double v = 0.5 * (sp[r][c] + sp[c][r]);
+            mp[r][c] = v;
+            mp[c][r] = v;
+            frob2 += (r == c) ? (v * v) : (2.0 * v * v);
+        }
+    }
+
+    auto U = std::make_shared<Matrix>("pno_syev_fb_U", na, na);
+    auto e = std::make_shared<Vector>("pno_syev_fb_W", na);
+    M_sym->diagonalize(U, e, ascending);
+
+    const double sentinel = (pad_at_bottom ? -1.0 : 1.0) * (std::sqrt(frob2) + base_offset);
+    double** up = U->pointer();
+    const double* ep = e->pointer();
+    const int pad_n = N - na;
+
+    if (pad_at_bottom) {
+        for (int p = 0; p < pad_n; ++p) {
+            out_W[p] = sentinel;
+            out_U_colmaj[(na + p) + static_cast<size_t>(p) * N] = 1.0;
+        }
+        for (int k = 0; k < na; ++k) {
+            const int col = pad_n + k;
+            out_W[col] = ep[k];
+            for (int r = 0; r < na; ++r) {
+                out_U_colmaj[r + static_cast<size_t>(col) * N] = up[r][k];
+            }
+        }
+    } else {
+        for (int k = 0; k < na; ++k) {
+            out_W[k] = ep[k];
+            for (int r = 0; r < na; ++r) {
+                out_U_colmaj[r + static_cast<size_t>(k) * N] = up[r][k];
+            }
+        }
+        for (int p = na; p < N; ++p) {
+            out_W[p] = sentinel;
+            out_U_colmaj[p + static_cast<size_t>(p) * N] = 1.0;
+        }
+    }
+}
+
 // Form T_pao, Tt_pao, and initial pair energies (e_init, e_os_init) in canonical PAO basis [0..n_can-1].
 __global__ void form_t_tt_init_e_kernel(
     int B,
@@ -1565,6 +1637,9 @@ DlpnoGpuPnoOutput pno_transform_gpu(
     int potrf_fallbacks = 0;
     int orth_fallbacks = 0;
     int orth_checked = 0;
+    int syev_fallbacks = 0;
+    const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
+    const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
     const char* force_orth_env = std::getenv("PSI4_DLPNO_FORCE_ORTH_FALLBACK");
     const int force_orth_mode =
         (force_orth_env != nullptr && force_orth_env[0] == '1')
@@ -2259,12 +2334,50 @@ DlpnoGpuPnoOutput pno_transform_gpu(
             CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int),
                                        cudaMemcpyDeviceToHost, stream_handle));
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-            for (int b = 0; b < B; ++b) {
-                if (h_syev_info[b] != 0) {
-                    std::ostringstream msg;
-                    msg << "DLPNO cuEST PNO Transform: D_ij cusolverDnXsyevBatched failed at batch item "
-                        << b << " with info=" << h_syev_info[b] << ".";
-                    throw PSIEXCEPTION(msg.str());
+            {
+                std::vector<int> syev_bad_b;
+                for (int b = 0; b < B; ++b) {
+                    if (h_syev_info[b] != 0 || force_syev_fb) {
+                        syev_bad_b.push_back(b);
+                    }
+                }
+                if (!syev_bad_b.empty()) {
+                    std::vector<double> h_T_buf(cc_stride), h_Tt_buf(cc_stride), h_U_buf(cc_stride), h_W_buf(C);
+                    for (int b : syev_bad_b) {
+                        int na = 0;
+                        CHECK_CUDA(cudaMemcpy(&na, d_n_mo.get() + b, sizeof(int), cudaMemcpyDeviceToHost));
+                        SharedMatrix D_mat;
+                        if (na > 0) {
+                            CHECK_CUDA(cudaMemcpy(h_T_buf.data(), d_T_pao.get() + static_cast<size_t>(b) * cc_stride,
+                                                  cc_stride * sizeof(double), cudaMemcpyDeviceToHost));
+                            CHECK_CUDA(cudaMemcpy(h_Tt_buf.data(), d_Tt_pao.get() + static_cast<size_t>(b) * cc_stride,
+                                                  cc_stride * sizeof(double), cudaMemcpyDeviceToHost));
+                            auto T_mat = std::make_shared<Matrix>("pno_fb_T", na, na);
+                            auto Tt_mat = std::make_shared<Matrix>("pno_fb_Tt", na, na);
+                            double** tp = T_mat->pointer();
+                            double** ttp = Tt_mat->pointer();
+                            for (int c = 0; c < na; ++c) {
+                                const size_t col_off = static_cast<size_t>(c) * static_cast<size_t>(C);
+                                for (int r = 0; r < na; ++r) {
+                                    tp[r][c] = h_T_buf[r + col_off];
+                                    ttp[r][c] = h_Tt_buf[r + col_off];
+                                }
+                            }
+                            D_mat = linalg::doublet(Tt_mat, T_mat, false, true);
+                            D_mat->add(linalg::doublet(Tt_mat, T_mat, true, false));
+                        } else {
+                            D_mat = std::make_shared<Matrix>("pno_fb_D_empty", 0, 0);
+                        }
+                        pno_host_syev_padded_colmaj(*D_mat, C, true, 1.0, h_U_buf.data(), h_W_buf.data());
+                        CHECK_CUDA(cudaMemcpyAsync(d_work.get() + static_cast<size_t>(b) * cc_stride,
+                                                   h_U_buf.data(), cc_stride * sizeof(double),
+                                                   cudaMemcpyHostToDevice, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(d_W.get() + static_cast<size_t>(b) * C,
+                                                   h_W_buf.data(), static_cast<size_t>(C) * sizeof(double),
+                                                   cudaMemcpyHostToDevice, stream_handle));
+                        ++syev_fallbacks;
+                    }
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             }
 
@@ -2468,12 +2581,48 @@ DlpnoGpuPnoOutput pno_transform_gpu(
                 CHECK_CUDA(cudaMemcpyAsync(h_syev_info_sub.data(), d_syev_info.get(), Bs * sizeof(int),
                                            cudaMemcpyDeviceToHost, stream_handle));
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                for (int s = 0; s < Bs; ++s) {
-                    if (h_syev_info_sub[s] != 0) {
-                        std::ostringstream msg;
-                        msg << "DLPNO cuEST PNO Transform: F_pno cusolverDnXsyevBatched failed at band "
-                            << band << " item " << s << " with info=" << h_syev_info_sub[s] << ".";
-                        throw PSIEXCEPTION(msg.str());
+                {
+                    std::vector<int> syev_bad_s;
+                    for (int s = 0; s < Bs; ++s) {
+                        if (h_syev_info_sub[s] != 0 || force_syev_fb) {
+                            syev_bad_s.push_back(s);
+                        }
+                    }
+                    if (!syev_bad_s.empty()) {
+                        std::vector<double> h_X_buf(cq_stride), h_FX_buf(cq_stride), h_U_buf(qq_stride), h_W_buf(Qs);
+                        for (int s : syev_bad_s) {
+                            const int np = h_n_pno_sub[s];
+                            SharedMatrix F_mat;
+                            if (np > 0) {
+                                CHECK_CUDA(cudaMemcpy(h_X_buf.data(), d_Tt_pao.get() + static_cast<size_t>(s) * cq_stride,
+                                                      cq_stride * sizeof(double), cudaMemcpyDeviceToHost));
+                                CHECK_CUDA(cudaMemcpy(h_FX_buf.data(), d_tmp1.get() + static_cast<size_t>(s) * cq_stride,
+                                                      cq_stride * sizeof(double), cudaMemcpyDeviceToHost));
+                                auto X_mat = std::make_shared<Matrix>("pno_fb_X", C, np);
+                                auto FX_mat = std::make_shared<Matrix>("pno_fb_FX", C, np);
+                                double** xp = X_mat->pointer();
+                                double** fxp = FX_mat->pointer();
+                                for (int c = 0; c < np; ++c) {
+                                    const size_t col_off = static_cast<size_t>(c) * static_cast<size_t>(C);
+                                    for (int r = 0; r < C; ++r) {
+                                        xp[r][c] = h_X_buf[r + col_off];
+                                        fxp[r][c] = h_FX_buf[r + col_off];
+                                    }
+                                }
+                                F_mat = linalg::doublet(X_mat, FX_mat, true, false);
+                            } else {
+                                F_mat = std::make_shared<Matrix>("pno_fb_F_empty", 0, 0);
+                            }
+                            pno_host_syev_padded_colmaj(*F_mat, Qs, false, 10.0, h_U_buf.data(), h_W_buf.data());
+                            CHECK_CUDA(cudaMemcpyAsync(d_F_pno.get() + static_cast<size_t>(s) * qq_stride,
+                                                       h_U_buf.data(), qq_stride * sizeof(double),
+                                                       cudaMemcpyHostToDevice, stream_handle));
+                            CHECK_CUDA(cudaMemcpyAsync(d_W_pno.get() + static_cast<size_t>(s) * Qs,
+                                                       h_W_buf.data(), static_cast<size_t>(Qs) * sizeof(double),
+                                                       cudaMemcpyHostToDevice, stream_handle));
+                            ++syev_fallbacks;
+                        }
+                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                     }
                 }
 
@@ -2685,11 +2834,11 @@ DlpnoGpuPnoOutput pno_transform_gpu(
 
     outfile->Printf(
         "\n    cuEST PNO Transform summary: gather=%.3fs, metric+K=%.3fs, orth+can=%.3fs, pno_eig=%.3fs, d2h+scatter=%.3fs\n"
-        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, orth_fallbacks=%d, orth_checked=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
+        "      unique_pairs=%d, p_buckets=%zu, chunks=%zu, qia=%s, potrf_fallbacks=%d, orth_fallbacks=%d, orth_checked=%d, syev_fallbacks=%d, pad(A=%.2fx P=%.2fx C=%.2fx)\n\n",
         t_gather_s, t_metric_k_s, t_orth_can_s, t_pno_eig_s, t_d2h_scatter_s,
         n_unique, p_buckets.size(), n_chunks_total,
         has_gpu_qia ? "GPU-resident" : "host-pinned",
-        potrf_fallbacks, orth_fallbacks, orth_checked,
+        potrf_fallbacks, orth_fallbacks, orth_checked, syev_fallbacks,
         (sum_naux_eff > 0.0) ? (sum_A_eff / sum_naux_eff) : 1.0,
         (sum_npao_eff > 0.0) ? (sum_P_eff / sum_npao_eff) : 1.0,
         (sum_ncan_eff > 0.0) ? (sum_C_eff / sum_ncan_eff) : 1.0);

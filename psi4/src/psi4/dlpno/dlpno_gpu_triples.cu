@@ -1023,6 +1023,78 @@ int triples_host_orthocanonicalize_submatrix(
     return n_mo;
 }
 
+// Host LAPACK fallback for a single padded symmetric matrix when cusolverDnXsyevBatched fails to converge.
+// Symmetrizes M_active (na x na), diagonalizes via LAPACK DSYEV (ascending), and packs into col-major [N, N] / [N]
+// matching triples_pad_sym_diag_kernel's sentinel layout:
+//   - pad_at_bottom=true  (sign_dir=-1, D_ijk): physical eigenvalues at [N-na .. N-1] (ascending)
+//   - pad_at_bottom=false (sign_dir=+1, F_tno): physical eigenvalues at [0 .. na-1] (ascending)
+void triples_host_syev_padded_colmaj(
+    const Matrix& M_active,
+    int N,
+    bool pad_at_bottom,
+    double base_offset,
+    double* out_U_colmaj,
+    double* out_W) {
+    const size_t nn = static_cast<size_t>(N) * static_cast<size_t>(N);
+    std::memset(out_U_colmaj, 0, nn * sizeof(double));
+    std::memset(out_W, 0, static_cast<size_t>(N) * sizeof(double));
+    const int na = M_active.nrow();
+    if (na <= 0) {
+        for (int p = 0; p < N; ++p) {
+            out_U_colmaj[p + static_cast<size_t>(p) * N] = 1.0;
+            out_W[p] = (pad_at_bottom ? -1.0 : 1.0) * base_offset;
+        }
+        return;
+    }
+
+    auto M_sym = std::make_shared<Matrix>("tno_syev_fb_M", na, na);
+    double** mp = M_sym->pointer();
+    double** sp = M_active.pointer();
+    double frob2 = 0.0;
+    for (int r = 0; r < na; ++r) {
+        for (int c = 0; c <= r; ++c) {
+            const double v = 0.5 * (sp[r][c] + sp[c][r]);
+            mp[r][c] = v;
+            mp[c][r] = v;
+            frob2 += (r == c) ? (v * v) : (2.0 * v * v);
+        }
+    }
+
+    auto U = std::make_shared<Matrix>("tno_syev_fb_U", na, na);
+    auto e = std::make_shared<Vector>("tno_syev_fb_W", na);
+    M_sym->diagonalize(U, e, ascending);
+
+    const double sentinel = (pad_at_bottom ? -1.0 : 1.0) * (std::sqrt(frob2) + base_offset);
+    double** up = U->pointer();
+    const double* ep = e->pointer();
+    const int pad_n = N - na;
+
+    if (pad_at_bottom) {
+        for (int p = 0; p < pad_n; ++p) {
+            out_W[p] = sentinel;
+            out_U_colmaj[(na + p) + static_cast<size_t>(p) * N] = 1.0;
+        }
+        for (int k = 0; k < na; ++k) {
+            const int col = pad_n + k;
+            out_W[col] = ep[k];
+            for (int r = 0; r < na; ++r) {
+                out_U_colmaj[r + static_cast<size_t>(col) * N] = up[r][k];
+            }
+        }
+    } else {
+        for (int k = 0; k < na; ++k) {
+            out_W[k] = ep[k];
+            for (int r = 0; r < na; ++r) {
+                out_U_colmaj[r + static_cast<size_t>(k) * N] = up[r][k];
+            }
+        }
+        for (int p = na; p < N; ++p) {
+            out_W[p] = sentinel;
+            out_U_colmaj[p + static_cast<size_t>(p) * N] = 1.0;
+        }
+    }
+}
+
 __global__ void triples_pad_sym_diag_kernel(
     int B,
     int N,
@@ -2972,6 +3044,8 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
     cuest_common::ensure_cuest_initialized();
     TriplesCublasGuard cublas_guard;
     TriplesSyevParamsGuard syev_params;
+    const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
+    const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
 
     // Phase 6B/6D: Step-3 fast path reusing Step-2 uncanonicalized TNO subspace (X_raw_pao, occ_tno, F_raw_tno)
     // and keeping X_tno / e_tno zero-copy on GPU when within budget.
@@ -3082,6 +3156,7 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
 
             size_t cur_x_pos = 0, cur_e_pos = 0;
             size_t n_chunks = 0;
+            int cached_syev_fallbacks = 0;
             const int n_act = static_cast<int>(active_triplets.size());
             int pos = 0;
             while (pos < n_act) {
@@ -3172,12 +3247,44 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
                 h_syev_info.resize(B);
                 CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                for (int b = 0; b < B; ++b) {
-                    if (h_syev_info[b] != 0) {
-                        st.clear_tno_cache();
-                        st.clear_cur_tno();
-                        throw PSIEXCEPTION("DLPNO cuEST TNO transform (cached): cusolverDnXsyevBatched failed on F_tno (info=" +
-                                           std::to_string(h_syev_info[b]) + ").");
+                {
+                    std::vector<int> syev_bad_b;
+                    for (int b = 0; b < B; ++b) {
+                        if (h_syev_info[b] != 0 || force_syev_fb) {
+                            syev_bad_b.push_back(b);
+                        }
+                    }
+                    if (!syev_bad_b.empty()) {
+                        std::vector<double> h_U_buf(qt2), h_W_buf(Qt);
+                        for (int b : syev_bad_b) {
+                            const int nk = h_n_kept[b];
+                            const int n3 = h_n3[b];
+                            SharedMatrix F_mat;
+                            if (n3 > 0 && nk > 0 && h_f_src_ptrs[b] != nullptr) {
+                                std::vector<double> h_src(static_cast<size_t>(nk) * static_cast<size_t>(nk));
+                                CHECK_CUDA(cudaMemcpy(h_src.data(), h_f_src_ptrs[b],
+                                                      h_src.size() * sizeof(double), cudaMemcpyDeviceToHost));
+                                F_mat = std::make_shared<Matrix>("tno_cache_fb_F", n3, n3);
+                                double** fp = F_mat->pointer();
+                                for (int c = 0; c < n3; ++c) {
+                                    const size_t col_off = static_cast<size_t>(c) * static_cast<size_t>(nk);
+                                    for (int r = 0; r < n3; ++r) {
+                                        fp[r][c] = h_src[r + col_off];
+                                    }
+                                }
+                            } else {
+                                F_mat = std::make_shared<Matrix>("tno_cache_fb_F_empty", 0, 0);
+                            }
+                            triples_host_syev_padded_colmaj(*F_mat, Qt, false, 10.0, h_U_buf.data(), h_W_buf.data());
+                            CHECK_CUDA(cudaMemcpyAsync(d_F_tno.get() + static_cast<size_t>(b) * qt2,
+                                                       h_U_buf.data(), qt2 * sizeof(double),
+                                                       cudaMemcpyHostToDevice, stream_handle));
+                            CHECK_CUDA(cudaMemcpyAsync(d_W_q.get() + static_cast<size_t>(b) * Qt,
+                                                       h_W_buf.data(), static_cast<size_t>(Qt) * sizeof(double),
+                                                       cudaMemcpyHostToDevice, stream_handle));
+                            ++cached_syev_fallbacks;
+                        }
+                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                     }
                 }
 
@@ -3271,8 +3378,8 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
             // Immediately release TNO cache so 0 bytes remain during Step-3 (T0) / iterative (T).
             st.clear_tno_cache();
             const double dt = std::chrono::duration<double>(clock::now() - t_all0).count();
-            outfile->Printf("    cuEST GPU TNO transform (cached): %d triplets in %zu chunks (%.3fs%s)\n",
-                            n_triplets, n_chunks, dt,
+            outfile->Printf("    cuEST GPU TNO transform (cached): %d triplets in %zu chunks (%.3fs, syev_fallbacks=%d%s)\n",
+                            n_triplets, n_chunks, dt, cached_syev_fallbacks,
                             keep_cur_tno_on_gpu ? ", X_tno=GPU-resident" : "");
             return;
         }
@@ -3370,6 +3477,7 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
     size_t n_chunks = 0;
     int orth_fallbacks = 0;
     int orth_checked = 0;
+    int syev_fallbacks = 0;
 
     // Hoisted reusable chunk GPU buffers (eliminating per-chunk cudaMalloc/cudaFree stalls)
     TriplesGpuBuf<TnoChunkMeta> d_meta;
@@ -3841,12 +3949,61 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
             CHECK_CUDA(cudaMemcpyAsync(h_W_c.data(), d_W_c.get(), static_cast<size_t>(B) * C * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
         }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-        for (int b = 0; b < B; ++b) {
-            if (h_syev_info[b] != 0) {
-                st.clear_tno_cache();
-                st.clear_cur_tno();
-                throw PSIEXCEPTION("DLPNO cuEST TNO transform: cusolverDnXsyevBatched failed on D_ijk (info=" +
-                                   std::to_string(h_syev_info[b]) + ").");
+        {
+            std::vector<int> syev_bad_b;
+            for (int b = 0; b < B; ++b) {
+                if (h_syev_info[b] != 0 || force_syev_fb) {
+                    syev_bad_b.push_back(b);
+                }
+            }
+            if (!syev_bad_b.empty()) {
+                const size_t qpc = static_cast<size_t>(Qp) * static_cast<size_t>(C);
+                std::vector<double> h_S_buf(qpc), h_Wslot_buf(qpc), h_U_buf(cc), h_W_buf(C);
+                for (int b : syev_bad_b) {
+                    const int na = h_n_mo[b];
+                    auto D_mat = std::make_shared<Matrix>("tno_fb_D", na, na);
+                    if (na > 0 && Qp > 0) {
+                        auto S_mat = std::make_shared<Matrix>("tno_fb_S", Qp, na);
+                        auto W_mat = std::make_shared<Matrix>("tno_fb_W", Qp, na);
+                        double** sp = S_mat->pointer();
+                        double** wp = W_mat->pointer();
+                        for (int m_idx = 0; m_idx < 3; ++m_idx) {
+                            const size_t slot_off = (static_cast<size_t>(3) * b + m_idx) * qpc;
+                            CHECK_CUDA(cudaMemcpy(h_S_buf.data(), d_S_slot.get() + slot_off,
+                                                  qpc * sizeof(double), cudaMemcpyDeviceToHost));
+                            CHECK_CUDA(cudaMemcpy(h_Wslot_buf.data(), d_W_slot.get() + slot_off,
+                                                  qpc * sizeof(double), cudaMemcpyDeviceToHost));
+                            for (int c = 0; c < na; ++c) {
+                                const size_t col_off = static_cast<size_t>(c) * static_cast<size_t>(Qp);
+                                for (int r = 0; r < Qp; ++r) {
+                                    sp[r][c] = h_S_buf[r + col_off];
+                                    wp[r][c] = h_Wslot_buf[r + col_off];
+                                }
+                            }
+                            auto term = linalg::doublet(S_mat, W_mat, true, false);
+                            term->scale(one_third);
+                            D_mat->add(term);
+                        }
+                    }
+                    triples_host_syev_padded_colmaj(*D_mat, C, true, 10.0, h_U_buf.data(), h_W_buf.data());
+                    CHECK_CUDA(cudaMemcpyAsync(d_F_work.get() + static_cast<size_t>(b) * cc,
+                                               h_U_buf.data(), cc * sizeof(double),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    CHECK_CUDA(cudaMemcpyAsync(d_W_c.get() + static_cast<size_t>(b) * C,
+                                               h_W_buf.data(), static_cast<size_t>(C) * sizeof(double),
+                                               cudaMemcpyHostToDevice, stream_handle));
+                    if (cache_active) {
+                        std::memcpy(h_W_c.data() + static_cast<size_t>(b) * C,
+                                    h_W_buf.data(), static_cast<size_t>(C) * sizeof(double));
+                    }
+                    ++syev_fallbacks;
+                }
+                triples_count_tnos_kernel<<<static_cast<unsigned int>((B + 63) / 64), 64, 0, stream_handle>>>(
+                    B, C, args.min_tnos, d_meta.get(), d_n_mo.get(), d_W_c.get(), d_n_tno.get());
+                CHECK_CUDA(cudaGetLastError());
+                CHECK_CUDA(cudaMemcpyAsync(h_n_tno.data(), d_n_tno.get(), B * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
             }
         }
 
@@ -4025,12 +4182,51 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
 
             CHECK_CUDA(cudaMemcpyAsync(h_syev_info.data(), d_syev_info.get(), B_sub * sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
             CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-            for (int bs = 0; bs < B_sub; ++bs) {
-                if (h_syev_info[bs] != 0) {
-                    st.clear_tno_cache();
-                    st.clear_cur_tno();
-                    throw PSIEXCEPTION("DLPNO cuEST TNO transform: cusolverDnXsyevBatched failed on F_tno (info=" +
-                                       std::to_string(h_syev_info[bs]) + ").");
+            {
+                std::vector<int> syev_bad_bs;
+                for (int bs = 0; bs < B_sub; ++bs) {
+                    if (h_syev_info[bs] != 0 || force_syev_fb) {
+                        syev_bad_bs.push_back(bs);
+                    }
+                }
+                if (!syev_bad_bs.empty()) {
+                    std::vector<double> h_X_buf(cqt), h_e_buf(C), h_U_buf(qt2), h_W_buf(Qt);
+                    for (int bs : syev_bad_bs) {
+                        const int b = h_sub_b[bs];
+                        const int na = h_n_mo[b];
+                        const int nt = h_sub_nt[bs];
+                        SharedMatrix F_mat;
+                        if (na > 0 && nt > 0) {
+                            CHECK_CUDA(cudaMemcpy(h_X_buf.data(), d_X_raw.get() + static_cast<size_t>(bs) * cqt,
+                                                  cqt * sizeof(double), cudaMemcpyDeviceToHost));
+                            CHECK_CUDA(cudaMemcpy(h_e_buf.data(), d_e_pao.get() + static_cast<size_t>(b) * C,
+                                                  static_cast<size_t>(C) * sizeof(double), cudaMemcpyDeviceToHost));
+                            auto X_mat = std::make_shared<Matrix>("tno_fb_X", na, nt);
+                            auto FX_mat = std::make_shared<Matrix>("tno_fb_FX", na, nt);
+                            double** xp = X_mat->pointer();
+                            double** fxp = FX_mat->pointer();
+                            for (int c = 0; c < nt; ++c) {
+                                const size_t col_off = static_cast<size_t>(c) * static_cast<size_t>(C);
+                                for (int r = 0; r < na; ++r) {
+                                    const double xv = h_X_buf[r + col_off];
+                                    xp[r][c] = xv;
+                                    fxp[r][c] = h_e_buf[r] * xv;
+                                }
+                            }
+                            F_mat = linalg::doublet(X_mat, FX_mat, true, false);
+                        } else {
+                            F_mat = std::make_shared<Matrix>("tno_fb_F_empty", 0, 0);
+                        }
+                        triples_host_syev_padded_colmaj(*F_mat, Qt, false, 10.0, h_U_buf.data(), h_W_buf.data());
+                        CHECK_CUDA(cudaMemcpyAsync(d_F_tno.get() + static_cast<size_t>(bs) * qt2,
+                                                   h_U_buf.data(), qt2 * sizeof(double),
+                                                   cudaMemcpyHostToDevice, stream_handle));
+                        CHECK_CUDA(cudaMemcpyAsync(d_W_q.get() + static_cast<size_t>(bs) * Qt,
+                                                   h_W_buf.data(), static_cast<size_t>(Qt) * sizeof(double),
+                                                   cudaMemcpyHostToDevice, stream_handle));
+                        ++syev_fallbacks;
+                    }
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             }
 
@@ -4139,8 +4335,8 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
     }
 
     const double dt = std::chrono::duration<double>(clock::now() - t_all0).count();
-    outfile->Printf("    cuEST GPU TNO transform: %d triplets in %zu chunks (%.3fs, orth_fallbacks=%d, orth_checked=%d%s%s)\n",
-                    n_triplets, n_chunks, dt, orth_fallbacks, orth_checked,
+    outfile->Printf("    cuEST GPU TNO transform: %d triplets in %zu chunks (%.3fs, orth_fallbacks=%d, orth_checked=%d, syev_fallbacks=%d%s%s)\n",
+                    n_triplets, n_chunks, dt, orth_fallbacks, orth_checked, syev_fallbacks,
                     cache_active ? ", cached for Step 3" : "",
                     keep_cur_tno_on_gpu ? ", X_tno=GPU-resident" : "");
 }

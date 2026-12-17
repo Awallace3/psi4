@@ -50,6 +50,7 @@
 #include <chrono>
 #include <cmath>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -1665,10 +1666,25 @@ class DlpnoCublasMathGuard {
         CHECK_CUDA(cudaMemcpyAsync(h_W.data(), d_W.get(), naux * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
-        if (h_info != 0) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints: cusolverDnDsyevd failed with info = " << h_info << ".";
-            throw PSIEXCEPTION(msg.str());
+        const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
+        const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
+        if (h_info != 0 || force_syev_fb) {
+            outfile->Printf("    DLPNO cuEST DF Ints: cusolverDnDsyevd returned info=%d; falling back to host LAPACK.\n",
+                            h_info);
+            auto U_host = std::make_shared<Matrix>("DLPNO metric eigvecs (host fallback)", naux, naux);
+            auto W_host = std::make_shared<Vector>("DLPNO metric eigvals (host fallback)", naux);
+            full_metric->diagonalize(U_host, W_host, ascending);
+            std::memcpy(h_W.data(), W_host->pointer(), naux * sizeof(double));
+            std::vector<double> h_U_colmaj(naux * naux);
+            double** up = U_host->pointer();
+            for (size_t c = 0; c < naux; ++c) {
+                for (size_t r = 0; r < naux; ++r) {
+                    h_U_colmaj[r + c * naux] = up[r][c];
+                }
+            }
+            CHECK_CUDA(cudaMemcpyAsync(d_U.get(), h_U_colmaj.data(), jhalf_bytes,
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         }
 
         d_work.reset();
