@@ -27,6 +27,9 @@
  */
 
 #include "dlpno.h"
+#ifdef USING_cuEST
+#include "dlpno_gpu_triples.h"
+#endif
 #include "sparse.h"
 
 #include "psi4/lib3index/3index.h"
@@ -221,34 +224,46 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
 
     double t_cut_mkn_triples = (prescreening) ? options_.get_double("T_CUT_MKN_TRIPLES_PRE") : options_.get_double("T_CUT_MKN_TRIPLES");
 
-    for (size_t i = 0; i < naocc; ++i) {
+    std::vector<int> bf_to_center(nbf);
+    for (int u = 0; u < nbf; ++u) {
+        bf_to_center[u] = basisset_->function_to_center(u);
+    }
+    const double* const* S_ptr = reference_wavefunction_->S()->pointer();
+    const double* const* C_lmo_ptr = C_lmo_->pointer();
+
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < naocc; ++i) {
         // atomic mulliken populations for this orbital
         std::vector<double> mkn_pop(natom, 0.0);
+        std::vector<double> c_col(nbf);
+        std::vector<double> p_diag(nbf);
 
-        auto P_i = reference_wavefunction_->S()->clone();
-
-        for (size_t u = 0; u < nbf; u++) {
-            P_i->scale_row(0, u, C_lmo_->get(u, i));
-            P_i->scale_column(0, u, C_lmo_->get(u, i));
+        for (int u = 0; u < nbf; ++u) {
+            const double c_u = C_lmo_ptr[u][i];
+            c_col[u] = c_u;
+            p_diag[u] = (S_ptr[u][u] * c_u) * c_u;
         }
 
-        for (size_t u = 0; u < nbf; u++) {
-            int centerU = basisset_->function_to_center(u);
-            double p_uu = P_i->get(u, u);
+        for (int u = 0; u < nbf; ++u) {
+            const int centerU = bf_to_center[u];
+            const double c_u = c_col[u];
+            const double p_uu = p_diag[u];
+            const double* S_u = S_ptr[u];
 
-            for (size_t v = 0; v < nbf; v++) {
-                int centerV = basisset_->function_to_center(v);
-                double p_vv = P_i->get(v, v);
+            for (int v = 0; v < nbf; ++v) {
+                const int centerV = bf_to_center[v];
+                const double p_vv = p_diag[v];
 
                 // off-diag pops (p_uv) split between u and v prop to diag pops
-                double p_uv = P_i->get(u, v);
-                mkn_pop[centerU] += p_uv * ((p_uu) / (p_uu + p_vv));
-                mkn_pop[centerV] += p_uv * ((p_vv) / (p_uu + p_vv));
+                const double p_uv = (S_u[v] * c_u) * c_col[v];
+                const double denom = p_uu + p_vv;
+                mkn_pop[centerU] += p_uv * (p_uu / denom);
+                mkn_pop[centerV] += p_uv * (p_vv / denom);
             }
         }
 
         // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
-        for (size_t a = 0; a < natom; a++) {
+        for (int a = 0; a < natom; ++a) {
             if (fabs(mkn_pop[a]) > t_cut_mkn_triples) {
                 lmo_to_riatoms[i].push_back(a);
 
@@ -366,6 +381,24 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno) {
     e_tno_.resize(n_lmo_triplets);
     n_tno_.resize(n_lmo_triplets);
 
+#ifdef USING_cuEST
+    if (gpu_triples_state_) {
+        DlpnoGpuTnoArgs gpu_tno_args{
+            t_cut_tno,
+            MIN_TNOS,
+            options_.get_double("S_CUT"),
+            options_,
+            ijk_to_i_j_k_,
+            lmotriplet_to_paos_,
+            tno_scale_,
+            X_tno_,
+            e_tno_,
+            n_tno_,
+        };
+        gpu_triples_state_->tno_transform_gpu(gpu_tno_args);
+    } else
+#endif
+    {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         int i, j, k;
@@ -473,6 +506,7 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno) {
         X_tno_[ijk] = X_tno_ijk;
         e_tno_[ijk] = e_tno_ijk;
         n_tno_[ijk] = X_tno_ijk->ncol();
+    }
     }
 
     int tno_count_total = 0, tno_count_min = C_pao_->ncol(), tno_count_max = 0;
@@ -616,34 +650,70 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
     std::time_t time_start = std::time(nullptr);
     std::time_t time_lap = std::time(nullptr);
 
-    // Sort Triplets by the approximate number of operations (for maximal parallel efficiency)
-    std::vector<std::pair<int, size_t>> ijk_cost_tuple(n_lmo_triplets);
-    
+    std::vector<int> ijk_sorted_by_cost;
+#ifdef USING_cuEST
+    if (gpu_triples_state_) {
+        std::vector<int> fallback_triplets;
+        DlpnoGpuT0Args gpu_t0_args{
+            save_memory,
+            write_intermediates_,
+            write_amplitudes_,
+            options_,
+            psio_,
+            ijk_to_i_j_k_,
+            lmotriplet_to_ribfs_,
+            lmotriplet_to_lmos_,
+            lmotriplet_to_paos_,
+            X_tno_,
+            e_tno_,
+            n_tno_,
+            qij_,
+            qia_,
+            qab_,
+            riatom_to_lmos_ext_dense_,
+            riatom_to_paos_ext_dense_,
+            riatom_to_pao_pairs_dense_,
+            e_ijk_,
+            W_iajbkc_,
+            V_iajbkc_,
+            T_iajbkc_,
+            fallback_triplets,
+        };
+        E_T0 = gpu_triples_state_->compute_lccsd_t0_gpu(gpu_t0_args);
+        ijk_sorted_by_cost = std::move(fallback_triplets);
+    } else
+#endif
+    {
+        // Sort Triplets by the approximate number of operations (for maximal parallel efficiency)
+        std::vector<std::pair<int, size_t>> ijk_cost_tuple(n_lmo_triplets);
+
 #pragma omp parallel for
-    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        const int npao_ijk = lmotriplet_to_paos_[ijk].size();
-        const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+            const int npao_ijk = lmotriplet_to_paos_[ijk].size();
+            const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
 
-        // Cost of transforming q_vv from PAO to TNO basis
-        size_t cost = naux_ijk * n_tno_[ijk] * npao_ijk * npao_ijk;
-        cost += naux_ijk * n_tno_[ijk] * n_tno_[ijk] * npao_ijk;
+            // Cost of transforming q_vv from PAO to TNO basis
+            size_t cost = naux_ijk * n_tno_[ijk] * npao_ijk * npao_ijk;
+            cost += naux_ijk * n_tno_[ijk] * n_tno_[ijk] * npao_ijk;
 
-        ijk_cost_tuple[ijk] = std::make_pair(ijk, cost);
-    }
-    
-    std::sort(ijk_cost_tuple.begin(), ijk_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+            ijk_cost_tuple[ijk] = std::make_pair(ijk, cost);
+        }
 
-    std::vector<int> ijk_sorted_by_cost(n_lmo_triplets);
-    
+        std::sort(ijk_cost_tuple.begin(), ijk_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
+            return (a.second > b.second);
+        });
+
+        ijk_sorted_by_cost.resize(n_lmo_triplets);
+
 #pragma omp parallel for
-    for (int ijk_idx = 0; ijk_idx < n_lmo_triplets; ++ijk_idx) {
-        ijk_sorted_by_cost[ijk_idx] = ijk_cost_tuple[ijk_idx].first;
+        for (int ijk_idx = 0; ijk_idx < n_lmo_triplets; ++ijk_idx) {
+            ijk_sorted_by_cost[ijk_idx] = ijk_cost_tuple[ijk_idx].first;
+        }
     }
 
+    const int n_host_triplets = static_cast<int>(ijk_sorted_by_cost.size());
 #pragma omp parallel for schedule(dynamic) reduction(+ : E_T0)
-    for (int ijk_idx = 0; ijk_idx < n_lmo_triplets; ++ijk_idx) {
+    for (int ijk_idx = 0; ijk_idx < n_host_triplets; ++ijk_idx) {
         // Triplets assigned to threads dynamically, sorted in descending order of cost
         // This maximizes parallel efficiency
         int ijk = ijk_sorted_by_cost[ijk_idx];
@@ -989,6 +1059,19 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
         }
     }
 
+#ifdef USING_cuEST
+    if (save_memory && gpu_triples_state_ && gpu_triples_state_->has_gpu_iter_state() && n_host_triplets > 0) {
+        for (int ijk : ijk_sorted_by_cost) {
+            if (W_iajbkc_[ijk] && V_iajbkc_[ijk] && T_iajbkc_[ijk]) {
+                gpu_triples_state_->upload_fallback_triplet_wvt(ijk, W_iajbkc_[ijk], V_iajbkc_[ijk], T_iajbkc_[ijk]);
+                W_iajbkc_[ijk].reset();
+                V_iajbkc_[ijk].reset();
+                T_iajbkc_[ijk].reset();
+            }
+        }
+    }
+#endif
+
     timer_off("LCCSD(T0)");
 
     std::time_t time_stop = std::time(nullptr);
@@ -1124,6 +1207,28 @@ SharedMatrix DLPNOCCSD_T::triples_permuter(const SharedMatrix &X, int i, int j, 
 
 double DLPNOCCSD_T::lccsd_t_iterations() {
     timer_on("LCCSD(T) Iterations");
+
+#ifdef USING_cuEST
+    if (gpu_triples_state_) {
+        if (gpu_triples_state_->has_gpu_iter_state()) {
+            DlpnoGpuTriplesIterArgs iter_args{
+                nalpha_ - nfrzc(),
+                options_,
+                F_lmo_,
+                ijk_to_i_j_k_,
+                i_j_k_to_ijk_,
+                lmotriplet_to_paos_,
+                n_tno_,
+                e_ijk_,
+            };
+            double e_curr = gpu_triples_state_->lccsd_t_iterations_gpu(iter_args);
+            timer_off("LCCSD(T) Iterations");
+            return e_curr;
+        }
+        outfile->Printf(
+            "    cuEST GPU LCCSD(T) iterations: using host path (disk I/O or GPU memory budget)\n");
+    }
+#endif
 
     int naocc = nalpha_ - nfrzc();
     int n_lmo_triplets = ijk_to_i_j_k_.size();
@@ -1443,6 +1548,43 @@ double DLPNOCCSD_T::compute_energy() {
 
     print_header();
 
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_TRIPLES")) {
+#ifdef USING_cuEST
+        DlpnoGpuTriplesInitArgs init_args{
+            basisset_,
+            ribasis_,
+            molecule_->natom(),
+            nalpha_ - nfrzc(),
+            options_,
+            full_metric_,
+            S_pao_,
+            F_pao_,
+            F_lmo_,
+            qij_,
+            qia_,
+            qab_,
+            riatom_to_lmos_ext_,
+            riatom_to_paos_ext_,
+            riatom_to_lmos_ext_dense_,
+            riatom_to_paos_ext_dense_,
+            riatom_to_pao_pairs_dense_,
+            ij_to_i_j_,
+            i_j_to_ij_,
+            ij_to_ji_,
+            lmopair_to_paos_,
+            X_pno_,
+            n_pno_,
+            T_ia_,
+            T_iajb_,
+            Tt_iajb_,
+        };
+        gpu_triples_state_ = init_triples_gpu_state(init_args);
+#else
+        throw PSIEXCEPTION(
+            "USE_CUEST=True with DLPNO_CUEST_TRIPLES=True was requested, but Psi4 was built without cuEST support.");
+#endif
+    }
+
     double t_cut_tno_pre = options_.get_double("T_CUT_TNO_PRE");
     double t_cut_tno = options_.get_double("T_CUT_TNO");
 
@@ -1518,7 +1660,11 @@ double DLPNOCCSD_T::compute_energy() {
     set_scalar_variable("DLPNO SCREENED TRIPLETS ENERGY", de_lccsd_t_screened_);
 
     print_results();
-    
+
+#ifdef USING_cuEST
+    gpu_triples_state_.reset();
+#endif
+
     psio_->close(PSIF_DLPNO_TRIPLES, 0);
 
     timer_off("DLPNO-CCSD(T)");

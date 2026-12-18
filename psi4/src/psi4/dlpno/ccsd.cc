@@ -28,6 +28,11 @@
 
 #include "dlpno.h"
 #include "sparse.h"
+#ifdef USING_cuEST
+#include "dlpno_gpu_ccsd.h"
+#include "dlpno_gpu_lmp2.h"
+#include "dlpno_gpu_pno.h"
+#endif
 
 #include "psi4/lib3index/3index.h"
 #include "psi4/libdiis/diismanager.h"
@@ -325,14 +330,260 @@ inline std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
     }
 }
 
-void DLPNOCCSD::compute_pno_overlaps() {
+#ifdef USING_cuEST
+namespace {
+void ccsd_scatter_unique_pno_overlaps(
+    int naocc, int n_lmo_pairs, bool low_memory_overlap,
+    const std::vector<std::pair<int, int>>& ij_to_i_j,
+    const std::vector<std::vector<int>>& i_j_to_ij,
+    const std::vector<std::vector<int>>& lmopair_to_lmos,
+    const std::vector<int>& pair_to_upair,
+    const std::vector<std::pair<int, int>>& u_edges,
+    const std::vector<SharedMatrix>& unique_ovls,
+    const std::vector<char>* need_transpose,
+    const std::unordered_map<uint64_t, size_t>* prebuilt_edge_map,
+    std::vector<std::vector<SharedMatrix>>& S_pno_ij_kj,
+    std::vector<std::vector<SharedMatrix>>& S_pno_ij_nn,
+    std::vector<std::vector<SharedMatrix>>& S_pno_ij_mn) {
+    const size_t n_uedges = u_edges.size();
+    std::unordered_map<uint64_t, size_t> local_edge_map;
+    if (prebuilt_edge_map == nullptr) {
+        local_edge_map.reserve(n_uedges * 2);
+        for (size_t eid = 0; eid < n_uedges; ++eid) {
+            const uint64_t key =
+                (static_cast<uint64_t>(u_edges[eid].first) << 32) | static_cast<uint64_t>(u_edges[eid].second);
+            local_edge_map.emplace(key, eid);
+        }
+    }
+    const auto& edge_map = (prebuilt_edge_map != nullptr) ? *prebuilt_edge_map : local_edge_map;
+    std::vector<SharedMatrix> unique_ovls_T(n_uedges);
+#pragma omp parallel for schedule(static)
+    for (size_t eid = 0; eid < n_uedges; ++eid) {
+        const bool do_t = need_transpose ? ((*need_transpose)[eid] != 0) : (u_edges[eid].first != u_edges[eid].second);
+        if (do_t) unique_ovls_T[eid] = unique_ovls[eid]->transpose();
+    }
+    auto fetch_ovl = [&](int u1, int u2) -> SharedMatrix {
+        const int lo = (u1 <= u2) ? u1 : u2;
+        const int hi = (u1 <= u2) ? u2 : u1;
+        const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+        const size_t eid = edge_map.at(key);
+        return (u1 <= u2) ? unique_ovls[eid] : unique_ovls_T[eid];
+    };
+#pragma omp parallel for schedule(static)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        int i, j;
+        std::tie(i, j) = ij_to_i_j[ij];
+        const int u_ij = pair_to_upair[ij];
+        const int nlmo_ij = lmopair_to_lmos[ij].size();
+        for (int k = 0; k < naocc; ++k) {
+            const int kj = i_j_to_ij[k][j];
+            if (kj != -1) S_pno_ij_kj[ij][k] = fetch_ovl(u_ij, pair_to_upair[kj]);
+        }
+        if (i > j) continue;
+        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+            const int k = lmopair_to_lmos[ij][k_ij];
+            const int kk = i_j_to_ij[k][k];
+            S_pno_ij_nn[ij][k] = fetch_ovl(u_ij, pair_to_upair[kk]);
+        }
+        if (!low_memory_overlap) {
+            for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                const int m = lmopair_to_lmos[ij][m_ij], n = lmopair_to_lmos[ij][n_ij];
+                const int mn = i_j_to_ij[m][n];
+                if (i == m || i == n || j == m || j == n || m == n) continue;
+                if (mn == -1 || m_ij > n_ij) continue;
+                S_pno_ij_mn[ij][mn_ij] = fetch_ovl(u_ij, pair_to_upair[mn]);
+            }
+        }
+    }
+}
+}  // namespace
+#endif
 
+void DLPNOCCSD::compute_pno_overlaps() {
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
-    
+
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_nn_.resize(n_lmo_pairs);
     if (!low_memory_overlap_) S_pno_ij_mn_.resize(n_lmo_pairs);
+
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+#ifdef USING_cuEST
+        std::vector<int> unique_pairs;
+        std::vector<int> pair_to_upair(n_lmo_pairs, -1);
+        unique_pairs.reserve(n_lmo_pairs);
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            if (ij_to_i_j_[ij].first <= ij_to_i_j_[ij].second) {
+                const int u = static_cast<int>(unique_pairs.size());
+                unique_pairs.push_back(ij);
+                pair_to_upair[ij] = u;
+                pair_to_upair[ij_to_ji_[ij]] = u;
+            }
+        }
+
+        std::unordered_map<uint64_t, size_t> edge_map;
+        std::vector<std::pair<int, int>> unique_u_edges;
+        std::vector<char> need_transpose;
+
+        auto register_edge = [&](int u1, int u2) -> size_t {
+            const int lo = (u1 <= u2) ? u1 : u2;
+            const int hi = (u1 <= u2) ? u2 : u1;
+            const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+            auto it = edge_map.find(key);
+            size_t eid;
+            if (it == edge_map.end()) {
+                eid = unique_u_edges.size();
+                edge_map.emplace(key, eid);
+                unique_u_edges.emplace_back(lo, hi);
+                need_transpose.push_back(0);
+            } else {
+                eid = it->second;
+            }
+            if (u1 > u2) need_transpose[eid] = 1;
+            return eid;
+        };
+
+        // Pass 1: Register small/shared-index overlaps (S_pno_ij_kj_ and S_pno_ij_nn_), always needed.
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            int i, j;
+            std::tie(i, j) = ij_to_i_j_[ij];
+            const int u_ij = pair_to_upair[ij];
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
+
+            S_pno_ij_kj_[ij].resize(naocc);
+            for (int k = 0; k < naocc; ++k) {
+                const int kj = i_j_to_ij_[k][j];
+                if (kj != -1) register_edge(u_ij, pair_to_upair[kj]);
+            }
+
+            if (i > j) continue;
+
+            S_pno_ij_nn_[ij].resize(naocc);
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                const int k = lmopair_to_lmos_[ij][k_ij];
+                const int kk = i_j_to_ij_[k][k];
+                register_edge(u_ij, pair_to_upair[kk]);
+            }
+        }
+        const size_t n_low_edges = unique_u_edges.size();
+        size_t low_ovl_elems = 0;
+        for (size_t eid = 0; eid < n_low_edges; ++eid) {
+            low_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
+                             static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
+        }
+
+        // Pass 2: Register full 4-index S_pno_ij_mn_ overlaps when !low_memory_overlap_.
+        if (!low_memory_overlap_) {
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                int i, j;
+                std::tie(i, j) = ij_to_i_j_[ij];
+                if (i > j) continue;
+                const int u_ij = pair_to_upair[ij];
+                const int nlmo_ij = lmopair_to_lmos_[ij].size();
+                S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
+                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                    const int mn = i_j_to_ij_[m][n];
+                    if (i == m || i == n || j == m || j == n || m == n) continue;
+                    if (mn == -1 || m_ij > n_ij) continue;
+                    register_edge(u_ij, pair_to_upair[mn]);
+                }
+            }
+        }
+
+        // If full 4-index S_pno exceeds GPU solver VRAM budget while the small low-memory overlap set fits,
+        // automatically switch to GPU semi-direct low-memory overlaps (keeps 100% of LCCSD on GPU!).
+        if (!low_memory_overlap_ && gpu_ccsd_state_) {
+            size_t full_ovl_elems = low_ovl_elems;
+            for (size_t eid = n_low_edges; eid < unique_u_edges.size(); ++eid) {
+                full_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
+                                  static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
+            }
+            const size_t full_ovl_bytes = full_ovl_elems * sizeof(double);
+            const size_t low_ovl_bytes = low_ovl_elems * sizeof(double);
+            const size_t keep_budget = dlpno_gpu_ccsd_avail_budget(
+                options_, gpu_ccsd_state_->q_resident_bytes() + gpu_ccsd_state_->device_integrals_bytes());
+
+            size_t tot_vv = 0, tot_ov = 0, tot_ivvv = 0, tot_nonproj = 0, tot_t1 = 0;
+            for (int i = 0; i < naocc; ++i) tot_t1 += static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const size_t np = static_cast<size_t>(n_pno_[ij]);
+                const size_t nl = lmopair_to_lmos_[ij].size();
+                tot_vv += np * np;
+                tot_ov += nl * np;
+                tot_ivvv += np * np * np;
+                const int i = ij_to_i_j_[ij].first;
+                const int j = ij_to_i_j_[ij].second;
+                if (i_j_to_ij_strong_[i][j] != -1) {
+                    for (int k : lmopair_to_lmos_[ij]) {
+                        tot_nonproj += np * static_cast<size_t>(n_pno_[i_j_to_ij_[k][j]]);
+                    }
+                }
+            }
+            const size_t max_diis = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
+            const size_t ints_extra =
+                gpu_ccsd_state_->has_device_integrals() ? 0 : (3 * tot_ov + tot_ivvv + 2 * tot_nonproj);
+            const size_t solver_other_bytes =
+                (12 * tot_vv + 3 * tot_ov + ints_extra + 2 * (tot_t1 + tot_vv) * (1 + max_diis)) *
+                    sizeof(double) +
+                gpu_ccsd_state_->q_work_bytes() + (64ULL << 20);
+
+            const bool full_fits =
+                (full_ovl_bytes <= (keep_budget * 3) / 5) &&
+                (full_ovl_bytes + solver_other_bytes <= (keep_budget * 4) / 5);
+            const bool low_fits = (low_ovl_bytes <= (keep_budget * 3) / 5);
+            if (!full_fits && low_fits && unique_u_edges.size() > n_low_edges) {
+                outfile->Printf(
+                    "\n    cuEST CCSD PNO Overlaps: full S_pno (%.3f GiB) exceeds GPU solver budget (%.3f GiB);\n"
+                    "      automatically switching to GPU semi-direct low-memory overlaps (%.3f GiB).\n",
+                    static_cast<double>(full_ovl_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(keep_budget) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(low_ovl_bytes) / (1024.0 * 1024.0 * 1024.0));
+                unique_u_edges.resize(n_low_edges);
+                need_transpose.resize(n_low_edges);
+                low_memory_overlap_ = true;
+                S_pno_ij_mn_.clear();
+                S_pno_ij_mn_.shrink_to_fit();
+            }
+        }
+
+        std::vector<SharedMatrix> unique_ovls;
+        const bool try_dev_ovl = (gpu_ccsd_state_ != nullptr);
+        DlpnoGpuDeviceOverlaps dev_ovls;
+        if (try_dev_ovl) {
+            dev_ovls.already_held_bytes =
+                gpu_ccsd_state_->q_resident_bytes() + gpu_ccsd_state_->device_integrals_bytes();
+        }
+        compute_pno_overlaps_batch_gpu(
+            S_pao_, unique_pairs, lmopair_to_paos_, X_pno_, n_pno_, unique_u_edges, options_, unique_ovls,
+            try_dev_ovl ? &dev_ovls : nullptr);
+
+        if (try_dev_ovl && dev_ovls.d_S_pno != nullptr) {
+            gpu_ccsd_state_->attach_pno_overlaps_device(
+                dev_ovls.d_S_pno, dev_ovls.total_elems,
+                std::move(unique_u_edges),
+                std::move(dev_ovls.ovl_off),
+                std::move(dev_ovls.ovl_nrow),
+                std::move(dev_ovls.ovl_ncol),
+                std::move(pair_to_upair));
+            return;
+        }
+
+        if (gpu_ccsd_state_) {
+            gpu_ccsd_state_->attach_pno_overlaps(unique_u_edges, unique_ovls, pair_to_upair);
+        }
+
+        ccsd_scatter_unique_pno_overlaps(
+            naocc, n_lmo_pairs, low_memory_overlap_, ij_to_i_j_, i_j_to_ij_, lmopair_to_lmos_,
+            pair_to_upair, unique_u_edges, unique_ovls, &need_transpose, &edge_map,
+            S_pno_ij_kj_, S_pno_ij_nn_, S_pno_ij_mn_);
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_CCSD=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -467,19 +718,19 @@ void DLPNOCCSD::estimate_memory() {
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
                 int k = lmopair_to_lmos_[ij][k_ij];
                 int ik = i_j_to_ij_[i][k], jk = i_j_to_ij_[j][k];
-                vv_non_proj += 2 * n_pno_[ij] * n_pno_[jk]; // 2 cases
+                vv_non_proj += 2 * static_cast<size_t>(n_pno_[ij]) * static_cast<size_t>(n_pno_[jk]); // 2 cases
             } // end k_ij
 
-            qo += 2 * naux_ij * nlmo_ij; // 2 cases over all strong pairs
-            qv += 2 * naux_ij * npno_ij; // 2 cases over all strong pairs
+            qo += 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij); // 2 cases over all strong pairs
+            qv += 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij); // 2 cases over all strong pairs
 
             // Only over unique pairs
             if (i <= j) {
-                oo += nlmo_ij * nlmo_ij; // 1 case over strong pairs, restricted indexing
-                ov += nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
-                vv += 2 * npno_ij * npno_ij; // 2 cases over strong pairs, restricted indexing
-                qov += naux_ij * nlmo_ij * npno_ij; // 1 case over strong pairs, restricted indexing
-                qvv += naux_ij * npno_ij * npno_ij; // 1 case over strong pairs, restricted indexing
+                oo += static_cast<size_t>(nlmo_ij) * static_cast<size_t>(nlmo_ij); // 1 case over strong pairs, restricted indexing
+                ov += static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                vv += 2 * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 2 cases over strong pairs, restricted indexing
+                qov += static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                qvv += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
             } // end if
 
         } // end if
@@ -504,11 +755,14 @@ void DLPNOCCSD::estimate_memory() {
         }
         const int npao_ext_ij = extended_pao_domain.size();
 
-        size_t buff_a_est = naux_ij * npao_ext_ij * (nlmo_ij + npno_ij); // Buffer size used in computed projected integrals
-        buff_a_est += naux_ij * npno_ij * (nlmo_ij + npno_ij); // Buffer size for storing computing qov and qvv
+        size_t buff_a_est = static_cast<size_t>(naux_ij) * static_cast<size_t>(npao_ext_ij) *
+                            static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size used in computed projected integrals
+        buff_a_est += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) *
+                      static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size for storing computing qov and qvv
         thread_buffer_a = std::max(thread_buffer_a, buff_a_est);
 
-        size_t buff_b_est = 2 * naux_ij * npno_ij * (nlmo_ij + npno_ij); // Buffer size for qov and qvv (worst case 2 copies of each)
+        size_t buff_b_est = 2 * static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) *
+                            static_cast<size_t>(nlmo_ij + npno_ij); // Buffer size for qov and qvv (worst case 2 copies of each)
         thread_buffer_b = std::max(thread_buffer_b, buff_b_est);
     }
 
@@ -530,8 +784,79 @@ void DLPNOCCSD::estimate_memory() {
     const size_t total_df_memory = qij_memory_ + qia_memory_ + qab_memory_;
     const size_t total_pno_int_memory = oo + ov + vv + vv_non_proj + vvv + qo + qv + qov + qvv;
 
-    size_t memory_integrals = total_df_memory + total_pno_int_memory + thread_buffer_a * nthreads;
-    size_t memory_ccsd = total_df_memory + total_pno_int_memory + pno_overlap_memory + thread_buffer_b * nthreads;
+    bool use_gpu_ccsd = false;
+    bool gpu_q_resident_est = false;
+    bool gpu_ints_resident_est = false;
+    bool gpu_ovl_resident_est = false;
+    size_t host_ov = ov, host_vv_non_proj = vv_non_proj, host_vvv = vvv;
+    size_t host_qo = qo, host_qv = qv, host_qov = qov, host_qvv = qvv;
+    size_t host_ovl_memory = pno_overlap_memory;
+    size_t host_eri_buf = thread_buffer_a * nthreads;
+    size_t host_iter_buf = thread_buffer_b * nthreads;
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+        use_gpu_ccsd = true;
+        const size_t gpu_budget = dlpno_gpu_ccsd_avail_budget(options_, 0);
+        const size_t naux_global = static_cast<size_t>(ribasis_->nbf());
+        size_t x_elems_u = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            if (ij_to_i_j_[ij].first <= ij_to_i_j_[ij].second) {
+                x_elems_u += lmopair_to_paos_[ij].size() * static_cast<size_t>(n_pno_[ij]);
+            }
+        }
+        const size_t static_gpu_bytes = (naux_global * naux_global + x_elems_u) * sizeof(double);
+        const size_t rem_after_static = (gpu_budget > static_gpu_bytes) ? (gpu_budget - static_gpu_bytes) : 0;
+        const size_t gpu_q_bytes = (qov + qvv + 2 * (qo + qv)) * sizeof(double);
+        gpu_q_resident_est =
+            !write_qia_pno_ && !write_qab_pno_ &&
+            (gpu_q_bytes <= rem_after_static / 2) &&
+            (rem_after_static > gpu_q_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
+
+        const size_t rem_after_q_raw =
+            (rem_after_static > (gpu_q_resident_est ? gpu_q_bytes : 0))
+                ? (rem_after_static - (gpu_q_resident_est ? gpu_q_bytes : 0))
+                : 0;
+        const size_t gpu_ints_bytes = (ov + vv_non_proj + vvv) * sizeof(double);
+        gpu_ints_resident_est =
+            (gpu_ints_bytes <= rem_after_q_raw / 3) &&
+            (rem_after_q_raw > gpu_ints_bytes + std::min<size_t>(64ULL << 20, rem_after_q_raw / 4));
+
+        const size_t gpu_held_est =
+            (gpu_q_resident_est ? gpu_q_bytes : 0) + (gpu_ints_resident_est ? gpu_ints_bytes : 0);
+        const size_t rem_after_q = (gpu_budget > gpu_held_est) ? (gpu_budget - gpu_held_est) : 0;
+        const bool full_ovl_fits_gpu =
+            !low_memory_overlap_ && (pno_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
+        const bool low_ovl_fits_gpu = (low_overlap_memory * sizeof(double) <= (rem_after_q * 3) / 5);
+        gpu_ovl_resident_est = full_ovl_fits_gpu || low_ovl_fits_gpu;
+
+        if (gpu_q_resident_est) {
+            host_qo = 0;
+            host_qv = 0;
+            host_qov = 0;
+            host_qvv = 0;
+        }
+        if (gpu_ints_resident_est) {
+            host_ov = 0;
+            host_vv_non_proj = 0;
+            host_vvv = 0;
+        }
+        if (gpu_ovl_resident_est) {
+            host_ovl_memory = 0;
+        }
+        // GPU integral & LCCSD stages use GPU scratch + <=64 MiB pinned host staging (not nthreads * thread_buffer).
+        host_eri_buf = 8ULL << 20;
+        host_iter_buf = 0;
+    }
+#endif
+
+    const size_t host_pno_int_memory =
+        oo + host_ov + vv + host_vv_non_proj + host_vvv + host_qo + host_qv + host_qov + host_qvv;
+    size_t memory_integrals =
+        use_gpu_ccsd ? (total_df_memory + host_pno_int_memory + host_eri_buf)
+                     : (total_df_memory + total_pno_int_memory + thread_buffer_a * nthreads);
+    size_t memory_ccsd =
+        use_gpu_ccsd ? (total_df_memory + host_pno_int_memory + host_ovl_memory + host_iter_buf)
+                     : (total_df_memory + total_pno_int_memory + pno_overlap_memory + thread_buffer_b * nthreads);
 
     // 1 GB = 1000^3 = 10^9 Bytes
     const double DOUBLES_TO_GB = pow(10.0, -9) * sizeof(double);
@@ -542,26 +867,34 @@ void DLPNOCCSD::estimate_memory() {
     outfile->Printf("    (q | i a) [AUX, LMO, PAO]     : %8.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (k_{ij}, l_{ij})-like         : %8.3f [GB]\n", oo * DOUBLES_TO_GB);
-    outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]\n", ov * DOUBLES_TO_GB);
+    outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]%s\n", ov * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (a_{ij}, b_{ij})-like         : %8.3f [GB]\n", vv * DOUBLES_TO_GB);
-    outfile->Printf("    (a_{ij}, c_{kj})-like         : %8.3f [GB]\n", vv_non_proj * DOUBLES_TO_GB);
-    outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]\n", vvv * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]\n", qo * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]\n", qv * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]\n", qov * DOUBLES_TO_GB);
-    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]\n\n", qvv * DOUBLES_TO_GB);
+    outfile->Printf("    (a_{ij}, c_{kj})-like         : %8.3f [GB]%s\n", vv_non_proj * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (i a_{ij} | b_{ij}, c_{ij})   : %8.3f [GB]%s\n", vvv * DOUBLES_TO_GB,
+                    gpu_ints_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | k_{ij} i)           : %8.3f [GB]%s\n", qo * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]%s\n", qov * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
+    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n", qvv * DOUBLES_TO_GB,
+                    gpu_q_resident_est ? " [GPU-resident]" : "");
 
     outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
-    outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", thread_buffer_a * nthreads * DOUBLES_TO_GB);
+    outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", host_eri_buf * DOUBLES_TO_GB);
     outfile->Printf("    Total Memory Required (ERIs)  : %8.3f [GB]\n\n", memory_integrals * DOUBLES_TO_GB);
 
     outfile->Printf("    *** Quantities for LCCSD Iterations ***\n");
-    outfile->Printf("    PNO overlaps                  : %8.3f [GB]\n\n", pno_overlap_memory * DOUBLES_TO_GB);
+    outfile->Printf("    PNO overlaps                  : %8.3f [GB]%s\n\n", pno_overlap_memory * DOUBLES_TO_GB,
+                    gpu_ovl_resident_est ? " [GPU-resident]" : "");
 
     outfile->Printf("    *** Maximum CCSD buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_b * DOUBLES_TO_GB, nthreads);
 
-    outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", thread_buffer_b * nthreads * DOUBLES_TO_GB);
+    outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", host_iter_buf * DOUBLES_TO_GB);
     outfile->Printf("    Total Memory Required (LCCSD) : %8.3f [GB]\n\n", memory_ccsd * DOUBLES_TO_GB);
     
     outfile->Printf("    Total Memory Given            : %8.3f [GB]\n\n", memory_ * WORDS_TO_GB);
@@ -569,37 +902,43 @@ void DLPNOCCSD::estimate_memory() {
     // Memory checks!!!
     bool memory_changed = false;
 
-    if (toggle_memory_ && !low_memory_overlap_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !low_memory_overlap_ && host_ovl_memory > low_overlap_memory &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to semi-direct low memory PNO overlap algorithm...\n");
 
-        memory_ccsd += (low_overlap_memory - pno_overlap_memory);
+        memory_ccsd += (low_overlap_memory - host_ovl_memory);
+        host_ovl_memory = low_overlap_memory;
         low_memory_overlap_ = true;
         memory_changed = true;
         pno_overlap_memory = low_overlap_memory;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
 
-    if (toggle_memory_ && !write_qia_pno_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !write_qia_pno_ && host_qov > 0 &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to disk IO for (Q_{ij}|m_{ij} a_{ij}) integrals...\n");
 
-        memory_ccsd -= qov;
-        memory_integrals -= qov;
+        memory_ccsd -= host_qov;
+        memory_integrals -= host_qov;
         write_qia_pno_ = true;
         memory_changed = true;
+        host_qov = 0L;
         qov = 0L;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
 
-    if (toggle_memory_ && !write_qab_pno_ && std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !write_qab_pno_ && host_qvv > 0 &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to disk IO for (Q_{ij}|a_{ij} b_{ij}) integrals...\n");
 
-        memory_ccsd -= qvv;
-        memory_integrals -= qvv;
+        memory_ccsd -= host_qvv;
+        memory_integrals -= host_qvv;
         write_qab_pno_ = true;
         memory_changed = true;
+        host_qvv = 0L;
         qvv = 0L;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
@@ -630,15 +969,16 @@ void DLPNOCCSD::estimate_memory() {
 
         outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
-        outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", thread_buffer_a * nthreads * DOUBLES_TO_GB);
+        outfile->Printf("    Buffer Space for ERIs         : %8.3f [GB]\n", host_eri_buf * DOUBLES_TO_GB);
         outfile->Printf("    Total Memory Required (ERIs)  : %8.3f [GB]\n\n", memory_integrals * DOUBLES_TO_GB);
 
         outfile->Printf("    *** Quantities for LCCSD Iterations ***\n");
-        outfile->Printf("    PNO overlaps                  : %8.3f [GB]\n\n", pno_overlap_memory * DOUBLES_TO_GB);
+        outfile->Printf("    PNO overlaps                  : %8.3f [GB]%s\n\n", pno_overlap_memory * DOUBLES_TO_GB,
+                        gpu_ovl_resident_est ? " [GPU-resident]" : "");
 
         outfile->Printf("    *** Maximum CCSD buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_b * DOUBLES_TO_GB, nthreads);
 
-        outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", thread_buffer_b * nthreads * DOUBLES_TO_GB);
+        outfile->Printf("    Buffer Space for Iterations   : %8.3f [GB]\n", host_iter_buf * DOUBLES_TO_GB);
         outfile->Printf("    Total Memory Required (LCCSD) : %8.3f [GB]\n\n", memory_ccsd * DOUBLES_TO_GB);
         
         outfile->Printf("    Total Memory Given            : %8.3f [GB]\n\n", memory_ * WORDS_TO_GB);
@@ -674,6 +1014,86 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     int n_lmo_pairs = ij_to_i_j_.size();
 
     const int MIN_PNOS = options_.get_int("MIN_PNOS");
+
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM")) {
+#ifdef USING_cuEST
+        DlpnoGpuPnoCriteria crit{};
+        if constexpr (crude) {
+            crit.sc_only = true;
+        } else {
+            crit.ccsd_mode = true;
+            crit.t_cut_pno_diag_scale = T_CUT_PNO_DIAG_SCALE_;
+            crit.t_cut_trace = T_CUT_TRACE_MP2_;
+            crit.t_cut_energy = T_CUT_ENERGY_MP2_;
+            crit.min_pnos_floor = 1;
+            crit.occ_pno_out = &occ_pno_;
+            crit.trace_pno_out = &trace_pno_;
+            crit.e_ratio_pno_out = &e_ratio_pno_;
+        }
+
+        auto gpu_out = pno_transform_gpu(
+            basisset_, ribasis_, full_metric_, S_pao_, F_pao_, F_lmo_, qia_, gpu_qia_.get(),
+            ij_to_i_j_, ij_to_ji_, lmopair_to_paos_, lmopair_to_ribfs_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_,
+            ncore_, T_CUT_PNO_MP2_, T_CUT_PNO_CORE_SCALE_, options_,
+            K_iajb_, T_iajb_, Tt_iajb_, X_pno_, e_pno_, n_pno_,
+            de_pno_, de_pno_os_, de_pno_ss_, crit);
+
+        if constexpr (!crude) {
+            // Materialize host sparse qia_ (needed by compute_pno_integrals & triples) and release VRAM before LMP2.
+            materialize_host_qia_from_gpu();
+
+            int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
+            double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
+            double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
+            double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
+            de_pno_total_ = 0.0;
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                pno_count_total += n_pno_[ij];
+                pno_count_min = std::min(pno_count_min, n_pno_[ij]);
+                pno_count_max = std::max(pno_count_max, n_pno_[ij]);
+
+                occ_number_total += occ_pno_[ij];
+                occ_number_min = std::min(occ_number_min, occ_pno_[ij]);
+                occ_number_max = std::max(occ_number_max, occ_pno_[ij]);
+
+                trace_total += trace_pno_[ij];
+                trace_min = std::min(trace_min, trace_pno_[ij]);
+                trace_max = std::max(trace_max, trace_pno_[ij]);
+
+                energy_total += e_ratio_pno_[ij];
+                energy_min = std::min(energy_min, e_ratio_pno_[ij]);
+                energy_max = std::max(energy_max, e_ratio_pno_[ij]);
+
+                de_pno_total_ += de_pno_[ij];
+            }
+
+            outfile->Printf("  \n");
+            outfile->Printf("    Natural Orbitals per Local MO pair:\n");
+            outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
+            outfile->Printf("      Min: %3d NOs \n", pno_count_min);
+            outfile->Printf("      Max: %3d NOs \n\n", pno_count_max);
+
+            outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
+            outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
+            outfile->Printf("      Max Occ Number Tol: %.3e \n\n", occ_number_max);
+
+            outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
+            outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
+            outfile->Printf("      Max Trace Sum: %.6f \n\n", trace_max);
+
+            outfile->Printf("      Avg Energy Ratio: %.6f \n", energy_total / n_lmo_pairs);
+            outfile->Printf("      Min Energy Ratio: %.6f \n", energy_min);
+            outfile->Printf("      Max Energy Ratio: %.6f \n\n", energy_max);
+
+            outfile->Printf("    PNO truncation energy = %.12f\n", de_pno_total_);
+        }
+
+        return gpu_out.e_ijs_init;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_PNO_TRANSFORM=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
 
     std::vector<double> e_ijs(n_lmo_pairs);
 
@@ -990,6 +1410,29 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         throw PSIEXCEPTION("  Too little memory given for PNO-LMP2 Algorithm!");
     }
 
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_LMP2")) {
+#ifdef USING_cuEST
+        DlpnoGpuLmp2 gpu_lmp2;
+        gpu_lmp2.compute_pno_overlaps(
+            naocc, S_pao_, F_lmo_, ij_to_i_j_, i_j_to_ij_, ij_to_ji_, lmopair_to_paos_, X_pno_, n_pno_, options_);
+        gpu_lmp2.solve_lmp2(
+            F_lmo_, ij_to_i_j_, ij_to_ji_, K_iajb_, T_iajb_, Tt_iajb_, e_pno_, n_pno_, options_,
+            0.01 * options_.get_double("E_CONVERGENCE"), 0.01 * options_.get_double("R_CONVERGENCE"));
+
+        std::vector<double> e_ijs(n_lmo_pairs, 0.0);
+        double e_curr = 0.0;
+#pragma omp parallel for schedule(static) reduction(+ : e_curr)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            e_ijs[ij] = K_iajb_[ij]->vector_dot(Tt_iajb_[ij]);
+            e_curr += e_ijs[ij];
+        }
+        e_lmp2_ = e_curr;
+        return e_ijs;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_LMP2=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     // => Form PNO overlap integrals for preceeding DLPNO-MP2 iterations
 
     std::vector<std::vector<SharedMatrix>> S_pno_ij_ik(n_lmo_pairs);
@@ -1178,14 +1621,7 @@ void DLPNOCCSD::recompute_pnos() {
 
         if (i > j) continue;
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
         auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-
-        SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
-        SharedVector e_pao_ij;  // energies of the canonical PAOs
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
-
-        S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
         auto F_pno_ij_init = linalg::triplet(X_pno_[ij], F_pao_ij, X_pno_[ij], true, false, false);
 
         // Construct pair density from amplitudes
@@ -1218,13 +1654,18 @@ void DLPNOCCSD::recompute_pnos() {
         auto K_pno_init = linalg::triplet(X_pno_ij, K_iajb_[ij], X_pno_ij, true, false, false);
         auto Tt_pno_init = linalg::triplet(X_pno_ij, Tt_iajb_[ij], X_pno_ij, true, false, false);
 
+        double** K_pno_p = K_pno_init->pointer();
+        double** Tt_pno_p = Tt_pno_init->pointer();
         for (size_t a = 0; a < nvir_ij; ++a) {
             if (fabs(pno_occ.get(a)) >= t_cut_scale * T_CUT_PNO_ || occ_pno / occ_total < T_CUT_TRACE_ ||
                     std::fabs(e_pno) < T_CUT_ENERGY_ * std::fabs(e_ij_total) || a < MIN_PNOS) {
+                // Incremental O(a) energy update matching submatrix_rows_and_cols(K, a_curr, a_curr).dot(Tt)
+                double de = K_pno_p[a][a] * Tt_pno_p[a][a];
+                for (int p : a_curr) {
+                    de += K_pno_p[p][a] * Tt_pno_p[p][a] + K_pno_p[a][p] * Tt_pno_p[a][p];
+                }
+                e_pno += de;
                 a_curr.push_back(a);
-
-                // Energy criteria
-                e_pno = submatrix_rows_and_cols(*K_pno_init, a_curr, a_curr)->vector_dot(submatrix_rows_and_cols(*Tt_pno_init, a_curr, a_curr));
 
                 // Trace criteria
                 occ_pno += pno_occ.get(a);
@@ -1513,57 +1954,86 @@ void DLPNOCCSD::compute_pno_integrals() {
     std::time_t time_start = std::time(nullptr);
     std::time_t time_lap = std::time(nullptr);
 
-    // Sort pairs by the approximate number of operations (for maximal parallel efficiency)
-    std::vector<std::pair<int, size_t>> ij_cost_tuple(n_lmo_pairs);
-    
+    std::vector<int> ij_sorted_by_cost;
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
+#ifdef USING_cuEST
+        gpu_ccsd_state_.reset();
+        DlpnoGpuCcsdIntArgs gpu_args{
+            basisset_, ribasis_, molecule_->natom(), static_cast<int>(i_j_to_ij_.size()),
+            full_metric_, qij_, qia_, qab_,
+            riatom_to_lmos_ext_, riatom_to_paos_ext_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_, riatom_to_pao_pairs_dense_,
+            ij_to_i_j_, i_j_to_ij_, ij_to_ji_, i_j_to_ij_strong_,
+            lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
+            X_pno_, e_pno_, n_pno_, K_iajb_,
+            options_, write_qia_pno_, write_qab_pno_, psio_,
+            K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
+            J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
+            Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_
+        };
+        ij_sorted_by_cost = compute_pno_integrals_gpu(gpu_args, gpu_ccsd_state_);
+        if (ij_sorted_by_cost.empty()) {
+            std::time_t time_stop = std::time(nullptr);
+            int time_elapsed = (int)time_stop - (int)time_start;
+            outfile->Printf("    Integral Computation Complete!!! Time Elapsed: %4d seconds\n\n", time_elapsed);
+            return;
+        }
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_CCSD=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    } else {
+        // Sort pairs by the approximate number of operations (for maximal parallel efficiency)
+        std::vector<std::pair<int, size_t>> ij_cost_tuple(n_lmo_pairs);
+
 #pragma omp parallel for
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
 
-        const int npao_ij = lmopair_to_paos_[ij].size();
-        const int naux_ij = lmopair_to_ribfs_[ij].size();
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        
-        size_t cost = 0;
+            const int npao_ij = lmopair_to_paos_[ij].size();
+            const int naux_ij = lmopair_to_ribfs_[ij].size();
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
-        if (i <= j) {
-            // Cost of transforming q_vv from PAO to PNO basis
-            cost += naux_ij * npao_ij * npao_ij * n_pno_[ij];
-            cost += naux_ij * npao_ij * n_pno_[ij] * n_pno_[ij];
-            // Cost of transforming q_ov from PAO to PNO basis
-            cost += naux_ij * npao_ij * nlmo_ij * n_pno_[ij];
+            size_t cost = 0;
 
-            // For strong pairs, there are the non-projected integrals
-            if (i_j_to_ij_strong_[i][j] != -1) {
+            if (i <= j) {
+                // Cost of transforming q_vv from PAO to PNO basis
+                cost += naux_ij * npao_ij * npao_ij * n_pno_[ij];
+                cost += naux_ij * npao_ij * n_pno_[ij] * n_pno_[ij];
+                // Cost of transforming q_ov from PAO to PNO basis
+                cost += naux_ij * npao_ij * nlmo_ij * n_pno_[ij];
 
-                std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
+                // For strong pairs, there are the non-projected integrals
+                if (i_j_to_ij_strong_[i][j] != -1) {
+                    std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
 
-                for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                    int k = lmopair_to_lmos_[ij][k_ij];
-                    extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
-                }
+                    for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                        int k = lmopair_to_lmos_[ij][k_ij];
+                        extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
+                    }
 
-                const int npao_ext_ij = extended_pao_domain.size();
-                cost += naux_ij * npao_ext_ij * npao_ij * n_pno_[ij]; // Most expensive step in forming non-projected integrals
-            } // end if
+                    const int npao_ext_ij = extended_pao_domain.size();
+                    cost += naux_ij * npao_ext_ij * npao_ij * n_pno_[ij]; // Most expensive step in forming non-projected integrals
+                } // end if
+            }
+
+            ij_cost_tuple[ij] = std::make_pair(ij, cost);
         }
 
-        ij_cost_tuple[ij] = std::make_pair(ij, cost);
-    }
-    
-    std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+        std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
+            return (a.second > b.second);
+        });
 
-    std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
-    
+        ij_sorted_by_cost.resize(n_lmo_pairs);
+
 #pragma omp parallel for
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
+        for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
+            ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
+        }
     }
 
+    const int n_work_pairs = static_cast<int>(ij_sorted_by_cost.size());
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
+    for (int ij_idx = 0; ij_idx < n_work_pairs; ++ij_idx) {
         int ij = ij_sorted_by_cost[ij_idx];
 
         auto &[i, j] = ij_to_i_j_[ij];
@@ -1965,43 +2435,45 @@ void DLPNOCCSD::t1_fock() {
     std::vector<SharedMatrix> Fai_bar(naocc); // (a_{ii})
     std::vector<SharedMatrix> Fab_bar(n_lmo_pairs); // (a_{ij}, b_{ij})
 
+    {
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij];
-        int pair_idx = (i > j) ? ji : ij;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            auto &[i, j] = ij_to_i_j_[ij];
+            int ji = ij_to_ji_[ij];
+            int pair_idx = (i > j) ? ji : ij;
 
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int npno_ij = n_pno_[ij];
+            int naux_ij = lmopair_to_ribfs_[ij].size();
+            int nlmo_ij = lmopair_to_lmos_[ij].size();
+            int npno_ij = n_pno_[ij];
 
-        // Partially dress Fij (Jiang Eq. 98)
-        // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
-        // \overline{F}_{ij} = f_{ij} + [2J_{ij}^{kc} - K_{ji}^{kc})] T_{k}^{c}
-        (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
-        (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
+            // Partially dress Fij (Jiang Eq. 98)
+            // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
+            // \overline{F}_{ij} = f_{ij} + [2J_{ij}^{kc} - K_{ji}^{kc})] T_{k}^{c}
+            (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
+            (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
 
-        if (i > j || i_j_to_ij_strong_[i][j] == -1) continue;
+            if (i > j || i_j_to_ij_strong_[i][j] == -1) continue;
 
-        // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
-        // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
-        // In closed-shell RHF reference, f_{kc} is zero
-        Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
+            // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
+            // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
+            // In closed-shell RHF reference, f_{kc} is zero
+            Fkc_bar[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
 
-        // \overline{F}_{ab} = f_{ab} + [2(ab|me) - (ae|mb)] T_{m}^{e}
-        // In canonical PNO representation, f_{ab} is diagonal
-        Fab_bar[ij] = std::make_shared<Matrix>(npno_ij, npno_ij);
-        Fab_bar[ij]->set_diagonal(e_pno_[ij]);
+            // \overline{F}_{ab} = f_{ab} + [2(ab|me) - (ae|mb)] T_{m}^{e}
+            // In canonical PNO representation, f_{ab} is diagonal
+            Fab_bar[ij] = std::make_shared<Matrix>(npno_ij, npno_ij);
+            Fab_bar[ij]->set_diagonal(e_pno_[ij]);
 
-        // Partially dress Fai (Jiang Eq. 100), for diagonal pairs only
-        // \overline{F}_{ai} = f_{ai} + [2(ai|me) - (ae|mi)] T_{m}^{e}
-        // In closed-shell RHF reference, f_{ai} is zero
-        if (i == j) Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
+            // Partially dress Fai (Jiang Eq. 100), for diagonal pairs only
+            // \overline{F}_{ai} = f_{ai} + [2(ai|me) - (ae|mi)] T_{m}^{e}
+            // In closed-shell RHF reference, f_{ai} is zero
+            if (i == j) Fai_bar[i] = std::make_shared<Matrix>(npno_ij, 1);
 
-        accumulate_t1_fock_terms(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *Fkc_bar[ij], *Fab_bar[ij], i_Qa_ij_[ij],
-                                 i_Qk_ij_[ij], (i == j) ? Fai_bar[i] : nullptr, AUX_CHUNK_DOUBLES);
+            accumulate_t1_fock_terms(QAB_PNO(ij), QIA_PNO(ij), *T_n_ij_[ij], *Fkc_bar[ij], *Fab_bar[ij], i_Qa_ij_[ij],
+                                     i_Qk_ij_[ij], (i == j) ? Fai_bar[i] : nullptr, AUX_CHUNK_DOUBLES);
 
-    } // end ij
+        } // end ij
+    }
 
     // => Step 2: Dressing over the free/non-contracted indices <= //
 
@@ -2685,6 +3157,64 @@ void DLPNOCCSD::lccsd_iterations() {
     int n_lmo_pairs = ij_to_i_j_.size();
     int naocc = nalpha_ - nfrzc();
 
+#ifdef USING_cuEST
+    if (gpu_ccsd_state_) {
+        DlpnoGpuLccsdArgs gpu_lccsd_args{
+            naocc,
+            low_memory_overlap_,
+            options_,
+            *gpu_ccsd_state_,
+            F_lmo_,
+            ij_to_i_j_,
+            i_j_to_ij_,
+            ij_to_ji_,
+            i_j_to_ij_strong_,
+            lmopair_to_lmos_,
+            lmopair_to_lmos_dense_,
+            n_pno_,
+            e_pno_,
+            K_iajb_,
+            L_iajb_,
+            K_mibj_,
+            J_ijmb_,
+            K_ivvv_,
+            J_ikac_non_proj_,
+            K_iakc_non_proj_,
+            S_pao_,
+            lmopair_to_paos_,
+            X_pno_,
+            DlpnoGpuQHostRefs{&Qma_ij_, &Qab_ij_, &i_Qk_ij_, &i_Qa_ij_, write_qia_pno_, write_qab_pno_, psio_},
+            T_ia_,
+            T_iajb_,
+            Tt_iajb_,
+            e_lccsd_,
+            de_weak_,
+        };
+        if (solve_lccsd_gpu(gpu_lccsd_args)) {
+            return;
+        }
+        // If GPU LCCSD declined (e.g., tight DLPNO_GPU_MEMORY_MB cap) while PNO integrals or S_pno stayed GPU-resident,
+        // materialize them cleanly on host before falling back to CPU LCCSD iterations.
+        if (gpu_ccsd_state_->has_device_integrals()) {
+            gpu_ccsd_state_->materialize_device_integrals_to_host(
+                ij_to_i_j_, ij_to_ji_, i_j_to_ij_, i_j_to_ij_strong_, lmopair_to_lmos_, n_pno_,
+                K_mibj_, J_ijmb_, L_mibj_, K_ivvv_, J_ikac_non_proj_, K_iakc_non_proj_);
+        }
+        if (gpu_ccsd_state_->has_device_overlaps()) {
+            std::vector<std::pair<int, int>> u_edges;
+            std::vector<SharedMatrix> unique_ovls;
+            std::vector<int> pair_to_upair;
+            gpu_ccsd_state_->materialize_device_overlaps_to_host(u_edges, unique_ovls, pair_to_upair);
+            ccsd_scatter_unique_pno_overlaps(
+                naocc, n_lmo_pairs, low_memory_overlap_, ij_to_i_j_, i_j_to_ij_, lmopair_to_lmos_,
+                pair_to_upair, u_edges, unique_ovls, nullptr, nullptr,
+                S_pno_ij_kj_, S_pno_ij_nn_, S_pno_ij_mn_);
+        }
+        gpu_ccsd_state_->materialize_q_to_host(Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_, write_qia_pno_, write_qab_pno_);
+        gpu_ccsd_state_.reset();
+    }
+#endif
+
     // Thread and OMP Parallel info
     int nthreads = 1;
 #ifdef _OPENMP
@@ -2755,10 +3285,12 @@ void DLPNOCCSD::lccsd_iterations() {
 
         // Step 1: Create T_n intermediate (Jiang Eq. 70)
         // T_{n_{ij}}^{a_{ij}} = S(a_{ij}, a_{nn}) T_{n}^{a_{nn}}
-        // n_{ij} is all n such that in and jn form valid pairs
+        // n_{ij} is all n such that in and jn form valid pairs.
+        // Pair domains and PNO overlaps are symmetric in (i, j), so T_n_ij_[ji] == T_n_ij_[ij].
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             auto &[i, j] = ij_to_i_j_[ij];
+            if (i > j) continue;
 
             int nlmo_ij = lmopair_to_lmos_[ij].size();
             int npno_ij = n_pno_[ij];
@@ -2776,6 +3308,9 @@ void DLPNOCCSD::lccsd_iterations() {
                     (*T_n_ij_[ij])(n_ij, a_ij) = (*T_n_temp)(a_ij, 0);
                 } // end a_ij
             } // end n_ij
+            if (i != j) {
+                T_n_ij_[ij_to_ji_[ij]] = T_n_ij_[ij];
+            }
         } // end ij
 
         // Step 2: T1-dress integrals and Fock matrices
@@ -2931,6 +3466,8 @@ double DLPNOCCSD::compute_energy() {
     timer_off("Compute Metric");
 
     // Adjust parameters for "crude" prescreening
+    const double t_cut_mkn_ref = T_CUT_MKN_;
+    const double t_cut_do_ref = T_CUT_DO_;
     T_CUT_MKN_ *= 100;
     T_CUT_DO_ *= 2;
 
@@ -2941,6 +3478,12 @@ double DLPNOCCSD::compute_energy() {
     timer_on("Sparsity");
     prep_sparsity(true, false);
     timer_off("Sparsity");
+
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
+        prepare_qia_host_superset(t_cut_mkn_ref, t_cut_do_ref);
+    }
+#endif
 
     timer_on("Crude DF Ints");
     compute_qia();
@@ -3000,8 +3543,17 @@ double DLPNOCCSD::compute_energy() {
     recompute_pnos();
 
     timer_on("DF Ints");
-    compute_qij();
-    compute_qab();
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
+#ifdef USING_cuEST
+        compute_qij_qab_cuest();
+#else
+        throw PSIEXCEPTION(
+            "USE_CUEST=True with DLPNO_CUEST_DF_INTS=True was requested, but Psi4 was built without cuEST support.");
+#endif
+    } else {
+        compute_qij();
+        compute_qab();
+    }
     timer_off("DF Ints");
 
     timer_on("PNO Integrals");
@@ -3016,6 +3568,10 @@ double DLPNOCCSD::compute_energy() {
     timer_on("LCCSD");
     lccsd_iterations();
     timer_off("LCCSD");
+
+#ifdef USING_cuEST
+    gpu_ccsd_state_.reset();
+#endif
 
     // Bye bye (Q_ij | m_ij a_ij) integrals. You won't be missed
     psio_->close(PSIF_DLPNO_QIA_PNO, 0);

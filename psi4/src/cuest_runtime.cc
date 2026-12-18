@@ -47,6 +47,7 @@
 
 #ifdef USING_cuEST
 
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -80,6 +81,8 @@ cuestHandle_t cuest_handle = 0;
 cudaStream_t stream_handle = 0;
 
 namespace {
+
+std::mutex g_cuest_runtime_mutex;
 
 // Tear down whatever is up, in reverse order of creation, swallowing errors.
 // Used both for the ordinary shutdown path and to unwind a partially completed
@@ -290,6 +293,7 @@ void cuest_init() {
         if (cublas_status != CUBLAS_STATUS_SUCCESS) {
             throw PSIEXCEPTION("cublasCreate failed in cuest_init");
         }
+
         cusolverStatus_t cusolver_status = cusolverDnCreate(&cusolver_handle);
         if (cusolver_status != CUSOLVER_STATUS_SUCCESS) {
             throw PSIEXCEPTION("cusolverDnCreate failed in cuest_init");
@@ -336,6 +340,7 @@ namespace cuest_common {
 
 // Declared in libfock/cuESTCommon.h and called from every cuEST entry point.
 void ensure_cuest_initialized() {
+    std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     if (cuest_handle == 0) {
         cuest_init();
     }
@@ -346,6 +351,7 @@ void ensure_cuest_initialized() {
 namespace cuest_runtime {
 
 void shutdown() {
+    std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     // No-op when cuEST was never brought up: a machine without a GPU, or a run
     // that simply never asked for cuEST, ends here with all four handles still
     // zero.

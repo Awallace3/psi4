@@ -47,9 +47,35 @@
 #include "psi4/libqt/qt.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <sstream>
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#ifdef USING_cuEST
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cusolverDn.h>
+#include <cuest.h>
+
+#include "dlpno_gpu_common.h"
+#include "dlpno_gpu_lmp2.h"
+#include "dlpno_gpu_pno.h"
+#include "psi4/lib3index/cuESTMOInts.h"
+#include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTMemory.h"
+
+extern cudaStream_t stream_handle;
+extern cuestHandle_t cuest_handle;
+extern cublasHandle_t cublas_handle;
+extern cusolverDnHandle_t cusolver_handle;
 #endif
 
 namespace psi {
@@ -77,6 +103,31 @@ void accumulate_triplet(double alpha, const Matrix& A, bool transA, const Matrix
         C_DGEMM(tA, 'N', d1, d6, d2, alpha, A.pointer()[0], A.coldim(), work.data(), d6, 1.0, out.pointer()[0], d6);
     }
 }
+
+#ifdef USING_cuEST
+struct CuestDfPlanCache {
+    std::unique_ptr<cuESTMOInts> mo_ints;
+    double* d_Jhalf = nullptr;
+    size_t naux = 0;
+    double pq_tol = 0.0;
+    double condition = 0.0;
+    int n_dropped_eigs = 0;
+    const BasisSet* primary = nullptr;
+    const BasisSet* auxiliary = nullptr;
+
+    void reset() noexcept {
+        if (d_Jhalf) {
+            cudaFree(d_Jhalf);
+            d_Jhalf = nullptr;
+        }
+        mo_ints.reset();
+        naux = 0;
+        primary = nullptr;
+        auxiliary = nullptr;
+    }
+    ~CuestDfPlanCache() noexcept { reset(); }
+};
+#endif
 
 DLPNO::DLPNO(SharedWavefunction ref_wfn, Options& options) : Wavefunction(options) {
     shallow_copy(ref_wfn);
@@ -313,9 +364,28 @@ std::pair<SharedMatrix, SharedVector> DLPNO::canonicalizer(SharedMatrix C, Share
  * linear dependencies are removed with keyword S_CUT, so (mo_new <= mo)
  */
 std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, SharedMatrix F) {
-    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, 0.0, options_.get_double("S_CUT"),
-                                     0);
-    auto X = orthog.basis_to_orthog_basis();
+    const double s_cut = options_.get_double("S_CUT");
+    SharedMatrix X;
+    try {
+        BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, 0.0, s_cut, 0);
+        X = orthog.basis_to_orthog_basis();
+    } catch (const PsiException&) {
+        // Large near-linear-dependent PAO domains (e.g., VERY_TIGHT triplets) can yield a reduced
+        // Cholesky submatrix with residual eigenvalues << S_CUT that trip check_orth(). Escalate
+        // lindep_tol minimally so only singular modes are pruned while keeping check_orth() strict.
+        const double fallbacks[] = {1e-2 * s_cut, 1e-1 * s_cut, s_cut, std::max(10.0 * s_cut, 1e-7),
+                                    std::max(100.0 * s_cut, 1e-6)};
+        for (size_t idx = 0; idx < sizeof(fallbacks) / sizeof(fallbacks[0]); ++idx) {
+            try {
+                BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, fallbacks[idx], s_cut,
+                                                 0);
+                X = orthog.basis_to_orthog_basis();
+                break;
+            } catch (const PsiException&) {
+                if (idx + 1 == sizeof(fallbacks) / sizeof(fallbacks[0])) throw;
+            }
+        }
+    }
 
     int nmo_initial = X->nrow();
     int nmo_final = X->ncol();
@@ -446,16 +516,155 @@ void DLPNO::compute_overlap_ints() {
 #ifdef _OPENMP
     nthread = omp_get_max_threads();
 #endif
+    const bool need_uv = (algorithm_ != DLPNOMethod::MP2);
+    const int max_points = grid.max_points();
+    const bool use_gpu_doi =
+        options_.get_bool("USE_CUEST") &&
+        (options_.get_bool("DLPNO_CUEST_DF_INTS") ||
+         options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM") ||
+         options_.get_bool("DLPNO_CUEST_LMP2"));
+
+    if (use_gpu_doi) {
+#ifdef USING_cuEST
+        std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
+        for (size_t thread = 0; thread < nthread; thread++) {
+            point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, max_points, nbf);
+        }
+
+        DOI_ij_ = std::make_shared<Matrix>("(i,j) Differential Overlap Integrals", naocc, naocc);
+        DOI_iu_ = std::make_shared<Matrix>("(i,u) Differential Overlap Integrals", naocc, npao);
+        if (need_uv) {
+            DOI_uv_ = std::make_shared<Matrix>("(u,v) Differential Overlap Integrals", npao, npao);
+        }
+
+        timer_on("Integration");
+        DlpnoGpuDoi gpu_doi(C_lmo_, C_pao_, need_uv, options_);
+        const size_t chunk_budget = gpu_doi.chunk_budget_bytes();
+        const auto& all_blocks = grid.blocks();
+        const size_t n_total_blocks = all_blocks.size();
+
+        std::vector<double> h_phi_packed;
+        std::vector<double> h_w_packed;
+        std::vector<int> h_bf_map;
+        std::vector<DoiBlockSpan> chunk_spans;
+        std::vector<size_t> chunk_q_idx;
+
+        size_t q_pos = 0;
+        while (q_pos < n_total_blocks) {
+            chunk_spans.clear();
+            chunk_q_idx.clear();
+            size_t phi_elems = 0;
+            int chunk_pts = 0;
+            int bf_entries = 0;
+
+            while (q_pos < n_total_blocks) {
+                const auto& blk = all_blocks[q_pos];
+                const int npts_b = blk->npoints();
+                const int nbf_b = blk->local_nbf();
+                if (npts_b <= 0 || nbf_b <= 0) {
+                    ++q_pos;
+                    continue;
+                }
+                const size_t next_phi = phi_elems + static_cast<size_t>(npts_b) * static_cast<size_t>(nbf_b);
+                const int next_pts = chunk_pts + npts_b;
+                const int next_bf = bf_entries + nbf_b;
+                const size_t est_bytes =
+                    (next_phi + static_cast<size_t>(next_pts) +
+                     static_cast<size_t>(next_bf) * static_cast<size_t>(naocc + npao) +
+                     static_cast<size_t>(next_pts) *
+                         static_cast<size_t>(2 * naocc + (need_uv ? 2 : 1) * npao)) *
+                        sizeof(double) +
+                    static_cast<size_t>(next_bf) * sizeof(int) +
+                    (chunk_spans.size() + 1) * 5 * sizeof(void*);
+                if (!chunk_spans.empty() && (next_pts > 16384 || est_bytes > chunk_budget)) {
+                    break;
+                }
+                chunk_spans.push_back({npts_b, nbf_b, phi_elems, chunk_pts, bf_entries});
+                chunk_q_idx.push_back(q_pos);
+                phi_elems = next_phi;
+                chunk_pts = next_pts;
+                bf_entries = next_bf;
+                ++q_pos;
+            }
+            if (chunk_spans.empty()) continue;
+
+            h_phi_packed.resize(phi_elems);
+            h_w_packed.resize(static_cast<size_t>(chunk_pts));
+            h_bf_map.resize(static_cast<size_t>(bf_entries));
+
+            const int n_chunk_blks = static_cast<int>(chunk_spans.size());
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int c = 0; c < n_chunk_blks; ++c) {
+                size_t thread = 0;
+#ifdef _OPENMP
+                thread = omp_get_thread_num();
+#endif
+                const auto& blk = all_blocks[chunk_q_idx[c]];
+                const auto& sp = chunk_spans[c];
+
+                point_funcs[thread]->compute_functions(blk);
+                auto point_values = point_funcs[thread]->basis_values()["PHI"];
+                const double* phi_ptr = point_values->pointer()[0];
+                const int lda_phi = point_values->ncol();
+
+                double* dst_phi = h_phi_packed.data() + sp.phi_off;
+                if (lda_phi == sp.nbf_blk) {
+                    std::memcpy(dst_phi, phi_ptr,
+                                static_cast<size_t>(sp.npts) * static_cast<size_t>(sp.nbf_blk) * sizeof(double));
+                } else {
+                    for (int p = 0; p < sp.npts; ++p) {
+                        std::memcpy(dst_phi + static_cast<size_t>(p) * static_cast<size_t>(sp.nbf_blk),
+                                    phi_ptr + static_cast<size_t>(p) * static_cast<size_t>(lda_phi),
+                                    static_cast<size_t>(sp.nbf_blk) * sizeof(double));
+                    }
+                }
+                std::memcpy(h_w_packed.data() + sp.pts_off, blk->w(),
+                            static_cast<size_t>(sp.npts) * sizeof(double));
+                const auto& bf_map = blk->functions_local_to_global();
+                std::memcpy(h_bf_map.data() + sp.bf_off, bf_map.data(),
+                            static_cast<size_t>(sp.nbf_blk) * sizeof(int));
+            }
+
+            gpu_doi.accumulate_chunk(chunk_spans, h_phi_packed.data(), phi_elems,
+                                     h_w_packed.data(), chunk_pts, h_bf_map.data(), bf_entries);
+        }
+
+        gpu_doi.finalize(DOI_ij_, DOI_iu_, DOI_uv_);
+        timer_off("Integration");
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO GPU options requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
     std::vector<Matrix> DOI_ij_temps(nthread);
     std::vector<Matrix> DOI_iu_temps(nthread);
-    std::vector<Matrix> DOI_uv_temps(nthread);
+    std::vector<Matrix> DOI_uv_temps(need_uv ? nthread : 0);
+    std::vector<std::vector<double>> c_lmo_blk_buf(nthread);
+    std::vector<std::vector<double>> c_pao_blk_buf(nthread);
+    std::vector<std::vector<double>> phi_lmo_buf(nthread);
+    std::vector<std::vector<double>> phi_lmo_w_buf(nthread);
+    std::vector<std::vector<double>> phi_pao_buf(nthread);
+    std::vector<std::vector<double>> phi_pao_w_buf(need_uv ? nthread : 0);
+
     for (size_t thread = 0; thread < nthread; thread++) {
-        point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, grid.max_points(), nbf);
+        point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, max_points, nbf);
         DOI_ij_temps[thread] = Matrix("(i,j) Differential Overlap Integrals", naocc, naocc);
-        DOI_iu_temps[thread] = Matrix("(i,u) Differential Overlap Integrals", naocc, nbf);
-        DOI_uv_temps[thread] = Matrix("(u,v) Differential Overlap Integrals", nbf, nbf);
+        DOI_iu_temps[thread] = Matrix("(i,u) Differential Overlap Integrals", naocc, npao);
+        c_lmo_blk_buf[thread].resize(static_cast<size_t>(nbf) * static_cast<size_t>(naocc));
+        c_pao_blk_buf[thread].resize(static_cast<size_t>(nbf) * static_cast<size_t>(npao));
+        phi_lmo_buf[thread].resize(static_cast<size_t>(max_points) * static_cast<size_t>(naocc));
+        phi_lmo_w_buf[thread].resize(static_cast<size_t>(max_points) * static_cast<size_t>(naocc));
+        phi_pao_buf[thread].resize(static_cast<size_t>(max_points) * static_cast<size_t>(npao));
+        if (need_uv) {
+            DOI_uv_temps[thread] = Matrix("(u,v) Differential Overlap Integrals", npao, npao);
+            phi_pao_w_buf[thread].resize(static_cast<size_t>(max_points) * static_cast<size_t>(npao));
+        }
     }
+
+    double** C_lmo_p = C_lmo_->pointer();
+    double** C_pao_p = C_pao_->pointer();
 
     timer_on("Integration");
 #pragma omp parallel for schedule(dynamic, 1)
@@ -466,71 +675,93 @@ void DLPNO::compute_overlap_ints() {
 #endif
 
         std::shared_ptr<BlockOPoints> block = grid.blocks()[Q];
-        int nbf_block = block->local_nbf();
-        int npoints_block = block->npoints();
+        const int nbf_block = block->local_nbf();
+        const int npoints_block = block->npoints();
+        if (npoints_block == 0 || nbf_block == 0) continue;
 
         // compute values of each basis function at each point in this block
         point_funcs[thread]->compute_functions(block);
 
         // the values we just computed (max_points x max_functions)
         auto point_values = point_funcs[thread]->basis_values()["PHI"];
+        double* phi_ptr = point_values->pointer()[0];
+        const int lda_phi = point_values->ncol();
 
-        std::vector<int> bf_map = block->functions_local_to_global();
+        const auto& bf_map = block->functions_local_to_global();
+        double* c_lmo_blk = c_lmo_blk_buf[thread].data();
+        double* c_pao_blk = c_pao_blk_buf[thread].data();
+        for (int k = 0; k < nbf_block; ++k) {
+            const int g = bf_map[k];
+            std::memcpy(c_lmo_blk + static_cast<size_t>(k) * naocc, C_lmo_p[g],
+                        static_cast<size_t>(naocc) * sizeof(double));
+            std::memcpy(c_pao_blk + static_cast<size_t>(k) * npao, C_pao_p[g],
+                        static_cast<size_t>(npao) * sizeof(double));
+        }
 
-        // resize point_values buffer to size of this block
-        auto point_values_trim =
-            std::make_shared<Matrix>("DFTGrid PHI Buffer", npoints_block, nbf_block);  // points x bf_block
-        for (size_t p = 0; p < npoints_block; p++) {
-            for (size_t k = 0; k < nbf_block; k++) {
-                point_values_trim->set(p, k, point_values->get(p, k));
+        double* phi_lmo = phi_lmo_buf[thread].data();
+        double* phi_lmo_w = phi_lmo_w_buf[thread].data();
+        double* phi_pao = phi_pao_buf[thread].data();
+
+        // value of mo at each point
+        C_DGEMM('N', 'N', npoints_block, naocc, nbf_block, 1.0, phi_ptr, lda_phi, c_lmo_blk, naocc, 0.0, phi_lmo,
+                naocc);
+        C_DGEMM('N', 'N', npoints_block, npao, nbf_block, 1.0, phi_ptr, lda_phi, c_pao_blk, npao, 0.0, phi_pao, npao);
+
+        const double* w = block->w();
+        for (int p = 0; p < npoints_block; ++p) {
+            const double wp = w[p];
+            double* lmo_row = phi_lmo + static_cast<size_t>(p) * naocc;
+            double* lmo_w_row = phi_lmo_w + static_cast<size_t>(p) * naocc;
+            for (int i = 0; i < naocc; ++i) {
+                const double v2 = lmo_row[i] * lmo_row[i];
+                lmo_row[i] = v2;
+                lmo_w_row[i] = v2 * wp;
+            }
+            double* pao_row = phi_pao + static_cast<size_t>(p) * npao;
+            if (need_uv) {
+                double* pao_w_row = phi_pao_w_buf[thread].data() + static_cast<size_t>(p) * npao;
+                for (int u = 0; u < npao; ++u) {
+                    const double v2 = pao_row[u] * pao_row[u];
+                    pao_row[u] = v2;
+                    pao_w_row[u] = v2 * wp;
+                }
+            } else {
+                for (int u = 0; u < npao; ++u) {
+                    pao_row[u] *= pao_row[u];
+                }
             }
         }
 
-        auto C_lmo_slice = submatrix_rows(*C_lmo_, bf_map);  // bf_block x naocc
-        auto C_pao_slice = submatrix_rows(*C_pao_, bf_map);  // bf_block x npao
-
-        // value of mo at each point squared
-        C_lmo_slice = linalg::doublet(point_values_trim, C_lmo_slice, false, false);  // points x naocc
-        C_pao_slice = linalg::doublet(point_values_trim, C_pao_slice, false, false);  // points x npao
-
-        for (size_t p = 0; p < npoints_block; p++) {
-            for (size_t i = 0; i < naocc; ++i) {
-                C_lmo_slice->set(p, i, pow(C_lmo_slice->get(p, i), 2));
-            }
-            for (size_t u = 0; u < npao; ++u) {
-                C_pao_slice->set(p, u, pow(C_pao_slice->get(p, u), 2));
-            }
+        C_DGEMM('T', 'N', naocc, naocc, npoints_block, 1.0, phi_lmo_w, naocc, phi_lmo, naocc, 1.0,
+                DOI_ij_temps[thread].pointer()[0], naocc);
+        C_DGEMM('T', 'N', naocc, npao, npoints_block, 1.0, phi_lmo_w, naocc, phi_pao, npao, 1.0,
+                DOI_iu_temps[thread].pointer()[0], npao);
+        if (need_uv) {
+            C_DGEMM('T', 'N', npao, npao, npoints_block, 1.0, phi_pao_w_buf[thread].data(), npao, phi_pao, npao, 1.0,
+                    DOI_uv_temps[thread].pointer()[0], npao);
         }
-
-        auto C_lmo_slice_w = std::make_shared<Matrix>(C_lmo_slice);  // points x naocc
-        for (size_t p = 0; p < npoints_block; p++) {
-            C_lmo_slice_w->scale_row(0, p, block->w()[p]);
-        }
-
-        auto C_pao_slice_w = std::make_shared<Matrix>(C_pao_slice);  // points x npao
-        for (size_t p = 0; p < npoints_block; p++) {
-            C_pao_slice_w->scale_row(0, p, block->w()[p]);
-        }
-
-        DOI_ij_temps[thread].add(linalg::doublet(C_lmo_slice_w, C_lmo_slice, true, false));  // naocc x naocc
-        DOI_iu_temps[thread].add(linalg::doublet(C_lmo_slice_w, C_pao_slice, true, false));  // naocc x npao
-        DOI_uv_temps[thread].add(linalg::doublet(C_pao_slice_w, C_pao_slice, true, false));  // npao x npao
     }
     timer_off("Integration");
 
     DOI_ij_ = std::make_shared<Matrix>("(i,j) Differential Overlap Integrals", naocc, naocc);
-    DOI_iu_ = std::make_shared<Matrix>("(i,u) Differential Overlap Integrals", naocc, nbf);
-    DOI_uv_ = std::make_shared<Matrix>("(u,v) Differential Overlap Integrals", nbf, nbf);
+    DOI_iu_ = std::make_shared<Matrix>("(i,u) Differential Overlap Integrals", naocc, npao);
+    if (need_uv) {
+        DOI_uv_ = std::make_shared<Matrix>("(u,v) Differential Overlap Integrals", npao, npao);
+    }
 
     for (size_t thread = 0; thread < nthread; thread++) {
         DOI_ij_->add(DOI_ij_temps[thread]);
         DOI_iu_->add(DOI_iu_temps[thread]);
-        DOI_uv_->add(DOI_uv_temps[thread]);
+        if (need_uv) {
+            DOI_uv_->add(DOI_uv_temps[thread]);
+        }
     }
 
     DOI_ij_->sqrt_this();
     DOI_iu_->sqrt_this();
-    DOI_uv_->sqrt_this();
+    if (need_uv) {
+        DOI_uv_->sqrt_this();
+    }
 }
 
 void DLPNO::compute_dipole_ints() {
@@ -562,16 +793,17 @@ void DLPNO::compute_dipole_ints() {
     }
 
     double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
-    for (size_t i = 0; i < naocc; ++i) {
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < naocc; ++i) {
         std::vector<int> pao_inds;
-        for (size_t u = 0; u < nbf; u++) {
-            if (fabs(DOI_iu_->get(i, u)) > T_CUT_DO_PRE) {
+        const double* doi_row = DOI_iu_->pointer()[i];
+        for (int u = 0; u < nbf; u++) {
+            if (fabs(doi_row[u]) > T_CUT_DO_PRE) {
                 pao_inds.push_back(u);
             }
         }
         pao_inds = contract_lists(pao_inds, atom_to_bf_);
 
-        auto C_pao_i = submatrix_cols(*C_pao_, pao_inds);
         auto S_pao_i = submatrix_rows_and_cols(*S_pao_, pao_inds, pao_inds);
         auto F_pao_i = submatrix_rows_and_cols(*F_pao_, pao_inds, pao_inds);
 
@@ -579,61 +811,77 @@ void DLPNO::compute_dipole_ints() {
         SharedVector e_pao_i;
         std::tie(X_pao_i, e_pao_i) = orthocanonicalizer(S_pao_i, F_pao_i);
 
-        auto lmo_pao_dipx_i = submatrix_rows_and_cols(*lmo_pao_dipx, {(int)i}, pao_inds);
-        auto lmo_pao_dipy_i = submatrix_rows_and_cols(*lmo_pao_dipy, {(int)i}, pao_inds);
-        auto lmo_pao_dipz_i = submatrix_rows_and_cols(*lmo_pao_dipz, {(int)i}, pao_inds);
+        auto lmo_pao_dipx_i = submatrix_rows_and_cols(*lmo_pao_dipx, {i}, pao_inds);
+        auto lmo_pao_dipy_i = submatrix_rows_and_cols(*lmo_pao_dipy, {i}, pao_inds);
+        auto lmo_pao_dipz_i = submatrix_rows_and_cols(*lmo_pao_dipz, {i}, pao_inds);
 
         lmo_pao_dipx_i = linalg::doublet(lmo_pao_dipx_i, X_pao_i);
         lmo_pao_dipy_i = linalg::doublet(lmo_pao_dipy_i, X_pao_i);
         lmo_pao_dipz_i = linalg::doublet(lmo_pao_dipz_i, X_pao_i);
 
         int npao_i = X_pao_i->ncol();
-
-        for (size_t u = 0; u < npao_i; u++) {
-            lmo_pao_dr[i].push_back(
-                Vector3(lmo_pao_dipx_i->get(0, u), lmo_pao_dipy_i->get(0, u), lmo_pao_dipz_i->get(0, u)));
+        lmo_pao_dr[i].reserve(npao_i);
+        const double* dxp = lmo_pao_dipx_i->pointer()[0];
+        const double* dyp = lmo_pao_dipy_i->pointer()[0];
+        const double* dzp = lmo_pao_dipz_i->pointer()[0];
+        for (int u = 0; u < npao_i; u++) {
+            lmo_pao_dr[i].emplace_back(dxp[u], dyp[u], dzp[u]);
         }
         lmo_pao_e[i] = e_pao_i;
     }
 
     dipole_pair_e_ = std::make_shared<Matrix>("Dipole SC MP2 Energies", naocc, naocc);
     dipole_pair_e_bound_ = std::make_shared<Matrix>("Parallel Dipole SC MP2 Energies", naocc, naocc);
+    double** de_ptr = dipole_pair_e_->pointer();
+    double** deb_ptr = dipole_pair_e_bound_->pointer();
+    double** F_lmo_p = F_lmo_->pointer();
 
-    for (size_t i = 0; i < naocc; ++i) {
-        for (size_t j = i + 1; j < naocc; ++j) {
-            auto R_ij = R_i[i] - R_i[j];
-            auto Rh_ij = R_ij / R_ij.norm();
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < naocc; ++i) {
+        const auto& dr_i = lmo_pao_dr[i];
+        const int ni = static_cast<int>(dr_i.size());
+        const double* ei = lmo_pao_e[i]->pointer();
+        const double f_ii = F_lmo_p[i][i];
+
+        for (int j = i + 1; j < naocc; ++j) {
+            const Vector3 R_ij = R_i[i] - R_i[j];
+            const double r2 = R_ij.dot(R_ij);
+            const double r_norm = std::sqrt(r2);
+            const Vector3 Rh_ij = R_ij / r_norm;
+
+            const auto& dr_j = lmo_pao_dr[j];
+            const int nj = static_cast<int>(dr_j.size());
+            const double* ej = lmo_pao_e[j]->pointer();
+            const double f_ij = f_ii + F_lmo_p[j][j];
 
             double dipole_pair_e_temp = 0.0;
             double dipole_pair_e_bound_temp = 0.0;
 
-            for (int u = 0; u < lmo_pao_dr[i].size(); u++) {
-                for (int v = 0; v < lmo_pao_dr[j].size(); v++) {
-                    Vector3 iu = lmo_pao_dr[i][u];
-                    Vector3 jv = lmo_pao_dr[j][v];
+            for (int u = 0; u < ni; u++) {
+                const Vector3& iu = dr_i[u];
+                const double iu_rh = 3.0 * iu.dot(Rh_ij);
+                const double e_iu = ei[u] - f_ij;
+                for (int v = 0; v < nj; v++) {
+                    const Vector3& jv = dr_j[v];
+                    const double dot_ij = iu.dot(jv);
+                    const double num_actual = dot_ij - iu_rh * jv.dot(Rh_ij);
+                    const double num_linear = -2.0 * dot_ij;
+                    const double inv_denom = 1.0 / (e_iu + ej[v]);
 
-                    double num_actual = iu.dot(jv) - 3 * (iu.dot(Rh_ij) * jv.dot(Rh_ij));
-                    num_actual *= num_actual;
-
-                    double num_linear = -2 * iu.dot(jv);
-                    num_linear *= num_linear;
-
-                    double denom =
-                        (lmo_pao_e[i]->get(u) + lmo_pao_e[j]->get(v)) - (F_lmo_->get(i, i) + F_lmo_->get(j, j));
-
-                    dipole_pair_e_temp += (num_actual / denom);
-                    dipole_pair_e_bound_temp += (num_linear / denom);
+                    dipole_pair_e_temp += (num_actual * num_actual) * inv_denom;
+                    dipole_pair_e_bound_temp += (num_linear * num_linear) * inv_denom;
                 }
             }
 
-            dipole_pair_e_temp *= (-4 * pow(R_ij.norm(), -6));
-            dipole_pair_e_bound_temp *= (-4 * pow(R_ij.norm(), -6));
+            const double pref = -4.0 / (r2 * r2 * r2);
+            dipole_pair_e_temp *= pref;
+            dipole_pair_e_bound_temp *= pref;
 
-            dipole_pair_e_->set(i, j, dipole_pair_e_temp);
-            dipole_pair_e_->set(j, i, dipole_pair_e_temp);
+            de_ptr[i][j] = dipole_pair_e_temp;
+            de_ptr[j][i] = dipole_pair_e_temp;
 
-            dipole_pair_e_bound_->set(i, j, dipole_pair_e_bound_temp);
-            dipole_pair_e_bound_->set(j, i, dipole_pair_e_bound_temp);
+            deb_ptr[i][j] = dipole_pair_e_bound_temp;
+            deb_ptr[j][i] = dipole_pair_e_bound_temp;
         }
     }
 }
@@ -670,34 +918,39 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         lmo_to_ribfs_.resize(naocc);
         lmo_to_riatoms_.resize(naocc);
 
-        for (size_t i = 0; i < naocc; ++i) {
+        double** S_p = reference_wavefunction_->S()->pointer();
+        double** C_lmo_p = C_lmo_->pointer();
+
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < naocc; ++i) {
             // atomic mulliken populations for this orbital
             std::vector<double> mkn_pop(natom, 0.0);
-
-            auto P_i = reference_wavefunction_->S()->clone();
-
-            for (size_t u = 0; u < nbf; u++) {
-                P_i->scale_row(0, u, C_lmo_->get(u, i));
-                P_i->scale_column(0, u, C_lmo_->get(u, i));
+            std::vector<double> c_col(nbf);
+            std::vector<double> p_diag(nbf);
+            for (int u = 0; u < nbf; ++u) {
+                const double cu = C_lmo_p[u][i];
+                c_col[u] = cu;
+                p_diag[u] = cu * cu * S_p[u][u];
             }
 
-            for (size_t u = 0; u < nbf; u++) {
-                int centerU = basisset_->function_to_center(u);
-                double p_uu = P_i->get(u, u);
-
-                for (size_t v = 0; v < nbf; v++) {
-                    int centerV = basisset_->function_to_center(v);
-                    double p_vv = P_i->get(v, v);
-
-                    // off-diag pops (p_uv) split between u and v prop to diag pops
-                    double p_uv = P_i->get(u, v);
-                    mkn_pop[centerU] += p_uv * ((p_uu) / (p_uu + p_vv));
-                    mkn_pop[centerV] += p_uv * ((p_vv) / (p_uu + p_vv));
+            for (int u = 0; u < nbf; ++u) {
+                const double cu = c_col[u];
+                const double p_uu = p_diag[u];
+                if (p_uu == 0.0) continue;
+                const double* S_u = S_p[u];
+                double sum_u = 0.0;
+                for (int v = 0; v < nbf; ++v) {
+                    const double denom = p_uu + p_diag[v];
+                    if (denom > 0.0) {
+                        sum_u += (c_col[v] * S_u[v]) / denom;
+                    }
                 }
+                // By symmetry of S_uv and p_uv, summing both u and v splits equals 2 * sum over u.
+                mkn_pop[bf_to_atom[u]] += (2.0 * cu * p_uu) * sum_u;
             }
 
             // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
-            for (size_t a = 0; a < natom; a++) {
+            for (int a = 0; a < natom; a++) {
                 if (fabs(mkn_pop[a]) > T_CUT_MKN_) {
                     lmo_to_riatoms_[i].push_back(a);
 
@@ -827,10 +1080,15 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         // which basis functions (on which atoms) contribute to each local MO?
         lmo_to_bfs_.resize(naocc);
         lmo_to_atoms_.resize(naocc);
+        const double t_cut_clmo = options_.get_double("T_CUT_CLMO");
+        const double t_cut_cpao = options_.get_double("T_CUT_CPAO");
+        double** C_lmo_p = C_lmo_->pointer();
+        double** C_pao_p = C_pao_->pointer();
 
+#pragma omp parallel for schedule(static)
         for (int i = 0; i < naocc; ++i) {
             for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-                if (fabs(C_lmo_->get(bf_ind, i)) > options_.get_double("T_CUT_CLMO")) {
+                if (fabs(C_lmo_p[bf_ind][i]) > t_cut_clmo) {
                     lmo_to_bfs_[i].push_back(bf_ind);
                 }
             }
@@ -841,9 +1099,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         pao_to_bfs_.resize(nbf);
         pao_to_atoms_.resize(nbf);
 
+#pragma omp parallel for schedule(static)
         for (int u = 0; u < nbf; ++u) {
             for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-                if (fabs(C_pao_->get(bf_ind, u)) > options_.get_double("T_CUT_CPAO")) {
+                if (fabs(C_pao_p[bf_ind][u]) > t_cut_cpao) {
                     pao_to_bfs_[u].push_back(bf_ind);
                 }
             }
@@ -1025,6 +1284,31 @@ void DLPNO::compute_qij() {
 }
 
 void DLPNO::compute_qia() {
+    if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
+#ifdef USING_cuEST
+        if (gpu_qia_ && gpu_qia_->data()) {
+            outfile->Printf(
+                "\n  ==> Reusing GPU-resident 3-Index Integrals (Q|iu) from Crude Prescreening <==\n\n");
+            return;
+        }
+        if (qia_host_superset_ && qia_host_superset_->populated) {
+            if (slice_qia_from_host_superset(/*consume=*/true)) {
+                return;
+            }
+            clear_qia_host_superset();
+        }
+        compute_qia_cuest();
+        return;
+#else
+        throw PSIEXCEPTION(
+            "USE_CUEST=True with DLPNO_CUEST_DF_INTS=True was requested, but Psi4 was built without cuEST support.");
+#endif
+    }
+#ifdef USING_cuEST
+    gpu_qia_.reset();
+    clear_qia_host_superset();
+#endif
+
     timer_on("(mn|K) -> (ia|K)");
 
     int nbf = basisset_->nbf();
@@ -1147,15 +1431,1311 @@ void DLPNO::compute_qia() {
 
     timer_off("(mn|K) -> (ia|K)");
 
-    timer_on("(K|L)");
+    if (!full_metric_) {
+        timer_on("(K|L)");
 
-    // Compute the full metric, don't invert
-    auto metric = FittingMetric(ribasis_, true);
-    metric.form_fitting_metric();
-    full_metric_ = std::make_shared<Matrix>(metric.get_metric());
+        // Compute the full metric, don't invert
+        auto metric = FittingMetric(ribasis_, true);
+        metric.form_fitting_metric();
+        full_metric_ = std::make_shared<Matrix>(metric.get_metric());
 
-    timer_off("(K|L)");
+        timer_off("(K|L)");
+    }
 }
+
+#ifdef USING_cuEST
+namespace {
+
+template <typename T>
+using DlpnoCuestDeviceBuf = gpu_detail::GpuBuf<T>;
+template <typename T>
+using DlpnoCuestPinnedBuf = gpu_detail::PinnedBuf<T>;
+using DlpnoCuestEvent = gpu_detail::CudaEvent;
+struct DlpnoCublasMathGuard : gpu_detail::CublasGuard {
+    DlpnoCublasMathGuard() : gpu_detail::CublasGuard(/*bind_cusolver=*/true) {}
+};
+
+    // Build J^{+1/2} on GPU from host full_metric_ (symmetric naux x naux) within budget.
+    void build_jhalf_on_gpu(
+        const SharedMatrix& full_metric,
+        size_t naux,
+        double condition,
+        size_t plan_persistent,
+        size_t budget,
+        size_t free_bytes,
+        DlpnoCuestDeviceBuf<double>& d_Jhalf,
+        int& n_dropped_eigs) {
+        const size_t jhalf_bytes = naux * naux * sizeof(double);
+        d_Jhalf = DlpnoCuestDeviceBuf<double>(naux * naux, "DLPNO J^{+1/2}");
+        n_dropped_eigs = 0;
+
+        int lwork = 0;
+        CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
+            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int>(naux), d_Jhalf.get(), static_cast<int>(naux), d_Jhalf.get(), &lwork));
+
+        const size_t metric_peak =
+            plan_persistent + 3 * jhalf_bytes + 2 * naux * sizeof(double) +
+            static_cast<size_t>(lwork) * sizeof(double) + sizeof(int);
+        if (metric_peak > budget) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (Metric J^1/2): required " << metric_peak
+                << " B exceeds GPU budget " << budget << " B (plan_persistent=" << plan_persistent
+                << " B, naux=" << naux << ", free=" << free_bytes << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+
+        cuest_common::print_memory_row("Metric J^1/2", jhalf_bytes,
+                                       2 * jhalf_bytes + static_cast<size_t>(lwork) * sizeof(double));
+
+        DlpnoCuestDeviceBuf<double> d_U(naux * naux, "DLPNO metric eigenvectors");
+        DlpnoCuestDeviceBuf<double> d_W(naux, "DLPNO metric eigenvalues");
+        DlpnoCuestDeviceBuf<double> d_work(static_cast<size_t>(lwork), "DLPNO syevd scratch");
+        DlpnoCuestDeviceBuf<int> d_info(1, "DLPNO syevd info");
+
+        CHECK_CUDA(cudaMemcpyAsync(d_U.get(), full_metric->pointer()[0], jhalf_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+        // Zero cuSOLVER workspace so sytrd4_gpu padding reads remain initcheck-clean.
+        CHECK_CUDA(cudaMemsetAsync(d_W.get(), 0, naux * sizeof(double), stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_work.get(), 0, static_cast<size_t>(lwork) * sizeof(double), stream_handle));
+        CHECK_CUDA(cudaMemsetAsync(d_info.get(), 0, sizeof(int), stream_handle));
+        CHECK_CUSOLVER(cusolverDnDsyevd(
+            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
+            d_W.get(), d_work.get(), lwork, d_info.get()));
+
+        int h_info = 0;
+        std::vector<double> h_W(naux);
+        CHECK_CUDA(cudaMemcpyAsync(&h_info, d_info.get(), sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(h_W.data(), d_W.get(), naux * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+        const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
+        const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
+        if (h_info != 0 || force_syev_fb) {
+            outfile->Printf("    DLPNO cuEST DF Ints: cusolverDnDsyevd returned info=%d; falling back to host LAPACK.\n",
+                            h_info);
+            auto U_host = std::make_shared<Matrix>("DLPNO metric eigvecs (host fallback)", naux, naux);
+            auto W_host = std::make_shared<Vector>("DLPNO metric eigvals (host fallback)", naux);
+            full_metric->diagonalize(U_host, W_host, ascending);
+            std::memcpy(h_W.data(), W_host->pointer(), naux * sizeof(double));
+            std::vector<double> h_U_colmaj(naux * naux);
+            double** up = U_host->pointer();
+            for (size_t c = 0; c < naux; ++c) {
+                for (size_t r = 0; r < naux; ++r) {
+                    h_U_colmaj[r + c * naux] = up[r][c];
+                }
+            }
+            CHECK_CUDA(cudaMemcpyAsync(d_U.get(), h_U_colmaj.data(), jhalf_bytes,
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        }
+
+        d_work.reset();
+        d_info.reset();
+
+        const double lam_max = (naux > 0) ? h_W[naux - 1] : 0.0;
+        const double thresh = condition * lam_max;
+        std::vector<double> h_S(naux, 0.0);
+        for (size_t k = 0; k < naux; ++k) {
+            if (h_W[k] > thresh && h_W[k] > 0.0) {
+                h_S[k] = std::sqrt(h_W[k]);
+            } else {
+                ++n_dropped_eigs;
+            }
+        }
+
+        DlpnoCuestDeviceBuf<double> d_S(naux, "DLPNO sqrt eigenvalues");
+        DlpnoCuestDeviceBuf<double> d_US(naux * naux, "DLPNO scaled eigenvectors");
+        CHECK_CUDA(cudaMemcpyAsync(d_S.get(), h_S.data(), naux * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+
+        CHECK_CUBLAS(cublasDdgmm(
+            cublas_handle, CUBLAS_SIDE_RIGHT, static_cast<int>(naux), static_cast<int>(naux),
+            d_U.get(), static_cast<int>(naux), d_S.get(), 1, d_US.get(), static_cast<int>(naux)));
+
+        const double one = 1.0, zero = 0.0;
+        CHECK_CUBLAS(cublasDgemm(
+            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+            static_cast<int>(naux), static_cast<int>(naux), static_cast<int>(naux),
+            &one, d_US.get(), static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
+            &zero, d_Jhalf.get(), static_cast<int>(naux)));
+        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+    }
+
+struct AcquiredDfPlan {
+    std::unique_ptr<cuESTMOInts> local_mo_ints;
+    DlpnoCuestDeviceBuf<double> local_d_Jhalf;
+    cuESTMOInts* mo_ints = nullptr;
+    double* jhalf_ptr = nullptr;
+    size_t budget = 0;
+    size_t free_bytes = 0;
+    double pq_tol = 0.0;
+    double df_cond = 0.0;
+    double t_plan_s = 0.0;
+    double t_metric_s = 0.0;
+    int n_dropped_eigs = 0;
+    bool reused_cache = false;
+};
+
+AcquiredDfPlan acquire_df_plan_and_jhalf(
+    std::unique_ptr<CuestDfPlanCache>& cache_slot,
+    const std::shared_ptr<BasisSet>& primary,
+    const std::shared_ptr<BasisSet>& auxiliary,
+    const SharedMatrix& full_metric,
+    Options& options,
+    size_t naux,
+    const char* stage_label) {
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+
+    const int cap_mb = options.get_int("DLPNO_GPU_MEMORY_MB");
+    if (cap_mb < 0) throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
+
+    AcquiredDfPlan out;
+    size_t total_bytes = 0;
+    if (!cuest_common::device_memory(&out.free_bytes, &total_bytes)) {
+        throw PSIEXCEPTION(std::string(stage_label) + ": failed to query GPU memory via cudaMemGetInfo.");
+    }
+    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
+    size_t avail_free = (out.free_bytes > headroom) ? (out.free_bytes - headroom) : (out.free_bytes / 2);
+    const size_t cap_bytes = (cap_mb > 0) ? (static_cast<size_t>(cap_mb) << 20) : 0;
+    out.budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+    out.pq_tol = std::min(options.get_double("INTS_TOLERANCE"), options.get_double("DLPNO_AO_INTS_TOL"));
+    out.df_cond = options.get_double("DF_FITTING_CONDITION");
+    const size_t jhalf_bytes = naux * naux * sizeof(double);
+
+    if (cache_slot && cache_slot->mo_ints && cache_slot->d_Jhalf &&
+        cache_slot->primary == primary.get() && cache_slot->auxiliary == auxiliary.get() &&
+        cache_slot->naux == naux && cache_slot->pq_tol == out.pq_tol && cache_slot->condition == out.df_cond) {
+        const size_t held = cache_slot->mo_ints->persistent_device_bytes() + jhalf_bytes;
+        const size_t adj_budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free + held) : (avail_free + held);
+        if (held <= adj_budget) {
+            out.reused_cache = true;
+            out.budget = adj_budget;
+            out.mo_ints = cache_slot->mo_ints.get();
+            out.jhalf_ptr = cache_slot->d_Jhalf;
+            out.n_dropped_eigs = cache_slot->n_dropped_eigs;
+            return out;
+        }
+    }
+
+    if (cache_slot) {
+        cache_slot.reset();
+        if (cuest_common::device_memory(&out.free_bytes, &total_bytes)) {
+            avail_free = (out.free_bytes > headroom) ? (out.free_bytes - headroom) : (out.free_bytes / 2);
+            out.budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+        }
+    }
+
+    timer_on("cuEST DF Ints: Plan");
+    auto t_plan0 = clock::now();
+    out.local_mo_ints = std::make_unique<cuESTMOInts>(primary, auxiliary, options, out.budget, out.pq_tol);
+    out.t_plan_s = secs_since(t_plan0);
+    timer_off("cuEST DF Ints: Plan");
+    out.mo_ints = out.local_mo_ints.get();
+
+    const size_t plan_persistent_chk = out.mo_ints->persistent_device_bytes();
+    if (plan_persistent_chk + jhalf_bytes > out.budget) {
+        std::ostringstream msg;
+        msg << stage_label << ": plan + J^1/2 (" << (plan_persistent_chk + jhalf_bytes)
+            << " B) exceeds GPU budget " << out.budget << " B (free=" << out.free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    timer_on("cuEST DF Ints: Metric J^1/2");
+    auto t_metric0 = clock::now();
+    build_jhalf_on_gpu(full_metric, naux, out.df_cond,
+                       plan_persistent_chk, out.budget, out.free_bytes, out.local_d_Jhalf, out.n_dropped_eigs);
+    out.t_metric_s = secs_since(t_metric0);
+    timer_off("cuEST DF Ints: Metric J^1/2");
+    out.jhalf_ptr = out.local_d_Jhalf.get();
+    return out;
+}
+
+struct DfmoTilePlan {
+    size_t tile = 0;
+    size_t slab = 0;
+    size_t chosen_var = 0;
+    size_t queried_temp = 0;
+    size_t min_queried_temp = std::numeric_limits<size_t>::max();
+    size_t extra_elems = 0;
+};
+
+template <typename ExtraElemsFn>
+DfmoTilePlan plan_dfmo_tiles(
+    cuESTMOInts& mo_ints,
+    size_t n_left,
+    size_t n_right,
+    size_t per_row_bytes,
+    size_t avail_rem,
+    size_t reserve_bytes,
+    ExtraElemsFn&& extra_elems_fn) {
+    DfmoTilePlan out;
+    if (avail_rem <= reserve_bytes || avail_rem - reserve_bytes < 2 * per_row_bytes) return out;
+
+    const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, n_right));
+    const size_t max_tile_by_dev = std::max<size_t>(1, (avail_rem / per_row_bytes) - 1);
+    const size_t init_tile = std::min({n_left, max_tile_by_int, max_tile_by_dev});
+
+    std::vector<size_t> var_candidates;
+    const size_t raw[] = {
+        std::min<size_t>(2000000000ULL, avail_rem / 2),
+        std::min<size_t>(2000000000ULL, avail_rem / 3),
+        256ULL << 20, 64ULL << 20, 16ULL << 20, 4ULL << 20, 1ULL << 20,
+    };
+    for (size_t v : raw) {
+        if (v > 0 && v <= avail_rem && std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
+            var_candidates.push_back(v);
+        }
+    }
+    if (var_candidates.empty() && avail_rem > 0) var_candidates.push_back(avail_rem);
+
+    for (size_t var_try : var_candidates) {
+        auto fits = [&](size_t cand, size_t& req_temp_out, size_t& slab_out, size_t& extra_out) -> bool {
+            if ((cand + 1) * per_row_bytes + reserve_bytes > avail_rem) return false;
+            cuestWorkspaceDescriptor_t desc{};
+            bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {n_right}, var_try, &desc);
+            size_t req_temp = desc.deviceBufferSizeInBytes;
+            if (ok && n_left % cand != 0) {
+                cuestWorkspaceDescriptor_t last_desc{};
+                ok = mo_ints.try_query_3c_ints_workspace({n_left % cand}, {n_right}, var_try, &last_desc);
+                if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
+            }
+            if (!ok) return false;
+            out.min_queried_temp = std::min(out.min_queried_temp, req_temp);
+            if (req_temp + reserve_bytes >= avail_rem) return false;
+            const size_t post_ws = avail_rem - req_temp - reserve_bytes;
+            const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
+            const size_t s = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_row_bytes)});
+            const size_t extra = extra_elems_fn(cand, s);
+            if ((cand + s) * per_row_bytes + extra * sizeof(double) <= post_ws) {
+                req_temp_out = req_temp;
+                slab_out = s;
+                extra_out = extra;
+                return true;
+            }
+            return false;
+        };
+
+        size_t best_t = 0, best_rt = 0, best_sl = 0, best_ex = 0;
+        size_t rt = 0, sl = 0, ex = 0;
+        if (fits(init_tile, rt, sl, ex)) {
+            best_t = init_tile; best_rt = rt; best_sl = sl; best_ex = ex;
+        } else if (init_tile > 1) {
+            size_t lo = 1, hi = init_tile - 1;
+            while (lo <= hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (fits(mid, rt, sl, ex)) {
+                    best_t = mid; best_rt = rt; best_sl = sl; best_ex = ex;
+                    lo = mid + 1;
+                } else {
+                    if (mid == 1) break;
+                    hi = mid - 1;
+                }
+            }
+            if (best_t == 0 && fits(1, rt, sl, ex)) {
+                best_t = 1; best_rt = rt; best_sl = sl; best_ex = ex;
+            }
+        }
+        if (best_t > 0) {
+            out.tile = best_t;
+            out.slab = best_sl;
+            out.chosen_var = var_try;
+            out.queried_temp = best_rt;
+            out.extra_elems = best_ex;
+            return out;
+        }
+    }
+    return out;
+}
+
+template <typename OnSliceFn>
+void stream_d2h_q_slices(
+    const double* d_R_slab,
+    size_t naux,
+    size_t M_sub,
+    size_t stage_elems,
+    DlpnoCuestPinnedBuf<double> h_R[2],
+    DlpnoCuestEvent ev_d2h[2],
+    const char* label0,
+    const char* label1,
+    OnSliceFn&& on_slice) {
+    const size_t q_chunk = std::max<size_t>(1, stage_elems / std::max<size_t>(1, M_sub));
+    const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
+    const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
+    h_R[0].ensure(max_slice_el, label0);
+    if (n_slices > 1) h_R[1].ensure(max_slice_el, label1);
+
+    auto launch = [&](size_t si, int slot) {
+        const size_t q_beg = si * q_chunk;
+        const size_t q_cnt = std::min(q_chunk, naux - q_beg);
+        CHECK_CUDA(cudaMemcpyAsync(
+            h_R[slot].get(), d_R_slab + q_beg * M_sub,
+            q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        ev_d2h[slot].record(stream_handle);
+    };
+
+    launch(0, 0);
+    for (size_t si = 0; si < n_slices; ++si) {
+        const int cur_s = static_cast<int>(si & 1);
+        if (si + 1 < n_slices) launch(si + 1, cur_s ^ 1);
+        CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
+        const size_t q_beg = si * q_chunk;
+        const size_t q_end = std::min(naux, q_beg + q_chunk);
+        on_slice(q_beg, q_end, h_R[cur_s].get());
+    }
+}
+
+}  // namespace
+
+void DLPNO::clear_qia_host_superset() {
+    qia_host_superset_.reset();
+}
+
+void DLPNO::prepare_qia_host_superset(double t_cut_mkn_ref, double t_cut_do_ref) {
+    clear_qia_host_superset();
+
+    const int natom = molecule_->natom();
+    const int nbf = basisset_->nbf();
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    const int naocc = nalpha_ - nfrzc();
+    if (natom == 0 || nbf == 0 || naux == 0 || naocc == 0) return;
+
+    std::vector<int> bf_to_atom(nbf);
+    for (int u = 0; u < nbf; ++u) {
+        bf_to_atom[u] = basisset_->function_to_center(u);
+    }
+
+    // Replicate prep_sparsity(false, false) LMO->RI-atom and LMO->PAO maps using refined cutoffs,
+    // extended over ALL initial non-dipole pairs ij_to_i_j_ (which is a strict superset of surviving pairs).
+    SparseMap sup_lmo_to_riatoms(naocc);
+    double** S_p = reference_wavefunction_->S()->pointer();
+    double** C_lmo_p = C_lmo_->pointer();
+
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < naocc; ++i) {
+        std::vector<double> mkn_pop(natom, 0.0);
+        std::vector<double> c_col(nbf);
+        std::vector<double> p_diag(nbf);
+        for (int u = 0; u < nbf; ++u) {
+            const double cu = C_lmo_p[u][i];
+            c_col[u] = cu;
+            p_diag[u] = cu * cu * S_p[u][u];
+        }
+        for (int u = 0; u < nbf; ++u) {
+            const double cu = c_col[u];
+            const double p_uu = p_diag[u];
+            if (p_uu == 0.0) continue;
+            const double* S_u = S_p[u];
+            double sum_u = 0.0;
+            for (int v = 0; v < nbf; ++v) {
+                const double denom = p_uu + p_diag[v];
+                if (denom > 0.0) {
+                    sum_u += (c_col[v] * S_u[v]) / denom;
+                }
+            }
+            mkn_pop[bf_to_atom[u]] += (2.0 * cu * p_uu) * sum_u;
+        }
+        for (int a = 0; a < natom; ++a) {
+            if (std::fabs(mkn_pop[a]) > t_cut_mkn_ref) {
+                sup_lmo_to_riatoms[i].push_back(a);
+            }
+        }
+    }
+
+    SparseMap sup_lmo_to_paos(naocc);
+    for (int i = 0; i < naocc; ++i) {
+        std::vector<int> lmo_to_paos_temp;
+        for (int u = 0; u < nbf; ++u) {
+            if (std::fabs(DOI_iu_->get(i, u)) > t_cut_do_ref) {
+                lmo_to_paos_temp.push_back(u);
+            }
+        }
+        sup_lmo_to_paos[i] = contract_lists(lmo_to_paos_temp, atom_to_bf_);
+    }
+
+    SparseMap sup_lmo_to_riatoms_ext = extend_maps(sup_lmo_to_riatoms, ij_to_i_j_);
+    SparseMap sup_riatom_to_lmos = invert_map(sup_lmo_to_riatoms_ext, natom);
+    SparseMap sup_riatom_to_paos = chain_maps(sup_riatom_to_lmos, sup_lmo_to_paos);
+
+    // Explicitly union with current crude extended domains so both Crude and Refined are guaranteed subsets.
+    auto sup = std::make_unique<HostQiaSuperset>();
+    sup->riatom_to_lmos.resize(natom);
+    sup->riatom_to_paos.resize(natom);
+    sup->riatom_to_lmos_dense.resize(natom);
+    sup->riatom_to_paos_dense.resize(natom);
+
+    for (int a_ri = 0; a_ri < natom; ++a_ri) {
+        sup->riatom_to_lmos[a_ri] = merge_lists(sup_riatom_to_lmos[a_ri], riatom_to_lmos_ext_[a_ri]);
+        sup->riatom_to_paos[a_ri] = merge_lists(sup_riatom_to_paos[a_ri], riatom_to_paos_ext_[a_ri]);
+        sup->riatom_to_lmos_dense[a_ri].assign(naocc, -1);
+        sup->riatom_to_paos_dense[a_ri].assign(nbf, -1);
+        for (int idx = 0; idx < static_cast<int>(sup->riatom_to_lmos[a_ri].size()); ++idx) {
+            sup->riatom_to_lmos_dense[a_ri][sup->riatom_to_lmos[a_ri][idx]] = idx;
+        }
+        for (int idx = 0; idx < static_cast<int>(sup->riatom_to_paos[a_ri].size()); ++idx) {
+            sup->riatom_to_paos_dense[a_ri][sup->riatom_to_paos[a_ri][idx]] = idx;
+        }
+    }
+
+    size_t sup_doubles = 0;
+    for (size_t q = 0; q < naux; ++q) {
+        const int centerQ = ribasis_->function_to_center(static_cast<int>(q));
+        sup_doubles += sup->riatom_to_lmos[centerQ].size() * sup->riatom_to_paos[centerQ].size();
+    }
+    const size_t sup_bytes = sup_doubles * sizeof(double);
+    if (memory_ > 0 && sup_bytes > memory_ / 3) {
+        return;  // Keep host RAM safe on tight-memory allocations; fall back to 2-pass compute_qia_cuest().
+    }
+
+    qia_host_superset_ = std::move(sup);
+}
+
+bool DLPNO::slice_qia_from_host_superset(bool consume) {
+    if (!qia_host_superset_ || !qia_host_superset_->populated) return false;
+
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+
+    const int natom = molecule_->natom();
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    if (qia_host_superset_->qia.size() != naux) return false;
+
+    std::vector<std::vector<int>> lmo_map(natom);
+    std::vector<std::vector<int>> pao_map(natom);
+    for (int a_ri = 0; a_ri < natom; ++a_ri) {
+        const auto& dst_lmos = riatom_to_lmos_ext_[a_ri];
+        const auto& dst_paos = riatom_to_paos_ext_[a_ri];
+        const auto& sup_lmo_d = qia_host_superset_->riatom_to_lmos_dense[a_ri];
+        const auto& sup_pao_d = qia_host_superset_->riatom_to_paos_dense[a_ri];
+        lmo_map[a_ri].resize(dst_lmos.size());
+        pao_map[a_ri].resize(dst_paos.size());
+        for (size_t ii = 0; ii < dst_lmos.size(); ++ii) {
+            const int s = sup_lmo_d[dst_lmos[ii]];
+            if (s < 0) return false;
+            lmo_map[a_ri][ii] = s;
+        }
+        for (size_t uu = 0; uu < dst_paos.size(); ++uu) {
+            const int s = sup_pao_d[dst_paos[uu]];
+            if (s < 0) return false;
+            pao_map[a_ri][uu] = s;
+        }
+    }
+
+    std::vector<int> q_to_center(naux);
+    for (size_t q = 0; q < naux; ++q) {
+        q_to_center[q] = ribasis_->function_to_center(static_cast<int>(q));
+    }
+
+    qia_.clear();
+    qia_.resize(naux);
+    size_t total_doubles = 0;
+#pragma omp parallel for schedule(static) reduction(+ : total_doubles)
+    for (size_t q = 0; q < naux; ++q) {
+        const int centerQ = q_to_center[q];
+        const auto& lm = lmo_map[centerQ];
+        const auto& pm = pao_map[centerQ];
+        const size_t nl = lm.size();
+        const size_t np = pm.size();
+        qia_[q] = std::make_shared<Matrix>("(iu|Q)", nl, np);
+        total_doubles += nl * np;
+        if (nl == 0 || np == 0) continue;
+        double** dst = qia_[q]->pointer();
+        double** src = qia_host_superset_->qia[q]->pointer();
+        for (size_t ii = 0; ii < nl; ++ii) {
+            double* dst_row = dst[ii];
+            const double* src_row = src[lm[ii]];
+            for (size_t uu = 0; uu < np; ++uu) {
+                dst_row[uu] = src_row[pm[uu]];
+            }
+        }
+    }
+    qia_memory_ = total_doubles;
+
+    const double elapsed = std::chrono::duration<double>(clock::now() - t0).count();
+    if (consume) {
+        clear_qia_host_superset();
+        outfile->Printf(
+            "\n  ==> Reusing Host-Sparse 3-Index Integrals (Q|iu) from Crude Prescreening "
+            "(%.3f GiB sliced in %.3fs) <==\n\n",
+            static_cast<double>(total_doubles * sizeof(double)) / (1024.0 * 1024.0 * 1024.0), elapsed);
+    }
+    return true;
+}
+
+void DLPNO::compute_qia_cuest() {
+    using clock = std::chrono::steady_clock;
+    auto ms_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+
+    timer_on("(mn|K) -> (ia|K)");
+
+    const size_t nbf = static_cast<size_t>(basisset_->nbf());
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    const size_t naocc = static_cast<size_t>(C_lmo_->ncol());
+
+    if (!ribasis_->has_puream()) {
+        throw PSIEXCEPTION(
+            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2 / DF_BASIS_CC); '" +
+            ribasis_->name() + "' is Cartesian.");
+    }
+
+    gpu_qia_.reset();
+    qia_.clear();
+    if (nbf == 0 || naux == 0 || naocc == 0) {
+        clear_qia_host_superset();
+        qia_.resize(naux);
+        timer_off("(mn|K) -> (ia|K)");
+        return;
+    }
+
+    cuest_common::ensure_cuest_initialized();
+    const bool mixed_precision = options_.get_bool("CUEST_MIXED_PRECISION");
+    cuest_common::configure_math_mode(mixed_precision);
+    DlpnoCublasMathGuard cublas_fp64_guard;
+
+    outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/PAO basis (cuEST GPU) <==\n\n");
+    cuest_common::print_memory_header();
+
+    if (!full_metric_) {
+        compute_metric();
+    }
+
+    // 1-2. Build (or reuse cached) global cuESTMOInts plan and J^{+1/2} on (primary, DF_BASIS_MP2) within budget.
+    const size_t jhalf_bytes = naux * naux * sizeof(double);
+    AcquiredDfPlan dfp = acquire_df_plan_and_jhalf(
+        cuest_df_cache_, basisset_, ribasis_, full_metric_, options_, naux, "DLPNO cuEST DF Ints");
+    cuESTMOInts& mo_ints = *dfp.mo_ints;
+    double* jhalf_ptr = dfp.jhalf_ptr;
+    const size_t plan_persistent = mo_ints.persistent_device_bytes();
+    const size_t eff_budget = dfp.budget;
+    const size_t free_bytes = dfp.free_bytes;
+
+    // 3. Upload transposed coefficient matrices [naocc, nbf] and [nbf, nbf].
+    SharedMatrix C_lmoT = C_lmo_->transpose();
+    SharedMatrix C_paoT = C_pao_->transpose();
+    const size_t cleft_bytes = naocc * nbf * sizeof(double);
+    const size_t cright_bytes = nbf * nbf * sizeof(double);
+    const size_t fixed_bytes = plan_persistent + jhalf_bytes + cleft_bytes + cright_bytes;
+    const size_t per_lmo_bytes = naux * nbf * sizeof(double);  // single-buffer (d_B or d_R_slab) per LMO
+
+    if (fixed_bytes + 2 * per_lmo_bytes > eff_budget) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DF Ints: minimum single-LMO footprint (" << (fixed_bytes + 2 * per_lmo_bytes)
+            << " B = plan " << plan_persistent << " B + J^1/2 " << jhalf_bytes << " B + coeffs "
+            << (cleft_bytes + cright_bytes) << " B + 1-LMO B+R " << (2 * per_lmo_bytes)
+            << " B) exceeds GPU budget " << eff_budget << " B (free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    DlpnoCuestDeviceBuf<double> d_Cleft(naocc * nbf, "DLPNO C_lmo^T");
+    DlpnoCuestDeviceBuf<double> d_Cright(nbf * nbf, "DLPNO C_pao^T");
+    CHECK_CUDA(cudaMemcpyAsync(d_Cleft.get(), C_lmoT->pointer()[0], cleft_bytes,
+                               cudaMemcpyHostToDevice, stream_handle));
+    CHECK_CUDA(cudaMemcpyAsync(d_Cright.get(), C_paoT->pointer()[0], cright_bytes,
+                               cudaMemcpyHostToDevice, stream_handle));
+
+    // 4. Size LMO tile count under GPU budget using binary search + bounded d_R_slab + 256 MiB double-buffered D2H.
+    const size_t full_rem_budget = eff_budget - fixed_bytes;
+    const bool want_gpu_qia = options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM");
+    const size_t gpu_qia_bytes = naocc * naux * nbf * sizeof(double);
+    auto no_extra = [](size_t, size_t) -> size_t { return 0; };
+
+    DfmoTilePlan tp;
+    bool use_gpu_qia = false;
+    size_t rem_budget = full_rem_budget;
+
+    if (want_gpu_qia && gpu_qia_bytes <= eff_budget / 2 && full_rem_budget > gpu_qia_bytes) {
+        const size_t qia_rem = full_rem_budget - gpu_qia_bytes;
+        DfmoTilePlan cand = plan_dfmo_tiles(mo_ints, naocc, nbf, per_lmo_bytes, qia_rem, 0, no_extra);
+        if (cand.tile > 0) {
+            tp = cand;
+            use_gpu_qia = true;
+            rem_budget = qia_rem;
+        }
+    }
+    if (!use_gpu_qia) {
+        tp = plan_dfmo_tiles(mo_ints, naocc, nbf, per_lmo_bytes, full_rem_budget, 0, no_extra);
+        rem_budget = full_rem_budget;
+    }
+
+    if (tp.tile == 0) {
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << eff_budget
+            << " B (fixed=" << fixed_bytes << " B, 1-LMO B+R=" << (2 * per_lmo_bytes) << " B";
+        if (tp.min_queried_temp != std::numeric_limits<size_t>::max()) {
+            msg << ", min DFMO scratch=" << tp.min_queried_temp << " B";
+        }
+        msg << ", free=" << free_bytes
+            << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
+        throw PSIEXCEPTION(msg.str());
+    }
+    const size_t tile_lmo = tp.tile;
+    const size_t slab_lmo = tp.slab;
+    const size_t chosen_var_bytes = tp.chosen_var;
+    const size_t queried_temp_bytes = tp.queried_temp;
+
+    const size_t b_tile_elems = naux * tile_lmo * nbf;
+    const size_t r_slab_elems = naux * slab_lmo * nbf;
+    if (use_gpu_qia) {
+        clear_qia_host_superset();
+        cuest_common::print_memory_row("GPU-resident (Q|iu)", gpu_qia_bytes, 0);
+        gpu_qia_ = std::make_unique<DlpnoGpuQia>(naocc, naux, nbf);
+    }
+    cuest_common::print_memory_row("DFMO tile (B+R_slab)", (b_tile_elems + r_slab_elems) * sizeof(double),
+                                   queried_temp_bytes);
+
+    DlpnoCuestDeviceBuf<double> d_B(b_tile_elems, "DLPNO fitted tile d_B");
+    DlpnoCuestDeviceBuf<double> d_R_slab(r_slab_elems, "DLPNO unfitted slab d_R");
+    constexpr size_t QIA_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot (512 MiB double-buffered)
+    DlpnoCuestPinnedBuf<double> h_R[2];
+    DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0, ev_u1;
+
+    // Pre-allocate sparse host containers only when not using direct GPU handoff.
+    // When qia_host_superset_ is armed (Crude Prescreening in DLPNOCCSD), populate the superset once
+    // and slice both Crude and Refined qia_ from host RAM to avoid running compute_qia_cuest() twice.
+    const bool use_host_superset = (!use_gpu_qia && qia_host_superset_ != nullptr);
+    std::vector<int> q_to_center;
+    std::vector<SharedMatrix>* target_qia = nullptr;
+    const SparseMap* target_lmos_ext = nullptr;
+    const SparseMap* target_lmos_dense = nullptr;
+    const SparseMap* target_paos_ext = nullptr;
+    if (!use_gpu_qia) {
+        q_to_center.resize(naux);
+        for (size_t q = 0; q < naux; ++q) {
+            q_to_center[q] = ribasis_->function_to_center(static_cast<int>(q));
+        }
+        if (use_host_superset) {
+            target_qia = &qia_host_superset_->qia;
+            target_lmos_ext = &qia_host_superset_->riatom_to_lmos;
+            target_lmos_dense = &qia_host_superset_->riatom_to_lmos_dense;
+            target_paos_ext = &qia_host_superset_->riatom_to_paos;
+        } else {
+            target_qia = &qia_;
+            target_lmos_ext = &riatom_to_lmos_ext_;
+            target_lmos_dense = &riatom_to_lmos_ext_dense_;
+            target_paos_ext = &riatom_to_paos_ext_;
+        }
+        target_qia->clear();
+        target_qia->resize(naux);
+        size_t alloc_doubles = 0;
+#pragma omp parallel for schedule(static) reduction(+ : alloc_doubles)
+        for (size_t q = 0; q < naux; ++q) {
+            const int centerQ = q_to_center[q];
+            const size_t nl = (*target_lmos_ext)[centerQ].size();
+            const size_t np = (*target_paos_ext)[centerQ].size();
+            (*target_qia)[q] = std::make_shared<Matrix>("(iu|Q)", nl, np);
+            alloc_doubles += nl * np;
+        }
+        if (!use_host_superset) {
+            qia_memory_ = alloc_doubles;
+        }
+    }
+
+    // 5. Execute LMO tiles: cuEST DFMO -> slabbed J^{+1/2} unfit GEMM -> GPU scatter (or double-buffered D2H + scatter).
+    double t_transform_s = 0.0;
+    double t_unfit_s = 0.0;
+    double t_scatter_s = 0.0;
+    size_t n_tiles = 0;
+    const double one = 1.0, zero = 0.0;
+    const size_t max_temp_cap = rem_budget - (tile_lmo + slab_lmo) * per_lmo_bytes;
+
+    for (size_t i_start = 0; i_start < naocc; i_start += tile_lmo) {
+        const size_t n_i = std::min(tile_lmo, naocc - i_start);
+        const size_t M_full = n_i * nbf;
+        ++n_tiles;
+
+        auto t_tile0 = clock::now();
+        double tile_unfit_s = 0.0;
+        timer_on("cuEST DF Ints: DFMO Transform");
+        ev_t0.record(stream_handle);
+        mo_ints.compute_3c_ints({n_i}, {nbf}, d_Cleft.get() + i_start * nbf, d_Cright.get(),
+                                d_B.get(), chosen_var_bytes, max_temp_cap);
+        ev_t1.record(stream_handle);
+        timer_off("cuEST DF Ints: DFMO Transform");
+
+        for (size_t i_off = 0; i_off < n_i; i_off += slab_lmo) {
+            const size_t cur_i = std::min(slab_lmo, n_i - i_off);
+            const size_t M_sub = cur_i * nbf;
+
+            timer_on("cuEST DF Ints: Metric Unfit");
+            ev_u0.record(stream_handle);
+            // Row-major R_slab[naux, cur_i, nbf] = Jhalf[naux, naux] * B_slab[naux, cur_i, nbf]
+            // <=> Column-major R_sub[M_sub, naux] = B_sub[M_sub, naux] (lda=M_full) * Jhalf[naux, naux].
+            CHECK_CUBLAS(cublasDgemm(
+                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                static_cast<int>(M_sub), static_cast<int>(naux), static_cast<int>(naux),
+                &one, d_B.get() + i_off * nbf, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
+                &zero, d_R_slab.get(), static_cast<int>(M_sub)));
+            ev_u1.record(stream_handle);
+            timer_off("cuEST DF Ints: Metric Unfit");
+
+            timer_on("cuEST DF Ints: D2H + Scatter");
+            if (use_gpu_qia) {
+                gpu_qia_->scatter_tile_from_device(d_R_slab.get(), i_start + i_off, cur_i);
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+            } else {
+                stream_d2h_q_slices(
+                    d_R_slab.get(), naux, M_sub, QIA_STAGE_ELEMS, h_R, ev_d2h,
+                    "DLPNO qia pinned h_R0", "DLPNO qia pinned h_R1",
+                    [&](size_t q_beg, size_t q_end, const double* h_R_ptr) {
+#pragma omp parallel for schedule(static)
+                        for (size_t q = q_beg; q < q_end; ++q) {
+                            const int centerQ = q_to_center[q];
+                            const auto& lmo_dense = (*target_lmos_dense)[centerQ];
+                            const auto& pao_list = (*target_paos_ext)[centerQ];
+                            const size_t npao_q = pao_list.size();
+                            if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
+
+                            double** qia_q = (*target_qia)[q]->pointer();
+                            const double* q_base = h_R_ptr + (q - q_beg) * M_sub;
+                            for (size_t ii = 0; ii < cur_i; ++ii) {
+                                const int i_local = lmo_dense[i_start + i_off + ii];
+                                if (i_local == -1) continue;
+                                double* dst = qia_q[i_local];
+                                const double* src = q_base + ii * nbf;
+                                for (size_t u_local = 0; u_local < npao_q; ++u_local) {
+                                    dst[u_local] = src[pao_list[u_local]];
+                                }
+                            }
+                        }
+                    });
+            }
+            tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
+            timer_off("cuEST DF Ints: D2H + Scatter");
+        }
+        const double tile_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
+        t_transform_s += tile_tr_s;
+        t_unfit_s += tile_unfit_s;
+        t_scatter_s += std::max(0.0, ms_since(t_tile0) - tile_tr_s - tile_unfit_s);
+    }
+
+    if (use_host_superset) {
+        qia_host_superset_->populated = true;
+        auto t_sl0 = clock::now();
+        if (!slice_qia_from_host_superset(/*consume=*/false)) {
+            throw PSIEXCEPTION("DLPNO cuEST DF Ints: internal error slicing Crude qia_ from host superset.");
+        }
+        t_scatter_s += ms_since(t_sl0);
+    }
+
+    // Cache cuESTMOInts plan + J^{+1/2} for CCSD / CCSD(T) reuse in compute_qij_qab_cuest() when budget-safe.
+    if (!dfp.reused_cache && algorithm_ != DLPNOMethod::MP2 &&
+        (plan_persistent + jhalf_bytes) <= (eff_budget / 8)) {
+        auto cache = std::make_unique<CuestDfPlanCache>();
+        cache->mo_ints = std::move(dfp.local_mo_ints);
+        cache->d_Jhalf = dfp.local_d_Jhalf.release_raw();
+        cache->naux = naux;
+        cache->pq_tol = dfp.pq_tol;
+        cache->condition = dfp.df_cond;
+        cache->n_dropped_eigs = dfp.n_dropped_eigs;
+        cache->primary = basisset_.get();
+        cache->auxiliary = ribasis_.get();
+        cuest_df_cache_ = std::move(cache);
+    }
+
+    outfile->Printf(
+        "\n    cuEST DF Ints summary: plan=%.3fs%s, J^1/2=%.3fs%s, transform=%.3fs, unfit=%.3fs, d2h+scatter=%.3fs\n"
+        "      tiles=%zu (tile_lmo=%zu/%zu, slab=%zu), direct=%s, mode=%s, qia=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
+        dfp.t_plan_s, dfp.reused_cache ? " (cached)" : "",
+        dfp.t_metric_s, dfp.reused_cache ? " (cached)" : "",
+        t_transform_s, t_unfit_s, t_scatter_s,
+        n_tiles, tile_lmo, naocc, slab_lmo,
+        mo_ints.integral_direct() ? "true" : "false",
+        mixed_precision ? "mixed" : "FP64",
+        use_gpu_qia ? "GPU-resident" : (use_host_superset ? "host-sparse(superset)" : "host-sparse"),
+        dfp.n_dropped_eigs,
+        static_cast<double>(eff_budget) / (1024.0 * 1024.0 * 1024.0));
+
+    timer_off("(mn|K) -> (ia|K)");
+}
+
+void DLPNO::materialize_host_qia_from_gpu() {
+    if (!gpu_qia_ || !gpu_qia_->data()) return;
+
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+    timer_on("cuEST DF Ints: GPU->Host qia");
+
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    std::vector<int> q_to_center(naux);
+    for (size_t q = 0; q < naux; ++q) {
+        q_to_center[q] = ribasis_->function_to_center(static_cast<int>(q));
+    }
+
+    qia_memory_ = gpu_qia_->scatter_to_host_sparse(
+        q_to_center, riatom_to_lmos_ext_, riatom_to_lmos_ext_dense_, riatom_to_paos_ext_, qia_);
+    gpu_qia_.reset();
+
+    const double elapsed = std::chrono::duration<double>(clock::now() - t0).count();
+    timer_off("cuEST DF Ints: GPU->Host qia");
+    outfile->Printf(
+        "\n    cuEST DF Ints: materialized sparse host (Q|iu) (%.3f GiB) from GPU in %.3fs and freed GPU buffer.\n\n",
+        static_cast<double>(qia_memory_ * sizeof(double)) / (1024.0 * 1024.0 * 1024.0),
+        elapsed);
+}
+
+void DLPNO::compute_qij_qab_cuest() {
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+
+    const size_t nbf = static_cast<size_t>(basisset_->nbf());
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    const size_t naocc = static_cast<size_t>(C_lmo_->ncol());
+    const int natom = molecule_->natom();
+
+    if (!ribasis_->has_puream()) {
+        throw PSIEXCEPTION(
+            "DLPNO cuEST DF Ints requires a spherical-harmonic auxiliary basis (DF_BASIS_MP2 / DF_BASIS_CC); '" +
+            ribasis_->name() + "' is Cartesian.");
+    }
+
+    // 1. Build DOI_uv-screened PAO pair sparsity maps identically to CPU compute_qab().
+    const double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
+    riatom_to_pao_pairs_.clear();
+    riatom_to_pao_pairs_.resize(natom);
+    riatom_to_pao_pairs_dense_.clear();
+    riatom_to_pao_pairs_dense_.resize(natom);
+
+    std::vector<std::vector<int>> u_prefix(natom, std::vector<int>(nbf + 1, 0));
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int Qatom = 0; Qatom < natom; ++Qatom) {
+        riatom_to_pao_pairs_dense_[Qatom].assign(nbf, std::vector<int>(nbf, -1));
+        int uv_idx = 0;
+        for (int u = 0; u < static_cast<int>(nbf); ++u) {
+            u_prefix[Qatom][u] = uv_idx;
+            if (riatom_to_paos_ext_dense_[Qatom][u] == -1) continue;
+            for (int v = u; v < static_cast<int>(nbf); ++v) {
+                if (riatom_to_paos_ext_dense_[Qatom][v] == -1) continue;
+                if (std::fabs(DOI_uv_->get(u, v)) > T_CUT_DO_UV) {
+                    riatom_to_pao_pairs_[Qatom].emplace_back(u, v);
+                    riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
+                    riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;
+                    ++uv_idx;
+                }
+            }
+        }
+        u_prefix[Qatom][nbf] = uv_idx;
+    }
+
+    std::vector<int> q_to_center(naux);
+    for (size_t q = 0; q < naux; ++q) {
+        q_to_center[q] = ribasis_->function_to_center(static_cast<int>(q));
+    }
+
+    qij_.clear();
+    qij_.resize(naux);
+    qab_.clear();
+    qab_.resize(naux);
+    size_t qij_doubles = 0;
+    size_t qab_doubles = 0;
+#pragma omp parallel for schedule(static) reduction(+ : qij_doubles, qab_doubles)
+    for (size_t q = 0; q < naux; ++q) {
+        const int centerQ = q_to_center[q];
+        const size_t nlmo_q = riatom_to_lmos_ext_[centerQ].size();
+        const size_t npair_q = riatom_to_pao_pairs_[centerQ].size();
+        qij_[q] = std::make_shared<Matrix>("(ij|Q)", nlmo_q, nlmo_q);
+        qab_[q] = std::make_shared<Matrix>(npair_q, 1);
+        qij_doubles += nlmo_q * nlmo_q;
+        qab_doubles += npair_q;
+    }
+    qij_memory_ = qij_doubles;
+    qab_memory_ = qab_doubles;
+
+    // Release any leftover host-sparse qia superset and take ownership of any cached DF plan + J^{+1/2}.
+    clear_qia_host_superset();
+    std::unique_ptr<CuestDfPlanCache> df_cache = std::move(cuest_df_cache_);
+
+    if (nbf == 0 || naux == 0) {
+        return;
+    }
+
+    cuest_common::ensure_cuest_initialized();
+    const bool mixed_precision = options_.get_bool("CUEST_MIXED_PRECISION");
+    cuest_common::configure_math_mode(mixed_precision);
+    DlpnoCublasMathGuard cublas_fp64_guard;
+
+    outfile->Printf("\n  ==> Transforming 3-Index Integrals (Q|ij) & (Q|ab) (cuEST GPU) <==\n\n");
+    cuest_common::print_memory_header();
+
+    if (!full_metric_) {
+        compute_metric();
+    }
+
+    // 2. Reuse cached cuESTMOInts plan + J^{+1/2} from compute_qia_cuest() when valid, or build fresh.
+    const size_t jhalf_bytes = naux * naux * sizeof(double);
+    AcquiredDfPlan dfp = acquire_df_plan_and_jhalf(
+        df_cache, basisset_, ribasis_, full_metric_, options_, naux, "DLPNO cuEST DF Ints (qij+qab)");
+    cuESTMOInts& mo_ints = *dfp.mo_ints;
+    double* jhalf_ptr = dfp.jhalf_ptr;
+    const size_t plan_persistent = mo_ints.persistent_device_bytes();
+    const size_t budget = dfp.budget;
+    const size_t free_bytes = dfp.free_bytes;
+
+    const double one = 1.0, zero = 0.0;
+    constexpr size_t DF_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot (512 MiB double-buffered)
+    auto no_extra = [](size_t, size_t) -> size_t { return 0; };
+
+    // ---- Part A: (Q | i j) ----
+    double t_qij_s = 0.0;
+    size_t qij_tiles = 0;
+    if (naocc > 0) {
+        timer_on("(mn|K)->(ij|K)");
+        auto t_qij0 = clock::now();
+
+        SharedMatrix C_lmoT = C_lmo_->transpose();
+        const size_t clmo_bytes = naocc * nbf * sizeof(double);
+        const size_t fixed_ij = plan_persistent + jhalf_bytes + clmo_bytes;
+        const size_t per_i_bytes = naux * naocc * sizeof(double);
+
+        if (fixed_ij + 2 * per_i_bytes > budget) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qij): minimum 1-LMO footprint (" << (fixed_ij + 2 * per_i_bytes)
+                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+
+        DlpnoCuestDeviceBuf<double> d_Clmo(naocc * nbf, "DLPNO qij C_lmo^T");
+        CHECK_CUDA(cudaMemcpyAsync(d_Clmo.get(), C_lmoT->pointer()[0], clmo_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+
+        const size_t rem_ij = budget - fixed_ij;
+        const DfmoTilePlan tp_ij = plan_dfmo_tiles(mo_ints, naocc, naocc, per_i_bytes, rem_ij, 0, no_extra);
+        if (tp_ij.tile == 0) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qij): even a 1-LMO tile does not fit inside GPU budget " << budget
+                << " B (remaining=" << rem_ij << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+        const size_t tile_i = tp_ij.tile;
+        const size_t slab_i = tp_ij.slab;
+        const size_t chosen_var_ij = tp_ij.chosen_var;
+        const size_t queried_temp_ij = tp_ij.queried_temp;
+
+        const size_t ij_b_elems = naux * tile_i * naocc;
+        const size_t ij_r_elems = naux * slab_i * naocc;
+        cuest_common::print_memory_row("qij tile (B+R_slab)", (ij_b_elems + ij_r_elems) * sizeof(double),
+                                       queried_temp_ij);
+        DlpnoCuestDeviceBuf<double> d_B_ij(ij_b_elems, "DLPNO qij d_B");
+        DlpnoCuestDeviceBuf<double> d_R_ij_slab(ij_r_elems, "DLPNO qij d_R_slab");
+        DlpnoCuestPinnedBuf<double> h_R_ij[2];
+        DlpnoCuestEvent ev_ij_d2h[2];
+        const size_t max_temp_ij = rem_ij - (tile_i + slab_i) * per_i_bytes;
+
+        for (size_t i_start = 0; i_start < naocc; i_start += tile_i) {
+            const size_t n_i = std::min(tile_i, naocc - i_start);
+            const size_t M_full = n_i * naocc;
+            ++qij_tiles;
+
+            mo_ints.compute_3c_ints({n_i}, {naocc}, d_Clmo.get() + i_start * nbf, d_Clmo.get(),
+                                    d_B_ij.get(), chosen_var_ij, max_temp_ij);
+
+            for (size_t i_off = 0; i_off < n_i; i_off += slab_i) {
+                const size_t cur_i = std::min(slab_i, n_i - i_off);
+                const size_t M_sub = cur_i * naocc;
+
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    static_cast<int>(M_sub), static_cast<int>(naux), static_cast<int>(naux),
+                    &one, d_B_ij.get() + i_off * naocc, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
+                    &zero, d_R_ij_slab.get(), static_cast<int>(M_sub)));
+
+                stream_d2h_q_slices(
+                    d_R_ij_slab.get(), naux, M_sub, DF_STAGE_ELEMS, h_R_ij, ev_ij_d2h,
+                    "DLPNO qij pinned h_R0", "DLPNO qij pinned h_R1",
+                    [&](size_t q_beg, size_t q_end, const double* h_ptr) {
+#pragma omp parallel for schedule(static)
+                        for (size_t q = q_beg; q < q_end; ++q) {
+                            const int centerQ = q_to_center[q];
+                            const auto& lmo_list = riatom_to_lmos_ext_[centerQ];
+                            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerQ];
+                            const size_t nlmo_q = lmo_list.size();
+                            if (nlmo_q == 0) continue;
+
+                            double** qij_q = qij_[q]->pointer();
+                            const double* q_base = h_ptr + (q - q_beg) * M_sub;
+                            for (size_t ii = 0; ii < cur_i; ++ii) {
+                                const int i_loc = lmo_dense[i_start + i_off + ii];
+                                if (i_loc == -1) continue;
+                                double* dst = qij_q[i_loc];
+                                const double* src = q_base + ii * naocc;
+                                for (size_t j_loc = 0; j_loc < nlmo_q; ++j_loc) {
+                                    dst[j_loc] = src[lmo_list[j_loc]];
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+        t_qij_s = secs_since(t_qij0);
+        timer_off("(mn|K)->(ij|K)");
+    }
+
+    // ---- Part B: (Q | a b) with slabbed J^{+1/2} unfit + GPU-side DOI_uv compaction ----
+    double t_qab_transform_s = 0.0;
+    double t_qab_unfit_s = 0.0;
+    double t_qab_gather_s = 0.0;
+    size_t qab_tiles = 0;
+    size_t qab_tile_u_chosen = 0;
+    size_t qab_slab_u_chosen = 0;
+    if (qab_doubles > 0) {
+        timer_on("(mn|K)->(ab|K)");
+
+        SharedMatrix C_paoT = C_pao_->transpose();
+        const size_t cpao_bytes = nbf * nbf * sizeof(double);
+        const size_t qcenter_bytes = naux * sizeof(int);
+        const size_t fixed_ab = plan_persistent + jhalf_bytes + cpao_bytes + qcenter_bytes;
+        const size_t per_u_b_bytes = naux * nbf * sizeof(double);
+
+        auto max_compact_elems_for_schedule = [&](size_t cand_u, size_t s_u) -> size_t {
+            size_t mx = 0;
+            for (size_t u0 = 0; u0 < nbf; u0 += cand_u) {
+                const size_t u1_tile = std::min(nbf, u0 + cand_u);
+                for (size_t s0 = u0; s0 < u1_tile; s0 += s_u) {
+                    const size_t s1 = std::min(u1_tile, s0 + s_u);
+                    size_t cur = 0;
+                    for (int Qatom = 0; Qatom < natom; ++Qatom) {
+                        cur += atom_to_ribf_[Qatom].size() *
+                               static_cast<size_t>(u_prefix[Qatom][s1] - u_prefix[Qatom][s0]);
+                    }
+                    mx = std::max(mx, cur);
+                }
+            }
+            return mx;
+        };
+
+        const size_t min_compact_1u = max_compact_elems_for_schedule(1, 1) * sizeof(double);
+        if (fixed_ab + 2 * per_u_b_bytes + min_compact_1u + (4ULL << 20) > budget) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qab): minimum 1-PAO footprint ("
+                << (fixed_ab + 2 * per_u_b_bytes + min_compact_1u)
+                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+
+        DlpnoCuestDeviceBuf<double> d_Cpao(nbf * nbf, "DLPNO qab C_pao^T");
+        DlpnoCuestDeviceBuf<int> d_q_to_center(naux, "DLPNO qab q_to_center");
+        CHECK_CUDA(cudaMemcpyAsync(d_Cpao.get(), C_paoT->pointer()[0], cpao_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+        CHECK_CUDA(cudaMemcpyAsync(d_q_to_center.get(), q_to_center.data(), qcenter_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+
+        const size_t rem_ab = budget - fixed_ab;
+        const DfmoTilePlan tp_ab = plan_dfmo_tiles(
+            mo_ints, nbf, nbf, per_u_b_bytes, rem_ab, 8ULL << 20, max_compact_elems_for_schedule);
+        if (tp_ab.tile == 0) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qab): even a 1-PAO tile does not fit inside GPU budget " << budget
+                << " B (remaining=" << rem_ab << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+        const size_t tile_u = tp_ab.tile;
+        const size_t slab_u = tp_ab.slab;
+        const size_t chosen_var_ab = tp_ab.chosen_var;
+        const size_t queried_temp_ab = tp_ab.queried_temp;
+        const size_t max_compact_elems = tp_ab.extra_elems;
+        qab_tile_u_chosen = tile_u;
+        qab_slab_u_chosen = slab_u;
+
+        const size_t ab_b_elems = naux * tile_u * nbf;
+        const size_t ab_r_elems = naux * slab_u * nbf;
+        cuest_common::print_memory_row("qab tile (B+R_slab+out)",
+                                       (ab_b_elems + ab_r_elems + max_compact_elems) * sizeof(double),
+                                       queried_temp_ab);
+
+        DlpnoCuestDeviceBuf<double> d_B_ab(ab_b_elems, "DLPNO qab d_B");
+        DlpnoCuestDeviceBuf<double> d_R_ab_slab(ab_r_elems, "DLPNO qab d_R_slab");
+        DlpnoCuestDeviceBuf<double> d_compact_out(std::max<size_t>(1, max_compact_elems), "DLPNO qab d_compact_out");
+
+        // Double-buffered 256 MiB pinned host staging overlaps D2H copies with OpenMP scatter into qab_[q].
+        DlpnoCuestPinnedBuf<double> h_compact[2];
+        DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0, ev_u1;
+
+        size_t max_slab_pairs = 0;
+        for (size_t u0 = 0; u0 < nbf; u0 += tile_u) {
+            const size_t u1_tile = std::min(nbf, u0 + tile_u);
+            for (size_t s0 = u0; s0 < u1_tile; s0 += slab_u) {
+                const size_t s1 = std::min(u1_tile, s0 + slab_u);
+                size_t tp = 0;
+                for (int Qatom = 0; Qatom < natom; ++Qatom) {
+                    tp += static_cast<size_t>(u_prefix[Qatom][s1] - u_prefix[Qatom][s0]);
+                }
+                max_slab_pairs = std::max(max_slab_pairs, tp);
+            }
+        }
+
+        DlpnoCuestDeviceBuf<int> d_center_pair_off(natom, "DLPNO qab center_pair_off");
+        DlpnoCuestDeviceBuf<int> d_center_pair_cnt(natom, "DLPNO qab center_pair_cnt");
+        DlpnoCuestDeviceBuf<size_t> d_q_out_off(naux, "DLPNO qab q_out_off");
+        DlpnoCuestDeviceBuf<int> d_pair_u_local(std::max<size_t>(1, max_slab_pairs), "DLPNO qab pair_u_local");
+        DlpnoCuestDeviceBuf<int> d_pair_v(std::max<size_t>(1, max_slab_pairs), "DLPNO qab pair_v");
+
+        const size_t ab_static_bytes = (tile_u + slab_u) * per_u_b_bytes + max_compact_elems * sizeof(double);
+        const size_t max_temp_ab = (rem_ab > ab_static_bytes) ? (rem_ab - ab_static_bytes) : 0;
+
+        std::vector<int> h_center_pair_off(natom, 0);
+        std::vector<int> h_center_pair_cnt(natom, 0);
+        std::vector<size_t> h_q_out_off(naux, 0);
+        std::vector<int> h_pair_u_local, h_pair_v;
+
+        for (size_t u_start = 0; u_start < nbf; u_start += tile_u) {
+            const size_t u_end = std::min(nbf, u_start + tile_u);
+            const size_t n_u = u_end - u_start;
+
+            size_t tile_has_pairs = 0;
+            for (int Qatom = 0; Qatom < natom; ++Qatom) {
+                tile_has_pairs += static_cast<size_t>(u_prefix[Qatom][u_end] - u_prefix[Qatom][u_start]);
+            }
+            if (tile_has_pairs == 0) continue;
+
+            ++qab_tiles;
+            const size_t M_full = n_u * nbf;
+
+            auto t_tile0 = clock::now();
+            double tile_unfit_s = 0.0;
+            ev_t0.record(stream_handle);
+            mo_ints.compute_3c_ints({n_u}, {nbf}, d_Cpao.get() + u_start * nbf, d_Cpao.get(),
+                                    d_B_ab.get(), chosen_var_ab, max_temp_ab);
+            ev_t1.record(stream_handle);
+
+            for (size_t u_off = 0; u_off < n_u; u_off += slab_u) {
+                const size_t s_start = u_start + u_off;
+                const size_t cur_u = std::min(slab_u, n_u - u_off);
+                const size_t s_end = s_start + cur_u;
+
+                h_pair_u_local.clear();
+                h_pair_v.clear();
+                for (int Qatom = 0; Qatom < natom; ++Qatom) {
+                    const int beg = u_prefix[Qatom][s_start];
+                    const int end = u_prefix[Qatom][s_end];
+                    const int cnt = end - beg;
+                    h_center_pair_off[Qatom] = static_cast<int>(h_pair_u_local.size());
+                    h_center_pair_cnt[Qatom] = cnt;
+                    for (int idx = beg; idx < end; ++idx) {
+                        const auto& uv = riatom_to_pao_pairs_[Qatom][idx];
+                        h_pair_u_local.push_back(uv.first - static_cast<int>(s_start));
+                        h_pair_v.push_back(uv.second);
+                    }
+                }
+
+                size_t slab_compact_elems = 0;
+                for (size_t q = 0; q < naux; ++q) {
+                    h_q_out_off[q] = slab_compact_elems;
+                    slab_compact_elems += static_cast<size_t>(h_center_pair_cnt[q_to_center[q]]);
+                }
+                if (slab_compact_elems == 0) continue;
+
+                const size_t M_sub = cur_u * nbf;
+                ev_u0.record(stream_handle);
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    static_cast<int>(M_sub), static_cast<int>(naux), static_cast<int>(naux),
+                    &one, d_B_ab.get() + u_off * nbf, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
+                    &zero, d_R_ab_slab.get(), static_cast<int>(M_sub)));
+                ev_u1.record(stream_handle);
+
+                CHECK_CUDA(cudaMemcpyAsync(d_center_pair_off.get(), h_center_pair_off.data(), natom * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_center_pair_cnt.get(), h_center_pair_cnt.data(), natom * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_out_off.get(), h_q_out_off.data(), naux * sizeof(size_t),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_pair_u_local.get(), h_pair_u_local.data(), h_pair_u_local.size() * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUDA(cudaMemcpyAsync(d_pair_v.get(), h_pair_v.data(), h_pair_v.size() * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+
+                gather_qab_tile_from_device(
+                    static_cast<int>(naux), static_cast<int>(cur_u), static_cast<int>(nbf),
+                    d_R_ab_slab.get(), d_q_to_center.get(),
+                    d_center_pair_off.get(), d_center_pair_cnt.get(),
+                    d_pair_u_local.get(), d_pair_v.get(),
+                    d_q_out_off.get(), d_compact_out.get());
+
+                // Stream compacted qab slices D2H via double-buffered pinned host staging.
+                struct QabD2HSlice {
+                    size_t q0, q1, base_off, elems;
+                };
+                std::vector<QabD2HSlice> slices;
+                size_t qs = 0;
+                while (qs < naux) {
+                    size_t qe = qs;
+                    size_t sel = 0;
+                    const size_t base_off = h_q_out_off[qs];
+                    while (qe < naux) {
+                        const size_t cnt = static_cast<size_t>(h_center_pair_cnt[q_to_center[qe]]);
+                        if (qe > qs && sel + cnt > DF_STAGE_ELEMS) break;
+                        sel += cnt;
+                        ++qe;
+                    }
+                    if (sel > 0) slices.push_back({qs, qe, base_off, sel});
+                    qs = qe;
+                }
+
+                size_t max_slice_el = 0;
+                for (const auto& sl : slices) max_slice_el = std::max(max_slice_el, sl.elems);
+                h_compact[0].ensure(max_slice_el, "DLPNO qab h_compact0");
+                if (slices.size() > 1) h_compact[1].ensure(max_slice_el, "DLPNO qab h_compact1");
+
+                if (!slices.empty()) {
+                    CHECK_CUDA(cudaMemcpyAsync(h_compact[0].get(), d_compact_out.get() + slices[0].base_off,
+                                               slices[0].elems * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                    ev_d2h[0].record(stream_handle);
+                }
+                for (size_t si = 0; si < slices.size(); ++si) {
+                    const int cur_s = static_cast<int>(si & 1);
+                    const int nxt_s = cur_s ^ 1;
+                    if (si + 1 < slices.size()) {
+                        CHECK_CUDA(cudaMemcpyAsync(h_compact[nxt_s].get(), d_compact_out.get() + slices[si + 1].base_off,
+                                                   slices[si + 1].elems * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        ev_d2h[nxt_s].record(stream_handle);
+                    }
+                    CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
+                    const auto& sl = slices[si];
+                    const double* h_cptr = h_compact[cur_s].get();
+#pragma omp parallel for schedule(static)
+                    for (size_t q = sl.q0; q < sl.q1; ++q) {
+                        const int centerQ = q_to_center[q];
+                        const int cnt = h_center_pair_cnt[centerQ];
+                        if (cnt <= 0) continue;
+                        const int uv_beg = u_prefix[centerQ][s_start];
+                        std::memcpy(qab_[q]->pointer()[0] + uv_beg, h_cptr + (h_q_out_off[q] - sl.base_off),
+                                    static_cast<size_t>(cnt) * sizeof(double));
+                    }
+                }
+                tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
+            }
+            CHECK_CUDA(cudaEventSynchronize(ev_t1.get()));
+            const double tile_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
+            t_qab_transform_s += tile_tr_s;
+            t_qab_unfit_s += tile_unfit_s;
+            t_qab_gather_s += std::max(0.0, secs_since(t_tile0) - tile_tr_s - tile_unfit_s);
+        }
+
+        timer_off("(mn|K)->(ab|K)");
+    }
+
+    outfile->Printf("    * PAO/PAO Integral Memory After Screening: %.3f [GiB]\n\n",
+                    qab_doubles * std::pow(2.0, -30) * sizeof(double));
+    outfile->Printf(
+        "    cuEST DF Ints (qij+qab) summary: plan=%.3fs%s, J^1/2=%.3fs%s, qij=%.3fs (%zu tiles), "
+        "qab(transform=%.3fs, unfit=%.3fs, gather+d2h=%.3fs, %zu tiles, tile_u=%zu/%zu, slab_u=%zu)\n"
+        "      direct=%s, mode=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
+        dfp.t_plan_s, dfp.reused_cache ? " (cached)" : "",
+        dfp.t_metric_s, dfp.reused_cache ? " (cached)" : "",
+        t_qij_s, qij_tiles,
+        t_qab_transform_s, t_qab_unfit_s, t_qab_gather_s, qab_tiles, qab_tile_u_chosen, nbf, qab_slab_u_chosen,
+        mo_ints.integral_direct() ? "true" : "false",
+        mixed_precision ? "mixed" : "FP64",
+        dfp.n_dropped_eigs,
+        static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0));
+}
+#endif  // USING_cuEST
 
 
 void DLPNO::compute_qab() {
@@ -1341,6 +2921,29 @@ void DLPNO::compute_metric() {
 }
 
 void DLPNO::pno_transform() {
+    if (algorithm_ == DLPNOMethod::MP2 && options_.get_bool("USE_CUEST") &&
+        options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM")) {
+#ifdef USING_cuEST
+        struct GpuQiaGuard {
+            std::unique_ptr<DlpnoGpuQia>& ptr;
+            ~GpuQiaGuard() noexcept { ptr.reset(); }
+        } gpu_qia_guard{gpu_qia_};
+        auto gpu_out = pno_transform_gpu(
+            basisset_, ribasis_, full_metric_, S_pao_, F_pao_, F_lmo_, qia_, gpu_qia_.get(),
+            ij_to_i_j_, ij_to_ji_, lmopair_to_paos_, lmopair_to_ribfs_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_,
+            ncore_, T_CUT_PNO_, T_CUT_PNO_CORE_SCALE_, options_,
+            K_iajb_, T_iajb_, Tt_iajb_, X_pno_, e_pno_, n_pno_,
+            de_pno_, de_pno_os_, de_pno_ss_);
+        de_pno_total_ = gpu_out.de_pno_total;
+        de_pno_total_os_ = gpu_out.de_pno_total_os;
+        de_pno_total_ss_ = gpu_out.de_pno_total_ss;
+        return;
+#else
+        throw PSIEXCEPTION("USE_CUEST with DLPNO_CUEST_PNO_TRANSFORM=true requires Psi4 compiled with ENABLE_cuEST=ON.");
+#endif
+    }
+
     int nbf = basisset_->nbf();
     int n_lmo_pairs = ij_to_i_j_.size();
 
