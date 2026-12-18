@@ -182,6 +182,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_MODULI", 8);
+    /*- Whether to enable on-the-fly computation of 3-center integrals in cuEST enabled computations (requires CUDA and cuEST libraries) -*/
+    options.add_bool("CUEST_INTS_DIRECT", false);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly
@@ -2878,6 +2880,18 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("WRITE_TRIPLES_INTERMEDIATES", false);
         /*- Write triples amplitudes to disk? !expert -*/
         options.add_bool("WRITE_TRIPLES_AMPLITUDES", false);
+        /*- Use cuEST GPU acceleration for DLPNO 3-index DF integrals when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_DF_INTS", true);
+        /*- Use cuEST GPU acceleration for DLPNO-MP2 PNO transform when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_PNO_TRANSFORM", true);
+        /*- Use cuEST GPU acceleration for DLPNO-MP2 PNO overlaps and LMP2 iterations when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_LMP2", true);
+        /*- Use cuEST GPU acceleration for DLPNO-CCSD PNO overlaps, PNO integrals, and LCCSD solver when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_CCSD", true);
+        /*- Use cuEST GPU acceleration for DLPNO-CCSD(T) TNO transform, (T0), and iterative (T) when USE_CUEST is true -*/
+        options.add_bool("DLPNO_CUEST_TRIPLES", true);
+        /*- Optional GPU device memory cap in MiB for DLPNO cuEST stages (0 = auto from cudaMemGetInfo) -*/
+        options.add_int("DLPNO_GPU_MEMORY_MB", 0);
 
         /*- SUBSECTION DOI Grid Options -*/
 
