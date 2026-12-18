@@ -47,6 +47,12 @@
 namespace psi {
 namespace dlpno {
 
+#ifdef USING_cuEST
+struct CuestDfPlanCache;
+class DlpnoGpuLmp2;
+class DlpnoGpuQia;
+#endif
+
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
 
 /// out += alpha * op(A) op(B) op(C), without allocating psi4 Matrix temporaries. The intermediate goes to work,
@@ -128,6 +134,23 @@ class DLPNO : public Wavefunction {
     std::vector<SharedMatrix> qij_;
     /// LMO/PAO three-index integrals
     std::vector<SharedMatrix> qia_;
+#ifdef USING_cuEST
+    /// Optional device-resident dense (Q|iu) handoff for GPU DF Ints -> GPU PNO Transform
+    std::unique_ptr<DlpnoGpuQia> gpu_qia_;
+    /// Optional host-sparse (Q|iu) superset populated during Crude Prescreening so Refined Prescreening
+    /// can slice qia_ in host RAM without recomputing cuEST 3-index DF integrals a second time.
+    struct HostQiaSuperset {
+        std::vector<SharedMatrix> qia;
+        SparseMap riatom_to_lmos;
+        SparseMap riatom_to_paos;
+        SparseMap riatom_to_lmos_dense;
+        SparseMap riatom_to_paos_dense;
+        bool populated = false;
+    };
+    std::unique_ptr<HostQiaSuperset> qia_host_superset_;
+    /// Optional cached cuESTMOInts plan + J^{+1/2} reused across compute_qia_cuest() -> compute_qij_qab_cuest()
+    std::unique_ptr<CuestDfPlanCache> cuest_df_cache_;
+#endif
     /// PAO/PAO three-index integrals
     std::vector<SharedMatrix> qab_;
 
@@ -254,6 +277,20 @@ class DLPNO : public Wavefunction {
     void compute_qij();
     /// Compute three-index integrals in LMO/PAO basis with linear scaling (EQ 11)
     void compute_qia();
+#ifdef USING_cuEST
+    /// Precompute refined-domain superset maps before Crude Prescreening so host-sparse cuEST qia can be reused.
+    void prepare_qia_host_superset(double t_cut_mkn_ref, double t_cut_do_ref);
+    /// Slice current (riatom_to_lmos_ext_, riatom_to_paos_ext_) host qia_ from populated superset if covered.
+    bool slice_qia_from_host_superset(bool consume);
+    /// Release any cached host-sparse (Q|iu) superset.
+    void clear_qia_host_superset();
+    /// Compute three-index integrals in LMO/PAO basis using cuEST on GPU
+    void compute_qia_cuest();
+    /// Scatter GPU-resident (Q|iu) into host sparse qia_ (using current refined domains) and release GPU buffer
+    void materialize_host_qia_from_gpu();
+    /// Compute three-index (Q|ij) and (Q|ab) integrals using one shared cuEST plan and J^{1/2} on GPU
+    void compute_qij_qab_cuest();
+#endif
     /// Compute three-index integrals in PAO/PAO basis with linear scaling
     void compute_qab();
 
@@ -281,6 +318,9 @@ class DLPNOMP2 : public DLPNO {
     // PNO overlap matrices
     std::vector<std::vector<SharedMatrix>> S_pno_ij_kj_; ///< pno overlaps
     std::vector<std::vector<SharedMatrix>> S_pno_ij_ik_; ///< pnooverlaps
+#ifdef USING_cuEST
+    std::unique_ptr<DlpnoGpuLmp2> gpu_lmp2_;
+#endif
     
     // final energies
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
