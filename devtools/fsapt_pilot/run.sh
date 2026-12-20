@@ -5,7 +5,7 @@
 set -euo pipefail
 umask 077
 tree=$1 pin=$2 root=$3 tag=$4 hop=$5
-[[ $tag == workspace ]]
+[[ $tag == hadz ]]
 export FSAPT_GATE=$tag
 driver=$tree/devtools/fsapt_pilot
 out="$root/results/$SLURM_JOB_ID-${tag%_v1}"
@@ -22,7 +22,8 @@ build="$p/runs/xgl-hfd4-3a7c83f0d0-v1/build/17104289"
 [[ -f $build/BUILD_COMPILED_OK && $(<"$build/BUILT_FROM") == "$binary_pin" && -x $build/obj/stage/bin/psi4 ]]
 [[ $(git -C "$src" rev-parse HEAD) == "$binary_pin" && -z $(git -C "$src" status --porcelain) ]]
 export DRIVER_PIN=$pin BINARY_PIN=$binary_pin TRANSPORT_PIN=$pin
-[[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == 068ce39d892e5db752fac1594c36cbbd07f86054a2c7b5f52a3b77139d206e6a ]]
+[[ $(sha256sum "$hop" | cut -d' ' -f1) == "$7" ]]
+unset PSIPATH
 export STAGE="$build/obj/stage"
 gpu=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=name --format=csv,noheader)
 ecc=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')
@@ -60,13 +61,8 @@ export PSI4_CUEST_SCF_TIMERS=1 OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THRE
 api=$("$STAGE/bin/psi4" --psiapi)
 eval "$api"
 cd "$TMPDIR"
-for t in thrombin tyk2 cdk2 ptp1b; do
-    src="$hop/$t"
-    (cd "$src" && sha256sum --quiet -c SHA256SUMS)
-    echo "Plan $t"
-    "$envp/bin/python" -u -P "$driver/run.py" "$src/main" "$out/$t" screen hf &
-    child=$!
-    wait "$child"
-    child=
-done
+"$envp/bin/python" -u -P "$driver/hadz_screen.py" "$hop" "$out/screen.json" gpu &
+child=$!
+wait "$child"
+child=
 touch "$out/PROBED"
