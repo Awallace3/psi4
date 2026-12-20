@@ -61,7 +61,7 @@ export PSI4_CUEST_SCF_TIMERS=1 OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THRE
 api=$("$STAGE/bin/psi4" --psiapi)
 eval "$api"
 cd "$TMPDIR"
-"$envp/bin/python" -u -P "$driver/hadz_screen.py" "$hop" "$out/screen.json" gpu &
+PYTHONPATH="$driver:$PYTHONPATH" "$envp/bin/python" -u -P "$driver/pocket_screen.py" "$hop" "$out/screen.json" gpu &
 child=$!
 wait "$child"
 child=
