@@ -120,13 +120,19 @@ def measure(args):
             if used != (expected if expected > 1 else 0):
                 raise RuntimeError(f"Expected {expected} devices, parallel dispatch recorded {used}")
 
+    def df_blocks(jk, naux):
+        counts = core._cuest_df_block_sizes(jk) if gpus else []
+        if gpus > 1 and (len(counts) != gpus or sum(counts) != naux or max(counts) - min(counts) > 1):
+            raise RuntimeError(f"Missing or imbalanced DF blocks for {naux} rows on {gpus} GPUs: {counts}")
+        return counts
+
     def save(label, samples, **extra):
         row = dict(meta, operation=label, seconds=samples, **extra)
         with open("samples.jsonl", "a") as out:
             print(json.dumps(row, allow_nan=False), file=out)
         print(label, statistics.median(samples), flush=True)
 
-    def stage(label, compute, output, expected):
+    def stage(label, compute, output, expected, **extra):
         samples = []
         for i in range(args.calls + 2):
             start = time.perf_counter()
@@ -144,7 +150,7 @@ def measure(args):
         error = float(np.max(np.abs(value - np.load(path))))
         if error > 1.e-10:
             raise ValueError(f"{label} max absolute error {error}")
-        save(label, samples, max_abs=error, workers=expected)
+        save(label, samples, max_abs=error, workers=expected, **extra)
 
     for method in ("hf", "b3lyp"):
         samples, iterations, energies = [], [], []
@@ -169,8 +175,9 @@ def measure(args):
                 coeff = np.load(coeff_path)
             nbf = wfn.basisset().nbf()
             backend = wfn.jk().name()
+            sizes = df_blocks(wfn.jk(), wfn.get_basisset("DF_BASIS_SCF").nbf()) if gpus else []
             del wfn
-        save(method, samples, energies=energies, iterations=iterations, nbf=nbf, backend=backend)
+        save(method, samples, energies=energies, iterations=iterations, nbf=nbf, backend=backend, df_rows=sizes)
 
     # Timed calls start with the same occupied orbitals from the baseline.
     # Each returns host matrices, so its elapsed time includes the device work.
@@ -209,7 +216,8 @@ def measure(args):
         try:
             jk.C_left_add(occ)
             expected = min(2, gpus) if mode == "GRID_FIT" else gpus
-            stage(label, jk.compute, lambda: [jk.J()[0].np, jk.K()[0].np], expected)
+            sizes = df_blocks(jk, aux.nbf()) if route == "DF" else []
+            stage(label, jk.compute, lambda: [jk.J()[0].np, jk.K()[0].np], expected, df_rows=sizes)
         finally:
             jk.finalize()
     core.clean()

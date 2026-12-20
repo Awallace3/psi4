@@ -81,6 +81,10 @@ def test_fixed_jk(slots, route, mode, cart):
         jk.initialize()
         result = []
         try:
+            if route == "DF":
+                counts = core._cuest_df_block_sizes(jk)
+                assert counts == ([] if limit else [aux.nbf() // slots + (i < aux.nbf() % slots)
+                                                    for i in range(slots)])
             for batch in (coeff[:1], coeff, coeff[1:2]):
                 jk.C_clear()
                 for c in batch:
@@ -104,6 +108,45 @@ def test_fixed_jk(slots, route, mode, cart):
     for actual, expected in zip(run(0), ref):
         for label, got, want in zip(("J", "K"), actual, expected):
             check(label, got, want)
+
+
+@pytest.mark.parametrize("build_j,build_k", [(True, False), (False, True), (True, True)])
+def test_df_auxiliary_blocks(slots, build_j, build_k):
+    # Small tiles force both an incomplete AO staging slab and K contraction tails.
+    mol = psi4.geometry(WATER + "O 3 0 0\nH 3 0.78 0.6\nH 3 -0.78 0.6\n")
+    basis, aux = bases(mol)
+    n, q = basis.nbf(), aux.nbf()
+    psi4.set_options(dict(cuest_df_block_mb=1))
+    select(1, 1)
+    identity = core.Matrix.from_array(np.eye(n))
+    b = core.cuest_mo_integrals(basis, aux, identity, identity).np.copy().reshape(q, n, n)
+    select(0, slots)
+    jk = core.JK.build_JK(basis, aux)
+    jk.set_do_J(build_j)
+    jk.set_do_K(build_k)
+    jk.set_omega_alpha(0.25)
+    jk.initialize()
+    try:
+        counts = core._cuest_df_block_sizes(jk)
+        assert len(counts) == slots and sum(counts) == q and max(counts) - min(counts) <= 1
+        rng = np.random.default_rng(58)
+        for cols in (1, 53, 3):
+            jk.C_clear()
+            left, right = rng.normal(size=(2, n, cols)) / np.sqrt(n)
+            jk.C_left_add(core.Matrix.from_array(left))
+            jk.C_right_add(core.Matrix.from_array(right))
+            jk.compute()
+            assert core._cuest_take_parallel_slots() == slots
+            if build_j:
+                flat = b.reshape(q, -1)
+                j = flat.T @ (flat @ (left @ right.T).ravel())
+                check("blocked_J", jk.J()[0].np, j.reshape(n, n))
+            if build_k:
+                k = np.einsum("qmi,qni->mn", b @ left, b @ right)
+                check("blocked_K", jk.K()[0].np, 0.25 * k)
+    finally:
+        jk.finalize()
+    assert not core._cuest_df_block_sizes(jk)
 
 
 @pytest.mark.parametrize("unrestricted", [False, True])
