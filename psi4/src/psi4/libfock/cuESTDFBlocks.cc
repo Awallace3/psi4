@@ -12,51 +12,48 @@
 #include <limits>
 
 namespace psi {
-namespace {
 
 using cuest_common::ScopedCudaDevice;
 using cuest_common::WorkspacePtr;
 
-// Retain allocations across SCF iterations, including when the number of
-// occupied columns changes between the initial guess and the converged density.
-struct DFBuffer {
-    WorkspacePtr storage;
-    double* data() const { return reinterpret_cast<double*>(storage->deviceBuffer); }
-    double* reserve(size_t elements, int device) {
-        size_t bytes = elements * sizeof(double);
-        if (!storage || storage->deviceBufferSizeInBytes < bytes)
-            storage = cuest_common::allocateWorkspaceSafe({0, bytes}, 0, "cuEST DF block", device);
-        return data();
-    }
-};
-
-struct FreePinned {
-    void operator()(double* p) const noexcept { cudaFreeHost(p); }
-};
-
-struct PinnedMatrix {
-    std::unique_ptr<double, FreePinned> ptr;
-    size_t capacity = 0;
-    double* reserve(size_t elements) {
-        if (elements > capacity) {
-            double* p = nullptr;
-            CHECK_CUDA(cudaHostAlloc(&p, elements * sizeof(double), cudaHostAllocPortable));
-            ptr.reset(p);
-            capacity = elements;
-        }
-        return ptr.get();
-    }
-};
-
-struct DFShard {
-    int first, rows;
-    DFBuffer coulomb, weighted, d, j, k, charges, cl, cr, wl, wr;
-    PinnedMatrix host_j, host_k;
-};
-
-}  // namespace
-
 struct cuESTJK::DFBlocks {
+    // Retain allocations across SCF iterations, including when the number of
+    // occupied columns changes between the initial guess and the converged density.
+    struct DFBuffer {
+        WorkspacePtr storage;
+        double* data() const { return reinterpret_cast<double*>(storage->deviceBuffer); }
+        double* reserve(size_t elements, int device) {
+            size_t bytes = elements * sizeof(double);
+            if (!storage || storage->deviceBufferSizeInBytes < bytes)
+                storage = cuest_common::allocateWorkspaceSafe({0, bytes}, 0, "cuEST DF block", device);
+            return data();
+        }
+    };
+
+    struct FreePinned {
+        void operator()(double* p) const noexcept { cudaFreeHost(p); }
+    };
+
+    struct PinnedMatrix {
+        std::unique_ptr<double, FreePinned> ptr;
+        size_t capacity = 0;
+        double* reserve(size_t elements) {
+            if (elements > capacity) {
+                double* p = nullptr;
+                CHECK_CUDA(cudaHostAlloc(&p, elements * sizeof(double), cudaHostAllocPortable));
+                ptr.reset(p);
+                capacity = elements;
+            }
+            return ptr.get();
+        }
+    };
+
+    struct DFShard {
+        int first, rows;
+        DFBuffer coulomb, weighted, d, j, k, charges, cl, cr, wl, wr;
+        PinnedMatrix host_j, host_k;
+    };
+
     std::vector<DFShard> shards;
     PinnedMatrix density, left, right;
     size_t tile_bytes;
@@ -119,7 +116,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
     if (print_) {
         for (int slot = 0; slot < count; ++slot) {
             const auto& s = blocks->shards[slot];
-            outfile->Printf("    cuEST DF slot %d owns fitted Q [%d, %d) of %d\n", slot, s.first, s.first+s.rows, nq);
+            outfile->Printf("    cuEST DF slot %d owns fitted Q [%d, %d) of %d\n", slot, s.first, s.first + s.rows, nq);
         }
     }
     blocks_ = std::move(blocks);
@@ -139,10 +136,10 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
 
     // Identity coefficients expose fitted B[Q,mu,nu] via cuEST's public MO API.
     // Split the left AO dimension so the producer need never hold a full tensor.
-    std::vector<double> identity(n*n);
-    for (size_t i = 0; i < n; ++i) identity[i*n+i] = 1.0;
+    std::vector<double> identity(n * n);
+    for (size_t i = 0; i < n; ++i) identity[i * n + i] = 1.0;
     DFBuffer coeff, stage;
-    double* id = coeff.reserve(n*n, src.device_id);
+    double* id = coeff.reserve(n * n, src.device_id);
     CHECK_CUDA(cudaMemcpy(id, identity.data(), pitch, cudaMemcpyHostToDevice));
     double* out = stage.reserve(naux * width * n, src.device_id);
     cuestDFMOIntegralsComputeParameters_t params{};
@@ -159,19 +156,19 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
         const uint64_t rows = std::min<size_t>(width, n - mu);
         cuestWorkspaceDescriptor_t desc{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(src.cuest, plan, params, &variable, &desc,
-                                                            1, &rows, &n, id + mu*n, id, out));
+                                                            1, &rows, &n, id + mu * n, id, out));
         if (!scratch || desc.deviceBufferSizeInBytes > scratch->deviceBufferSizeInBytes ||
             desc.hostBufferSizeInBytes > scratch->hostBufferSizeInBytes) {
             scratch.reset();
             scratch = cuest_common::allocateWorkspaceSafe(desc);
         }
         CHECK_CUEST(cuestDFMOIntegralsCompute(src.cuest, plan, params, &variable, scratch.get(),
-                                               1, &rows, &n, id + mu*n, id, out));
+                                               1, &rows, &n, id + mu * n, id, out));
         const size_t bytes = rows * n * sizeof(double);
         for (size_t i = 0; i < shards.size(); ++i) {
             auto& s = shards[i];
             const int dest = cuest_common::device_context(i).device_id;
-            auto* dst = (weighted ? s.weighted : s.coulomb).data() + mu*n;
+            auto* dst = (weighted ? s.weighted : s.coulomb).data() + mu * n;
             auto* from = out + s.first * rows * n;
             if (dest == src.device_id) {
                 CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, from, bytes, bytes, s.rows,
@@ -197,7 +194,7 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
     const int dev = ctx.device_id;
     ScopedCudaDevice guard(dev);
     auto& s = shards[slot];
-    const int n = nao, nn = n*n;
+    const int n = nao, nn = n * n;
     const double one = 1.0, zero = 0.0;
     const size_t bytes = sizeof(double) * nn;
     auto upload = [&](DFBuffer& buffer, const double* host, size_t elements) {
@@ -230,7 +227,7 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
         double* wr = symmetric ? wl : s.wr.reserve(tile * nc, dev);
         for (int q = 0; q < s.rows; q += tile) {
             const int batch = std::min(tile, s.rows - q);
-            const auto* b = (s.weighted.storage ? s.weighted : s.coulomb).data() + size_t(q)*nn;
+            const auto* b = (s.weighted.storage ? s.weighted : s.coulomb).data() + size_t(q) * nn;
             // One GEMM per fitted row. Psi4 C[mu,i] is row-major. W[Q,i,nu]
             // is contiguous, so a single GEMM can sum over both Q and i.
             auto transform = [&](const double* c, double* w) {
@@ -241,7 +238,7 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
             if (!symmetric) transform(cr, wr);
             // Transpose the product for the row-major K output. Only K carries
             // the exchange fraction. Range-separated B already includes it.
-            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, n, n, batch*occ,
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, n, n, batch * occ,
                                      &exchange_scale, wr, n, wl, n, q ? &one : &zero, k, n));
         }
     }
@@ -254,8 +251,11 @@ void cuESTJK::DFBlocks::finish(double* j, double* k) {
         ScopedCudaDevice guard(ctx.device_id);
         CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
         auto reduce = [&](double* dst, const double* src) {
-            if (!slot) std::copy_n(src, nao*nao, dst);
-            else for (int i = 0; i < nao*nao; ++i) dst[i] += src[i];
+            if (!slot) {
+                std::copy_n(src, nao * nao, dst);
+            } else {
+                for (int i = 0; i < nao * nao; ++i) dst[i] += src[i];
+            }
         };
         if (j) reduce(j, shards[slot].host_j.ptr.get());
         if (k) reduce(k, shards[slot].host_k.ptr.get());
@@ -267,10 +267,10 @@ void cuESTJK::compute_df_blocks() {
     const size_t n = b.nao;
     for (size_t i = 0; i < D_ao_.size(); ++i) {
         const int occ = C_left_ao_[i]->ncol();
-        if (do_J_) std::copy_n(D_ao_[i]->get_pointer(), n*n, b.density.reserve(n*n));
+        if (do_J_) std::copy_n(D_ao_[i]->get_pointer(), n * n, b.density.reserve(n * n));
         if (do_K_ && occ) {
-            std::copy_n(C_left_ao_[i]->get_pointer(), n*occ, b.left.reserve(n*occ));
-            if (!lr_symmetric_) std::copy_n(C_right_ao_[i]->get_pointer(), n*occ, b.right.reserve(n*occ));
+            std::copy_n(C_left_ao_[i]->get_pointer(), n * occ, b.left.reserve(n * occ));
+            if (!lr_symmetric_) std::copy_n(C_right_ao_[i]->get_pointer(), n * occ, b.right.reserve(n * occ));
         }
         try {
             for (size_t slot = 0; slot < b.shards.size(); ++slot)

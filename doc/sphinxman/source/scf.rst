@@ -790,6 +790,42 @@ The Cholesky-decomposition algorithm, ``SCF_TYPE = CD``, has no on-disk counterp
 ``SCF_SUBTYPE = AUTO`` and ``SCF_SUBTYPE = INCORE``, while ``SCF_SUBTYPE = OUT_OF_CORE`` (and any other
 ``SCF_SUBTYPE``) throws an exception. Use ``SCF_TYPE = DISK_DF`` if an out-of-core algorithm is needed.
 
+To distribute density-fitted Coulomb and exchange across two CUDA devices
+with cuEST, use the following settings.
+
+.. code-block:: text
+
+    set {
+        scf_type        DF
+        use_cuest       true
+        cuest_num_gpus  2
+    }
+
+``CUEST_NUM_GPUS`` caps the number of visible devices with compute capability
+8.0 or higher. The default of zero selects all eligible devices. Set it to
+one to use the single-device cuEST routines.
+
+For multi-GPU DF-J/DF-K, one device fits the three-index tensor with the
+complete auxiliary metric. Each device retains a disjoint range of fitted
+auxiliary rows across SCF iterations. It contracts those rows with the full
+density for J and the occupied coefficients for K. |PSIfour| sums the partial
+matrices on the host in device order. The contractions use double precision.
+Range-separated exchange uses separate operator-weighted factors alongside
+the unweighted Coulomb factors.
+
+Each dense factor needs eight bytes per auxiliary row and ordered pair of
+orbital basis functions. If these factors would occupy more than half of
+the available memory on a device, the builder falls back to screened cuEST
+plans with occupied-orbital partitioning for exchange. The output reports
+the row ranges or the fallback. ``CUEST_DF_BLOCK_MB`` controls the target
+size in MiB of temporary transformation tiles. Zero selects automatic sizing.
+This setting excludes persistent factors and SDK scratch space. A gradient
+can also require a cached plan on the first device.
+
+Initialization and transfers can outweigh the savings in repeated builds.
+When evaluating performance, compare full SCF times at the same CPU thread
+count as well as the cost of repeated J/K builds.
+
 To use grid exchange with cuEST (SDK 0.3 or newer), select both the algorithm
 and its provider. For example::
 
