@@ -41,7 +41,7 @@ struct DFPlan : Operation {
     void compute(bool, cuestWorkspace_t*, const double*, double*) override;
 };
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange,
-                                double condition = 1.0e-12);
+                                double condition = 1.0e-12, bool integral_direct = false);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
 void configure_math(Options&);

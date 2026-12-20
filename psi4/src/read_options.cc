@@ -173,6 +173,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_bool("USE_CUEST", false);
     /*- Maximum number of cuEST GPU devices. Zero uses all visible GPUs with compute capability 8.0 or higher. -*/
     options.add_int("CUEST_NUM_GPUS", 0);
+    /*- Target size in MiB for multi-GPU DF transformation tiles. Zero chooses
+    automatically. At least one row is processed. The persistent fitted tensor
+    and cuEST scratch are separate from this target. !expert -*/
+    options.add_int("CUEST_DF_BLOCK_MB", 0);
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries) -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/

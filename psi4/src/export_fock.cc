@@ -30,6 +30,7 @@
 
 #ifdef USING_cuEST
 #include "psi4/lib3index/cuESTMOInts.h"
+#include "psi4/libfock/cuESTJK.h"
 #endif
 #include "psi4/libfock/jk.h"
 #include "psi4/libfock/soscf.h"
@@ -52,6 +53,10 @@ void export_fock(py::module &m) {
 #ifdef USING_cuEST
     m.def("cuest_device_count", [] { return cuest_common::active_device_count(Process::environment.options); },
           "Initialize cuEST and return the number of active slots after applying CUEST_NUM_GPUS.");
+    m.def("_cuest_df_block_sizes", [](const JK& jk) {
+        const auto* df = dynamic_cast<const cuESTJK*>(&jk);
+        return df ? df->df_block_sizes() : std::vector<int>{};
+    });
     m.def("_cuest_take_parallel_slots", [] { return std::exchange(cuest_common::last_parallel_slots, 0); });
     m.def("cuest_mo_integrals", [](std::shared_ptr<BasisSet> basis, std::shared_ptr<BasisSet> aux,
                                    const Matrix& left, const Matrix& right) {

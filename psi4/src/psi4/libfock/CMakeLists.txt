@@ -26,6 +26,7 @@ list(APPEND sources
   soscf.cc
   v.cc
   wrapper.cc
+  cuESTDFBlocks.cc
   )
 
 psi4_add_module(lib fock sources)

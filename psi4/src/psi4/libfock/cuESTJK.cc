@@ -81,7 +81,7 @@ cuest_split::DFPlan::~DFPlan() {
 
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
-                                                          double condition) {
+                                                          double condition, bool integral_direct) {
     cuest_common::ScopedCudaDevice device(pairs->device_id);
     auto df = std::make_shared<DFPlan>();
     df->pairs = pairs;
@@ -101,8 +101,15 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
     auto primary_basis = pairs->primary->cuest_basis(pairs->slot);
     auto auxiliary_basis = auxiliary->cuest_basis(pairs->slot);
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
-    cuestDFIntPlanParameters_t dfint_params;
+    cuestDFIntPlanParameters_t dfint_params{};
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
+    auto release = [](void* p) { cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, p); };
+    std::unique_ptr<void, decltype(release)> guard(dfint_params, release);
+    if (integral_direct) {
+        const int32_t direct = 1;
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+            CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct, sizeof(direct)));
+    }
 
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
     double exchange_fraction = exchange.alpha;
@@ -151,13 +158,10 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
                                                    dfint_params, &persistent, &temporary, nullptr));
 
     df->workspace = cuest_common::allocateWorkspace(&persistent);
-    cuestWorkspace_t* temporaryDFIntPlanWorkspace = cuest_common::allocateWorkspace(&temporary);
+    auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
 
     CHECK_CUEST(cuestDFIntPlanCreate(pairs->handle, primary_basis, auxiliary_basis, pairs->list, dfint_params,
-                                     df->workspace, temporaryDFIntPlanWorkspace, &df->plan));
-
-    cuest_common::freeWorkspace(temporaryDFIntPlanWorkspace);
-    CHECK_CUEST(cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, dfint_params));
+                                     df->workspace, scratch.get(), &df->plan));
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&df->params)));
     return df;
 }
@@ -176,6 +180,10 @@ void cuESTJK::preiterations() {
     gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
     const int count = cuest_common::active_device_count(options_);
+    if (count > 1 && !gridk_ && !directj_ && (do_J_ || do_K_)) {
+        cuest_split::configure_math(options_);
+        if (initialize_df_blocks(count)) return;
+    }
     const int shards = std::min(count, primary_->molecule()->natom());
     const bool fit = uses_overlap_fit(options_.get_str("CUEST_K_BUILD"));
     cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
@@ -206,7 +214,18 @@ void cuESTJK::preiterations() {
     cuest_split::configure_math(options_);
 }
 
+cuestDFIntPlan_t cuESTJK::cuest_df_plan() {
+    // cuEST exchange derivatives require a cached plan. Materialize it on
+    // demand so energy-only calculations never replicate the three-index cache.
+    if (blocks_ && df_.empty()) {
+        auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
+        df_.push_back(cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_));
+    }
+    return df_.empty() ? nullptr : df_.front()->plan;
+}
+
 void cuESTJK::destroy_cuest_objects() {
+    blocks_.reset();
     raw_shards_.clear();
     grid_.clear();
     coulomb_.clear();
@@ -304,6 +323,10 @@ void cuESTJK::compute_distributed_df() {
 }
 
 void cuESTJK::compute_JK() {
+    if (blocks_) {
+        compute_df_blocks();
+        return;
+    }
     cuest_split::configure_math(options_);
     if (gridk_) {
         cuest_split::build_distributed(D_ao_, lr_symmetric_, coulomb_, J_ao_, grid_, K_ao_, raw_shards_, bench_);
