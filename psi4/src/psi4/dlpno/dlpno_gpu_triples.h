@@ -48,6 +48,8 @@ class PSIO;
 
 namespace dlpno {
 
+class DlpnoDirectQabStreamer;
+
 struct DlpnoGpuTriplesInitArgs {
     const std::shared_ptr<BasisSet>& basisset;
     const std::shared_ptr<BasisSet>& ribasis;
@@ -125,6 +127,9 @@ struct DlpnoGpuT0Args {
     std::vector<SharedMatrix>& V_iajbkc;
     std::vector<SharedMatrix>& T_iajbkc;
     std::vector<int>& fallback_triplets;  // triplets where batched Cholesky was non-SPD (normally empty)
+
+    // Optional integral-direct qab_-free streamer (Stage 3; nullptr => stored qab_ path).
+    DlpnoDirectQabStreamer* direct_qab_streamer = nullptr;
 };
 
 struct DlpnoGpuTriplesIterArgs {

@@ -28,6 +28,7 @@
 
 #include "dlpno.h"
 #ifdef USING_cuEST
+#include "dlpno_gpu_direct_qab.h"
 #include "dlpno_gpu_triples.h"
 #endif
 #include "sparse.h"
@@ -565,7 +566,8 @@ void DLPNOCCSD_T::estimate_memory() {
 
     outfile->Printf("    (q | i j) integrals    : %.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (q | i a) integrals    : %.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-    outfile->Printf("    (q | a b) integrals    : %.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
+    outfile->Printf("    (q | a b) integrals    : %.3f [GB]%s\n", qab_memory_ * DOUBLES_TO_GB,
+                    direct_qab_ ? " [direct-streamed]" : "");
     outfile->Printf("    W_{ijk}^{abc}          : %.3f [GB]\n", W3_memory * DOUBLES_TO_GB);
     outfile->Printf("    V_{ijk}^{abc}          : %.3f [GB]\n", V3_memory * DOUBLES_TO_GB);
     outfile->Printf("    T_{ijk}^{abc}          : %.3f [GB]\n", T3_memory * DOUBLES_TO_GB);
@@ -609,7 +611,8 @@ void DLPNOCCSD_T::estimate_memory() {
         outfile->Printf("\n  ==> (Updated) DLPNO-(T) Memory Requirements <== \n\n");
         outfile->Printf("    (q | i j) integrals    : %.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
         outfile->Printf("    (q | i a) integrals    : %.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-        outfile->Printf("    (q | a b) integrals    : %.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
+        outfile->Printf("    (q | a b) integrals    : %.3f [GB]%s\n", qab_memory_ * DOUBLES_TO_GB,
+                        direct_qab_ ? " [direct-streamed]" : "");
         outfile->Printf("    W_{ijk}^{abc}          : %.3f [GB]\n", W3_memory * DOUBLES_TO_GB);
         outfile->Printf("    V_{ijk}^{abc}          : %.3f [GB]\n", T3_memory * DOUBLES_TO_GB);
         outfile->Printf("    T_{ijk}^{abc}          : %.3f [GB]\n", V3_memory * DOUBLES_TO_GB);
@@ -679,8 +682,14 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
             V_iajbkc_,
             T_iajbkc_,
             fallback_triplets,
+            direct_qab_ ? direct_qab_streamer_.get() : nullptr,
         };
         E_T0 = gpu_triples_state_->compute_lccsd_t0_gpu(gpu_t0_args);
+        if (direct_qab_ && !fallback_triplets.empty()) {
+            throw PSIEXCEPTION(
+                "DLPNO-CCSD(T): direct_qab mode does not support host qab_ triplet fallback; "
+                "inline LAPACK metric fallback must handle all triplets.");
+        }
         ijk_sorted_by_cost = std::move(fallback_triplets);
     } else
 #endif
@@ -1556,6 +1565,10 @@ double DLPNOCCSD_T::compute_energy() {
 
     print_header();
 
+    if (direct_qab_ && (!options_.get_bool("USE_CUEST") || !options_.get_bool("DLPNO_CUEST_TRIPLES"))) {
+        throw PSIEXCEPTION(
+            "DLPNO-CCSD(T): DLPNO_DIRECT_QAB=True requires USE_CUEST=True and DLPNO_CUEST_TRIPLES=True.");
+    }
     if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_TRIPLES")) {
 #ifdef USING_cuEST
         DlpnoGpuTriplesInitArgs init_args{
@@ -1619,6 +1632,11 @@ double DLPNOCCSD_T::compute_energy() {
     tno_transform(t_cut_tno);
     double E_T0 = compute_lccsd_t0();
     e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
+#ifdef USING_cuEST
+    if (options_.get_bool("T0_APPROXIMATION") && direct_qab_streamer_) {
+        direct_qab_streamer_->release_device();
+    }
+#endif
 
     outfile->Printf("    DLPNO-CCSD(T0) Correlation Energy: %16.12f \n", e_lccsd_ + E_T0 + de_lccsd_t_screened_);
     outfile->Printf("    * DLPNO-CCSD Contribution:         %16.12f \n", e_lccsd_);
@@ -1642,6 +1660,12 @@ double DLPNOCCSD_T::compute_energy() {
         estimate_memory();
 
         double E_T0_crude = compute_lccsd_t0(true);
+#ifdef USING_cuEST
+        // Release direct qab streamer device allocations before iterative (T) begins.
+        if (direct_qab_streamer_) {
+            direct_qab_streamer_->release_device();
+        }
+#endif
         E_T_ = lccsd_t_iterations();
         double dE_T = E_T_ - E_T0_crude;
 
@@ -1670,6 +1694,9 @@ double DLPNOCCSD_T::compute_energy() {
     print_results();
 
 #ifdef USING_cuEST
+    if (direct_qab_streamer_) {
+        direct_qab_streamer_->release_device();
+    }
     gpu_triples_state_.reset();
 #endif
 
