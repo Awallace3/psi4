@@ -701,8 +701,7 @@ DirectQabTilePlan DlpnoDirectQabStreamer::build_tile_plan(int target_tile_u, siz
         const size_t per_u_bytes = static_cast<size_t>(plan.naux) * avg_v_upper * sizeof(double);
         const size_t target_tile_bytes = std::max<size_t>(16ULL << 20, eff_budget / 4);
         const size_t raw_u = std::max<size_t>(1, target_tile_bytes / std::max<size_t>(1, per_u_bytes));
-        tile_u = static_cast<int>(std::min<size_t>(static_cast<size_t>(plan.nbf),
-                                                   std::min<size_t>(384ULL, std::max<size_t>(32ULL, raw_u))));
+        tile_u = static_cast<int>(std::min<size_t>(static_cast<size_t>(plan.nbf), std::min<size_t>(384ULL, raw_u)));
         // Under explicit tight DLPNO_GPU_MEMORY_MB (<= 4 GiB), ensure multi-tile streaming (T >= 4)
         // is exercised even on medium/small test molecules.
         const int cap_mb = impl_->options.get_int("DLPNO_GPU_MEMORY_MB");

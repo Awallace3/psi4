@@ -389,6 +389,7 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno) {
             MIN_TNOS,
             options_.get_double("S_CUT"),
             options_,
+            direct_qab_streamer_ ? direct_qab_streamer_->device_resident_bytes() : 0,
             ijk_to_i_j_k_,
             lmotriplet_to_paos_,
             tno_scale_,
@@ -542,7 +543,8 @@ void DLPNOCCSD_T::estimate_memory() {
     size_t tno_total_memory = 0;
 #pragma omp parallel for reduction(+ : tno_total_memory)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        tno_total_memory += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijk];
+        const size_t nt = static_cast<size_t>(n_tno_[ijk]);
+        tno_total_memory += nt * nt * nt;
     }
 
     // Depending on which intermediates are written to disk, the RAM usage varies

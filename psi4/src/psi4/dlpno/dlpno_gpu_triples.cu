@@ -3320,8 +3320,8 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
         }
 
         if (cache_match) {
-            const size_t work_budget =
-                triples_compute_gpu_budget(args.options, st.static_held_bytes + st.tno_cache_bytes());
+            const size_t work_budget = triples_compute_gpu_budget(
+                args.options, st.static_held_bytes + st.tno_cache_bytes() + args.extra_held_bytes);
 
             size_t exact_tot_x = 0, exact_tot_e = 0;
             std::vector<int> active_triplets;
@@ -3623,7 +3623,8 @@ void DlpnoGpuTriplesState::tno_transform_gpu(DlpnoGpuTnoArgs& args) {
         st.clear_tno_cache();
     }
 
-    const size_t work_budget = triples_compute_gpu_budget(args.options, st.static_held_bytes + st.tno_cache_bytes());
+    const size_t work_budget = triples_compute_gpu_budget(
+        args.options, st.static_held_bytes + st.tno_cache_bytes() + args.extra_held_bytes);
 
     // Populate Step-2 -> Step-3 TNO cache when running Step 2 of full iterative (T).
     double min_tno_scale = 1.0e300;
@@ -5949,6 +5950,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     int ijk;
                     int nt;
                     int act_u;
+                    int act_v;
                     bool has_v;
                     bool contiguous;
                     int q_match_start;
@@ -5976,16 +5978,17 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
 
                         const auto& pao_d = args.riatom_to_paos_ext_dense[c];
                         int act_u = 0;
-                        bool has_v = false;
+                        int act_v = 0;
                         for (int u : paos_s) {
                             if (pao_d[u] < 0) continue;
                             if (h_pao_to_u_tile[u] >= 0) {
                                 ++act_u;
                             } else if (h_pao_to_v_tile[u] >= n_v_diag) {
-                                has_v = true;
+                                ++act_v;
                             }
                         }
                         if (act_u == 0) continue;
+                        const bool has_v = (act_v > 0);
 
                         const auto& sqg = atom_slab_qglob[a_idx];
                         const int nqc = static_cast<int>(sqg.size());
@@ -6022,7 +6025,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             if (!any_q) continue;
                         }
                         atom_cands[a_idx].push_back(
-                            {s, ijk, nt, act_u, has_v, contig, q_match_start, std::move(q_pos), t_pao_mask[ijk]});
+                            {s, ijk, nt, act_u, act_v, has_v, contig, q_match_start, std::move(q_pos), t_pao_mask[ijk]});
                     }
                 }
 
@@ -6174,7 +6177,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             const double c_sep =
                                 roofline_cost(static_cast<double>(cur.u_glob.size()), static_cast<double>(cur.v_glob.size()),
                                               static_cast<double>(cur.N_G)) +
-                                roofline_cost(static_cast<double>(cd.act_u), static_cast<double>(add_v), static_cast<double>(cd.nt));
+                                roofline_cost(static_cast<double>(cd.act_u), static_cast<double>(cd.act_v), static_cast<double>(cd.nt));
                             if (c_merged >= c_sep) break;
                             add_cand(best);
                         }

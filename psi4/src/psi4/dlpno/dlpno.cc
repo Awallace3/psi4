@@ -2297,10 +2297,16 @@ void DLPNO::materialize_host_qia_from_gpu() {
 
 bool DLPNO::direct_qab_decision() {
     const std::string mode = options_.get_str("DLPNO_DIRECT_QAB");
+    const bool triples_ok = (algorithm_ != DLPNOMethod::CCSD_T) || options_.get_bool("DLPNO_CUEST_TRIPLES");
     const bool gpu_df_ok = options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS") &&
-                           options_.get_bool("DLPNO_CUEST_CCSD");
+                           options_.get_bool("DLPNO_CUEST_CCSD") && triples_ok;
     if (!gpu_df_ok) {
         if (mode == "TRUE") {
+            if (algorithm_ == DLPNOMethod::CCSD_T && !options_.get_bool("DLPNO_CUEST_TRIPLES")) {
+                throw PSIEXCEPTION(
+                    "DLPNO_DIRECT_QAB=TRUE with DLPNO-CCSD(T) requires DLPNO_CUEST_TRIPLES=TRUE "
+                    "(CPU triples requires materialized host qab_).");
+            }
             throw PSIEXCEPTION(
                 "DLPNO_DIRECT_QAB=TRUE requires USE_CUEST=TRUE, DLPNO_CUEST_DF_INTS=TRUE, and DLPNO_CUEST_CCSD=TRUE.");
         }

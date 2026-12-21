@@ -744,7 +744,6 @@ struct CcsdMetricFallbackFactor {
     bool is_eig = false;
     std::vector<double> L_padded;   // col-major [A, A] lower triangle when !is_eig
     std::vector<double> J_mhalf;    // col-major symmetric [naux_u, naux_u] when is_eig
-    std::vector<double> J_inv;      // col-major symmetric [naux_u, naux_u] when is_eig
 };
 
 // Inline host LAPACK metric fallback (zero CPU qab_ fallback!).
@@ -791,7 +790,7 @@ inline CcsdMetricFallbackFactor ccsd_solve_metric_host_fallback(
         }
     }
 
-    // Eigen-inverse fallback (J_p^{-1/2} and J_p^{-1}) matching Psi4's Matrix::power(-0.5, 1e-14).
+    // Eigen-inverse fallback (J_p^{-1/2}) matching Psi4's Matrix::power(-0.5, 1e-14).
     out.is_eig = true;
     auto J_mat = std::make_shared<Matrix>("DLPNO pair metric fallback", n, n);
     double** jp = J_mat->pointer();
@@ -807,23 +806,18 @@ inline CcsdMetricFallbackFactor ccsd_solve_metric_host_fallback(
     const double thresh = 1.0e-14 * lam_max;
 
     std::vector<double> U_mhalf(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
-    std::vector<double> U_inv(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
     double** up = U->pointer();
     for (int k = 0; k < n; ++k) {
         const double lam = W->get(k);
         if (lam > thresh && lam > 0.0) {
             const double inv_s = 1.0 / std::sqrt(lam);
-            const double inv_l = 1.0 / lam;
             for (int r = 0; r < n; ++r) {
                 U_mhalf[static_cast<size_t>(r) * static_cast<size_t>(n) + static_cast<size_t>(k)] = up[r][k] * inv_s;
-                U_inv[static_cast<size_t>(r) * static_cast<size_t>(n) + static_cast<size_t>(k)] = up[r][k] * inv_l;
             }
         }
     }
     out.J_mhalf.assign(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
-    out.J_inv.assign(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
     C_DGEMM('N', 'T', n, n, n, 1.0, U_mhalf.data(), n, up[0], n, 0.0, out.J_mhalf.data(), n);
-    C_DGEMM('N', 'T', n, n, n, 1.0, U_inv.data(), n, up[0], n, 0.0, out.J_inv.data(), n);
     return out;
 }
 
@@ -2061,15 +2055,31 @@ void DlpnoGpuCcsdState::t1_ints_device(
                 const size_t io_tot = static_cast<size_t>(sp.naux) * sp.nlmo;
                 const size_t iv_tot = static_cast<size_t>(sp.naux) * sp.npno;
                 if (io_tot > 0) {
-                    std::memcpy(impl_->h_qk_t1_dev.data() + sp.qk_ij_off, i_Qk_ij[sp.ij]->pointer()[0], io_tot * sizeof(double));
+                    if (i_Qk_ij[sp.ij]) {
+                        std::memcpy(impl_->h_qk_t1_dev.data() + sp.qk_ij_off, i_Qk_ij[sp.ij]->pointer()[0], io_tot * sizeof(double));
+                    } else {
+                        std::fill_n(impl_->h_qk_t1_dev.data() + sp.qk_ij_off, io_tot, 0.0);
+                    }
                     if (sp.off_diag) {
-                        std::memcpy(impl_->h_qk_t1_dev.data() + sp.qk_ji_off, i_Qk_ij[sp.ji]->pointer()[0], io_tot * sizeof(double));
+                        if (i_Qk_ij[sp.ji]) {
+                            std::memcpy(impl_->h_qk_t1_dev.data() + sp.qk_ji_off, i_Qk_ij[sp.ji]->pointer()[0], io_tot * sizeof(double));
+                        } else {
+                            std::fill_n(impl_->h_qk_t1_dev.data() + sp.qk_ji_off, io_tot, 0.0);
+                        }
                     }
                 }
                 if (iv_tot > 0) {
-                    std::memcpy(impl_->h_qa_t1_dev.data() + sp.qa_ij_off, i_Qa_ij[sp.ij]->pointer()[0], iv_tot * sizeof(double));
+                    if (i_Qa_ij[sp.ij]) {
+                        std::memcpy(impl_->h_qa_t1_dev.data() + sp.qa_ij_off, i_Qa_ij[sp.ij]->pointer()[0], iv_tot * sizeof(double));
+                    } else {
+                        std::fill_n(impl_->h_qa_t1_dev.data() + sp.qa_ij_off, iv_tot, 0.0);
+                    }
                     if (sp.off_diag) {
-                        std::memcpy(impl_->h_qa_t1_dev.data() + sp.qa_ji_off, i_Qa_ij[sp.ji]->pointer()[0], iv_tot * sizeof(double));
+                        if (i_Qa_ij[sp.ji]) {
+                            std::memcpy(impl_->h_qa_t1_dev.data() + sp.qa_ji_off, i_Qa_ij[sp.ji]->pointer()[0], iv_tot * sizeof(double));
+                        } else {
+                            std::fill_n(impl_->h_qa_t1_dev.data() + sp.qa_ji_off, iv_tot, 0.0);
+                        }
                     }
                 }
                 continue;
@@ -2711,7 +2721,8 @@ void DlpnoGpuCcsdState::fused_q_terms_streamed_device(
 
     for (size_t si = 0; si < ns; ++si) {
         const auto& sp = impl_->strong_pairs[si];
-        if (sp.naux == 0 || (sp.nlmo == 0 && sp.npno == 0)) continue;
+        // A strong pair with npno == 0 has zero-sized R_ij/Fkc/Fab/Fai/KA and its beta is never read.
+        if (sp.naux == 0 || sp.npno == 0) continue;
         active_sp.push_back(static_cast<int>(si));
 
         const size_t ov_row = static_cast<size_t>(sp.nlmo) * static_cast<size_t>(sp.npno);
@@ -2890,21 +2901,37 @@ void DlpnoGpuCcsdState::fused_q_terms_streamed_device(
 
             // Stage pinned inputs and enqueue async H2D on dedicated q_copy_stream.
             if (io_el > 0) {
-                std::memcpy(impl_->h_qk_db[slot].get(), i_Qk_ij[sp.ij]->pointer()[q0], io_el * sizeof(double));
+                if (i_Qk_ij[sp.ij]) {
+                    std::memcpy(impl_->h_qk_db[slot].get(), i_Qk_ij[sp.ij]->pointer()[q0], io_el * sizeof(double));
+                } else {
+                    std::fill_n(impl_->h_qk_db[slot].get(), io_el, 0.0);
+                }
                 CHECK_CUDA(cudaMemcpyAsync(impl_->d_qk_db[slot].get(), impl_->h_qk_db[slot].get(),
                                            io_el * sizeof(double), cudaMemcpyHostToDevice, impl_->q_copy_stream));
                 if (sp.off_diag) {
-                    std::memcpy(impl_->h_qk_ji_db[slot].get(), i_Qk_ij[sp.ji]->pointer()[q0], io_el * sizeof(double));
+                    if (i_Qk_ij[sp.ji]) {
+                        std::memcpy(impl_->h_qk_ji_db[slot].get(), i_Qk_ij[sp.ji]->pointer()[q0], io_el * sizeof(double));
+                    } else {
+                        std::fill_n(impl_->h_qk_ji_db[slot].get(), io_el, 0.0);
+                    }
                     CHECK_CUDA(cudaMemcpyAsync(impl_->d_qk_ji_db[slot].get(), impl_->h_qk_ji_db[slot].get(),
                                                io_el * sizeof(double), cudaMemcpyHostToDevice, impl_->q_copy_stream));
                 }
             }
             if (iv_el > 0) {
-                std::memcpy(impl_->h_qa_db[slot].get(), i_Qa_ij[sp.ij]->pointer()[q0], iv_el * sizeof(double));
+                if (i_Qa_ij[sp.ij]) {
+                    std::memcpy(impl_->h_qa_db[slot].get(), i_Qa_ij[sp.ij]->pointer()[q0], iv_el * sizeof(double));
+                } else {
+                    std::fill_n(impl_->h_qa_db[slot].get(), iv_el, 0.0);
+                }
                 CHECK_CUDA(cudaMemcpyAsync(impl_->d_qa_db[slot].get(), impl_->h_qa_db[slot].get(),
                                            iv_el * sizeof(double), cudaMemcpyHostToDevice, impl_->q_copy_stream));
                 if (sp.off_diag) {
-                    std::memcpy(impl_->h_qa_ji_db[slot].get(), i_Qa_ij[sp.ji]->pointer()[q0], iv_el * sizeof(double));
+                    if (i_Qa_ij[sp.ji]) {
+                        std::memcpy(impl_->h_qa_ji_db[slot].get(), i_Qa_ij[sp.ji]->pointer()[q0], iv_el * sizeof(double));
+                    } else {
+                        std::fill_n(impl_->h_qa_ji_db[slot].get(), iv_el, 0.0);
+                    }
                     CHECK_CUDA(cudaMemcpyAsync(impl_->d_qa_ji_db[slot].get(), impl_->h_qa_ji_db[slot].get(),
                                                iv_el * sizeof(double), cudaMemcpyHostToDevice, impl_->q_copy_stream));
                 }
@@ -3974,7 +4001,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
     }
 
-    const size_t rem_after_q_raw = rem_after_static - (q_resident ? q_store_bytes : 0);
+    const size_t q_used_bytes = q_resident ? q_store_bytes : 0;
+    const size_t rem_after_q_raw = (rem_after_static > q_used_bytes) ? (rem_after_static - q_used_bytes) : 0;
     const bool ints_resident =
         (st.tot_ov_ints + st.tot_ivvv_ints + st.tot_nonproj_ints > 0) &&
         (ints_total_bytes <= rem_after_q_raw / 3) &&
@@ -4127,7 +4155,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             sizeof(double);
     }
 
-    const size_t rem_after_q = rem_after_q_raw - (ints_resident ? ints_total_bytes : 0);
+    const size_t ints_used_stored = ints_resident ? ints_total_bytes : 0;
+    const size_t rem_after_q = (rem_after_q_raw > ints_used_stored) ? (rem_after_q_raw - ints_used_stored) : 0;
     // Decouple qij+qia (df_oq_on_gpu) from qab (df_ab_on_gpu): even when huge qab does not fit on GPU
     // (or in direct mode where qab is absent), keep qij+qia GPU-resident whenever they fit cleanly.
     const size_t min_df_work_bytes =
@@ -4292,8 +4321,9 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 q_host_cap_bytes =
                     std::min(static_cast<size_t>(0.45 * static_cast<double>(host_mem)), free_after_df);
             }
-            q_tier = (host_q_bytes > 0 && host_q_bytes > q_host_cap_bytes) ? QStateTier::NvmeSpill
-                                                                           : QStateTier::HostFlatPacked;
+            q_tier = (host_q_bytes > 0 && (args.force_q_nvme_spill || host_q_bytes > q_host_cap_bytes))
+                         ? QStateTier::NvmeSpill
+                         : QStateTier::HostFlatPacked;
         }
     }
     const std::string spill_dir = args.options.get_str("DLPNO_Q_SPILL_DIR");
@@ -4902,6 +4932,14 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                     args.J_ijmb[ji] = args.J_ijmb[ij];
                     args.L_mibj[ji] = std::make_shared<Matrix>(nlmo_u, npno_u);
                     args.K_ivvv[ji] = std::make_shared<Matrix>(npno_u, npno_u * npno_u);
+                }
+                if (is_strong && !q_resident) {
+                    args.i_Qk_ij[ij] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                    args.i_Qa_ij[ij] = std::make_shared<Matrix>(naux_u, npno_u);
+                    if (off_diag) {
+                        args.i_Qk_ij[ji] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                        args.i_Qa_ij[ji] = std::make_shared<Matrix>(naux_u, npno_u);
+                    }
                 }
                 continue;
             }
@@ -6188,7 +6226,8 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
         }
     }
 
-    const size_t rem_after_q_raw = rem_after_static - (q_resident ? q_store_bytes : 0);
+    const size_t q_used_bytes = q_resident ? q_store_bytes : 0;
+    const size_t rem_after_q_raw = (rem_after_static > q_used_bytes) ? (rem_after_static - q_used_bytes) : 0;
     const bool ints_resident =
         (st.tot_ov_ints + st.tot_ivvv_ints + st.tot_nonproj_ints > 0) &&
         (ints_total_bytes <= rem_after_q_raw / 3) &&
@@ -6267,8 +6306,9 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
                 q_host_cap_bytes =
                     std::min(static_cast<size_t>(0.45 * static_cast<double>(host_mem)), free_after_df);
             }
-            q_tier = (host_q_bytes > 0 && host_q_bytes > q_host_cap_bytes) ? QStateTier::NvmeSpill
-                                                                           : QStateTier::HostFlatPacked;
+            q_tier = (host_q_bytes > 0 && (args.force_q_nvme_spill || host_q_bytes > q_host_cap_bytes))
+                         ? QStateTier::NvmeSpill
+                         : QStateTier::HostFlatPacked;
         }
     }
     st.q_store.init(qstore_descs, q_tier, st.q_pack_tri, args.options.get_str("DLPNO_Q_SPILL_DIR"),
@@ -6323,7 +6363,8 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
     }
     const size_t c_store_bytes = tot_c_elems * sizeof(double);
 
-    const size_t rem_after_q = rem_after_q_raw - (ints_resident ? ints_total_bytes : 0);
+    const size_t ints_used_direct = ints_resident ? ints_total_bytes : 0;
+    const size_t rem_after_q = (rem_after_q_raw > ints_used_direct) ? (rem_after_q_raw - ints_used_direct) : 0;
     const bool c_on_gpu = (tot_c_elems > 0) && (c_store_bytes <= rem_after_q / 3) &&
                           (rem_after_q > c_store_bytes + std::min<size_t>(128ULL << 20, rem_after_q / 4));
     CcsdGpuBuf<double> d_C_store;
@@ -6600,6 +6641,14 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
                             args.J_ijmb[ji] = args.J_ijmb[ij];
                             args.L_mibj[ji] = std::make_shared<Matrix>(nlmo_u, npno_u);
                             args.K_ivvv[ji] = std::make_shared<Matrix>(npno_u, npno_u * npno_u);
+                        }
+                    }
+                    if (is_strong && !q_resident) {
+                        args.i_Qk_ij[ij] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                        args.i_Qa_ij[ij] = std::make_shared<Matrix>(naux_u, npno_u);
+                        if (off_diag) {
+                            args.i_Qk_ij[ji] = std::make_shared<Matrix>(naux_u, nlmo_u);
+                            args.i_Qa_ij[ji] = std::make_shared<Matrix>(naux_u, npno_u);
                         }
                     }
                     continue;
@@ -7988,29 +8037,84 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
     auto on_tile_end = [&](int t) {
         if (end_at_tile[t].empty()) return;
 
-        // Collect completed strong pairs for batched Cholesky -> L_p^{-1} B_vv_raw -> DlpnoQStateStore::put_qab.
-        std::vector<int> done_strong;
+        // Collect completed strong pairs, partitioning Cholesky (Phase-1 L_p^{-1}) vs
+        // eigen-inverse (Phase-1 J_p^{-1/2}) pairs so auxiliary metric bases always match Phase 1
+        // and we skip redundant GPU potrf for pairs already using J_p^{-1/2}.
+        std::vector<int> done_chol;
+        std::vector<int> done_eig;
         for (int u : end_at_tile[t]) {
             const int ij = unique_pairs[u];
             const int i = args.ij_to_i_j[ij].first;
             const int j = args.ij_to_i_j[ij].second;
-            if (args.i_j_to_ij_strong[i][j] != -1) done_strong.push_back(u);
+            if (args.i_j_to_ij_strong[i][j] != -1) {
+                if (eig_fb_flag[u] != 0) {
+                    done_eig.push_back(u);
+                } else {
+                    done_chol.push_back(u);
+                }
+            }
         }
 
-        if (!done_strong.empty()) {
-            std::sort(done_strong.begin(), done_strong.end(), [&](int a, int b) {
+        auto unpack_bvv_tri = [&](int u, int naux_u, int npno_u, size_t tot_vv) {
+            auto& ab = active_bufs[u];
+            const double* d_tri_ptr = nullptr;
+            if (ab.bvv_on_gpu) {
+                d_tri_ptr = ab.d_bvv_tri.get();
+            } else {
+                ensure_sync(d_bvv_tri_tmp, ab.h_bvv_tri.size(), "CCSD p2 upload bvv_tri");
+                CHECK_CUDA(cudaMemcpyAsync(d_bvv_tri_tmp.get(), ab.h_bvv_tri.data(),
+                                           ab.h_bvv_tri.size() * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
+                d_tri_ptr = d_bvv_tri_tmp.get();
+            }
+            ensure_sync(d_bvv_full, tot_vv, "CCSD p2 d_bvv_full");
+            dlpno_unpack_sym_qab_device(naux_u, npno_u, d_tri_ptr, d_bvv_full.get(), stream_handle);
+        };
+
+        auto store_and_release_bvv = [&](int u, int ij, int sidx, int naux_u, size_t vv_row, size_t tot_vv,
+                                         const double* d_qab_src) {
+            auto& ab = active_bufs[u];
+            if (!args.write_qab_pno) {
+                st.q_store.put_qab_from_device(sidx, d_qab_src, stream_handle);
+            } else {
+                h_bvv_psio.ensure(tot_vv, "CCSD p2 h_bvv_psio");
+                CHECK_CUDA(cudaMemcpyAsync(h_bvv_psio.get(), d_qab_src, tot_vv * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream_handle));
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                std::stringstream toc_entry;
+                toc_entry << "QAB (PNO) " << ij;
+                auto q_vv_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(vv_row));
+                DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_vv_mat->pointer()[0], h_bvv_psio.get(), tot_vv);
+                q_vv_mat->save(args.psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
+            }
+
+            // Sync before freeing ab.d_bvv_tri so unpack kernel has finished reading it.
+            if (ab.bvv_on_gpu) {
+                CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                active_bvv_gpu_bytes -= ab.d_bvv_tri.capacity() * sizeof(double);
+                ab.d_bvv_tri.reset();
+                ab.bvv_on_gpu = false;
+            } else {
+                ab.h_bvv_tri.clear();
+                ab.h_bvv_tri.shrink_to_fit();
+            }
+            eig_fb_Jmhalf[u].clear();
+            eig_fb_Jmhalf[u].shrink_to_fit();
+        };
+
+        if (!done_chol.empty()) {
+            std::sort(done_chol.begin(), done_chol.end(), [&](int a, int b) {
                 return args.lmopair_to_ribfs[unique_pairs[a]].size() < args.lmopair_to_ribfs[unique_pairs[b]].size();
             });
             const size_t fin_L_cap = std::max<size_t>(8ULL << 20, p2_scratch_budget / 2);
             size_t fp = 0;
-            while (fp < done_strong.size()) {
-                const int nf = static_cast<int>(args.lmopair_to_ribfs[unique_pairs[done_strong[fp]]].size());
+            while (fp < done_chol.size()) {
+                const int nf = static_cast<int>(args.lmopair_to_ribfs[unique_pairs[done_chol[fp]]].size());
                 const int Af = ccsd_quantize_dim(std::max(1, nf));
                 size_t fe = fp + 1;
                 int A = Af;
-                while (fe < done_strong.size()) {
+                while (fe < done_chol.size()) {
                     const int Bt = static_cast<int>(fe - fp + 1);
-                    const int At = ccsd_quantize_dim(std::max(1, static_cast<int>(args.lmopair_to_ribfs[unique_pairs[done_strong[fe]]].size())));
+                    const int At = ccsd_quantize_dim(std::max(1, static_cast<int>(args.lmopair_to_ribfs[unique_pairs[done_chol[fe]]].size())));
                     if (Bt > 64) break;
                     if (Bt > 8 && At > (Af * 9) / 8) break;
                     if (static_cast<size_t>(Bt) * static_cast<size_t>(At) * static_cast<size_t>(At) * sizeof(double) > fin_L_cap) break;
@@ -8023,7 +8127,7 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
                 std::vector<CcsdMetricPairSpan> h_sp(B);
                 std::vector<int> h_ribfs;
                 for (int b = 0; b < B; ++b) {
-                    const auto& ribfs = args.lmopair_to_ribfs[unique_pairs[done_strong[fp + b]]];
+                    const auto& ribfs = args.lmopair_to_ribfs[unique_pairs[done_chol[fp + b]]];
                     h_sp[b] = {static_cast<int>(h_ribfs.size()), static_cast<int>(ribfs.size())};
                     h_ribfs.insert(h_ribfs.end(), ribfs.begin(), ribfs.end());
                 }
@@ -8057,91 +8161,65 @@ std::vector<int> compute_pno_integrals_direct_gpu_impl(
                 }
 
                 for (int b = 0; b < B; ++b) {
-                    const int u = done_strong[fp + b];
+                    const int u = done_chol[fp + b];
                     const int ij = unique_pairs[u];
                     const int sidx = st.pair_to_strong_idx[ij];
                     const int naux_u = static_cast<int>(args.lmopair_to_ribfs[ij].size());
                     const int npno_u = args.n_pno[ij];
                     const size_t vv_row = static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u);
                     const size_t tot_vv = static_cast<size_t>(naux_u) * vv_row;
-                    auto& ab = active_bufs[u];
 
-                    const double* d_tri_ptr = nullptr;
-                    if (ab.bvv_on_gpu) {
-                        d_tri_ptr = ab.d_bvv_tri.get();
-                    } else {
-                        ensure_sync(d_bvv_tri_tmp, ab.h_bvv_tri.size(), "CCSD p2 upload bvv_tri");
-                        CHECK_CUDA(cudaMemcpyAsync(d_bvv_tri_tmp.get(), ab.h_bvv_tri.data(),
-                                                   ab.h_bvv_tri.size() * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-                        d_tri_ptr = d_bvv_tri_tmp.get();
-                    }
-                    ensure_sync(d_bvv_full, tot_vv, "CCSD p2 d_bvv_full");
-                    dlpno_unpack_sym_qab_device(naux_u, npno_u, d_tri_ptr, d_bvv_full.get(), stream_handle);
+                    unpack_bvv_tri(u, naux_u, npno_u, tot_vv);
 
                     double* d_L_u = d_L_fin.get() + static_cast<size_t>(b) * aa_stride;
-                    bool use_eig = (eig_fb_flag[u] != 0);
-                    if (!use_eig && h_info[b] != 0) {
+                    if (h_info[b] != 0) {
                         if (force_potrf_fb == 0) ++potrf_fallbacks;
-                        auto fb = ccsd_solve_metric_host_fallback(args.lmopair_to_ribfs[ij], args.full_metric, A, force_potrf_fb);
-                        if (!fb.is_eig) {
-                            CHECK_CUDA(cudaMemcpyAsync(d_L_u, fb.L_padded.data(), aa_stride * sizeof(double),
-                                                       cudaMemcpyHostToDevice, stream_handle));
-                        } else {
-                            use_eig = true;
-                            eig_fb_flag[u] = 1;
-                            eig_fb_Jmhalf[u] = std::move(fb.J_mhalf);
+                        auto fb = ccsd_solve_metric_host_fallback(args.lmopair_to_ribfs[ij], args.full_metric, A,
+                                                                  force_potrf_fb == 1 ? 1 : 0);
+                        if (fb.is_eig) {
+                            throw PSIEXCEPTION(
+                                "DLPNO Direct CCSD Phase 2: auxiliary metric Cholesky failed on host for pair " +
+                                std::to_string(ij) +
+                                " after Phase 1 succeeded with L^{-1}; refusing to mix L^{-1} (Qma) and J^{-1/2} (Qab).");
                         }
-                    }
-
-                    if (!use_eig) {
-                        CHECK_CUBLAS(cublasDtrsm(
-                            cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
-                            static_cast<int>(vv_row), naux_u, &one, d_L_u, A, d_bvv_full.get(), static_cast<int>(vv_row)));
-                    } else {
-                        const size_t n2 = static_cast<size_t>(naux_u) * static_cast<size_t>(naux_u);
-                        ensure_sync(d_J_eig_op, n2, "CCSD p2 d_J_eig_op");
-                        ensure_sync(d_eig_tmp, tot_vv, "CCSD p2 d_eig_tmp");
-                        CHECK_CUDA(cudaMemcpyAsync(d_J_eig_op.get(), eig_fb_Jmhalf[u].data(), n2 * sizeof(double),
+                        CHECK_CUDA(cudaMemcpyAsync(d_L_u, fb.L_padded.data(), aa_stride * sizeof(double),
                                                    cudaMemcpyHostToDevice, stream_handle));
-                        CHECK_CUBLAS(cublasDgemm(
-                            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                            static_cast<int>(vv_row), naux_u, naux_u, &one,
-                            d_bvv_full.get(), static_cast<int>(vv_row), d_J_eig_op.get(), naux_u,
-                            &zero, d_eig_tmp.get(), static_cast<int>(vv_row)));
-                        CHECK_CUDA(cudaMemcpyAsync(d_bvv_full.get(), d_eig_tmp.get(), tot_vv * sizeof(double),
-                                                   cudaMemcpyDeviceToDevice, stream_handle));
                     }
 
-                    if (!args.write_qab_pno) {
-                        st.q_store.put_qab_from_device(sidx, d_bvv_full.get(), stream_handle);
-                    } else {
-                        h_bvv_psio.ensure(tot_vv, "CCSD p2 h_bvv_psio");
-                        CHECK_CUDA(cudaMemcpyAsync(h_bvv_psio.get(), d_bvv_full.get(), tot_vv * sizeof(double),
-                                                   cudaMemcpyDeviceToHost, stream_handle));
-                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                        std::stringstream toc_entry;
-                        toc_entry << "QAB (PNO) " << ij;
-                        auto q_vv_mat = std::make_shared<Matrix>(toc_entry.str(), naux_u, static_cast<int>(vv_row));
-                        DlpnoGpuCcsdState::Impl::parallel_memcpy_doubles(q_vv_mat->pointer()[0], h_bvv_psio.get(), tot_vv);
-                        q_vv_mat->save(args.psio, PSIF_DLPNO_QAB_PNO, psi::Matrix::ThreeIndexLowerTriangle);
-                    }
-
-                    // Sync before freeing ab.d_bvv_tri so unpack kernel has finished reading it.
-                    if (ab.bvv_on_gpu) {
-                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                        active_bvv_gpu_bytes -= ab.d_bvv_tri.capacity() * sizeof(double);
-                        ab.d_bvv_tri.reset();
-                        ab.bvv_on_gpu = false;
-                    } else {
-                        ab.h_bvv_tri.clear();
-                        ab.h_bvv_tri.shrink_to_fit();
-                    }
-                    eig_fb_Jmhalf[u].clear();
-                    eig_fb_Jmhalf[u].shrink_to_fit();
+                    CHECK_CUBLAS(cublasDtrsm(
+                        cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        static_cast<int>(vv_row), naux_u, &one, d_L_u, A, d_bvv_full.get(), static_cast<int>(vv_row)));
+                    store_and_release_bvv(u, ij, sidx, naux_u, vv_row, tot_vv, d_bvv_full.get());
                 }
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 fp = fe;
             }
+        }
+
+        if (!done_eig.empty()) {
+            for (int u : done_eig) {
+                const int ij = unique_pairs[u];
+                const int sidx = st.pair_to_strong_idx[ij];
+                const int naux_u = static_cast<int>(args.lmopair_to_ribfs[ij].size());
+                const int npno_u = args.n_pno[ij];
+                const size_t vv_row = static_cast<size_t>(npno_u) * static_cast<size_t>(npno_u);
+                const size_t tot_vv = static_cast<size_t>(naux_u) * vv_row;
+                const size_t n2 = static_cast<size_t>(naux_u) * static_cast<size_t>(naux_u);
+
+                unpack_bvv_tri(u, naux_u, npno_u, tot_vv);
+
+                ensure_sync(d_J_eig_op, n2, "CCSD p2 d_J_eig_op");
+                ensure_sync(d_eig_tmp, tot_vv, "CCSD p2 d_eig_tmp");
+                CHECK_CUDA(cudaMemcpyAsync(d_J_eig_op.get(), eig_fb_Jmhalf[u].data(), n2 * sizeof(double),
+                                           cudaMemcpyHostToDevice, stream_handle));
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    static_cast<int>(vv_row), naux_u, naux_u, &one,
+                    d_bvv_full.get(), static_cast<int>(vv_row), d_J_eig_op.get(), naux_u,
+                    &zero, d_eig_tmp.get(), static_cast<int>(vv_row)));
+                store_and_release_bvv(u, ij, sidx, naux_u, vv_row, tot_vv, d_eig_tmp.get());
+            }
+            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
         }
 
         // Materialize !ints_resident K_ivvv / J_ikac to host and release all completed pair active slots.

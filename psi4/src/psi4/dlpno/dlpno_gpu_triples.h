@@ -87,6 +87,7 @@ struct DlpnoGpuTnoArgs {
     int min_tnos;
     double s_cut;
     Options& options;
+    size_t extra_held_bytes = 0;
 
     const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k;
     const std::vector<std::vector<int>>& lmotriplet_to_paos;

@@ -390,6 +390,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool write_qia_pno_;
     /// Write (Q_ij | a_ij b_ij) integrals to disk?
     bool write_qab_pno_;
+    /// Force Tier-3 NVMe binary spill in DlpnoQStateStore when estimate_memory() exceeds host RAM budget?
+    bool force_q_nvme_spill_ = false;
 
     /// PNO overlap integrals
     std::vector<std::vector<SharedMatrix>> S_pno_ij_kj_; ///< pno overlaps

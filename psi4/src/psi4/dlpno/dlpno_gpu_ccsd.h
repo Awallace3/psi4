@@ -84,6 +84,7 @@ struct DlpnoGpuCcsdIntArgs {
     bool write_qab_pno;
     std::shared_ptr<PSIO> psio;
     size_t host_memory_bytes;
+    bool force_q_nvme_spill;
     DlpnoDirectQabStreamer* direct_qab_streamer;
 
     // Outputs

@@ -737,9 +737,11 @@ void DLPNOCCSD::estimate_memory() {
         const int npno_ij = n_pno_[ij];
         const bool is_strong_pair = i_j_to_ij_strong_[i][j] != -1;
         
-        ov += 3 * nlmo_ij * npno_ij; // 3 cases over all pairs
-        vv += 6 * npno_ij * npno_ij; // 6 cases over all pairs
-        vvv += npno_ij * npno_ij * npno_ij; // 1 case over all pairs
+        const size_t nlmo_sz = static_cast<size_t>(nlmo_ij);
+        const size_t npno_sz = static_cast<size_t>(npno_ij);
+        ov += 3ULL * nlmo_sz * npno_sz; // 3 cases over all pairs
+        vv += 6ULL * npno_sz * npno_sz; // 6 cases over all pairs
+        vvv += npno_sz * npno_sz * npno_sz; // 1 case over all pairs
 
         // Tensors of the other types are only computed over strong pairs
         if (is_strong_pair) {
@@ -799,6 +801,7 @@ void DLPNOCCSD::estimate_memory() {
 
     low_memory_overlap_ = options_.get_bool("LOW_MEMORY_OVERLAP");
     if (low_memory_overlap_) pno_overlap_memory = low_overlap_memory;
+    force_q_nvme_spill_ = false;
 
     write_qia_pno_ = options_.get_bool("WRITE_QIA_PNO");
     if (write_qia_pno_) qov = 0;
@@ -1003,6 +1006,7 @@ void DLPNOCCSD::estimate_memory() {
         host_qov = 0L;
         host_qvv = 0L;
         gpu_q_nvme_spill_est = true;
+        force_q_nvme_spill_ = true;
         memory_changed = true;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
@@ -2060,6 +2064,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
             X_pno_, e_pno_, n_pno_, K_iajb_,
             options_, write_qia_pno_, write_qab_pno_, psio_, static_cast<size_t>(std::max<long int>(0, memory_)),
+            force_q_nvme_spill_,
             direct_qab_ ? direct_qab_streamer_.get() : nullptr,
             K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
             J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
