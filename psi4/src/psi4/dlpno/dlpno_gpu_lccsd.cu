@@ -3783,7 +3783,7 @@ bool solve_lccsd_gpu(DlpnoGpuLccsdArgs& args) {
         "\n    cuEST GPU-Resident LCCSD summary (%d iters, Q=%s, ints=%s, S_pno=%.1f MiB (%s%s), fixed=%.1f MiB, edge_scr=%.1f MiB, bf_chunks=%zu, bf_graph=%s):\n"
         "      setup=%.3fs, Q_terms=%.3fs, fock+Fkj+R1=%.3fs, gamma+delta=%.3fs, BF=%.3fs, CDEG=%.3fs, upd+diis+E=%.3fs, final_d2h=%.3fs\n\n",
         iteration - 1,
-        q_resident ? "GPU-resident" : "host/disk-streamed (fused-db)",
+        args.state.q_tier_label(),
         use_dev_ints ? "zero-copy" : "uploaded",
         static_cast<double>(tot_ovl * sizeof(double)) / (1024.0 * 1024.0),
         use_dev_ovl ? "zero-copy" : "uploaded",

@@ -2860,6 +2860,14 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("DLPNO_CUEST_TRIPLES", true);
         /*- Optional GPU device memory cap in MiB for DLPNO cuEST stages (0 = auto from cudaMemGetInfo) -*/
         options.add_int("DLPNO_GPU_MEMORY_MB", 0);
+        /*- Stream (Q|ab) 3-center integrals directly on GPU without materializing host qab_ (AUTO, TRUE, or FALSE) -*/
+        options.add_str("DLPNO_DIRECT_QAB", "AUTO", "AUTO TRUE FALSE");
+        /*- Store strong-pair (Q_{ij}|a_{ij} b_{ij}) as symmetric packed lower triangle across GPU/host/NVMe tiers -*/
+        options.add_bool("DLPNO_PACK_QAB_TRI", true);
+        /*- Maximum host RAM in GiB for strong-pair Q-state before spilling to NVMe binary file (0.0 = auto) -*/
+        options.add_double("DLPNO_Q_HOST_MAX_GB", 0.0);
+        /*- Directory for Tier-3 NVMe binary spill of strong-pair Q-state (empty = $PSI_SCRATCH / $TMPDIR / /tmp) -*/
+        options.add_str("DLPNO_Q_SPILL_DIR", "");
 
         /*- SUBSECTION DOI Grid Options -*/
 

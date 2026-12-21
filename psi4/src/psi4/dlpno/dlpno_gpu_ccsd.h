@@ -81,6 +81,7 @@ struct DlpnoGpuCcsdIntArgs {
     bool write_qia_pno;
     bool write_qab_pno;
     std::shared_ptr<PSIO> psio;
+    size_t host_memory_bytes;
 
     // Outputs
     std::vector<SharedMatrix>& K_mibj;
@@ -143,6 +144,8 @@ class DlpnoGpuCcsdState {
     DlpnoGpuCcsdState& operator=(const DlpnoGpuCcsdState&) = delete;
 
     bool q_resident() const noexcept;
+    bool q_pack_tri() const noexcept;
+    const char* q_tier_label() const noexcept;
     size_t q_resident_bytes() const noexcept;
     size_t q_work_bytes() const noexcept;
     void release() noexcept;

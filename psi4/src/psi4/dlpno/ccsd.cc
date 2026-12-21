@@ -707,7 +707,7 @@ void DLPNOCCSD::estimate_memory() {
         } // end if
     } // end ij
 
-    size_t oo = 0, ov = 0, vv = 0, vv_non_proj = 0, vvv = 0, qo = 0, qv = 0, qov = 0, qvv = 0;
+    size_t oo = 0, ov = 0, vv = 0, vv_non_proj = 0, vvv = 0, qo = 0, qv = 0, qov = 0, qvv = 0, qvv_tri = 0;
 
     // oo => n_lmo_pairs * (nlmo_{ij}, nlmo_{ij})-like quantities: \beta_{ij}^{kl} (1 case over strong pairs, restricted indexing)
 
@@ -727,7 +727,7 @@ void DLPNOCCSD::estimate_memory() {
     // qov => B^{Q_{ij}}_{k_{ij} a_{ij}} (1 case over strong pairs, restricted indexing)
     // qvv => B^{Q_{ij}}_{a_{ij} b_{ij}} (1 case over strong pairs, restricted indexing)
 
-#pragma omp parallel for schedule(dynamic) reduction(+ : oo, ov, vv, vv_non_proj, vvv, qo, qv, qov, qvv)
+#pragma omp parallel for schedule(dynamic) reduction(+ : oo, ov, vv, vv_non_proj, vvv, qo, qv, qov, qvv, qvv_tri)
     for (int ij = 0; ij < n_lmo_pairs; ij++) {
         auto &[i, j] = ij_to_i_j_[ij];
 
@@ -759,6 +759,8 @@ void DLPNOCCSD::estimate_memory() {
                 vv += 2 * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 2 cases over strong pairs, restricted indexing
                 qov += static_cast<size_t>(naux_ij) * static_cast<size_t>(nlmo_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
                 qvv += static_cast<size_t>(naux_ij) * static_cast<size_t>(npno_ij) * static_cast<size_t>(npno_ij); // 1 case over strong pairs, restricted indexing
+                qvv_tri += static_cast<size_t>(naux_ij) *
+                           ((static_cast<size_t>(npno_ij) * (static_cast<size_t>(npno_ij) + 1ULL)) / 2ULL);
             } // end if
 
         } // end if
@@ -801,7 +803,10 @@ void DLPNOCCSD::estimate_memory() {
     if (write_qia_pno_) qov = 0;
 
     write_qab_pno_ = options_.get_bool("WRITE_QAB_PNO");
-    if (write_qab_pno_) qvv = 0;
+    if (write_qab_pno_) {
+        qvv = 0;
+        qvv_tri = 0;
+    }
 
 // Thread and OMP Parallel info
     int nthreads = 1;
@@ -814,6 +819,8 @@ void DLPNOCCSD::estimate_memory() {
 
     bool use_gpu_ccsd = false;
     bool gpu_q_resident_est = false;
+    bool gpu_q_pack_tri_est = false;
+    bool gpu_q_nvme_spill_est = false;
     bool gpu_ints_resident_est = false;
     bool gpu_ovl_resident_est = false;
     size_t host_ov = ov, host_vv_non_proj = vv_non_proj, host_vvv = vvv;
@@ -824,6 +831,10 @@ void DLPNOCCSD::estimate_memory() {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_CCSD")) {
         use_gpu_ccsd = true;
+        gpu_q_pack_tri_est = options_.get_bool("DLPNO_PACK_QAB_TRI");
+        const size_t qvv_stored = gpu_q_pack_tri_est ? qvv_tri : qvv;
+        host_qvv = qvv_stored;
+
         const size_t gpu_budget = dlpno_gpu_ccsd_avail_budget(options_, 0);
         const size_t naux_global = static_cast<size_t>(ribasis_->nbf());
         size_t x_elems_u = 0;
@@ -834,11 +845,19 @@ void DLPNOCCSD::estimate_memory() {
         }
         const size_t static_gpu_bytes = (naux_global * naux_global + x_elems_u) * sizeof(double);
         const size_t rem_after_static = (gpu_budget > static_gpu_bytes) ? (gpu_budget - static_gpu_bytes) : 0;
-        const size_t gpu_q_bytes = (qov + qvv + 2 * (qo + qv)) * sizeof(double);
+        const size_t gpu_q_bytes = (qov + qvv_stored + 2 * (qo + qv)) * sizeof(double);
         gpu_q_resident_est =
             !write_qia_pno_ && !write_qab_pno_ &&
             (gpu_q_bytes <= rem_after_static / 2) &&
             (rem_after_static > gpu_q_bytes + std::min<size_t>(64ULL << 20, rem_after_static / 4));
+        if (const char* force_tier = std::getenv("PSI4_DLPNO_FORCE_Q_TIER"); force_tier && force_tier[0] != '\0') {
+            std::string ft(force_tier);
+            if (ft == "host" || ft == "nvme" || ft == "offload") {
+                gpu_q_resident_est = false;
+            } else if (ft == "gpu" && !write_qia_pno_ && !write_qab_pno_) {
+                gpu_q_resident_est = true;
+            }
+        }
 
         const size_t rem_after_q_raw =
             (rem_after_static > (gpu_q_resident_est ? gpu_q_bytes : 0))
@@ -862,6 +881,29 @@ void DLPNOCCSD::estimate_memory() {
             host_qv = 0;
             host_qov = 0;
             host_qvv = 0;
+        } else if (!write_qia_pno_ && !write_qab_pno_ && (host_qov + host_qvv) > 0) {
+            const size_t q_host_bytes = (host_qov + host_qvv) * sizeof(double);
+            const double q_host_max_gb = options_.get_double("DLPNO_Q_HOST_MAX_GB");
+            size_t q_host_cap_bytes = 0;
+            if (q_host_max_gb > 0.0) {
+                q_host_cap_bytes = static_cast<size_t>(q_host_max_gb * 1024.0 * 1024.0 * 1024.0);
+            } else {
+                const size_t df_host_bytes = total_df_memory * sizeof(double);
+                const size_t safety_margin = static_cast<size_t>(0.15 * static_cast<double>(memory_));
+                const size_t free_after_df =
+                    (memory_ > df_host_bytes + safety_margin) ? (memory_ - df_host_bytes - safety_margin) : 0;
+                q_host_cap_bytes =
+                    std::min(static_cast<size_t>(0.45 * static_cast<double>(memory_)), free_after_df);
+            }
+            bool force_nvme = false;
+            if (const char* force_tier = std::getenv("PSI4_DLPNO_FORCE_Q_TIER"); force_tier && force_tier[0] != '\0') {
+                if (std::string(force_tier) == "nvme") force_nvme = true;
+            }
+            if (force_nvme || q_host_bytes > q_host_cap_bytes) {
+                gpu_q_nvme_spill_est = true;
+                host_qov = 0;
+                host_qvv = 0;
+            }
         }
         if (gpu_ints_resident_est) {
             host_ov = 0;
@@ -871,8 +913,8 @@ void DLPNOCCSD::estimate_memory() {
         if (gpu_ovl_resident_est) {
             host_ovl_memory = 0;
         }
-        // GPU integral & LCCSD stages use GPU scratch + <=64 MiB pinned host staging (not nthreads * thread_buffer).
-        host_eri_buf = 8ULL << 20;
+        // GPU integral & LCCSD stages use GPU scratch + <=128 MiB pinned host staging (not nthreads * thread_buffer).
+        host_eri_buf = 16ULL << 20;
         host_iter_buf = 0;
     }
 #endif
@@ -907,9 +949,14 @@ void DLPNOCCSD::estimate_memory() {
     outfile->Printf("    (Q_{ij} | a_{ij} i)           : %8.3f [GB]%s\n", qv * DOUBLES_TO_GB,
                     gpu_q_resident_est ? " [GPU-resident]" : "");
     outfile->Printf("    (Q_{ij} | m_{ij} a_{ij})      : %8.3f [GB]%s\n", qov * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
-    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n", qvv * DOUBLES_TO_GB,
-                    gpu_q_resident_est ? " [GPU-resident]" : "");
+                    gpu_q_resident_est ? " [GPU-resident]" : (gpu_q_nvme_spill_est ? " [NVMe-spill]" : ""));
+    outfile->Printf("    (Q_{ij} | a_{ij} b_{ij})      : %8.3f [GB]%s\n\n",
+                    (gpu_q_pack_tri_est ? qvv_tri : qvv) * DOUBLES_TO_GB,
+                    gpu_q_resident_est
+                        ? (gpu_q_pack_tri_est ? " [GPU-resident, packed-tri]" : " [GPU-resident]")
+                        : (gpu_q_nvme_spill_est
+                               ? (gpu_q_pack_tri_est ? " [NVMe-spill, packed-tri]" : " [NVMe-spill]")
+                               : (gpu_q_pack_tri_est ? " [packed-tri]" : "")));
 
     outfile->Printf("    *** Maximum ERI buffer space of %.3f [GB] per pair, over %d threads...\n\n", thread_buffer_a * DOUBLES_TO_GB, nthreads);
 
@@ -940,6 +987,21 @@ void DLPNOCCSD::estimate_memory() {
         low_memory_overlap_ = true;
         memory_changed = true;
         pno_overlap_memory = low_overlap_memory;
+        outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
+    }
+
+    if (toggle_memory_ && use_gpu_ccsd && !gpu_q_resident_est && !gpu_q_nvme_spill_est && !write_qia_pno_ &&
+        !write_qab_pno_ && (host_qov + host_qvv) > 0 &&
+        std::max(memory_ccsd, memory_integrals) * sizeof(double) > 0.9 * memory_) {
+        outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
+        outfile->Printf("    Enabling DlpnoQStateStore Tier-3 NVMe binary spill for strong-pair Qma + Qab...\n");
+
+        memory_ccsd -= (host_qov + host_qvv);
+        memory_integrals -= (host_qov + host_qvv);
+        host_qov = 0L;
+        host_qvv = 0L;
+        gpu_q_nvme_spill_est = true;
+        memory_changed = true;
         outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", std::max(memory_ccsd, memory_integrals) * DOUBLES_TO_GB);
     }
 
@@ -1994,7 +2056,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             ij_to_i_j_, i_j_to_ij_, ij_to_ji_, i_j_to_ij_strong_,
             lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
             X_pno_, e_pno_, n_pno_, K_iajb_,
-            options_, write_qia_pno_, write_qab_pno_, psio_,
+            options_, write_qia_pno_, write_qab_pno_, psio_, static_cast<size_t>(std::max<long int>(0, memory_)),
             K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
             J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
             Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_
