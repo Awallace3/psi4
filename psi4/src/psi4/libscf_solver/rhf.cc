@@ -63,8 +63,10 @@
 #endif
 
 #include "rhf.h"
-#include "cpscf_gemm.h"
 #include "cpscf_exchange.h"
+#ifdef USING_cuEST
+#include "psi4/libfock/cuest_response_profile.h"
+#endif
 
 #ifdef USING_BrianQC
 
@@ -450,7 +452,13 @@ std::vector<SharedMatrix> RHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
             Cv = Cvir_so;
         }
 
-        ret.push_back(cpscf::onel(options_, Co, Cv, F, x_vec[i]));
+        auto tmp1 = linalg::triplet(Co, F, Co, true, false, false);
+        auto result = linalg::doublet(tmp1, x_vec[i], false, false);
+
+        auto tmp2 = linalg::triplet(x_vec[i], Cv, F, false, true, false);
+        result->gemm(false, false, -1.0, tmp2, Cv, 1.0);
+
+        ret.push_back(result);
     }
 
     return ret;
@@ -510,7 +518,7 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
         }
 
         Cl.push_back(Co);
-        SharedMatrix R = cpscf::doublet(options_, Cv, x_vec[i], false, true);
+        SharedMatrix R = linalg::doublet(Cv, x_vec[i], false, true);
         R->scale(-1.0);
         Cr.push_back(R);
     }
@@ -536,7 +544,7 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
         } else {
             std::vector<SharedMatrix> Dx;
             for (size_t i = 0; i < x_vec.size(); i++) {
-                Dx.push_back(cpscf::doublet(options_, Cl[i], Cr[i], false, true));
+                Dx.push_back(linalg::doublet(Cl[i], Cr[i], false, true));
                 Vx.push_back(std::make_shared<Matrix>("Vx Temp", Dx[i]->rowspi(), Dx[i]->colspi(), Dx[i]->symmetry()));
             }
             potential_->compute_Vx_full(Dx, Vx, singlet);
@@ -547,7 +555,7 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
     for (const auto& pert : external_cpscf_perturbations_) {
         if (print_ > 1) outfile->Printf("Adding external CPSCF contribution %s.\n", pert.first.c_str());
         for (size_t i = 0; i < x_vec.size(); i++) {
-            auto Dx = cpscf::doublet(options_, Cl[i], Cr[i], false, true);
+            auto Dx = linalg::doublet(Cl[i], Cr[i], false, true);
             V_ext_pert.push_back(pert.second(Dx));
         }
     }
@@ -645,9 +653,9 @@ std::vector<SharedMatrix> RHF::twoel_Hx_full(std::vector<SharedMatrix> x_vec, bo
     } else if (return_basis == "MO") {
         for (size_t i = 0; i < ret.size(); i++) {
             if (c1_input_[ret_input[i]]) {
-                ret[i] = cpscf::triplet(options_, Cocc_ao, ret[i], Cvir_ao, true, false, false);
+                ret[i] = linalg::triplet(Cocc_ao, ret[i], Cvir_ao, true, false, false);
             } else {
-                ret[i] = cpscf::triplet(options_, Cocc_so, ret[i], Cvir_so, true, false, false);
+                ret[i] = linalg::triplet(Cocc_so, ret[i], Cvir_so, true, false, false);
             }
         }
     } else {

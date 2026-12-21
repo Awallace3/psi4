@@ -27,8 +27,10 @@
  */
 
 #include "uhf.h"
-#include "cpscf_gemm.h"
 #include "cpscf_exchange.h"
+#ifdef USING_cuEST
+#include "psi4/libfock/cuest_response_profile.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -520,10 +522,22 @@ std::vector<SharedMatrix> UHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
             Cbv = Cbvir_so;
         }
         // Alpha
-        ret.push_back(cpscf::onel(options_, Cao, Cav, Fa, x_vec[2 * i]));
+        SharedMatrix tmp1 = linalg::triplet(Cao, Fa, Cao, true, false, false);
+        SharedMatrix result = linalg::doublet(tmp1, x_vec[2 * i], false, false);
+
+        SharedMatrix tmp2 = linalg::triplet(x_vec[2 * i], Cav, Fa, false, true, false);
+        result->gemm(false, false, -1.0, tmp2, Cav, 1.0);
+
+        ret.push_back(result);
 
         // Beta
-        ret.push_back(cpscf::onel(options_, Cbo, Cbv, Fb, x_vec[2 * i + 1]));
+        tmp1 = linalg::triplet(Cbo, Fb, Cbo, true, false, false);
+        result = linalg::doublet(tmp1, x_vec[2 * i + 1], false, false);
+
+        tmp2 = linalg::triplet(x_vec[2 * i + 1], Cbv, Fb, false, true, false);
+        result->gemm(false, false, -1.0, tmp2, Cbv, 1.0);
+
+        ret.push_back(result);
     }
 
     return ret;
@@ -596,7 +610,7 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
 
         Cl.push_back(Cao);
 
-        SharedMatrix R = cpscf::doublet(options_, Cav, x_vec[2 * i], false, true);
+        SharedMatrix R = linalg::doublet(Cav, x_vec[2 * i], false, true);
         R->scale(-1.0);
         Cr.push_back(R);
     }
@@ -618,7 +632,7 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
         }
         Cl.push_back(Cbo);
 
-        SharedMatrix R = cpscf::doublet(options_, Cbv, x_vec[2 * i + 1], false, true);
+        SharedMatrix R = linalg::doublet(Cbv, x_vec[2 * i + 1], false, true);
         R->scale(-1.0);
         Cr.push_back(R);
     }
@@ -650,8 +664,8 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
         std::vector<SharedMatrix> Dx;
         // Gotta reorder the wizardry
         for (size_t i = 0; i < nvecs; i++) {
-            auto Dx_a = cpscf::doublet(options_, Cl[i], Cr[i], false, true);
-            auto Dx_b = cpscf::doublet(options_, Cl[nvecs + i], Cr[nvecs + i], false, true);
+            auto Dx_a = linalg::doublet(Cl[i], Cr[i], false, true);
+            auto Dx_b = linalg::doublet(Cl[nvecs + i], Cr[nvecs + i], false, true);
             Vx.push_back(std::make_shared<Matrix>("Vax temp", Dx_a->rowspi(), Dx_a->colspi(), Dx_a->symmetry()));
             Vx.push_back(std::make_shared<Matrix>("Vbx temp", Dx_b->rowspi(), Dx_b->colspi(), Dx_b->symmetry()));
             Dx.push_back(Dx_a);
@@ -664,8 +678,8 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
     for (const auto& pert : external_cpscf_perturbations_) {
         if (print_ > 1) outfile->Printf("Adding external CPSCF contribution %s.\n", pert.first.c_str());
         for (size_t i = 0; i < nvecs; i++) {
-            auto Dx_a = cpscf::doublet(options_, Cl[i], Cr[i], false, true);
-            auto Dx_b = cpscf::doublet(options_, Cl[nvecs + i], Cr[nvecs + i], false, true);
+            auto Dx_a = linalg::doublet(Cl[i], Cr[i], false, true);
+            auto Dx_b = linalg::doublet(Cl[nvecs + i], Cr[nvecs + i], false, true);
             V_ext_pert.push_back(pert.second(Dx_a));
             V_ext_pert.push_back(pert.second(Dx_b));
         }
@@ -787,11 +801,11 @@ std::vector<SharedMatrix> UHF::twoel_Hx(std::vector<SharedMatrix> x_vec, bool co
             const auto input = ret_input[i];
             const bool alpha_spin = input % 2 == 0;
             if (c1_input_[input]) {
-                ret[i] = cpscf::triplet(options_, alpha_spin ? Caocc_ao : Cbocc_ao, ret[i],
-                                       alpha_spin ? Cavir_ao : Cbvir_ao, true, false, false);
+                ret[i] = linalg::triplet(alpha_spin ? Caocc_ao : Cbocc_ao, ret[i],
+                                         alpha_spin ? Cavir_ao : Cbvir_ao, true, false, false);
             } else {
-                ret[i] = cpscf::triplet(options_, alpha_spin ? Caocc_so : Cbocc_so, ret[i],
-                                       alpha_spin ? Cavir_so : Cbvir_so, true, false, false);
+                ret[i] = linalg::triplet(alpha_spin ? Caocc_so : Cbocc_so, ret[i],
+                                         alpha_spin ? Cavir_so : Cbvir_so, true, false, false);
             }
         }
     } else {

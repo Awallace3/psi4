@@ -33,7 +33,6 @@
 #include <functional>
 #include <set>
 #include "psi4/libscf_solver/rhf.h"
-#include "psi4/libscf_solver/cpscf_gemm.h"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -5670,7 +5669,7 @@ void FISAPT::felst() {
         with_orbital_jk(fragment_plan_, primary_, auxiliary, options_, doubles_,
                         false, [&](JK& jk) {
             visit_orbital_jk(jk, from_a ? L0A : L0B, nullptr, [&](int i, SharedMatrix j) {
-                auto jl = scf::cpscf::doublet(options_, j, target, false, false);
+                auto jl = linalg::doublet(j, target, false, false);
                 for (int k = 0; k < target->ncol(); ++k) {
                     double e = C_DDOT(nn, &target->pointer()[0][k], target->ncol(), &jl->pointer()[0][k], target->ncol());
                     Elst10_3->set(from_a ? i : k, from_a ? k : i, e);
@@ -5725,7 +5724,7 @@ void FISAPT::felst() {
         if (ZAp[A] == 0.0) continue;
         build_potential(Vtemp2, ZAp[A], A);
         std::shared_ptr<Matrix> Vbb =
-            scf::cpscf::triplet(options_, L0B, Vtemp2, L0B, true, false, false);
+            linalg::triplet(L0B, Vtemp2, L0B, true, false, false);
         double** Vbbp = Vbb->pointer();
         for (int b = 0; b < nb; b++) {
             double E = 2.0 * Vbbp[b][b];
@@ -5752,7 +5751,7 @@ void FISAPT::felst() {
         if (ZBp[B] == 0.0) continue;
         build_potential(Vtemp2, ZBp[B], B);
         std::shared_ptr<Matrix> Vaa =
-            scf::cpscf::triplet(options_, L0A, Vtemp2, L0A, true, false, false);
+            linalg::triplet(L0A, Vtemp2, L0A, true, false, false);
         double** Vaap = Vaa->pointer();
         for (int a = 0; a < na; a++) {
             double E = 2.0 * Vaap[a][a];
@@ -5914,8 +5913,8 @@ void FISAPT::fexch() {
     auto E_exch3 = std::make_shared<Matrix>("E_exch [a <x-x> b]", na, nb);
     double** E_exch3p = E_exch3->pointer();
 
-    auto b_proj = scf::cpscf::doublet(options_, CvirA, Sbr, false, true);
-    auto a_proj = scf::cpscf::doublet(options_, CvirB, Sas, false, true);
+    auto b_proj = linalg::doublet(CvirA, Sbr, false, true);
+    auto a_proj = linalg::doublet(CvirB, Sas, false, true);
 #ifdef USING_cuEST
     if (!dfh_->is_initialized() && options_.get_str("FISAPT_FSAPT_INTEGRAL_ALGORITHM") != "CUEST_JK") {
         outfile->Printf("    F-SAPT exchange: tiled cuEST DFMO orbital-pair dots\n");
@@ -5939,7 +5938,7 @@ void FISAPT::fexch() {
         with_orbital_jk(fragment_plan_, primary_, reference_->get_basisset("DF_BASIS_SCF"), options_, doubles_,
                         true, [&](JK& jk) {
             visit_orbital_jk(jk, from_a ? LoccA : b_proj, from_a ? a_proj : LoccB, [&](int i, SharedMatrix k) {
-                auto kr = scf::cpscf::doublet(options_, k, target_r, false, false);
+                auto kr = linalg::doublet(k, target_r, false, false);
                 for (int j = 0; j < target_l->ncol(); ++j) {
                     double value = C_DDOT(target_l->nrow(), &target_l->pointer()[0][j], target_l->ncol(),
                                           &kr->pointer()[0][j], kr->ncol());
@@ -6107,7 +6106,7 @@ void FISAPT::find() {
                 SharedMatrix term = zero;
                 if (double charge = charges->get(i)) {
                     build_potential(ao, charge, i);
-                    term = scf::cpscf::triplet(options_, occ, ao, vir, true, false, false);
+                    term = linalg::triplet(occ, ao, vir, true, false, false);
                 }
                 dfh_->write_disk_tensor(tensor, term, {i, i + 1});
             }
@@ -6123,7 +6122,7 @@ void FISAPT::find() {
             auto write_sources = [&](const char* tensor, size_t offset, const SharedMatrix& source,
                                      const SharedMatrix& occ, const SharedMatrix& vir) {
                 visit_orbital_jk(jk, source, nullptr, [&](int i, SharedMatrix j) {
-                    auto esp = scf::cpscf::triplet(options_, occ, j, vir, true, false, false);
+                    auto esp = linalg::triplet(occ, j, vir, true, false, false);
                     esp->scale(2.0);
                     dfh_->write_disk_tensor(tensor, esp, {offset + i, offset + i + 1});
                 });

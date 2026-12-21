@@ -30,7 +30,32 @@ import numpy as np
 
 from psi4 import core
 
+from ...p4util.exceptions import ValidationError
 from . import empirical_dispersion
+
+
+def _sapt_dispersion_parameters(disp_label, functional, mode):
+    """Return the QCEngine name and level for a monomer functional and summation rule."""
+    from qcengine.programs.empirical_dispersion_resources import dashcoeff
+
+    functional = functional.lower()
+    if mode == f"g{disp_label.lower()}_supermolecular":
+        # Grimme's functional-specific model, not a SAPT refit.
+        return functional, "d4bjeeqatm" if disp_label == "D4" else "d3bj2b"
+    if mode not in ("intermolecular", "supermolecular"):
+        raise ValidationError(f"Unsupported SAPT {disp_label} summation rule: {mode}")
+
+    suffix = "(i)" if mode == "intermolecular" else "(s)"
+    level = "d4bjeeqtwo" if disp_label == "D4" else "d3mbj2b"
+    if functional == "hf":
+        # The legacy two-body HF record is not a SAPT0-D4 fit. In particular,
+        # do not fall back to the old unsuffixed SAPT0 record for (S).
+        name = "sapt0-d4" + suffix if disp_label == "D4" else "hf"
+    else:
+        name = f"sapt({functional}){suffix}"
+    if name not in dashcoeff[level]["definitions"]:
+        raise ValidationError(f"{name.upper()} requires a QCEngine version with the {name.upper()} two-body fit.")
+    return name, level
 
 
 def _sapt_dft_dispersion_interaction_energy(
@@ -43,11 +68,8 @@ def _sapt_dft_dispersion_interaction_energy(
     data: dict[str, object],
     *,
     disp_label: str,
-    gd_type: str,
     supermolecular_text: str,
     gd_supermolecular_text: str,
-    two_body_level_hint: str,
-    atm_level_hint: str,
 ) -> dict[str, object]:
     """Compute SAPT(DFT) empirical dispersion interaction terms.
 
@@ -62,23 +84,17 @@ def _sapt_dft_dispersion_interaction_energy(
     dimer_wfn : core.Wavefunction
         Dimer wavefunction object used to store/read pairwise variables.
     functional_name : str
-        Dispersion parameter lookup key (usually functional name).
+        Monomer functional, or HF for SAPT0.
     d_type : str
         Dispersion mode selector (e.g., ``supermolecular``).
     data : dict[str, object]
         Result dictionary updated in place.
     disp_label : str
         Label prefix for output keys (e.g., ``D3`` or ``D4``).
-    gd_type : str
-        Selector value for Grimme ATM-enabled supermolecular mode.
     supermolecular_text : str
         Header text for the regular supermolecular branch.
     gd_supermolecular_text : str
-        Header text for the ATM-enabled supermolecular branch.
-    two_body_level_hint : str
-        Dispersion level hint for two-body-only calculations.
-    atm_level_hint : str
-        Dispersion level hint for ATM-enabled calculations.
+        Header text for the standard Grimme supermolecular branch.
 
     Returns
     -------
@@ -91,18 +107,16 @@ def _sapt_dft_dispersion_interaction_energy(
     else:
         modified_disp_params = None
 
-    if d_type == "supermolecular":
-        core.print_out(
-            "         "
-            + supermolecular_text.center(58)
-            + "\n\n"
-        )
-        _disp_functor = empirical_dispersion.EmpiricalDispersion(
-            name_hint=functional_name,
-            level_hint=two_body_level_hint,
-            param_tweaks=modified_disp_params,
-            save_pairwise_disp=True,
-        )
+    name, level = _sapt_dispersion_parameters(disp_label, functional_name, d_type)
+    _disp_functor = empirical_dispersion.EmpiricalDispersion(
+        name_hint=name,
+        level_hint=level,
+        param_tweaks=modified_disp_params,
+        save_pairwise_disp=True,
+    )
+    if d_type != "intermolecular":
+        header = supermolecular_text if d_type == "supermolecular" else gd_supermolecular_text
+        core.print_out("         " + header.center(58) + "\n\n")
         dimer_disp = _disp_functor.compute_energy(sapt_dimer, dimer_wfn)
         monA_disp = _disp_functor.compute_energy(monomerA)
         monB_disp = _disp_functor.compute_energy(monomerB)
@@ -111,16 +125,9 @@ def _sapt_dft_dispersion_interaction_energy(
         data[f"{disp_label} MONOMER B"] = monB_disp
         data[f"{disp_label} IE"] = dimer_disp - monA_disp - monB_disp
         data['FSAPT_EMPIRICAL_DISP'] = dimer_wfn.variable("PAIRWISE DISPERSION CORRECTION ANALYSIS")
-        _disp_functor.print_out()
-    elif d_type == "intermolecular":
+    else:
         monAs = np.array([i for i in range(monomerA.natom()) if monomerA.Z(i) > 0], dtype=int)
         monBs = np.array([i for i in range(monomerB.natom()) if monomerB.Z(i) > 0], dtype=int)
-        _disp_functor = empirical_dispersion.EmpiricalDispersion(
-            name_hint=functional_name,
-            level_hint=two_body_level_hint,
-            param_tweaks=modified_disp_params,
-            save_pairwise_disp=True,
-        )
         _ = _disp_functor.compute_energy(sapt_dimer, dimer_wfn)
         pairwise_energies = dimer_wfn.variable("PAIRWISE DISPERSION CORRECTION ANALYSIS").np
         # Each symmetric half of an interfragment pair carries half its energy.
@@ -137,38 +144,7 @@ def _sapt_dft_dispersion_interaction_energy(
             data["FSAPT_EMPIRICAL_DISP"] = partition
         finally:
             core.timer_off(timer)
-        _disp_functor.print_out()
-    elif d_type == gd_type:
-        # This uses the default Grimme parameters for the given
-        # functional with BJ damping and ATM three-body terms. Only use
-        # this option in compbination with another baseline form of
-        # dispersion like the delta_DFT correction:
-        # "SAPT_DFT_DO_DDFT = True"
-        core.print_out(
-            "         "
-            + gd_supermolecular_text.center(58)
-            + "\n\n"
-        )
-        _disp_functor = empirical_dispersion.EmpiricalDispersion(
-            name_hint=functional_name,
-            level_hint=atm_level_hint,
-            param_tweaks=modified_disp_params,
-            save_pairwise_disp=True,
-        )
-
-        dimer_disp = _disp_functor.compute_energy(sapt_dimer, dimer_wfn)
-        monA_disp = _disp_functor.compute_energy(monomerA)
-        monB_disp = _disp_functor.compute_energy(monomerB)
-        data[f"{disp_label} DIMER"] = dimer_disp
-        data[f"{disp_label} MONOMER A"] = monA_disp
-        data[f"{disp_label} MONOMER B"] = monB_disp
-        data[f"{disp_label} IE"] = dimer_disp - monA_disp - monB_disp
-        data['FSAPT_EMPIRICAL_DISP'] = dimer_wfn.variable("PAIRWISE DISPERSION CORRECTION ANALYSIS")
-        _disp_functor.print_out()
-    else:
-        raise ValueError(
-            "SAPT(DFT): d_type must be 'supermolecular' or 'intermolecular'."
-        )
+    _disp_functor.print_out()
     return data
 
 
@@ -194,7 +170,7 @@ def sapt_dft_d4_interaction_energy(
     dimer_wfn : core.Wavefunction
         Dimer wavefunction object used to store/read pairwise variables.
     dftd4_functional_name : str
-        Dispersion parameter lookup key for D4.
+        Monomer functional, or HF for SAPT0.
     d4_type : str
         D4 mode selector (e.g., ``supermolecular``, ``intermolecular``, or ``gd4_supermolecular``).
     data : dict[str, object]
@@ -215,11 +191,8 @@ def sapt_dft_d4_interaction_energy(
         d4_type,
         data,
         disp_label="D4",
-        gd_type="gd4_supermolecular",
         supermolecular_text="Supermolecular D4 Interaction Energy E_IE = E_IJ - E_I - E_J",
         gd_supermolecular_text="Supermolecular GD4(BJ)+ATM Interaction Energy E_IE = E_IJ - E_I - E_J",
-        two_body_level_hint='d4bj2b',
-        atm_level_hint='d4bjeeqatm',
     )
 
 
@@ -245,7 +218,7 @@ def sapt_dft_d3_interaction_energy(
     dimer_wfn : core.Wavefunction
         Dimer wavefunction object used to store/read pairwise variables.
     dftd3_functional_name : str
-        Dispersion parameter lookup key for D3.
+        Monomer functional, or HF for SAPT0.
     d3_type : str
         D3 mode selector (e.g., ``supermolecular``, ``intermolecular``, or ``gd3_supermolecular``).
     data : dict[str, object]
@@ -266,11 +239,8 @@ def sapt_dft_d3_interaction_energy(
         d3_type,
         data,
         disp_label="D3",
-        gd_type="gd3_supermolecular",
         supermolecular_text="Supermolecular -D3MBJ Interaction Energy E_IE = E_IJ - E_I - E_J",
-        gd_supermolecular_text="Supermolecular GD3(BJ)+ATM Interaction Energy E_IE = E_IJ - E_I - E_J",
-        two_body_level_hint='d3mbj2b',
-        atm_level_hint='d3mbjatm',
+        gd_supermolecular_text="Supermolecular GD3(BJ) Interaction Energy E_IE = E_IJ - E_I - E_J",
     )
 
 

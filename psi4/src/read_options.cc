@@ -229,11 +229,6 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_MODULI", 8);
-    /*- Work threshold for the SAPT einsums matrix-chain cuBLAS fast path.
-    A chain is eligible when its largest link has m*k*n at least this value cubed.
-    Set to 0 to send every eligible chain to the GPU. No effect unless
-    |globals__use_cuest| is true. -*/
-    options.add_int("CUEST_GEMM_MIN_DIM", 256);
     /*- How cuEST J/K builds compute Coulomb. DF is density-fitted J with
     |globals__df_basis_scf|. DIRECT is integral-direct four-center J (cuEST
     Direct-J), screened with |globals__ints_tolerance|; it is exact for
@@ -1361,7 +1356,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         true), and ``NONE`` omits second-order induction. ``NONE`` is
         unavailable with F-SAPT. -*/
         options.add_str("SAPT_DFT_INDUCTION_TYPE", "CPKS", "CPKS CPHF NONE");
-        /*- Enables SAPT(DFT) to be run with PyEinsums if available -*/
+        /*- Enables SAPT(DFT) to be run with Einsums v2 if available -*/
         options.add_bool("SAPT_DFT_USE_EINSUMS", true);
         /*- Enables the hybrid xc kernel in dispersion? !expert -*/
         options.add_bool("SAPT_DFT_DO_HYBRID", true);
@@ -1387,11 +1382,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("SAPT_DFT_D4_IE", false);
         /*- Specify if -D3/-D4 correction for SAPT(DFT)-D3/-D4 should be computed as
          SAPT(DFT)-D3/-D4(I) for intermolecular or SAPT(DFT)-D3/-D4(S) for
-         supermolecular. Note, SAPT(DFT)-D4(S) operationally is identical to
-         SAPT0-D3 and SAPT0-D4; however, SAPT(DFT)-D4 performs better with
-         respect to high-level SAPT dispersion when computed intermolecularly
-         as SAPT(DFT)-D4(I). For SAPT(DFT)-D3, either -D3(I) or -D3(S) can
-         reliably be used. This will be set by SAPT(DFT) based on name of the method.
+         supermolecular. The method name selects the summation rule and
+         corresponding damping record. With HF monomers, the D4 variants
+         use the same parameters as SAPT0-D4(I) and SAPT0-D4(S), respectively.
           !expert -*/
         options.add_str("SAPT_DFT_D_TYPE", "INTERMOLECULAR", "INTERMOLECULAR SUPERMOLECULAR GD3_SUPERMOLECULAR GD4_SUPERMOLECULAR");
         /*- Scheme for approximating exchange-dispersion for SAPT-DFT.
@@ -1446,7 +1439,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("SAPT_FDDS_DISP_AO_STORAGE", "AUTO", "AUTO INCORE OUT_OF_CORE");
         /*- Run F-SAPT partitioning on SAPT(DFT)? ``FISAPT`` computes the
          fragment terms with an FISAPT object (C++ side); ``SAPTDFT`` uses
-         PyEinsums f-terms. -*/
+         Einsums v2 Python fragment terms. -*/
         options.add_str("SAPT_DFT_DO_FSAPT", "NONE", "NONE SAPTDFT FISAPT");
         /*- Interior option to clean up printing !expert -*/
         options.add_bool("SAPT_QUIET", false);
@@ -2224,8 +2217,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DFT_BS_RADIUS_ALPHA", 1.0);
         /*- DFT basis cutoff. -*/
         options.add_double("DFT_BASIS_TOLERANCE", 1.0E-12);
-        /*- grid weight cutoff. Disable with -1.0. !expert -*/
-        options.add_double("DFT_WEIGHTS_TOLERANCE", 1.0E-15);
+        /*- Grid points whose nuclear partition (Becke-type) weight is smaller
+        than this are discarded. The partition weight is a dimensionless number
+        between 0 and 1 that does not depend on the grid size. The default,
+        machine epsilon, discards only points that contribute nothing to the
+        integrals. Disable with 0.0. !expert -*/
+        options.add_double("DFT_WEIGHTS_TOLERANCE", 2.220446049250313E-16);
         /*- density cutoff for LibXC. A negative value turns the feature off and LibXC defaults are used. !expert -*/
         options.add_double("DFT_DENSITY_TOLERANCE", -1.0);
         /*- The DFT grid specification, such as SG1.!expert -*/
@@ -2260,6 +2257,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("DFT_VV10_SPHERICAL_POINTS", 146);
         /*- Number of radial points for VV10 NL integration. -*/
         options.add_int("DFT_VV10_RADIAL_POINTS", 50);
+        /*- Named grid (SG0 or SG1) for VV10 NL integration. If set, it replaces |scf__dft_vv10_radial_points| and
+        |scf__dft_vv10_spherical_points|. The VV10 grid does not inherit |scf__dft_grid_name|. !expert -*/
+        options.add_str("DFT_VV10_GRID_NAME", "", "SG0 SG1");
         /*- Rho cutoff for VV10 NL integration. !expert -*/
         options.add_double("DFT_VV10_RHO_CUTOFF", 1.e-8);
         /*- Define VV10 parameter b -*/
@@ -3429,6 +3429,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("POINTS", 3);  // Can we error check integers?
         /*- Displacement size in au for finite-differences. -*/
         options.add_double("DISP_SIZE", 0.005);
+        /*- Do take |findif__disp_size| steps in mass-weighted coordinates? When true (default),
+        an atom of mass :math:`m` is displaced by |findif__disp_size| :math:`/\sqrt{m}`, so heavy atoms
+        take small Cartesian steps and noise in the energies is amplified by :math:`\sqrt{m}` in their
+        gradient components. When false, all atoms take Cartesian steps of |findif__disp_size|.
+        Presently only affects gradients by finite differences of energies. -*/
+        options.add_bool("DISP_MASS_WEIGHT", true);
         /*- Do write a gradient output file?  If so, the filename will end in
         .grad, and the prefix is determined by |globals__writer_file_label|
         (if set), or else by the name of the output file plus the name of

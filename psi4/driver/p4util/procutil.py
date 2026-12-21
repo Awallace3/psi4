@@ -98,7 +98,8 @@ def kwargs_lower(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         # zero-byte cache budget and block size one must not become bools.
         # Preserve invalid types too, so the SAPT admission checks reject them.
         if lkey in ['irrep', 'check_bsse', 'linkage', 'bsse_type',
-                    'cuda_dispersion_block_size', 'cuda_dispersion_factor_cache_bytes']:
+                    'cuda_dispersion_block_size', 'cuda_dispersion_factor_cache_bytes',
+                    'cuda_memory_limit_bytes']:
             caseless_kwargs[lkey] = lvalue
 
         elif 'dertype' in lkey:

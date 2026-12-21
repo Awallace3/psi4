@@ -171,3 +171,55 @@ def test_cuest_empty_occupied_rebuild(tmp_path):
         np.testing.assert_allclose(answers[2], answers[0], atol=1.e-12, rtol=0)
     finally:
         jk.finalize()
+
+
+def test_sad_basis_helper_forces_spherical_fit(monkeypatch):
+    """The READ fallback uses the same spherical auxiliary contract as SAD."""
+    import importlib
+    from types import SimpleNamespace
+
+    proc = importlib.import_module("psi4.driver.procrouting.proc")
+    calls = []
+    psi_options = {"PUREAM": False, "BASIS": "cc-pvdz"}
+
+    def build(*args, **kwargs):
+        calls.append((args[1], kwargs["puream"]))
+        return []
+
+    monkeypatch.setattr(psi4.core.BasisSet, "build", build)
+    monkeypatch.setattr(psi4.core, "get_global_option", lambda key: psi_options[key])
+    monkeypatch.setattr(psi4.core, "get_option", lambda mod, key: {"SAD_SCF_TYPE": "DF", "DF_BASIS_SAD": ""}[key])
+    wfn = SimpleNamespace(
+        molecule=lambda: None,
+        basisset=lambda: SimpleNamespace(has_puream=lambda: False),
+        set_sad_basissets=lambda value: None,
+        set_sad_fitting_basissets=lambda value: None,
+    )
+    proc._set_sad_basissets(wfn)
+    assert calls == [("ORBITAL", False), ("DF_BASIS_SAD", True)]
+
+
+def test_sad_basis_failure_restores_options(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    proc = importlib.import_module("psi4.driver.procrouting.proc")
+    psi4.core.set_global_option("PUREAM", False)
+    changed = psi4.core.has_global_option_changed("PUREAM")
+
+    def build(mol, key, *args, **kwargs):
+        if key == "DF_BASIS_SAD":
+            assert psi4.core.get_global_option("PUREAM")
+            raise RuntimeError("fitting basis failed")
+        return []
+
+    monkeypatch.setattr(psi4.core.BasisSet, "build", build)
+    wfn = SimpleNamespace(
+        molecule=lambda: None,
+        basisset=lambda: SimpleNamespace(has_puream=lambda: False),
+        set_sad_basissets=lambda value: None,
+    )
+    with pytest.raises(RuntimeError, match="fitting basis failed"):
+        proc._set_sad_basissets(wfn)
+    assert not psi4.core.get_global_option("PUREAM")
+    assert psi4.core.has_global_option_changed("PUREAM") == changed

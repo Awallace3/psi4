@@ -332,6 +332,19 @@ def df_mp2_fisapt_dispersion(wfn, primary, auxiliary, cache, nfrozen_A, nfrozen_
     return ret
 
 
+def df_mp2_einsums_dispersion(dimer_wfn, cache, nfrozen_A=0, nfrozen_B=0, do_print=True):
+    """Blocked canonical HF dispersion; no FDDS or empirical replacement."""
+    from .sapt_fsapt_ein import dispersion0
+
+    result = dispersion0(
+        cache, dimer_wfn, nfrozen_A, nfrozen_B, do_print=do_print,
+        block_size=core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK"))
+    if do_print:
+        for label in ("Disp20,u", "Exch-Disp20,u"):
+            core.print_out(print_sapt_var(label, result[label], short=True) + "\n")
+    return result
+
+
 def df_mp2_sapt_dispersion(dimer_wfn, wfn_A, wfn_B, primary_basis, aux_basis, cache, do_print=True):
 
     if do_print:

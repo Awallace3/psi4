@@ -235,7 +235,7 @@ def cg_solver_ein(
 
     Returns
     -------
-    ret : List[Matrix]
+    ret : List[np.ndarray]
         Solved `x` vectors and `r` vectors.
 
     Notes
@@ -320,7 +320,6 @@ def cg_solver_ein(
     if printer:
         resid = printer(0, x_vec, r_vec)
     elif printlvl:
-        # core.print_out('         CG Iteration Guess:    Rel. RMS = %1.5e\n' %  np.mean(resid))
         core.print_out("    %5s %14.3e %12.3e %7d %9d\n" %
                        ("Guess", np.mean(resid), np.max(resid), len(z_vec), time.time() - tstart))
 

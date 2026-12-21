@@ -15,7 +15,14 @@ import time
 
 import numpy as np
 
-from .sapt_cuda_runtime import DeviceArray
+from psi4 import core
+from .sapt_cuda_runtime import (
+    CuESTDFMOProvider,
+    DeviceArray,
+    check_dfmo_matches_scf_df_mode,
+    default_cuda_provider_factory,
+    require_spherical_basis,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -307,16 +314,11 @@ def _reduce_grid(a, b):
 
 
 def _available_device_bytes(session):
-    free = None
-    if hasattr(session, "runtime") and hasattr(session.runtime, "cudaMemGetInfo"):
-        raw_free, _ = session.rt(session.runtime.cudaMemGetInfo())
-        free = int(raw_free)
+    if hasattr(session, "available_device_bytes"):
+        return int(session.available_device_bytes())
     if session.limit is None:
-        return max(0, free) if free is not None else 0
-    declared = session.limit - session.live_bytes - session.native_bytes
-    if free is not None:
-        return max(0, min(declared, free))
-    return max(0, declared)
+        return 0
+    return max(0, int(session.limit) - int(session.live_bytes) - int(session.native_bytes))
 
 
 def _probe_dfmo_temp_bytes(provider, nl, nr, var_bytes):
@@ -330,7 +332,6 @@ def _probe_dfmo_temp_bytes(provider, nl, nr, var_bytes):
 
 
 def _dfmo_call(session, provider, pairs, *, variable_bytes=None):
-    from .sapt_cuest_integrals import CuESTDFMOProvider
     if (variable_bytes is not None and isinstance(provider, CuESTDFMOProvider)
             and variable_bytes != provider.variable_bytes):
         factors = provider.compute_device(pairs, variable_bytes=variable_bytes)
@@ -504,7 +505,10 @@ def _factorized_device_dispersion(provider, spaces, corrections, energies, *,
     strided-batched reconstruction, pre-localized X/W factors, zero per-block
     allocations/synchronizations, and coalesced warp reductions.
     """
-    from .sapt_fisapt_cuda import localized_dispersion_block
+    if rotations is not None:
+        from .sapt_fisapt_cuda import localized_dispersion_block
+    else:
+        localized_dispersion_block = None
 
     session = provider.session
     hf = spaces._hf_factorization
@@ -1053,3 +1057,104 @@ def blocked_device_dispersion(provider, spaces, corrections, energies, *, block_
             "producer": provider.report(),
         },
     }
+
+
+def _as_np(value):
+    """Extract a float64 NumPy view from a core.Matrix/Vector, Einsums tensor, or ndarray."""
+    return np.asarray(value.np if hasattr(value, "np") else value, dtype=np.float64)
+
+
+def dispersion0_cuda(cache, dimer_wfn, *, provider_factory=None, nfrozen_A=0, nfrozen_B=0,
+                     block_size=24, do_print=True, _localized=None, _return_pairs=False,
+                     factor_cache_bytes=0):
+    """GPU SAPT0 dispersion entrypoint; works with both native and Einsums2 SAPT caches.
+
+    Raw upstream HF matrices are uploaded once; dispersion setup, DFMO packing,
+    contractions, and signed reductions execute on GPU in native FP64.
+    """
+    if (str(core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL")).upper() != "HF"
+            or not core.get_option("SAPT", "SAPT_DFT_DO_DISP")
+            or core.get_option("SAPT", "SAPT_DFT_D3_IE")
+            or core.get_option("SAPT", "SAPT_DFT_D4_IE")):
+        raise ValueError("GPU CUDA dispersion requires ordinary HF SAPT0, not DFT/D3/D4")
+    fragment_mode = str(core.get_option("SAPT", "SAPT_DFT_DO_FSAPT")).upper()
+    if ((fragment_mode != "NONE" if _localized is None else fragment_mode not in ("SAPTDFT", "FISAPT"))
+            or core.get_option("SAPT", "DO_DISP_EXCH_SINF")):
+        raise NotImplementedError("CUDA S-inf or unlocalized fragment dispersion is unsupported")
+    if provider_factory is None:
+        provider_factory = default_cuda_provider_factory
+    if not callable(provider_factory):
+        raise TypeError("A callable cuEST DFMO provider factory is required")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise ValueError("CUDA compute block must be a positive integer")
+    if type(factor_cache_bytes) is not int or factor_cache_bytes < 0:
+        raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
+    if dimer_wfn.nirrep() != 1:
+        raise NotImplementedError("GPU CUDA dispersion currently requires C1 symmetry")
+    require_spherical_basis(dimer_wfn.basisset(), role="primary")
+
+    if type(nfrozen_A) is not int or type(nfrozen_B) is not int or min(nfrozen_A, nfrozen_B) < 0:
+        raise ValueError("Frozen occupied counts must be nonnegative integers")
+    counts = {name: _as_np(cache[key]).shape[1] for name, key in
+              (("a", "Cocc_A"), ("b", "Cocc_B"), ("r", "Cvir_A"), ("s", "Cvir_B"))}
+    if nfrozen_A > counts["a"] or nfrozen_B > counts["b"]:
+        raise ValueError("Frozen occupied count exceeds upstream HF space")
+    if (nfrozen_A == counts["a"] or nfrozen_B == counts["b"]
+            or counts["r"] == 0 or counts["s"] == 0):
+        return {"Disp20,u": 0.0, "Exch-Disp20,u": 0.0}
+    if _localized is not None:
+        if not isinstance(_localized, (tuple, list)) or len(_localized) != 2:
+            raise ValueError("Two active occupied localization rotations required")
+        for value, size in zip(_localized, (counts["a"] - nfrozen_A, counts["b"] - nfrozen_B)):
+            if (not isinstance(value, np.ndarray) or value.dtype != np.float64
+                    or value.shape != (size, size) or not np.isfinite(value).all()):
+                raise ValueError("Invalid raw active occupied localization rotation")
+
+    started = time.perf_counter()
+    primary = dimer_wfn.basisset()
+    auxiliary = core.BasisSet.build(
+        dimer_wfn.molecule(), "DF_BASIS_MP2", core.get_option("DFMP2", "DF_BASIS_MP2"),
+        "RIFIT", core.get_global_option("BASIS"),
+    )
+    require_spherical_basis(auxiliary, role="auxiliary")
+    names = ("S", "D_A", "P_A", "V_A", "J_A", "K_A", "D_B", "P_B", "V_B", "J_B", "K_B", "K_O",
+             "Cocc_A", "Cocc_B", "Cvir_A", "Cvir_B")
+    matrices = {name: _as_np(cache[name]) for name in names}
+    energies = {name: _as_np(cache[key]) for name, key in
+                (("a", "eps_occ_A"), ("b", "eps_occ_B"), ("r", "eps_vir_A"), ("s", "eps_vir_B"))}
+    with provider_factory(primary, auxiliary) as provider:
+        if not isinstance(provider, CuESTDFMOProvider):
+            raise TypeError("GPU dispersion requires a CuESTDFMOProvider")
+        with provider:
+            provider.validate_basis(primary, auxiliary)
+            check_dfmo_matches_scf_df_mode(provider)
+            provider.prepare_device_compute()
+            with provider.session.scope():
+                spaces, corrections, e = prepare_hf(
+                    provider.session, matrices, energies, frozen_a=nfrozen_A, frozen_b=nfrozen_B,
+                )
+                extra = {}
+                if _localized is not None:
+                    extra["rotations"] = tuple(provider.session.upload(value) for value in _localized)
+                result = blocked_device_dispersion(
+                    provider, spaces=spaces, corrections=corrections, energies=e, block_size=block_size,
+                    factor_cache_bytes=factor_cache_bytes, **extra,
+                )
+    execution = dict(result["Disp0 execution"])
+    execution["entrypoint_seconds_including_factory_setup_cleanup"] = time.perf_counter() - started
+    execution["raw_hf_numerical_setup"] = "pybind11 cuBLAS/CUDA"
+    execution["scope"] = ("Spherical HF dispersion from upstream matrices, including raw upload, "
+                          "GPU setup/device DFMO/packing/contractions/pair/global reductions "
+                          "and owned cleanup; excludes upstream SCF/elst/exch/induction")
+    if do_print:
+        core.print_out(f'    CUDA Disp20,u = {result["Disp20,u"]:.12e} Eh\n'
+                       f'    CUDA Exch-Disp20,u = {result["Exch-Disp20,u"]:.12e} Eh\n')
+    output = {
+        "Disp20,u": result["Disp20,u"],
+        "Exch-Disp20,u": result["Exch-Disp20,u"],
+        "Disp0 execution": execution,
+    }
+    if _return_pairs:
+        output.update({name: result[name] for name in (
+            "Disp20 occupied pairs", "Exch-Disp20 occupied pairs", "Disp0 occupied pairs", "Disp0,u")})
+    return output

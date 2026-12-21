@@ -73,14 +73,13 @@ target_sources(core
 # GPU discovery/health checking and cuEST+CUDA handle lifetime, kept out of
 # core.cc. Only compiled when cuEST is enabled; core.cc includes
 # cuest_runtime.h unconditionally and gets no-op inline stubs otherwise.
-# cuest_gemm.cc rides along on the same switch: it needs no cuEST call of its
-# own, but it borrows the cuBLAS handle cuest_runtime.cc owns.
 if(TARGET cuEST::cuEST)
   target_sources(core
     PRIVATE
       cuest_runtime.cc
-      cuest_gemm.cc
+      export_sapt_cuda.cc
     )
+  set_source_files_properties(export_sapt_cuda.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 get_property(psi4_binmodules GLOBAL PROPERTY LINKBINLIST)

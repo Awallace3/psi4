@@ -20,11 +20,15 @@ import time
 
 import numpy as np
 
-from .sapt_cuda_runtime import DeviceArray, cleanup as _cleanup
-from .sapt_cuest_integrals import (
+from .sapt_cuda_runtime import (
     CuESTDFMOProvider,
     CuESTOverlapBlocks,
     CuESTPointPotential,
+    DeviceArray,
+    check_dfmo_matches_scf_df_mode,
+    cleanup as _cleanup,
+    default_cuda_provider_factory,
+    require_spherical_basis,
 )
 from .sapt_dispersion_cuda import (
     DeviceMath,
@@ -319,11 +323,9 @@ def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basi
     No canonical SAPT energy/cache is overwritten here.
     """
     session = provider.session
-    owner = potential.owner
     if (potential.session is not session or potential.num_charges != 1
-            or provider.handle != owner.handle or provider.plan != owner.plan
-            or not any(value is owner for value in provider.keepalive)
-            or jkfit_basis is not owner.auxiliary_snapshot.owner):
+            or potential.primary_basis is not provider.primary_basis
+            or jkfit_basis is not provider.auxiliary_basis):
         raise ValueError("Explicit shared owned primary/JKFIT plan and one-charge potential required")
     provider.validate_basis(potential.primary_basis, jkfit_basis)
     m = DeviceMath(session)
@@ -332,7 +334,7 @@ def felst_device(provider, potential, locc_a, locc_b, xyz, za, zb, *, jkfit_basi
     if (len(locc_a.shape) != 2 or len(locc_b.shape) != 2
             or locc_a.shape[0] != provider.nao or locc_b.shape[0] != provider.nao
             or min(locc_a.shape[1], locc_b.shape[1]) < 1
-            or xyz.shape != (owner.primary_snapshot.ncenter, 3)
+            or xyz.shape != (provider.primary_basis.molecule().natom(), 3)
             or za.shape != (xyz.shape[0],) or zb.shape != za.shape):
         raise ValueError("Full-dimer localized occupied/coordinate/charge layouts required")
     N = xyz.shape[0]
@@ -987,11 +989,8 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
     elst_state.require_provider(provider)
     session = provider.session
     m = DeviceMath(session)
-    owner = potential.owner
     if (potential.session is not session or potential.num_charges != 1
-            or provider.handle != owner.handle or provider.plan != owner.plan
-            or potential.primary_basis is not provider.primary_basis
-            or not any(value is owner for value in provider.keepalive)):
+            or potential.primary_basis is not provider.primary_basis):
         raise ValueError("Induction requires the original owned primary/JKFIT potential context")
     fields = {"S", "V_A", "J_A", "V_B", "J_B"}
     if exchange:
@@ -1001,7 +1000,7 @@ def _directional_device(elst_state, potential, occupied, virtuals, energies, mat
         raise ValueError("Raw shared HF induction inputs required")
     for value in (*occupied.values(), *virtuals.values(), *energies.values(), *matrices.values(), xyz, za, zb):
         m.require(value)
-    N = owner.primary_snapshot.ncenter
+    N = provider.primary_basis.molecule().natom()
     local = {"A": elst_state.locc_a, "B": elst_state.locc_b}
     for side, o, v in (("A", "a", "r"), ("B", "b", "s")):
         if (occupied[side].shape != local[side].shape or occupied[side].shape[0] != provider.nao
@@ -1344,8 +1343,7 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
     rotations so the caller can close the JKFIT plan before opening RIFIT.
     """
     if not isinstance(provider, CuESTDFMOProvider):
-        raise TypeError("Strict owned cuEST0.2.50 provider required for GPU FISAPT")
-    owner = provider.owned_plan()
+        raise TypeError("Strict owned cuEST DFMO provider required for GPU FISAPT")
     session = provider.session
     scaling = {} if scaling is None else scaling
     if not isinstance(scaling, dict) or set(scaling) - {"exchange", "induction"}:
@@ -1372,7 +1370,7 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
     A, B = (matrices["Cocc_" + side].shape[1] for side in ("A", "B"))
     if frozen[0] >= A or frozen[1] >= B:
         raise NotImplementedError("Bounded GPU FISAPT requires nonempty active occupied spaces")
-    N = owner.primary_snapshot.ncenter
+    N = provider.primary_basis.molecule().natom()
     if any(not isinstance(v, np.ndarray) or v.dtype != np.float64
            or not np.isfinite(v).all() for v in (xyz, za, zb)):
         raise ValueError("Finite FP64 coordinates/nuclear assignments required")
@@ -1380,9 +1378,8 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
         raise ValueError("Full dimer atom/charge metadata required")
     started = time.perf_counter()
     # All native resources precede any temporary CUDA allocation scopes.
-    potential = CuESTPointPotential(owner, num_charges=1)
-    overlap = CuESTOverlapBlocks(owner, minimal)
-    power = CuSolverSymmetricPower(owner)
+    overlap = CuESTOverlapBlocks(session, provider.primary_basis, minimal)
+    power = CuSolverSymmetricPower(session)
     atoms = np.array(overlap.local_atom_indices, dtype=np.int64)
     provider.prepare_device_compute()
     start_alloc = len(session.allocations)
@@ -1390,6 +1387,7 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
     primary_error = None
     dispersion = None
     ri_report = None
+    potential = CuESTPointPotential(session, provider.primary_basis, num_charges=1)
     try:
         m = DeviceMath(session)
         raw = {name: session.upload(value) for name, value in matrices.items()}
@@ -1482,6 +1480,7 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
             if pending:
                 _cleanup(primary_error, [_release_workflow])
         finally:
+            potential.close()
             session.allocations[start_alloc:] = [
                 item for item in session.allocations[start_alloc:] if not item.freed]
     if do_dispersion:
@@ -1515,3 +1514,166 @@ def fragment_terms(provider, rifit, minimal, matrices, energies, xyz, za, zb, *,
         meta["Disp20,u"] = dispersion["Disp20,u"]
         meta["Exch-Disp20,u"] = dispersion["Exch-Disp20,u"]
     return outputs, meta
+
+
+def _as_np(value):
+    return np.asarray(value.np if hasattr(value, "np") else value, dtype=np.float64)
+
+
+def fisapt_cuda(cache, dimer_wfn, wfn_A, wfn_B, *, provider_factory=None, block_size=24,
+                scalars=None, factor_cache_bytes=0, external_potentials=None,
+                release_sapt_jk=None):
+    """Bounded automatic GPU fragment continuation; never CPU localization/factors.
+
+    Independent of Einsums2: consumes standard ``psi4.core.Matrix`` / ``Vector``
+    entries produced by either ``sapt_jk_terms`` or ``sapt_jk_terms_ein``.
+    """
+    from psi4 import core
+
+    if type(factor_cache_bytes) is not int or factor_cache_bytes < 0:
+        raise ValueError("Dispersion factor cache needs a nonnegative integer byte budget")
+    if provider_factory is None:
+        provider_factory = default_cuda_provider_factory
+    mol = dimer_wfn.molecule()
+    # Molecule::get_fragments returns [first, last_exclusive) pairs, NOT atom lists.
+    fragments = [list(range(first, last)) for first, last in mol.get_fragments()]
+    if (dimer_wfn.nirrep() != 1 or len(fragments) != 2
+            or sorted(i for f in fragments for i in f) != list(range(mol.natom()))):
+        raise NotImplementedError("GPU FISAPT requires exactly two unlinked C1 fragments")
+    primary = dimer_wfn.basisset()
+    require_spherical_basis(primary, role="primary")
+    jkfit = core.BasisSet.build(mol, "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"),
+                                "JKFIT", core.get_global_option("BASIS"), puream=1)
+    rifit = core.BasisSet.build(mol, "DF_BASIS_MP2", core.get_option("DFMP2", "DF_BASIS_MP2"),
+                                "RIFIT", core.get_global_option("BASIS"), puream=1)
+    minimal = core.BasisSet.build(mol, "BASIS", core.get_global_option("MINAO_BASIS"), puream=1)
+    for value in (jkfit, rifit, minimal):
+        require_spherical_basis(value, role="auxiliary")
+    matrices = {n: _as_np(cache[n]) for n in (*HF_FIELDS, "J_O")}
+    energies = {n: _as_np(cache[key]) for n, key in zip(
+        "abrs", ("eps_occ_A", "eps_occ_B", "eps_vir_A", "eps_vir_B"))}
+    frozen = tuple(w.basisset().n_frozen_core(core.get_global_option("FREEZE_CORE"), w.molecule())
+                   for w in (wfn_A, wfn_B))
+    xyz = np.array([[mol.x(i), mol.y(i), mol.z(i)] for i in range(mol.natom())], dtype=np.float64)
+    charges = [np.zeros(mol.natom(), dtype=np.float64) for _ in fragments]
+    for values, fragment in zip(charges, fragments):
+        for i in fragment:
+            values[i] = mol.Z(i)
+    # Optional fragment external potentials (A, B); environment C is already in monomer orbitals.
+    external_terms = {}
+    if "VA_extern" in cache:
+        external_terms["VA_extern"] = _as_np(cache["VA_extern"])
+        ext_a = wfn_A.external_pot()
+        if ext_a is not None:
+            nuc_b = np.zeros(mol.natom(), dtype=np.float64)
+            for b_idx in fragments[1]:
+                if charges[1][b_idx] != 0.0:
+                    atom_mol = core.Molecule.from_arrays(
+                        geom=np.array([[mol.x(b_idx), mol.y(b_idx), mol.z(b_idx)]]),
+                        elez=np.array([int(round(charges[1][b_idx]))]),
+                        units="Bohr", fix_com=True, fix_orientation=True, fix_symmetry="c1")
+                    nuc_b[b_idx] = ext_a.computeNuclearEnergy(atom_mol)
+            external_terms["extern_a_nuc_b"] = nuc_b
+    if "VB_extern" in cache:
+        external_terms["VB_extern"] = _as_np(cache["VB_extern"])
+        ext_b = wfn_B.external_pot()
+        if ext_b is not None:
+            nuc_a = np.zeros(mol.natom(), dtype=np.float64)
+            for a_idx in fragments[0]:
+                if charges[0][a_idx] != 0.0:
+                    atom_mol = core.Molecule.from_arrays(
+                        geom=np.array([[mol.x(a_idx), mol.y(a_idx), mol.z(a_idx)]]),
+                        elez=np.array([int(round(charges[0][a_idx]))]),
+                        units="Bohr", fix_com=True, fix_orientation=True, fix_symmetry="c1")
+                    nuc_a[a_idx] = ext_b.computeNuclearEnergy(atom_mol)
+            external_terms["extern_b_nuc_a"] = nuc_a
+    if "VA_extern" in external_terms and "VB_extern" in external_terms:
+        external_terms["extern_extern_IE"] = float(cache.get("extern_extern_IE", 0.0))
+    scaling = {}
+    if core.get_option("FISAPT", "FISAPT_FSAPT_EXCH_SCALE"):
+        if scalars is None or "Exch10" not in scalars:
+            raise ValueError("GPU fragment exchange scaling requires canonical Exch10")
+        scaling["exchange"] = np.array([scalars["Exch10"]], dtype=np.float64)
+    if core.get_option("FISAPT", "FISAPT_FSAPT_IND_SCALE"):
+        if scalars is None or any(n not in scalars for n in ("Ind20,r", "Exch-Ind20,r")):
+            raise ValueError("GPU fragment induction scaling requires canonical coupled HF scalars")
+        scaling["induction"] = np.array([scalars["Ind20,r"], scalars["Exch-Ind20,r"],
+                                         scalars.get("Delta HF Correction", 0.0)], dtype=np.float64)
+    started = time.perf_counter()
+    # Phase 1: JKFIT localization, electrostatics, exchange, and coupled induction.
+    with provider_factory(primary, jkfit) as provider:
+        with provider:
+            provider.validate_basis(primary, jkfit)
+            check_dfmo_matches_scf_df_mode(provider)
+            arrays, data = fragment_terms(
+                provider, rifit, minimal, matrices, energies, xyz, *charges,
+                frozen=frozen, block_size=block_size, scaling=scaling,
+                factor_cache_bytes=factor_cache_bytes,
+                external_terms=external_terms or None,
+                monomer_wfns={"A": wfn_A, "B": wfn_B},
+                do_dispersion=False)
+    # Release sapt_jk and JKFIT DFMO plans completely before opening RIFIT dispersion.
+    if callable(release_sapt_jk):
+        release_sapt_jk()
+    u_act_a = arrays.pop("_Uact_A")
+    u_act_b = arrays.pop("_Uact_B")
+    # Phase 2: RIFIT localized GPU dispersion reusing the exact Phase-1 IBO gauge.
+    with provider_factory(primary, rifit) as ri:
+        if not isinstance(ri, CuESTDFMOProvider):
+            raise TypeError("Strict owned cuEST DFMO provider required for GPU FISAPT dispersion")
+        with ri:
+            ri.validate_basis(primary, rifit)
+            check_dfmo_matches_scf_df_mode(ri)
+            ri.prepare_device_compute()
+            with ri.session.scope():
+                spaces, corrections, eps = prepare_hf(
+                    ri.session, {n: matrices[n] for n in HF_FIELDS},
+                    energies, frozen_a=frozen[0], frozen_b=frozen[1])
+                rotations = (ri.session.upload(u_act_a), ri.session.upload(u_act_b))
+                dispersion = blocked_device_dispersion(
+                    ri, spaces, corrections, eps, block_size=block_size,
+                    rotations=rotations, factor_cache_bytes=factor_cache_bytes)
+            ri_report = ri.report()
+    N = mol.natom()
+    A, B = matrices["Cocc_A"].shape[1], matrices["Cocc_B"].shape[1]
+    full = np.zeros((N + A + 1, N + B + 1), dtype=np.float64)
+    full[N + frozen[0]:N + A, N + frozen[1]:N + B] = dispersion["Disp0 occupied pairs"]
+    arrays["Disp_AB"] = full
+    arrays["Disp20 occupied pairs"] = dispersion["Disp20 occupied pairs"]
+    arrays["Exch-Disp20 occupied pairs"] = dispersion["Exch-Disp20 occupied pairs"]
+    data["Disp20,u"] = dispersion["Disp20,u"]
+    data["Exch-Disp20,u"] = dispersion["Exch-Disp20,u"]
+    data["FISAPT execution"]["rifit_producer"] = ri_report
+    data["FISAPT execution"]["dispersion"] = dispersion["Disp0 execution"]
+    work = dict(cache)
+    work.update({name: core.Matrix.from_array(value) for name, value in arrays.items()})
+    for side, values in zip(("A", "B"), charges):
+        work["Z" + side] = core.Vector.from_array(values)
+        work["Z" + side].name = "Z" + side
+    data["FISAPT execution"]["entrypoint_seconds_including_factory_cleanup"] = time.perf_counter() - started
+    return work, data
+
+
+def fisapt_cuda_drop(cache, dimer_wfn, *, external_potentials=None):
+    """Serialize final GPU results with the existing writer, no native FISAPT.
+
+    The writer only needs molecule/vectors/matrices accessors. A data-only
+    adapter avoids constructing a CPU FISAPT/DFHelper object just for output.
+    Scalar/wavefunction variables are already set by the public SAPT driver.
+    """
+    from types import SimpleNamespace
+    from psi4 import core
+    from ... import p4util
+    from . import fisapt_proc
+
+    adapter = SimpleNamespace(
+        molecule=dimer_wfn.molecule,
+        vectors=lambda: {name: cache[name] for name in ("ZA", "ZB")},
+        matrices=lambda: cache,
+    )
+    stash = p4util.OptionsState(["FISAPT", "FISAPT_DO_FSAPT_DISP"])
+    try:
+        core.set_local_option("FISAPT", "FISAPT_DO_FSAPT_DISP", core.get_option("SAPT", "SAPT_DFT_DO_DISP"))
+        fisapt_proc.fisapt_fdrop(adapter, external_potentials=external_potentials)
+    finally:
+        stash.restore()

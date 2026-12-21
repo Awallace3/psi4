@@ -354,3 +354,36 @@ def test_invalid_final_minimum_rejected(minimum, final_minimum):
     options(reference="rks", dft_radial_points_initial=35, dft_spherical_points_initial=110)
     with pytest.raises(psi4.driver.p4util.exceptions.ValidationError, match="positive integer"):
         psi4.energy("pbe", molecule=mol)
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.cuest
+def test_cuest_grid_switch_cpks_and_initial_guard():
+    """Grid-switched cuEST SCF matches fixed-grid CPKS and rejects initial-grid Vx."""
+    mol = psi4.geometry("O 0 0 0\nH 0 0 0.96\nH 0 0.93 -0.24\nsymmetry c1")
+    sols = {}
+    for switched in (False, True):
+        psi4.core.clean(); psi4.core.clean_options()
+        opts = {
+            "basis": "cc-pvdz", "scf_type": "df", "use_cuest": True, "cuest_xc": True,
+            "cuest_mixed_precision": False, "save_jk": True,
+            "orbital_optimizer_package": "internal",
+            "e_convergence": 1e-11, "d_convergence": 1e-10,
+            "dft_radial_points": 75, "dft_spherical_points": 302,
+        }
+        if switched:
+            opts.update({"dft_radial_points_initial": 35, "dft_spherical_points_initial": 110})
+        psi4.set_options(opts)
+        _, wfn = psi4.energy("pbe0", molecule=mol, return_wfn=True)
+        nocc = sum(wfn.Ca_subset("AO", "OCC").coldim())
+        nvir = sum(wfn.Ca_subset("AO", "VIR").coldim())
+        rhs = [psi4.core.Matrix.from_array(np.linspace(-0.05, 0.05, nocc * nvir).reshape(nocc, nvir))]
+        sols[switched] = wfn.cphf_solve(rhs, 1e-10, 50, 0)[0].np.copy()
+        if switched:
+            V = wfn.V_potential()
+            V.set_grid("Initial")
+            assert V.initial_grid()
+            with pytest.raises(Exception, match="final DFT grid, not the initial SCF grid"):
+                V.compute_Vx([wfn.Da()], [psi4.core.Matrix(wfn.nso(), wfn.nso())])
+    np.testing.assert_allclose(sols[True], sols[False], atol=1e-9, rtol=0)

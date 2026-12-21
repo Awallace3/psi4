@@ -12,7 +12,8 @@ if not hasattr(ein, "RuntimeTensorD"):
     pytest.skip("These tests require the actual Einsums2 runtime APIs", allow_module_level=True)
 
 terms = importlib.import_module("psi4.driver.procrouting.sapt.sapt_jk_terms_ein")
-mp2 = importlib.import_module("psi4.driver.procrouting.sapt.sapt_mp2_terms_ein")
+fsapt_ein = importlib.import_module("psi4.driver.procrouting.sapt.sapt_fsapt_ein")
+mp2 = importlib.import_module("psi4.driver.procrouting.sapt.sapt_mp2_terms")
 sapt_proc = importlib.import_module("psi4.driver.procrouting.sapt.sapt_proc")
 
 pytestmark = [pytest.mark.psi, pytest.mark.api, pytest.mark.saptdft]
@@ -26,7 +27,7 @@ PHYSICAL_RTOL, PHYSICAL_ATOL = 1e-8, 1e-8
 ])
 def test_disp0_df_boundaries_bound_cached_shapes(extents):
     nr, ns, *_ = extents
-    mr, ms, br, bs = terms._dispersion_block_extents(*extents)
+    mr, ms, br, bs = fsapt_ein._dispersion_block_extents(*extents)
     rshapes = {min(br, min(mr, nr - r) - r0)
                for r in range(0, nr, mr) for r0 in range(0, min(mr, nr - r), br)}
     sshapes = {min(bs, min(ms, ns - s) - s0)
@@ -108,7 +109,7 @@ def test_disp0_hf_canonical_signed_native_oracle(geometry, basis, frozen, puream
             wfn_a, wfn_a.basisset(), aux, cache, nfrozen_a, nfrozen_b, False)
         assert reference["Disp20,u"] < 0
         for edge in (1, 5, 500):
-            actual = terms.dispersion0(
+            actual = fsapt_ein.dispersion0(
                 cache, dimer, nfrozen_a, nfrozen_b, block_size=edge, do_print=False)
             for label in ("Disp20,u", "Exch-Disp20,u"):
                 delta = float(actual[label] - reference[label])
@@ -122,7 +123,7 @@ def test_disp0_hf_canonical_signed_native_oracle(geometry, basis, frozen, puream
             np.testing.assert_allclose(result[label], reference[label],
                                        rtol=PHYSICAL_RTOL, atol=PHYSICAL_ATOL)
         # Force several non-aligned DF boundaries independently of the compute cap.
-        bounded = terms.dispersion0(
+        bounded = fsapt_ein.dispersion0(
             cache, dimer, nfrozen_a, nfrozen_b, block_size=5, _df_block_size=7, do_print=False)
         for label in ("Disp20,u", "Exch-Disp20,u"):
             comparisons.append({"edge": 5, "df_cap": 7, "label": label,
@@ -133,7 +134,7 @@ def test_disp0_hf_canonical_signed_native_oracle(geometry, basis, frozen, puream
         # Independent asymmetric freezing (one A occupied, zero B occupied).
         asymmetric_ref = mp2.df_mp2_fisapt_dispersion(
             wfn_a, wfn_a.basisset(), aux, cache, 1, 0, False)
-        asymmetric = terms.dispersion0(
+        asymmetric = fsapt_ein.dispersion0(
             cache, dimer, 1, 0, block_size=5, do_print=False)
         for label in ("Disp20,u", "Exch-Disp20,u"):
             comparisons.append({"edge": 5, "frozen": [1, 0], "label": label,
@@ -141,11 +142,11 @@ def test_disp0_hf_canonical_signed_native_oracle(geometry, basis, frozen, puream
                                 "delta": float(asymmetric[label] - asymmetric_ref[label])})
             np.testing.assert_allclose(asymmetric[label], asymmetric_ref[label],
                                        rtol=PHYSICAL_RTOL, atol=PHYSICAL_ATOL)
-        zero = terms.dispersion0(cache, dimer, cache["Cocc_A"].shape[1], nfrozen_b, do_print=False)
+        zero = fsapt_ein.dispersion0(cache, dimer, cache["Cocc_A"].shape[1], nfrozen_b, do_print=False)
         assert zero["Disp20,u"] == 0.0 and zero["Exch-Disp20,u"] == 0.0
         no_virtual = dict(cache)
         no_virtual["Cvir_A"] = psi4.core.Matrix("empty virtual", cache["Cvir_A"].shape[0], 0)
-        zero = terms.dispersion0(no_virtual, dimer, nfrozen_a, nfrozen_b, do_print=False)
+        zero = fsapt_ein.dispersion0(no_virtual, dimer, nfrozen_a, nfrozen_b, do_print=False)
         assert zero["Disp20,u"] == 0.0 and zero["Exch-Disp20,u"] == 0.0
         return result
 

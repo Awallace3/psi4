@@ -598,6 +598,10 @@ no_com
 def test_fsaptdftd4_psivars():
     """Validate SAPT(DFT)-D4(s) scalar variables and qualitative FSAPT terms."""
     import pandas as pd
+    from qcengine.programs.empirical_dispersion_resources import dashcoeff
+
+    if "sapt0-d4(s)" not in dashcoeff["d4bjeeqtwo"]["definitions"]:
+        pytest.skip("QCEngine lacks the SAPT0-D4(S) two-body fit")
 
     mol = psi4.geometry(
         """
@@ -654,12 +658,12 @@ no_com
 
     keys = ["Enuc", "Eelst", "Eexch", "Eind", "Edisp", "Etot"]
     Eref = {
-        "Edisp": -0.004568534767691285,
+        "Edisp": -0.004905647719618406,
         "Eelst": -0.0019765266134612602,
         "Eexch": 0.006335438658900877,
         "Eind": -0.0004635353246623952,
         "Enuc": 474.74808217020274,
-        "Etot": -0.0006731581723675157,
+        "Etot": -0.001010271124294637,
     }
     Epsi = {
         "Enuc": mol.nuclear_repulsion_energy(),
@@ -692,15 +696,15 @@ no_com
     ref_data = {
         "Disp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "EDisp": [
-            -0.01301450872859415,
-            -0.27084948543172516,
-            -0.04866416123143305,
-            -2.4459445415531187,
-            -0.2838639941603193,
-            -2.494608702784552,
-            -0.0616786699600272,
-            -2.716794026984844,
-            -2.778472696944871,
+            -0.013132552145275414,
+            -0.27543742070768074,
+            -0.04928191295733523,
+            -2.6679477996292977,
+            -0.28856997285295616,
+            -2.7172297125866334,
+            -0.062414465102610645,
+            -2.943385220336979,
+            -3.0057996854395896,
         ],
         "Elst": [
             0.7173658713369733,
@@ -791,15 +795,15 @@ no_com
             -0.06737037689735248,
         ],
         "Total": [
-            0.6977436680167427,
-            -0.4301052921347477,
-            -0.8627506894690783,
-            0.2610253266522511,
-            0.267638375881995,
-            -0.6017253628168272,
-            -0.1650070214523356,
-            -0.1690799654824966,
-            -0.3340869869348322,
+            0.6976256246000614,
+            -0.43469322741070326,
+            -0.8633684411949805,
+            0.039022068576072044,
+            0.2629323971893581,
+            -0.8243463726189089,
+            -0.16574281659491902,
+            -0.3956711588346318,
+            -0.5614139754295508,
         ],
     }
 
@@ -1342,15 +1346,15 @@ no_com
     ref_data = {
         "Disp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "EDisp": [
-            -0.01301450872859415,
-            -0.27084948543172516,
-            -0.04866416123143305,
-            -2.4459445415531187,
-            -0.2838639941603193,
-            -2.494608702784552,
-            -0.0616786699600272,
-            -2.716794026984844,
-            -2.778472696944871,
+            -0.012775645190894854,
+            -0.26083647573012425,
+            -0.04739594440982915,
+            -2.53281098923947,
+            -0.2736121209210191,
+            -2.580206933649299,
+            -0.06017158960072401,
+            -2.7936474649695944,
+            -2.853819054570318,
         ],
         "Elst": [
             0.7150991989031183,
@@ -1397,15 +1401,15 @@ no_com
             -0.06737037678582578,
         ],
         "Total": [
-            0.6954856149378384,
-            -0.4228829336993627,
-            -0.8609926109811682,
-            0.25430294407805487,
-            0.27260268123847575,
-            -0.6066896669031133,
-            -0.16550699604332975,
-            -0.16857998962130782,
-            -0.33408698566463757,
+            0.6957244867102591,
+            -0.4128699082634324,
+            -0.8597243881476481,
+            0.16743650653815445,
+            0.2828545784468267,
+            -0.6922878816094936,
+            -0.16399990143738896,
+            -0.24543340172527794,
+            -0.4094333031626669,
         ],
     }
     keys = ["Elst", "Exch", "IndAB", "IndBA", "Disp", "EDisp", "Total"]
@@ -1417,6 +1421,81 @@ no_com
                 6,
                 f"{saptdft_fsapt_data['Frag1'][i]} {saptdft_fsapt_data['Frag2'][i]} {key}",
             )
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@pytest.mark.parametrize(
+    "method, extra_opts",
+    [
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": True, "fisapt_fsapt_ind_response": False}),
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": False, "fisapt_fsapt_ind_response": True}),
+        (
+            "sapt(dft)-d4(i)",
+            {
+                "sapt_dft_functional": "PBE0",
+                "sapt_dft_grac_shift_a": 0.1307,
+                "sapt_dft_grac_shift_b": 0.1307,
+                "sapt_dft_do_dhf": False,
+                "fisapt_fsapt_ind_response": False,
+            },
+        ),
+    ],
+    ids=["hf-disp0", "hf-coupled-ind", "pbe0-d4i"],
+)
+def test_fsapt_einsums_matches_fisapt(method, extra_opts):
+    """Einsums v2 SAPTDFT F-SAPT route matches C++ FISAPT atom-pair matrices."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    if "-d4" in method:
+        pytest.importorskip("dftd4")
+
+    mol = psi4.geometry("""
+        0 1
+        O -0.702196054 -0.056060256  0.009942262
+        H -1.022193224  0.846775782 -0.011488714
+        H  0.257521062  0.042121496 -0.005218999
+        --
+        0 1
+        O  2.268880784  0.026340101 -0.000508029
+        H  2.645502399 -0.412039965  0.766632411
+        H  2.641145101 -0.449872874 -0.744894473
+        symmetry c1
+        units angstrom
+        no_reorient
+        no_com
+    """)
+    base = {
+        "basis": "cc-pvdz",
+        "scf_type": "df",
+        "freeze_core": True,
+        "fisapt_fsapt_filepath": "none",
+        "sapt_dft_use_einsums": True,
+        "orbital_optimizer_package": "internal",
+        **extra_opts,
+    }
+    results = {}
+    for route in ("FISAPT", "SAPTDFT"):
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.set_options({**base, "sapt_dft_do_fsapt": route})
+        energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+        grouped = psi4.fsapt_analysis(
+            source=wfn,
+            fragments_a={"WaterA": [1, 2, 3]},
+            fragments_b={"WaterB": [4, 5, 6]},
+            print_output=False,
+        )
+        results[route] = (energy, wfn, grouped)
+
+    ref_e, ref_wfn, ref_g = results["FISAPT"]
+    ein_e, ein_wfn, ein_g = results["SAPTDFT"]
+    assert compare_values(ref_e, ein_e, 7, f"{method} total energy")
+    for key in ("FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB", "FSAPT_INDBA_AB", "FSAPT_DISP_AB"):
+        np.testing.assert_allclose(ein_wfn.variable(key).np, ref_wfn.variable(key).np, atol=2e-6, rtol=1e-6, err_msg=key)
+    for col in ("Elst", "Exch", "IndAB", "IndBA", "Disp", "EDisp", "Total"):
+        np.testing.assert_allclose(ein_g[col], ref_g[col], atol=2e-4, rtol=1e-5, err_msg=col)
 
 
 if __name__ == "__main__":
