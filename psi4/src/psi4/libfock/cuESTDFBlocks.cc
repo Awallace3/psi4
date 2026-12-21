@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <chrono>
 
 namespace psi {
 
@@ -85,7 +86,9 @@ bool cuESTJK::initialize_df_blocks(int count) {
     blocks->nao = n;
     blocks->exchange_scale = range ? 1.0 : omega_alpha_;
     blocks->tile_bytes = mb ? size_t(mb) << 20 : 256ULL << 20;
-    size_t staging = mb ? size_t(mb) << 20 : 4ULL << 30;
+    size_t staging = mb ? size_t(mb) << 20 : 16ULL << 30;
+    bool cache_integrals = false;
+    const auto start = std::chrono::steady_clock::now();
     int first = 0;
     for (int slot = 0; slot < count; ++slot) {
         const int rows = nq / count + (slot < nq % count);
@@ -99,7 +102,13 @@ bool cuESTJK::initialize_df_blocks(int count) {
             outfile->Printf("    cuEST DF blocks exceed device budget, using screened cuEST plans.\n");
             return false;
         }
-        if (slot == 0) staging = std::min(staging, free / 8);
+        if (slot == 0) {
+            staging = std::min(staging, free / 8);
+            // A cached plan avoids repeating the three-center build for every
+            // AO slab. Only use it with ample room for the plan, output, and
+            // scratch. Range-separated J needs the unweighted direct plan.
+            cache_integrals = !range && row_bytes * nq <= free / 6;
+        }
         blocks->shards.emplace_back();
         auto& s = blocks->shards.back();
         s.first = first;
@@ -110,9 +119,17 @@ bool cuESTJK::initialize_df_blocks(int count) {
     // The metric couples *all* raw auxiliary functions. Use one integral-direct
     // plan over the complete basis and distribute only the already fitted rows.
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
-    auto plan = cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_, true);
+    auto plan = cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_, !cache_integrals);
+    const auto fitted = std::chrono::steady_clock::now();
     if (do_J_ || !range) blocks->fit(plan->plan, nq, false, staging);
     if (range) blocks->fit(plan->plan, nq, true, staging);
+    if (bench_) {
+        const auto now = std::chrono::steady_clock::now();
+        outfile->Printf("    cuEST DF setup (%s) plan %.6f s, transform and distribute %.6f s\n",
+                        cache_integrals ? "cached" : "direct",
+                        std::chrono::duration<double>(fitted - start).count(),
+                        std::chrono::duration<double>(now - fitted).count());
+    }
     if (print_) {
         for (int slot = 0; slot < count; ++slot) {
             const auto& s = blocks->shards[slot];
@@ -150,7 +167,11 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
                        : CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS_OPERATOR_WEIGHTING_NONE;
     CHECK_CUEST(cuestParametersConfigure(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params,
         CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS_OPERATOR_WEIGHTING, &op, sizeof(op)));
-    cuestWorkspaceDescriptor_t variable{0, 512ULL << 20};
+    // A small SDK workspace forces repeated transforms even with a single
+    // output slab. Respect the current free memory after staging allocations.
+    size_t free, total;
+    CHECK_CUDA(cudaMemGetInfo(&free, &total));
+    cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(free / 8, 8ULL << 30)};
     WorkspacePtr scratch;
     for (size_t mu = 0; mu < n; mu += width) {
         const uint64_t rows = std::min<size_t>(width, n - mu);
@@ -170,7 +191,9 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
             const int dest = cuest_common::device_context(i).device_id;
             auto* dst = (weighted ? s.weighted : s.coulomb).data() + mu * n;
             auto* from = out + s.first * rows * n;
-            if (dest == src.device_id) {
+            if (rows == n && dest != src.device_id) {
+                CHECK_CUDA(cudaMemcpyPeerAsync(dst, dest, from, src.device_id, bytes * s.rows, src.stream));
+            } else if (dest == src.device_id) {
                 CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, from, bytes, bytes, s.rows,
                                              cudaMemcpyDeviceToDevice, src.stream));
             } else {

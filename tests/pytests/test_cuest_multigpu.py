@@ -164,24 +164,31 @@ def test_fixed_xc(slots, method, unrestricted):
         v = core.VBase.build(basis, func, "UV" if unrestricted else "RV")
         v.initialize()
         try:
-            v.set_D([core.Matrix.from_array(c @ c.T) for c in coeff])
-            v.set_Cocc([core.Matrix.from_array(c) for c in coeff])
+            # Reuse a plan for several densities, including a change of occupation.
+            # A cached grid field must never leak the preceding iteration's values.
+            cases = [coeff]
+            if not unrestricted and method != "wb97m-v":
+                cases += [[coeff[0][:, :3]], [coeff[0] * 0.81]]
             out = [core.Matrix(basis.nbf(), basis.nbf()) for c in coeff]
-            v.compute_V(out)
-            assert core._cuest_take_parallel_slots() == (0 if limit else min(slots, mol.natom()))
-            return v.quadrature_values(), [m.np.copy() for m in out]
+            results = []
+            for current in cases:
+                v.set_D([core.Matrix.from_array(c @ c.T) for c in current])
+                v.set_Cocc([core.Matrix.from_array(np.ascontiguousarray(c)) for c in current])
+                v.compute_V(out)
+                assert core._cuest_take_parallel_slots() == (0 if limit else min(slots, mol.natom()))
+                results.append((dict(v.quadrature_values()), [m.np.copy() for m in out]))
+            return results
         finally:
             v.finalize()
 
-    ref, vref = run(1)
-    quad, potentials = run(0)
-    assert abs(ref["FUNCTIONAL"]) > 0.1
-    if method == "wb97m-v":
-        assert abs(ref["VV10"]) > 1.e-6
-    for key in ("FUNCTIONAL", "RHO_A", "RHO_B", "VV10"):
-        check(key, quad[key], ref[key], 1.e-11)
-    for label, got, want in zip(("Va", "Vb"), potentials, vref):
-        check(label, got, want, 1.e-11)
+    for (ref, vref), (quad, potentials) in zip(run(1), run(0)):
+        assert abs(ref["FUNCTIONAL"]) > 0.1
+        if method == "wb97m-v":
+            assert abs(ref["VV10"]) > 1.e-6
+        for key in ("FUNCTIONAL", "RHO_A", "RHO_B", "VV10"):
+            check(key, quad[key], ref[key], 1.e-11)
+        for label, got, want in zip(("Va", "Vb"), potentials, vref):
+            check(label, got, want, 1.e-11)
 
 
 @pytest.mark.parametrize("direct", [False, True])

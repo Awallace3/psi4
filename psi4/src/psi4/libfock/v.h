@@ -214,6 +214,7 @@ class SAP : public VBase {
 
 class RV : public VBase {
 #ifdef USING_cuEST
+    void compute_cuest_rks_shards(SharedMatrix& out);
     void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
 #endif
    protected:

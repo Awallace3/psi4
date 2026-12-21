@@ -287,9 +287,58 @@ struct VBase::CuestShard {
     std::shared_ptr<DFTGrid> grid;
     cuest_common::WorkspacePtr workspace, coefficients;
     cuestXCIntPlan_t plan{};
+    // The integration grid is immutable for the lifetime of this plan.
+    // Density and weighted potential use the same storage in successive phases.
+    struct RKS {
+        uint64_t points = 0;
+        cuest_common::WorkspacePtr field, ao, scratch;
+        std::vector<double> weights;
+        struct FreeHost {
+            void operator()(double* p) const noexcept { cudaFreeHost(p); }
+        };
+        std::unique_ptr<double, FreeHost> host;
+        double* grid_data() const { return reinterpret_cast<double*>(field->deviceBuffer); }
+        double* ao_data() const { return reinterpret_cast<double*>(ao->deviceBuffer); }
+
+        void reserve(const cuestWorkspaceDescriptor_t& desc, int device) {
+            if (!scratch || scratch->deviceBufferSizeInBytes < desc.deviceBufferSizeInBytes ||
+                scratch->hostBufferSizeInBytes < desc.hostBufferSizeInBytes) {
+                auto capacity = desc;
+                if (scratch) {
+                    capacity.deviceBufferSizeInBytes = std::max(capacity.deviceBufferSizeInBytes,
+                                                                 scratch->deviceBufferSizeInBytes);
+                    capacity.hostBufferSizeInBytes = std::max(capacity.hostBufferSizeInBytes,
+                                                               scratch->hostBufferSizeInBytes);
+                }
+                scratch.reset();
+                scratch = cuest_common::allocateWorkspaceSafe(capacity, 0, "cuEST XC scratch", device);
+            }
+        }
+        void initialize(cuestHandle_t handle, cuestMolecularGrid_t grid, cuestXCIntPlan_t plan,
+                        int device, size_t ncomp, size_t nao2) {
+            CHECK_CUEST(cuestQuery(handle, CUEST_MOLECULARGRID, grid, CUEST_MOLECULARGRID_NUM_POINT,
+                                   &points, sizeof(points)));
+            field = cuest_common::allocateWorkspaceSafe({0, points * ncomp * sizeof(double)}, 0, "XC field", device);
+            ao = cuest_common::allocateWorkspaceSafe({0, nao2 * sizeof(double)}, 0, "XC potential", device);
+            double* ptr = nullptr;
+            CHECK_CUDA(cudaHostAlloc(&ptr, std::max(points * ncomp, nao2) * sizeof(double), cudaHostAllocPortable));
+            host.reset(ptr);
+            auto params = xc_parameters(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS);
+            const auto type = CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL;
+            cuestWorkspaceDescriptor_t desc{};
+            CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(handle, plan, type, params.get(), &desc,
+                                                                      grid_data()));
+            reserve(desc, device);
+            CHECK_CUEST(cuestXCIntegrationWeightCompute(handle, plan, type, params.get(), scratch.get(), grid_data()));
+            weights.resize(points);
+            CHECK_CUDA(cudaMemcpy(weights.data(), grid_data(), points * sizeof(double), cudaMemcpyDeviceToHost));
+        }
+    };
+    std::unique_ptr<RKS> rks;
     explicit CuestShard(int device) : device(device) {}
     ~CuestShard() {
         cuest_common::ScopedCudaDevice guard(device, std::nothrow);
+        rks.reset();
         if (plan) cuestXCIntPlanDestroy(plan);
         workspace.reset();
         coefficients.reset();
@@ -1629,6 +1678,140 @@ void RV::initialize() {
 void RV::finalize() { VBase::finalize(); }
 void RV::print_header() const { VBase::print_header(); }
 #ifdef USING_cuEST
+// Issue the two GPU phases around a single OpenMP team. Splitting LibXC
+// between independent OpenMP teams can oversubscribe the SCF thread budget.
+void RV::compute_cuest_rks_shards(SharedMatrix& out) {
+    const auto rung = functional_->ansatz();
+    const cuestXCAdvancedComputeParametersApproximation_t types[] = {
+        CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA, CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
+        CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_METAGGA};
+    if (rung < 0 || rung > 2) throw PSIEXCEPTION("Invalid cuEST RKS ansatz");
+    const auto type = types[rung];
+    const size_t nc = rung == 0 ? 1 : rung + 3;
+    const size_t nn = size_t(nbf_) * nbf_;
+    const int count = cuest_shards_.size();
+    constexpr size_t chunk = 1024;
+    struct Block {
+        CuestShard::RKS* data;
+        size_t begin;
+        double energy = 0.0, density = 0.0;
+    };
+    std::vector<Block> blocks;
+    for (int slot = 0; slot < count; ++slot) {
+        auto& shard = *cuest_shards_[slot];
+        if (!shard.rks) {
+            cuest_common::ScopedCudaDevice guard(shard.device);
+            auto cache = std::make_unique<CuestShard::RKS>();
+            cache->initialize(cuest_common::device_context(slot).cuest, shard.grid->cuest_grid(),
+                              shard.plan, shard.device, nc, nn);
+            shard.rks = std::move(cache);
+        }
+        for (size_t i = 0; i < shard.rks->points; i += chunk) blocks.push_back({shard.rks.get(), i});
+    }
+
+    auto phase = [&](bool density) {
+        auto params = xc_parameters(density ? CUEST_XCDENSITYCOMPUTE_PARAMETERS : CUEST_XCPOTENTIALCOMPUTE_PARAMETERS);
+        cuestWorkspaceDescriptor_t variable{0, 512ULL << 20};
+        try {
+            for (int slot = 0; slot < count; ++slot) {
+                const auto& ctx = cuest_common::device_context(slot);
+                cuest_common::ScopedCudaDevice guard(ctx.device_id);
+                auto& shard = *cuest_shards_[slot];
+                auto& data = *shard.rks;
+                const auto bytes = data.points * nc * sizeof(double);
+                cuestWorkspaceDescriptor_t desc{};
+                if (density) {
+                    auto coeff = slot ? reinterpret_cast<double*>(shard.coefficients->deviceBuffer) : d_Coccs_AO_;
+                    CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
+                        &variable, &desc, d_Cocc_noccs_[0], coeff, data.grid_data()));
+                    data.reserve(desc, ctx.device_id);
+                    CHECK_CUEST(cuestXCDensityCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
+                        data.scratch.get(), d_Cocc_noccs_[0], coeff, data.grid_data()));
+                    CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.grid_data(), bytes, cudaMemcpyDeviceToHost,
+                                               ctx.stream));
+                } else {
+                    CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
+                        &variable, &desc, data.grid_data(), data.ao_data()));
+                    data.reserve(desc, ctx.device_id);
+                    CHECK_CUDA(cudaMemcpyAsync(data.grid_data(), data.host.get(), bytes, cudaMemcpyHostToDevice,
+                                               ctx.stream));
+                    CHECK_CUEST(cuestXCPotentialCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
+                        data.scratch.get(), data.grid_data(), data.ao_data()));
+                    CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.ao_data(), nn * sizeof(double),
+                                               cudaMemcpyDeviceToHost, ctx.stream));
+                }
+            }
+            for (int slot = 0; slot < count; ++slot) {
+                const auto& ctx = cuest_common::device_context(slot);
+                cuest_common::ScopedCudaDevice guard(ctx.device_id);
+                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+            }
+        } catch (...) {
+            for (int slot = 0; slot < count; ++slot) {
+                const auto& ctx = cuest_common::device_context(slot);
+                cuest_common::ScopedCudaDevice guard(ctx.device_id, std::nothrow);
+                cudaStreamSynchronize(ctx.stream);
+            }
+            throw;
+        }
+    };
+    phase(true);
+
+    // Process contiguous grid points in cache-sized blocks. Each block
+    // accumulates in grid order, independently of OpenMP scheduling.
+    const auto& exchange = functional_->x_functionals();
+    const auto& correlation = functional_->c_functionals();
+#pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads_)
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        auto& block = blocks[b];
+        const size_t size = std::min(chunk, block.data->points - block.begin);
+        const double* w = block.data->weights.data() + block.begin;
+        double* field = block.data->host.get() + nc * block.begin;
+        double rho[chunk], gamma[chunk], tau[chunk], f[chunk], fr[chunk], fg[chunk], ft[chunk];
+        double exc[chunk]{}, vr[chunk]{}, vg[chunk]{}, vt[chunk]{};
+        for (size_t i = 0; i < size; ++i) {
+            auto* d = field + nc * i;
+            rho[i] = 2 * d[0];
+            if (rung > 0) gamma[i] = 4 * (d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+            if (rung == 2) tau[i] = 2 * d[4];
+        }
+        auto apply = [&](const auto& component) {
+            evaluate_cuest_xc_component(component, 0, size, 1, rung > 0, rung == 2, rho, gamma, tau,
+                                        f, fr, fg, ft, exc, vr, vg, vt);
+        };
+        for (const auto& component : exchange) apply(component);
+        for (const auto& component : correlation) apply(component);
+        for (size_t i = 0; i < size; ++i) {
+            auto* d = field + nc * i;
+            block.energy += w[i] * exc[i] * rho[i];
+            block.density += w[i] * rho[i];
+            d[0] = w[i] * vr[i];
+            if (rung > 0) {
+                for (int axis = 1; axis <= 3; ++axis) d[axis] *= 4 * w[i] * vg[i];
+            }
+            if (rung == 2) d[4] = w[i] * vt[i];
+        }
+    }
+    phase(false);
+    double energy = 0.0, density = 0.0;
+    for (const auto& block : blocks) {
+        energy += block.energy;
+        density += block.density;
+    }
+    quad_values_["FUNCTIONAL"] = energy;
+    quad_values_["RHO_A"] = quad_values_["RHO_B"] = density;
+    quad_values_["VV10"] = 0.0;
+    auto ao = AO2USO_ ? std::make_shared<Matrix>("V AO", nbf_, nbf_) : out;
+    auto* dst = ao->get_pointer();
+    std::copy_n(cuest_shards_[0]->rks->host.get(), nn, dst);
+    for (int slot = 1; slot < count; ++slot) {
+        const double* src = cuest_shards_[slot]->rks->host.get();
+        for (size_t i = 0; i < nn; ++i) dst[i] += src[i];
+    }
+    if (AO2USO_) out->apply_symmetry(ao, AO2USO_);
+    cuest_common::last_parallel_slots = count;
+}
+
 void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValues& values) {
     // cuEST works exclusively in the dense AO basis, while out[0] (Va_) may be an
     // SO-basis, symmetry-blocked matrix.  Size every GPU buffer from nbf_ (the AO
@@ -2069,6 +2252,11 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 
         if ((d_Cocc_noccs_.size() != 1)) {
             throw PSIEXCEPTION("V: RKS should have only one Cocc Matrix");
+        }
+        if (!cuest_shards_.empty() && !functional_->needs_vv10()) {
+            compute_cuest_rks_shards(ret[0]);
+            timer_off("RV: Form V");
+            return;
         }
         compute_cuest_tiles(ret, [this](const CuestTile& tile, CuestMatrices& out, CuestValues& values) {
             compute_cuest_tile(tile, out, values);

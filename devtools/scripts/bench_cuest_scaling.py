@@ -1,8 +1,8 @@
 """Strong scaling for Psi4 SCF. Run from a new directory after setting up --psiapi.
 
-python bench_cuest_scaling.py --check-gpus 4                   # allocation preflight
+python bench_cuest_scaling.py --check-gpus 2                   # allocation preflight
 python bench_cuest_scaling.py --gpus 0 --waters 8                 # CPU only
-python bench_cuest_scaling.py --gpus 1 2 4 --waters 8 24         # within one allocation
+python bench_cuest_scaling.py --gpus 1 2 --waters 8 24         # within one allocation
 python bench_cuest_scaling.py --report                          # regenerate from samples
 
 Use a fresh Python process and fixed physical cores per configuration. The GPU
@@ -139,6 +139,8 @@ def measure(args):
             compute()
             elapsed = time.perf_counter() - start
             dispatch(expected)
+            if i == 0:
+                extra["first_s"] = elapsed
             if i >= 2:
                 samples.append(elapsed)
         path = Path(f"reference-w{waters}-{label}.npy")
@@ -186,7 +188,9 @@ def measure(args):
     density = core.Matrix.from_array(coeff @ coeff.T)
     func, _ = psi4.driver.dft.build_superfunctional("b3lyp", True)
     v = core.VBase.build(basis, func, "RV")
+    start = time.perf_counter()
     v.initialize()
+    xc_setup = time.perf_counter() - start
     out = [core.Matrix(nbf, nbf)]
 
     def xc():
@@ -196,7 +200,7 @@ def measure(args):
         v.compute_V(out)
 
     try:
-        stage("XC", xc, lambda: out[0].np, gpus)
+        stage("XC", xc, lambda: out[0].np, gpus, setup_s=xc_setup)
     finally:
         v.finalize()
     aux = core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz")
@@ -206,6 +210,7 @@ def measure(args):
                        ("DirectJ-fitK", "DIRECTJ+GRIDK", "GRID_FIT")])
     for label, route, mode in routes:
         psi4.set_options({"scf_type": route, "cuest_k_build": mode})
+        start = time.perf_counter()
         jk = core.JK.build_JK(basis, aux, False, core.get_memory() // 8)
         jk.set_memory(core.get_memory() // 8)
         if gpus and jk.name() != ("cuESTJK" if route == "DF" else route):
@@ -213,11 +218,12 @@ def measure(args):
         jk.set_do_J(True)
         jk.set_do_K(True)
         jk.initialize()
+        setup = time.perf_counter() - start
         try:
             jk.C_left_add(occ)
             expected = min(2, gpus) if mode == "GRID_FIT" else gpus
             sizes = df_blocks(jk, aux.nbf()) if route == "DF" else []
-            stage(label, jk.compute, lambda: [jk.J()[0].np, jk.K()[0].np], expected, df_rows=sizes)
+            stage(label, jk.compute, lambda: [jk.J()[0].np, jk.K()[0].np], expected, df_rows=sizes, setup_s=setup)
         finally:
             jk.finalize()
     core.clean()
@@ -303,7 +309,7 @@ def report():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--waters", nargs="+", type=int, default=[8])
-    parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2, 4])
+    parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2])
     parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--calls", type=int, default=7)
