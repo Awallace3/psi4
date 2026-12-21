@@ -38,6 +38,7 @@
 #include "psi4/libpsio/psio.h"
 #include "psi4/psifiles.h"
 
+#include <cstdint>
 #include <map>
 #include <tuple>
 #include <string>
@@ -56,6 +57,12 @@ class DlpnoGpuTriplesState;
 #endif
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T };
+
+/// 64-bit hash key for LMO triplet (i, j, k) -> avoids int32 overflow for naocc >= 1,291.
+inline int64_t triplet_index_key(int i, int j, int k, int naocc) noexcept {
+    const int64_t n = static_cast<int64_t>(naocc);
+    return (static_cast<int64_t>(i) * n + static_cast<int64_t>(j)) * n + static_cast<int64_t>(k);
+}
 
 /// out += alpha * op(A) op(B) op(C), without allocating psi4 Matrix temporaries. The intermediate goes to work,
 /// and the two products are associated as linalg::triplet associates them ((AB)C unless A(BC) is cheaper).
@@ -240,7 +247,19 @@ class DLPNO : public Wavefunction {
     std::vector<std::vector<std::vector<int>>> lmopair_lmo_to_riatom_lmo_;
     std::vector<std::vector<std::vector<int>>> lmopair_pao_to_riatom_pao_;
     std::vector<std::vector<std::pair<int,int>>> riatom_to_pao_pairs_; ///< Which (u,v) pao pairs belong to an riatom
-    std::vector<std::vector<std::vector<int>>> riatom_to_pao_pairs_dense_; ///< For each riatom, returns the index of the element in qab tensor
+    std::vector<std::vector<std::vector<int>>> riatom_to_pao_pairs_dense_; ///< Deprecated [natom][nbf][nbf] table (kept empty to avoid O(natom*nbf^2) blowup)
+    std::vector<std::vector<int>> riatom_to_pao_pairs_compact_; ///< Compact [natom][npao_atom * npao_atom] local-PAO lookup into qab tensor (-1 if screened)
+
+    inline int lookup_pao_pair_idx(int riatom, int u, int v) const noexcept {
+        if (riatom < 0 || static_cast<size_t>(riatom) >= riatom_to_pao_pairs_compact_.size()) return -1;
+        const auto& compact = riatom_to_pao_pairs_compact_[riatom];
+        if (compact.empty()) return -1;
+        const int ul = riatom_to_paos_ext_dense_[riatom][u];
+        const int vl = riatom_to_paos_ext_dense_[riatom][v];
+        if (ul < 0 || vl < 0) return -1;
+        const size_t npao_q = riatom_to_paos_ext_[riatom].size();
+        return compact[static_cast<size_t>(ul) * npao_q + static_cast<size_t>(vl)];
+    }
 
     /// PSIO object (helps with reading/writing large tensors)
     std::shared_ptr<PSIO> psio_;
@@ -495,7 +514,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     SparseMap lmotriplet_to_ribfs_; ///< which ribfs are on an LMO triplet (i, j, k)
     SparseMap lmotriplet_to_lmos_; ///< which LMOs l form a significant pair with (i, j, or k)
     SparseMap lmotriplet_to_paos_; ///< which PAOs span the virtual space of a triplet of LMOs?
-    std::unordered_map<int, int> i_j_k_to_ijk_; ///< LMO indices (i, j, k) to significant LMO triplet index (ijk), -1 if not found
+    std::unordered_map<int64_t, int> i_j_k_to_ijk_; ///< LMO indices (i, j, k) to significant LMO triplet index (ijk), -1 if not found
     std::vector<std::tuple<int, int, int>> ijk_to_i_j_k_; ///< LMO triplet index (ijk) to LMO index tuple (i, j, k)
 
     /// triplet natural orbitals (TNOs)

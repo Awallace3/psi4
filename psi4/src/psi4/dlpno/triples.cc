@@ -172,17 +172,17 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
                 if (weak_pair_count > MAX_WEAK_PAIRS) continue;
 
                 ijk_to_i_j_k_.push_back(std::make_tuple(i, j, k));
-                i_j_k_to_ijk_[i * naocc * naocc + j * naocc + k] = ijk;
-                i_j_k_to_ijk_[i * naocc * naocc + k * naocc + j] = ijk;
-                i_j_k_to_ijk_[j * naocc * naocc + i * naocc + k] = ijk;
-                i_j_k_to_ijk_[j * naocc * naocc + k * naocc + i] = ijk;
-                i_j_k_to_ijk_[k * naocc * naocc + i * naocc + j] = ijk;
-                i_j_k_to_ijk_[k * naocc * naocc + j * naocc + i] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(i, j, k, naocc)] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(i, k, j, naocc)] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(j, i, k, naocc)] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(j, k, i, naocc)] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(k, i, j, naocc)] = ijk;
+                i_j_k_to_ijk_[triplet_index_key(k, j, i, naocc)] = ijk;
                 ++ijk;
             }
         }
     } else {
-        std::unordered_map<int, int> i_j_k_to_ijk_new;
+        std::unordered_map<int64_t, int> i_j_k_to_ijk_new;
         std::vector<std::tuple<int, int, int>> ijk_to_i_j_k_new;
 
         double t_cut_triples_weak = options_.get_double("T_CUT_TRIPLES_WEAK");
@@ -195,12 +195,12 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
 
             if (std::fabs(e_ijk_[ijk]) >= t_cut_triples_weak) {
                 ijk_to_i_j_k_new.push_back(std::make_tuple(i, j, k));
-                i_j_k_to_ijk_new[i * naocc * naocc + j * naocc + k] = ijk_new;
-                i_j_k_to_ijk_new[i * naocc * naocc + k * naocc + j] = ijk_new;
-                i_j_k_to_ijk_new[j * naocc * naocc + i * naocc + k] = ijk_new;
-                i_j_k_to_ijk_new[j * naocc * naocc + k * naocc + i] = ijk_new;
-                i_j_k_to_ijk_new[k * naocc * naocc + i * naocc + j] = ijk_new;
-                i_j_k_to_ijk_new[k * naocc * naocc + j * naocc + i] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(i, j, k, naocc)] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(i, k, j, naocc)] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(j, i, k, naocc)] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(j, k, i, naocc)] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(k, i, j, naocc)] = ijk_new;
+                i_j_k_to_ijk_new[triplet_index_key(k, j, i, naocc)] = ijk_new;
                 ++ijk_new;
             } else {
                 de_lccsd_t_screened_ += e_ijk_[ijk];
@@ -517,11 +517,12 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno) {
     }
 
     // (n + 3 choose 3) minus triples from the same orbital (iii)
-    size_t n_total_possible = (naocc + 2) * (naocc + 1) * (naocc) / 6 - naocc;
+    const size_t naocc_sz = static_cast<size_t>(naocc);
+    size_t n_total_possible = (naocc_sz + 2) * (naocc_sz + 1) * naocc_sz / 6 - naocc_sz;
 
     outfile->Printf("  \n");
     outfile->Printf("    Number of (Unique) Local MO triplets: %d\n", n_lmo_triplets);
-    outfile->Printf("    Max Number of Possible (Unique) LMO Triplets: %d (Ratio: %.4f)\n", n_total_possible,
+    outfile->Printf("    Max Number of Possible (Unique) LMO Triplets: %zu (Ratio: %.4f)\n", n_total_possible,
                     (double)n_lmo_triplets / n_total_possible);
     outfile->Printf("    Natural Orbitals per Local MO triplet:\n");
     outfile->Printf("      Avg: %3d NOs \n", tno_count_total / n_lmo_triplets);
@@ -672,7 +673,7 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
             qab_,
             riatom_to_lmos_ext_dense_,
             riatom_to_paos_ext_dense_,
-            riatom_to_pao_pairs_dense_,
+            riatom_to_pao_pairs_compact_,
             e_ijk_,
             W_iajbkc_,
             V_iajbkc_,
@@ -768,7 +769,8 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
             const int centerq = ribasis_->function_to_center(q);
             const std::vector<int>& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
             const std::vector<int>& pao_dense = riatom_to_paos_ext_dense_[centerq];
-            const std::vector<std::vector<int>>& pao_pair_dense = riatom_to_pao_pairs_dense_[centerq];
+            const std::vector<int>& pao_pair_compact = riatom_to_pao_pairs_compact_[centerq];
+            const size_t npao_q = riatom_to_paos_ext_[centerq].size();
             const int i_q = lmo_dense[i], j_q = lmo_dense[j], k_q = lmo_dense[k];
 
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
@@ -787,15 +789,21 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
 
             q_vv_pao.zero();
             const double* qab_q = (qab_[q]->rowdim() > 0) ? qab_[q]->pointer()[0] : nullptr;
-            for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                const std::vector<int>& pair_row = pao_pair_dense[paos_ijk[u_ijk]];
-                double* q_vv_u = q_vv_pao.pointer()[u_ijk];
-                for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
-                    const int uv_idx = pair_row[paos_ijk[v_ijk]];
-                    if (uv_idx == -1) continue;
-                    q_vv_u[v_ijk] = qab_q[uv_idx];
-                } // end v_ijk
-            } // end u_ijk
+            if (qab_q && !pao_pair_compact.empty()) {
+                for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
+                    const int ul = pao_dense[paos_ijk[u_ijk]];
+                    if (ul < 0) continue;
+                    const int* pair_row = pao_pair_compact.data() + static_cast<size_t>(ul) * npao_q;
+                    double* q_vv_u = q_vv_pao.pointer()[u_ijk];
+                    for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
+                        const int vl = pao_dense[paos_ijk[v_ijk]];
+                        if (vl < 0) continue;
+                        const int uv_idx = pair_row[vl];
+                        if (uv_idx == -1) continue;
+                        q_vv_u[v_ijk] = qab_q[uv_idx];
+                    } // end v_ijk
+                } // end u_ijk
+            }
 
             // (Q | a b) = X^T (Q | u v) X, written straight into row Q of q_vv
             // naux_{ijk} * npao_{ijk}^{2} * ntno_{ijk} (this is the most expensive operation in this loop)
@@ -1259,9 +1267,9 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
 
         // Compute the cost of the TNO projections per triple
         for (int l = 0; l < naocc; ++l) {
-            int ijl_dense = i * naocc * naocc + j * naocc + l;
-            int ilk_dense = i * naocc * naocc + l * naocc + k;
-            int ljk_dense = l * naocc * naocc + j * naocc + k;
+            const int64_t ijl_dense = triplet_index_key(i, j, l, naocc);
+            const int64_t ilk_dense = triplet_index_key(i, l, k, naocc);
+            const int64_t ljk_dense = triplet_index_key(l, j, k, naocc);
             
             if (l != k && i_j_k_to_ijk_.count(ijl_dense) && std::fabs((*F_lmo_)(l, k)) >= F_CUT) {
                 int ijl = i_j_k_to_ijk_[ijl_dense];
@@ -1321,9 +1329,9 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
             // S integrals
             std::vector<int> triplet_ext_domain;
             for (int l = 0; l < naocc; ++l) {
-                int ijl_dense = i * naocc * naocc + j * naocc + l;
-                int ilk_dense = i * naocc * naocc + l * naocc + k;
-                int ljk_dense = l * naocc * naocc + j * naocc + k;
+                const int64_t ijl_dense = triplet_index_key(i, j, l, naocc);
+                const int64_t ilk_dense = triplet_index_key(i, l, k, naocc);
+                const int64_t ljk_dense = triplet_index_key(l, j, k, naocc);
                 
                 if (l != k && i_j_k_to_ijk_.count(ijl_dense) && std::fabs((*F_lmo_)(l, k)) >= F_CUT) {
                     int ijl = i_j_k_to_ijk_[ijl_dense];
@@ -1391,7 +1399,7 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
             // This inner loop performs the operation
             // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
             for (int l = 0; l < naocc; l++) {
-                int ijl_dense = i * naocc * naocc + j * naocc + l;
+                const int64_t ijl_dense = triplet_index_key(i, j, l, naocc);
                 if (l != k && i_j_k_to_ijk_.count(ijl_dense) && std::fabs((*F_lmo_)(l, k)) >= F_CUT) {
                     int ijl = i_j_k_to_ijk_[ijl_dense];
 
@@ -1417,7 +1425,7 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
                             &(*R_ijk)(0, 0), 1);
                 }
 
-                int ilk_dense = i * naocc * naocc + l * naocc + k;
+                const int64_t ilk_dense = triplet_index_key(i, l, k, naocc);
                 if (l != j && i_j_k_to_ijk_.count(ilk_dense) && std::fabs((*F_lmo_)(l, j)) >= F_CUT) {
                     int ilk = i_j_k_to_ijk_[ilk_dense];
 
@@ -1443,7 +1451,7 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
                             &(*R_ijk)(0, 0), 1);
                 }
 
-                int ljk_dense = l * naocc * naocc + j * naocc + k;
+                const int64_t ljk_dense = triplet_index_key(l, j, k, naocc);
                 if (l != i && i_j_k_to_ijk_.count(ljk_dense) && std::fabs((*F_lmo_)(l, i)) >= F_CUT) {
                     int ljk = i_j_k_to_ijk_[ljk_dense];
 
@@ -1567,7 +1575,7 @@ double DLPNOCCSD_T::compute_energy() {
             riatom_to_paos_ext_,
             riatom_to_lmos_ext_dense_,
             riatom_to_paos_ext_dense_,
-            riatom_to_pao_pairs_dense_,
+            riatom_to_pao_pairs_compact_,
             ij_to_i_j_,
             i_j_to_ij_,
             ij_to_ji_,

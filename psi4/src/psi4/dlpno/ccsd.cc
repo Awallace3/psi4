@@ -403,37 +403,15 @@ void DLPNOCCSD::compute_pno_overlaps() {
                              static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
         }
 
-        // Pass 2: Register full 4-index S_pno_ij_mn_ overlaps when !low_memory_overlap_.
-        if (!low_memory_overlap_) {
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                int i, j;
-                std::tie(i, j) = ij_to_i_j_[ij];
-                if (i > j) continue;
-                const int u_ij = pair_to_upair[ij];
-                const int nlmo_ij = lmopair_to_lmos_[ij].size();
-                S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
-                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
-                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
-                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
-                    const int mn = i_j_to_ij_[m][n];
-                    if (i == m || i == n || j == m || j == n || m == n) continue;
-                    if (mn == -1 || m_ij > n_ij) continue;
-                    register_edge(u_ij, pair_to_upair[mn]);
-                }
-            }
-        }
-
-        // If full 4-index S_pno exceeds GPU solver VRAM budget while the small low-memory overlap set fits,
-        // automatically switch to GPU semi-direct low-memory overlaps (keeps 100% of LCCSD on GPU!).
+        // Pre-check whether Pass 2 full 4-index S_pno_ij_mn_ overlaps can possibly fit inside GPU solver VRAM.
+        // Because every unique Pass-2 edge {u_ij, u_mn} is disjoint from Pass 1 and visited at most twice
+        // (once from ij and once from mn), max(lt_elems, ceil(raw_elems/2)) is a strict lower bound on the
+        // exact Pass-2 element count, letting us skip building/hashing ~150M edges when low-mem is inevitable.
+        size_t keep_budget_ovl = 0;
+        size_t solver_other_bytes_ovl = 0;
+        const size_t low_ovl_bytes = low_ovl_elems * sizeof(double);
         if (!low_memory_overlap_ && gpu_ccsd_state_) {
-            size_t full_ovl_elems = low_ovl_elems;
-            for (size_t eid = n_low_edges; eid < unique_u_edges.size(); ++eid) {
-                full_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
-                                  static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
-            }
-            const size_t full_ovl_bytes = full_ovl_elems * sizeof(double);
-            const size_t low_ovl_bytes = low_ovl_elems * sizeof(double);
-            const size_t keep_budget = dlpno_gpu_ccsd_avail_budget(
+            keep_budget_ovl = dlpno_gpu_ccsd_avail_budget(
                 options_, gpu_ccsd_state_->q_resident_bytes() + gpu_ccsd_state_->device_integrals_bytes());
 
             size_t tot_vv = 0, tot_ov = 0, tot_ivvv = 0, tot_nonproj = 0, tot_t1 = 0;
@@ -455,21 +433,95 @@ void DLPNOCCSD::compute_pno_overlaps() {
             const size_t max_diis = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
             const size_t ints_extra =
                 gpu_ccsd_state_->has_device_integrals() ? 0 : (3 * tot_ov + tot_ivvv + 2 * tot_nonproj);
-            const size_t solver_other_bytes =
+            solver_other_bytes_ovl =
                 (12 * tot_vv + 3 * tot_ov + ints_extra + 2 * (tot_t1 + tot_vv) * (1 + max_diis)) *
                     sizeof(double) +
                 gpu_ccsd_state_->q_work_bytes() + (64ULL << 20);
 
+            size_t raw_pass2_elems = 0;
+            size_t lt_pass2_elems = 0;
+#pragma omp parallel for schedule(dynamic, 16) reduction(+ : raw_pass2_elems, lt_pass2_elems)
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const int i = ij_to_i_j_[ij].first;
+                const int j = ij_to_i_j_[ij].second;
+                if (i > j) continue;
+                const int u_ij = pair_to_upair[ij];
+                const auto& lmos_ij = lmopair_to_lmos_[ij];
+                const int nlmo_ij = static_cast<int>(lmos_ij.size());
+                const size_t np_ij = static_cast<size_t>(n_pno_[ij]);
+                for (int m_ij = 0; m_ij < nlmo_ij; ++m_ij) {
+                    const int m = lmos_ij[m_ij];
+                    if (i == m || j == m) continue;
+                    const auto& row_m = i_j_to_ij_[m];
+                    for (int n_ij = m_ij + 1; n_ij < nlmo_ij; ++n_ij) {
+                        const int n = lmos_ij[n_ij];
+                        if (i == n || j == n || m == n) continue;
+                        const int mn = row_m[n];
+                        if (mn == -1) continue;
+                        const size_t el = np_ij * static_cast<size_t>(n_pno_[mn]);
+                        raw_pass2_elems += el;
+                        if (u_ij < pair_to_upair[mn]) lt_pass2_elems += el;
+                    }
+                }
+            }
+
+            const size_t lb_pass2_elems = std::max(lt_pass2_elems, (raw_pass2_elems + 1) / 2);
+            const size_t lb_full_ovl_bytes = (low_ovl_elems + lb_pass2_elems) * sizeof(double);
+            const bool lb_full_fits =
+                (lb_full_ovl_bytes <= (keep_budget_ovl * 3) / 5) &&
+                (lb_full_ovl_bytes + solver_other_bytes_ovl <= (keep_budget_ovl * 4) / 5);
+            const bool low_fits = (low_ovl_bytes <= (keep_budget_ovl * 3) / 5);
+            if (!lb_full_fits && low_fits && raw_pass2_elems > 0) {
+                outfile->Printf(
+                    "\n    cuEST CCSD PNO Overlaps: full S_pno (>= %.3f GiB) exceeds GPU solver budget (%.3f GiB);\n"
+                    "      pre-switching to GPU semi-direct low-memory overlaps (%.3f GiB) without Pass-2 map build.\n",
+                    static_cast<double>(lb_full_ovl_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(keep_budget_ovl) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(low_ovl_bytes) / (1024.0 * 1024.0 * 1024.0));
+                low_memory_overlap_ = true;
+                S_pno_ij_mn_.clear();
+                S_pno_ij_mn_.shrink_to_fit();
+            }
+        }
+
+        // Pass 2: Register full 4-index S_pno_ij_mn_ overlaps when !low_memory_overlap_.
+        if (!low_memory_overlap_) {
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                int i, j;
+                std::tie(i, j) = ij_to_i_j_[ij];
+                if (i > j) continue;
+                const int u_ij = pair_to_upair[ij];
+                const int nlmo_ij = lmopair_to_lmos_[ij].size();
+                S_pno_ij_mn_[ij].resize(nlmo_ij * nlmo_ij);
+                for (int mn_ij = 0; mn_ij < nlmo_ij * nlmo_ij; ++mn_ij) {
+                    const int m_ij = mn_ij / nlmo_ij, n_ij = mn_ij % nlmo_ij;
+                    const int m = lmopair_to_lmos_[ij][m_ij], n = lmopair_to_lmos_[ij][n_ij];
+                    const int mn = i_j_to_ij_[m][n];
+                    if (i == m || i == n || j == m || j == n || m == n) continue;
+                    if (mn == -1 || m_ij > n_ij) continue;
+                    register_edge(u_ij, pair_to_upair[mn]);
+                }
+            }
+        }
+
+        // Exact post-Pass-2 check in case exact deduplicated count exceeds budget when lower bound passed.
+        if (!low_memory_overlap_ && gpu_ccsd_state_) {
+            size_t full_ovl_elems = low_ovl_elems;
+            for (size_t eid = n_low_edges; eid < unique_u_edges.size(); ++eid) {
+                full_ovl_elems += static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].first]]) *
+                                  static_cast<size_t>(n_pno_[unique_pairs[unique_u_edges[eid].second]]);
+            }
+            const size_t full_ovl_bytes = full_ovl_elems * sizeof(double);
             const bool full_fits =
-                (full_ovl_bytes <= (keep_budget * 3) / 5) &&
-                (full_ovl_bytes + solver_other_bytes <= (keep_budget * 4) / 5);
-            const bool low_fits = (low_ovl_bytes <= (keep_budget * 3) / 5);
+                (full_ovl_bytes <= (keep_budget_ovl * 3) / 5) &&
+                (full_ovl_bytes + solver_other_bytes_ovl <= (keep_budget_ovl * 4) / 5);
+            const bool low_fits = (low_ovl_bytes <= (keep_budget_ovl * 3) / 5);
             if (!full_fits && low_fits && unique_u_edges.size() > n_low_edges) {
                 outfile->Printf(
                     "\n    cuEST CCSD PNO Overlaps: full S_pno (%.3f GiB) exceeds GPU solver budget (%.3f GiB);\n"
                     "      automatically switching to GPU semi-direct low-memory overlaps (%.3f GiB).\n",
                     static_cast<double>(full_ovl_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    static_cast<double>(keep_budget) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(keep_budget_ovl) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(low_ovl_bytes) / (1024.0 * 1024.0 * 1024.0));
                 unique_u_edges.resize(n_low_edges);
                 need_transpose.resize(n_low_edges);
@@ -1938,7 +1990,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             basisset_, ribasis_, molecule_->natom(), static_cast<int>(i_j_to_ij_.size()),
             full_metric_, qij_, qia_, qab_,
             riatom_to_lmos_ext_, riatom_to_paos_ext_,
-            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_, riatom_to_pao_pairs_dense_,
+            riatom_to_lmos_ext_dense_, riatom_to_paos_ext_dense_, riatom_to_pao_pairs_compact_,
             ij_to_i_j_, i_j_to_ij_, ij_to_ji_, i_j_to_ij_strong_,
             lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
             X_pno_, e_pno_, n_pno_, K_iajb_,
@@ -2102,7 +2154,7 @@ void DLPNOCCSD::compute_pno_integrals() {
                 int u = lmopair_to_paos_[ij][u_ij];
                 for (int v_ij = 0; v_ij < npao_ij; ++v_ij) {
                     int v = lmopair_to_paos_[ij][v_ij];
-                    int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
+                    int uv_idx = lookup_pao_pair_idx(centerq, u, v);
                     if (uv_idx == -1) continue;
                     q_vv_tmp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
                 }
@@ -2166,7 +2218,7 @@ void DLPNOCCSD::compute_pno_integrals() {
                     int u = lmopair_to_paos_[ij][u_ij];
                     for (int v_ij = 0; v_ij < npao_ext_ij; ++v_ij) {
                         int v = extended_pao_domain[v_ij];
-                        int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
+                        int uv_idx = lookup_pao_pair_idx(centerq, u, v);
                         if (uv_idx == -1) continue;
                         q_cd_temp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
                     }

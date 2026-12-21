@@ -1611,7 +1611,21 @@ class DlpnoCublasMathGuard {
     DlpnoCublasMathGuard& operator=(const DlpnoCublasMathGuard&) = delete;
 };
 
+class DlpnoCusolverParamsGuard {
+    cusolverDnParams_t params_ = nullptr;
+
+   public:
+    DlpnoCusolverParamsGuard() { CHECK_CUSOLVER(cusolverDnCreateParams(&params_)); }
+    ~DlpnoCusolverParamsGuard() noexcept {
+        if (params_) cusolverDnDestroyParams(params_);
+    }
+    cusolverDnParams_t get() const noexcept { return params_; }
+    DlpnoCusolverParamsGuard(const DlpnoCusolverParamsGuard&) = delete;
+    DlpnoCusolverParamsGuard& operator=(const DlpnoCusolverParamsGuard&) = delete;
+};
+
     // Build J^{+1/2} on GPU from host full_metric_ (symmetric naux x naux) within budget.
+    // Uses 64-bit cusolverDnXsyevd to avoid 32-bit int lwork overflow for naux >= 32,768.
     void build_jhalf_on_gpu(
         const SharedMatrix& full_metric,
         size_t naux,
@@ -1622,43 +1636,54 @@ class DlpnoCublasMathGuard {
         DlpnoCuestDeviceBuf<double>& d_Jhalf,
         int& n_dropped_eigs) {
         const size_t jhalf_bytes = naux * naux * sizeof(double);
-        d_Jhalf = DlpnoCuestDeviceBuf<double>(naux * naux, "DLPNO J^{+1/2}");
         n_dropped_eigs = 0;
+        d_Jhalf.reset();
+        if (naux == 0) return;
 
-        int lwork = 0;
-        CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
-            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-            static_cast<int>(naux), d_Jhalf.get(), static_cast<int>(naux), d_Jhalf.get(), &lwork));
+        DlpnoCusolverParamsGuard syev_params;
+        DlpnoCuestDeviceBuf<double> d_U(naux * naux, "DLPNO metric eigenvectors");
+        DlpnoCuestDeviceBuf<double> d_W(naux, "DLPNO metric eigenvalues");
 
-        const size_t metric_peak =
-            plan_persistent + 3 * jhalf_bytes + 2 * naux * sizeof(double) +
-            static_cast<size_t>(lwork) * sizeof(double) + sizeof(int);
+        size_t work_dev_bytes = 0;
+        size_t work_host_bytes = 0;
+        CHECK_CUSOLVER(cusolverDnXsyevd_bufferSize(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(naux), CUDA_R_64F, d_U.get(), static_cast<int64_t>(naux),
+            CUDA_R_64F, d_W.get(), CUDA_R_64F, &work_dev_bytes, &work_host_bytes));
+
+        const size_t syev_phase_bytes = jhalf_bytes + naux * sizeof(double) + work_dev_bytes + sizeof(int);
+        const size_t gemm_phase_bytes = 3 * jhalf_bytes + 2 * naux * sizeof(double);
+        const size_t metric_peak = plan_persistent + std::max(syev_phase_bytes, gemm_phase_bytes);
         if (metric_peak > budget) {
             std::ostringstream msg;
             msg << "DLPNO cuEST DF Ints (Metric J^1/2): required " << metric_peak
                 << " B exceeds GPU budget " << budget << " B (plan_persistent=" << plan_persistent
-                << " B, naux=" << naux << ", free=" << free_bytes << " B).";
+                << " B, naux=" << naux << ", work_dev=" << work_dev_bytes << " B, free=" << free_bytes << " B).";
             throw PSIEXCEPTION(msg.str());
         }
 
-        cuest_common::print_memory_row("Metric J^1/2", jhalf_bytes,
-                                       2 * jhalf_bytes + static_cast<size_t>(lwork) * sizeof(double));
+        const size_t temp_peak = std::max(syev_phase_bytes, gemm_phase_bytes) - jhalf_bytes;
+        cuest_common::print_memory_row("Metric J^1/2", jhalf_bytes, temp_peak);
 
-        DlpnoCuestDeviceBuf<double> d_U(naux * naux, "DLPNO metric eigenvectors");
-        DlpnoCuestDeviceBuf<double> d_W(naux, "DLPNO metric eigenvalues");
-        DlpnoCuestDeviceBuf<double> d_work(static_cast<size_t>(lwork), "DLPNO syevd scratch");
-        DlpnoCuestDeviceBuf<int> d_info(1, "DLPNO syevd info");
+        DlpnoCuestDeviceBuf<uint8_t> d_work(work_dev_bytes, "DLPNO xsyevd device scratch");
+        std::vector<uint8_t> h_work(work_host_bytes, 0);
+        DlpnoCuestDeviceBuf<int> d_info(1, "DLPNO xsyevd info");
 
         CHECK_CUDA(cudaMemcpyAsync(d_U.get(), full_metric->pointer()[0], jhalf_bytes,
                                    cudaMemcpyHostToDevice, stream_handle));
         // Zero cuSOLVER workspace so sytrd4_gpu padding reads remain initcheck-clean.
         CHECK_CUDA(cudaMemsetAsync(d_W.get(), 0, naux * sizeof(double), stream_handle));
-        CHECK_CUDA(cudaMemsetAsync(d_work.get(), 0, static_cast<size_t>(lwork) * sizeof(double), stream_handle));
+        if (work_dev_bytes > 0) {
+            CHECK_CUDA(cudaMemsetAsync(d_work.get(), 0, work_dev_bytes, stream_handle));
+        }
         CHECK_CUDA(cudaMemsetAsync(d_info.get(), 0, sizeof(int), stream_handle));
-        CHECK_CUSOLVER(cusolverDnDsyevd(
-            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-            static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
-            d_W.get(), d_work.get(), lwork, d_info.get()));
+        CHECK_CUSOLVER(cusolverDnXsyevd(
+            cusolver_handle, syev_params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(naux), CUDA_R_64F, d_U.get(), static_cast<int64_t>(naux),
+            CUDA_R_64F, d_W.get(), CUDA_R_64F,
+            work_dev_bytes > 0 ? static_cast<void*>(d_work.get()) : nullptr, work_dev_bytes,
+            work_host_bytes > 0 ? static_cast<void*>(h_work.data()) : nullptr, work_host_bytes,
+            d_info.get()));
 
         int h_info = 0;
         std::vector<double> h_W(naux);
@@ -1669,7 +1694,7 @@ class DlpnoCublasMathGuard {
         const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
         const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
         if (h_info != 0 || force_syev_fb) {
-            outfile->Printf("    DLPNO cuEST DF Ints: cusolverDnDsyevd returned info=%d; falling back to host LAPACK.\n",
+            outfile->Printf("    DLPNO cuEST DF Ints: cusolverDnXsyevd returned info=%d; falling back to host LAPACK.\n",
                             h_info);
             auto U_host = std::make_shared<Matrix>("DLPNO metric eigvecs (host fallback)", naux, naux);
             auto W_host = std::make_shared<Vector>("DLPNO metric eigvals (host fallback)", naux);
@@ -1689,6 +1714,8 @@ class DlpnoCublasMathGuard {
 
         d_work.reset();
         d_info.reset();
+        h_work.clear();
+        h_work.shrink_to_fit();
 
         const double lam_max = (naux > 0) ? h_W[naux - 1] : 0.0;
         const double thresh = condition * lam_max;
@@ -1701,6 +1728,7 @@ class DlpnoCublasMathGuard {
             }
         }
 
+        d_Jhalf = DlpnoCuestDeviceBuf<double>(naux * naux, "DLPNO J^{+1/2}");
         DlpnoCuestDeviceBuf<double> d_S(naux, "DLPNO sqrt eigenvalues");
         DlpnoCuestDeviceBuf<double> d_US(naux * naux, "DLPNO scaled eigenvectors");
         CHECK_CUDA(cudaMemcpyAsync(d_S.get(), h_S.data(), naux * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
@@ -2417,27 +2445,37 @@ void DLPNO::compute_qij_qab_cuest() {
             ribasis_->name() + "' is Cartesian.");
     }
 
-    // 1. Build DOI_uv-screened PAO pair sparsity maps identically to CPU compute_qab().
+    // 1. Build DOI_uv-screened PAO pair sparsity maps in compact [natom][npao_atom^2] layout
+    // (eliminates O(natom * nbf^2) riatom_to_pao_pairs_dense_ blowup).
     const double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
     riatom_to_pao_pairs_.clear();
     riatom_to_pao_pairs_.resize(natom);
     riatom_to_pao_pairs_dense_.clear();
-    riatom_to_pao_pairs_dense_.resize(natom);
+    riatom_to_pao_pairs_dense_.shrink_to_fit();
+    riatom_to_pao_pairs_compact_.clear();
+    riatom_to_pao_pairs_compact_.resize(natom);
 
     std::vector<std::vector<int>> u_prefix(natom, std::vector<int>(nbf + 1, 0));
 #pragma omp parallel for schedule(dynamic, 1)
     for (int Qatom = 0; Qatom < natom; ++Qatom) {
-        riatom_to_pao_pairs_dense_[Qatom].assign(nbf, std::vector<int>(nbf, -1));
+        const auto& paos_q = riatom_to_paos_ext_[Qatom];
+        const size_t npao_q = paos_q.size();
+        riatom_to_pao_pairs_compact_[Qatom].assign(npao_q * npao_q, -1);
+        int* compact_q = riatom_to_pao_pairs_compact_[Qatom].data();
+        const double* const* doi_p = DOI_uv_->pointer();
         int uv_idx = 0;
         for (int u = 0; u < static_cast<int>(nbf); ++u) {
             u_prefix[Qatom][u] = uv_idx;
-            if (riatom_to_paos_ext_dense_[Qatom][u] == -1) continue;
-            for (int v = u; v < static_cast<int>(nbf); ++v) {
-                if (riatom_to_paos_ext_dense_[Qatom][v] == -1) continue;
-                if (std::fabs(DOI_uv_->get(u, v)) > T_CUT_DO_UV) {
+            const int u_loc = riatom_to_paos_ext_dense_[Qatom][u];
+            if (u_loc == -1) continue;
+            const double* doi_u = doi_p[u];
+            for (size_t v_loc = 0; v_loc < npao_q; ++v_loc) {
+                const int v = paos_q[v_loc];
+                if (v < u) continue;
+                if (std::fabs(doi_u[v]) > T_CUT_DO_UV) {
                     riatom_to_pao_pairs_[Qatom].emplace_back(u, v);
-                    riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
-                    riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;
+                    compact_q[static_cast<size_t>(u_loc) * npao_q + v_loc] = uv_idx;
+                    compact_q[v_loc * npao_q + static_cast<size_t>(u_loc)] = uv_idx;
                     ++uv_idx;
                 }
             }
@@ -3092,34 +3130,38 @@ void DLPNO::compute_qab() {
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
     double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
 
-    // Prepare Sparsity info for QAB intergrals
+    // Prepare compact Sparsity info for QAB integrals ([natom][npao_Q * npao_Q]).
+    riatom_to_pao_pairs_.clear();
     riatom_to_pao_pairs_.resize(natom);
-    riatom_to_pao_pairs_dense_.resize(natom);
+    riatom_to_pao_pairs_dense_.clear();
+    riatom_to_pao_pairs_dense_.shrink_to_fit();
+    riatom_to_pao_pairs_compact_.clear();
+    riatom_to_pao_pairs_compact_.resize(natom);
 
+#pragma omp parallel for schedule(dynamic, 1)
     for (int Qatom = 0; Qatom < natom; ++Qatom) {
-        int npao_Q = riatom_to_paos_ext_[Qatom].size();
-        riatom_to_pao_pairs_dense_[Qatom].resize(nbf);
-
-        for (int u = 0; u < nbf; ++u) {
-            riatom_to_pao_pairs_dense_[Qatom][u].resize(nbf, -1);
-        }
+        const auto& paos_q = riatom_to_paos_ext_[Qatom];
+        const size_t npao_q = paos_q.size();
+        riatom_to_pao_pairs_compact_[Qatom].assign(npao_q * npao_q, -1);
+        int* compact_q = riatom_to_pao_pairs_compact_[Qatom].data();
+        const double* const* doi_p = DOI_uv_->pointer();
 
         int uv_idx = 0;
         for (int u = 0; u < nbf; ++u) {
-            int u_idx = riatom_to_paos_ext_dense_[Qatom][u];
+            const int u_idx = riatom_to_paos_ext_dense_[Qatom][u];
             if (u_idx == -1) continue;
+            const double* doi_u = doi_p[u];
 
-            for (int v = 0; v < nbf; ++v) {
-                int v_idx = riatom_to_paos_ext_dense_[Qatom][v];
-                if (v_idx == -1 || u > v) continue;
+            for (size_t v_idx = 0; v_idx < npao_q; ++v_idx) {
+                const int v = paos_q[v_idx];
+                if (u > v) continue;
 
-                if (fabs(DOI_uv_->get(u,v)) > T_CUT_DO_UV) {
-                    riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u,v));
-                    riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
-                    riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;
+                if (std::fabs(doi_u[v]) > T_CUT_DO_UV) {
+                    riatom_to_pao_pairs_[Qatom].emplace_back(u, v);
+                    compact_q[static_cast<size_t>(u_idx) * npao_q + v_idx] = uv_idx;
+                    compact_q[v_idx * npao_q + static_cast<size_t>(u_idx)] = uv_idx;
                     ++uv_idx;
                 }
-
             }
         }
     }

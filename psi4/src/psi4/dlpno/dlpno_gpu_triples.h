@@ -33,6 +33,7 @@
 
 #include "psi4/libmints/typedefs.h"
 
+#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <unordered_map>
@@ -66,7 +67,7 @@ struct DlpnoGpuTriplesInitArgs {
     const std::vector<std::vector<int>>& riatom_to_paos_ext;
     const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense;
     const std::vector<std::vector<int>>& riatom_to_paos_ext_dense;
-    const std::vector<std::vector<std::vector<int>>>& riatom_to_pao_pairs_dense;
+    const std::vector<std::vector<int>>& riatom_to_pao_pairs_compact;
 
     const std::vector<std::pair<int, int>>& ij_to_i_j;
     const std::vector<std::vector<int>>& i_j_to_ij;
@@ -116,7 +117,7 @@ struct DlpnoGpuT0Args {
     const std::vector<SharedMatrix>& qab;
     const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense;
     const std::vector<std::vector<int>>& riatom_to_paos_ext_dense;
-    const std::vector<std::vector<std::vector<int>>>& riatom_to_pao_pairs_dense;
+    const std::vector<std::vector<int>>& riatom_to_pao_pairs_compact;
 
     // Outputs
     std::vector<double>& e_ijk;
@@ -131,7 +132,7 @@ struct DlpnoGpuTriplesIterArgs {
     Options& options;
     const SharedMatrix& F_lmo;
     const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k;
-    const std::unordered_map<int, int>& i_j_k_to_ijk;
+    const std::unordered_map<int64_t, int>& i_j_k_to_ijk;
     const std::vector<std::vector<int>>& lmotriplet_to_paos;
     const std::vector<int>& n_tno;
 

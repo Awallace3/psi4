@@ -3688,6 +3688,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     const size_t q_scr_cap = (lccsd_avail > (16ULL << 30)) ? (2048ULL << 20) : (512ULL << 20);
     st.lccsd_scratch_budget = std::max<size_t>(8ULL << 20, std::min<size_t>(q_scr_cap, lccsd_avail / 4));
 
+    const bool has_qab = (!args.qab.empty() && static_cast<int>(args.qab.size()) == naux);
     size_t qij_elems = 0, qia_elems = 0, qab_elems = 0, uv_map_elems = 0;
     std::vector<size_t> h_qij_off(naux, 0), h_qia_off(naux, 0), h_qab_off(naux, 0);
     for (int q = 0; q < naux; ++q) {
@@ -3696,7 +3697,9 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         h_qab_off[q] = qab_elems;
         qij_elems += static_cast<size_t>(args.qij[q]->nrow()) * static_cast<size_t>(args.qij[q]->ncol());
         qia_elems += static_cast<size_t>(args.qia[q]->nrow()) * static_cast<size_t>(args.qia[q]->ncol());
-        qab_elems += static_cast<size_t>(args.qab[q]->nrow());
+        if (has_qab && args.qab[q]) {
+            qab_elems += static_cast<size_t>(args.qab[q]->nrow());
+        }
     }
     std::vector<int> h_atom_nlmo(natom, 0), h_atom_npao(natom, 0);
     std::vector<size_t> h_atom_uv_off(natom, 0);
@@ -3704,14 +3707,22 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         h_atom_nlmo[a] = static_cast<int>(args.riatom_to_lmos_ext[a].size());
         h_atom_npao[a] = static_cast<int>(args.riatom_to_paos_ext[a].size());
         h_atom_uv_off[a] = uv_map_elems;
-        uv_map_elems += static_cast<size_t>(h_atom_npao[a]) * static_cast<size_t>(h_atom_npao[a]);
+        if (has_qab) {
+            uv_map_elems += static_cast<size_t>(h_atom_npao[a]) * static_cast<size_t>(h_atom_npao[a]);
+        }
     }
 
-    const size_t df_resident_bytes =
-        (qij_elems + qia_elems + qab_elems) * sizeof(double) +
-        (static_cast<size_t>(natom) * naocc + static_cast<size_t>(natom) * nbf + uv_map_elems + 2 * natom + naux) *
+    const size_t df_oq_bytes =
+        (qij_elems + qia_elems) * sizeof(double) +
+        (static_cast<size_t>(natom) * naocc + static_cast<size_t>(natom) * nbf + 2 * static_cast<size_t>(natom) +
+         static_cast<size_t>(naux)) *
             sizeof(int) +
-        (3 * static_cast<size_t>(naux) + static_cast<size_t>(natom)) * sizeof(size_t);
+        (2 * static_cast<size_t>(naux)) * sizeof(size_t);
+    const size_t df_ab_bytes =
+        has_qab
+            ? (qab_elems * sizeof(double) + uv_map_elems * sizeof(int) +
+               (static_cast<size_t>(naux) + static_cast<size_t>(natom)) * sizeof(size_t))
+            : 0;
 
     // Pre-compute extended PAO domains and ij_in_ext in parallel for all strong unique pairs so we
     // can size the exact single-pair minimum working set before deciding DF GPU residency.
@@ -3797,38 +3808,41 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     }
 
     const size_t rem_after_q = rem_after_q_raw - (ints_resident ? ints_total_bytes : 0);
-    // DF buffers (d_qij/d_qia/d_qab) are transient to compute_pno_integrals_gpu() and freed before
-    // compute_pno_overlaps_gpu() / solve_lccsd_gpu(). Keep DF GPU-resident whenever the remaining
-    // headroom safely covers the single-pair working set plus tile/Cholesky scratch.
+    // Decouple qij+qia (df_oq_on_gpu) from qab (df_ab_on_gpu): even when huge qab does not fit on GPU
+    // (or in direct mode where qab is absent), keep qij+qia GPU-resident whenever they fit cleanly.
     const size_t min_df_work_bytes =
         single_pair_bytes + (single_pair_bytes / 2) +
         std::max<size_t>(std::min<size_t>(64ULL << 20, rem_after_q / 4),
                          std::min<size_t>(1536ULL << 20, rem_after_q / 8));
-    const bool df_on_gpu = (df_resident_bytes + min_df_work_bytes <= rem_after_q);
+    const bool df_oq_on_gpu = (df_oq_bytes + min_df_work_bytes <= rem_after_q);
+    const bool df_ab_on_gpu =
+        has_qab && df_oq_on_gpu && (df_oq_bytes + df_ab_bytes + min_df_work_bytes <= rem_after_q);
+    const size_t df_resident_bytes = (df_oq_on_gpu ? df_oq_bytes : 0) + (df_ab_on_gpu ? df_ab_bytes : 0);
 
     CcsdGpuBuf<int> d_q_to_center, d_atom_nlmo, d_atom_npao, d_atom_lmo_dense, d_atom_pao_dense, d_atom_uv_map;
     CcsdGpuBuf<size_t> d_atom_uv_off, d_qij_off, d_qia_off, d_qab_off;
     CcsdGpuBuf<double> d_qij_data, d_qia_data, d_qab_data;
 
-    if (df_on_gpu) {
+    if (df_oq_on_gpu) {
         std::vector<int> h_atom_lmo_dense(static_cast<size_t>(natom) * naocc, -1);
         std::vector<int> h_atom_pao_dense(static_cast<size_t>(natom) * nbf, -1);
-        std::unique_ptr<int[]> h_atom_uv_map(uv_map_elems > 0 ? new int[uv_map_elems] : nullptr);
+        std::unique_ptr<int[]> h_atom_uv_map((df_ab_on_gpu && uv_map_elems > 0) ? new int[uv_map_elems] : nullptr);
 #pragma omp parallel for schedule(dynamic, 1)
         for (int a = 0; a < natom; ++a) {
             std::memcpy(h_atom_lmo_dense.data() + static_cast<size_t>(a) * naocc,
                         args.riatom_to_lmos_ext_dense[a].data(), static_cast<size_t>(naocc) * sizeof(int));
             std::memcpy(h_atom_pao_dense.data() + static_cast<size_t>(a) * nbf,
                         args.riatom_to_paos_ext_dense[a].data(), static_cast<size_t>(nbf) * sizeof(int));
-            const auto& paos_a = args.riatom_to_paos_ext[a];
-            const int m = static_cast<int>(paos_a.size());
-            if (m == 0) continue;
-            int* dst_uv = h_atom_uv_map.get() + h_atom_uv_off[a];
-            for (int ul = 0; ul < m; ++ul) {
-                const int u = paos_a[ul];
-                const auto& row_dense = args.riatom_to_pao_pairs_dense[a][u];
-                for (int vl = 0; vl < m; ++vl) {
-                    dst_uv[static_cast<size_t>(ul) * m + vl] = row_dense[paos_a[vl]];
+            if (df_ab_on_gpu && h_atom_uv_map) {
+                const size_t m = static_cast<size_t>(h_atom_npao[a]);
+                if (m > 0) {
+                    int* dst_uv = h_atom_uv_map.get() + h_atom_uv_off[a];
+                    if (static_cast<size_t>(a) < args.riatom_to_pao_pairs_compact.size() &&
+                        args.riatom_to_pao_pairs_compact[a].size() == m * m) {
+                        std::memcpy(dst_uv, args.riatom_to_pao_pairs_compact[a].data(), m * m * sizeof(int));
+                    } else {
+                        std::fill_n(dst_uv, m * m, -1);
+                    }
                 }
             }
         }
@@ -3838,25 +3852,28 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         d_atom_npao.ensure(natom, "CCSD atom_npao");
         d_atom_lmo_dense.ensure(h_atom_lmo_dense.size(), "CCSD atom_lmo_dense");
         d_atom_pao_dense.ensure(h_atom_pao_dense.size(), "CCSD atom_pao_dense");
-        d_atom_uv_off.ensure(natom, "CCSD atom_uv_off");
-        d_atom_uv_map.ensure(std::max<size_t>(1, uv_map_elems), "CCSD atom_uv_map");
         d_qij_off.ensure(naux, "CCSD qij_off");
         d_qia_off.ensure(naux, "CCSD qia_off");
-        d_qab_off.ensure(naux, "CCSD qab_off");
         d_qij_data.ensure(std::max<size_t>(1, qij_elems), "CCSD qij_data");
         d_qia_data.ensure(std::max<size_t>(1, qia_elems), "CCSD qia_data");
-        d_qab_data.ensure(std::max<size_t>(1, qab_elems), "CCSD qab_data");
 
         CHECK_CUDA(cudaMemcpyAsync(d_q_to_center.get(), q_to_center.data(), naux * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_nlmo.get(), h_atom_nlmo.data(), natom * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_npao.get(), h_atom_npao.data(), natom * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_lmo_dense.get(), h_atom_lmo_dense.data(), h_atom_lmo_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_atom_pao_dense.get(), h_atom_pao_dense.data(), h_atom_pao_dense.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_off.get(), h_atom_uv_off.data(), natom * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
-        if (uv_map_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_map.get(), h_atom_uv_map.get(), uv_map_elems * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_qij_off.get(), h_qij_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
         CHECK_CUDA(cudaMemcpyAsync(d_qia_off.get(), h_qia_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(d_qab_off.get(), h_qab_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+
+        if (df_ab_on_gpu) {
+            d_atom_uv_off.ensure(natom, "CCSD atom_uv_off");
+            d_atom_uv_map.ensure(std::max<size_t>(1, uv_map_elems), "CCSD atom_uv_map");
+            d_qab_off.ensure(naux, "CCSD qab_off");
+            d_qab_data.ensure(std::max<size_t>(1, qab_elems), "CCSD qab_data");
+            CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_off.get(), h_atom_uv_off.data(), natom * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+            if (uv_map_elems > 0) CHECK_CUDA(cudaMemcpyAsync(d_atom_uv_map.get(), h_atom_uv_map.get(), uv_map_elems * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_qab_off.get(), h_qab_off.data(), naux * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+        }
 
         // Double-buffered pinned streaming upload of sparse DF tensors (avoids GB serial zero-init + pageable H2D).
         constexpr size_t DF_STAGE_ELEMS = 4ULL << 20;  // 32 MiB per staging slot
@@ -3907,12 +3924,14 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         };
         stream_upload_df(args.qij, h_qij_off, qij_elems, d_qij_data.get(), false);
         stream_upload_df(args.qia, h_qia_off, qia_elems, d_qia_data.get(), false);
-        stream_upload_df(args.qab, h_qab_off, qab_elems, d_qab_data.get(), true);
+        if (df_ab_on_gpu) {
+            stream_upload_df(args.qab, h_qab_off, qab_elems, d_qab_data.get(), true);
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
     }
     const double t_upload_s = secs_since(t_upload0);
 
-    const size_t work_budget = rem_after_q - (df_on_gpu ? df_resident_bytes : 0);
+    const size_t work_budget = rem_after_q - df_resident_bytes;
     const size_t tile_work_avail = (work_budget > single_pair_bytes) ? (work_budget - single_pair_bytes) : (16ULL << 20);
     const size_t max_L_cap = (tile_work_avail > (16ULL << 30)) ? (2048ULL << 20) : (256ULL << 20);
     const size_t max_L_chunk_bytes = std::max<size_t>(8ULL << 20, std::min<size_t>(max_L_cap, tile_work_avail / 5));
@@ -4086,9 +4105,9 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         d_C_str_ptrs.ensure(64, "CCSD C_str_ptrs");
         d_potrf_info.ensure(64, "CCSD potrf_info");
         if (max_chunk_ribfs > 0) d_chunk_ribfs.ensure(max_chunk_ribfs, "CCSD chunk ribfs");
-        if (df_on_gpu && max_chunk_lmos > 0) d_chunk_lmos.ensure(max_chunk_lmos, "CCSD chunk lmos");
-        if (df_on_gpu && max_chunk_paos > 0) d_chunk_paos.ensure(max_chunk_paos, "CCSD chunk paos");
-        if (df_on_gpu && max_chunk_ext > 0) d_chunk_ext_paos.ensure(max_chunk_ext, "CCSD chunk ext_paos");
+        if (df_oq_on_gpu && max_chunk_lmos > 0) d_chunk_lmos.ensure(max_chunk_lmos, "CCSD chunk lmos");
+        if (df_oq_on_gpu && max_chunk_paos > 0) d_chunk_paos.ensure(max_chunk_paos, "CCSD chunk paos");
+        if (df_oq_on_gpu && max_chunk_ext > 0) d_chunk_ext_paos.ensure(max_chunk_ext, "CCSD chunk ext_paos");
         if (max_chunk_ije > 0) d_chunk_ij_in_ext.ensure(max_chunk_ije, "CCSD chunk ij_in_ext");
         if (max_L_el > 0) d_L_chunk.ensure(max_L_el, "CCSD L_chunk");
 
@@ -4147,8 +4166,8 @@ std::vector<int> compute_pno_integrals_gpu_impl(
     CcsdPinnedBuf<double> h_K_mibj_ij, h_K_mibj_ji, h_J_ijmb, h_K_ivvv_ij, h_K_ivvv_ji;
     CcsdPinnedBuf<double> h_i_Qk_ij, h_i_Qk_ji, h_i_Qa_ij, h_i_Qa_ji;
 
-    // Chunk-batched D2H output staging when q_resident && df_on_gpu (~9 syncs instead of 366!).
-    const bool batch_chunk_d2h = (q_resident && df_on_gpu);
+    // Chunk-batched D2H output staging when q_resident && df_oq_on_gpu && df_ab_on_gpu (~9 syncs instead of 366!).
+    const bool batch_chunk_d2h = (q_resident && df_oq_on_gpu && df_ab_on_gpu);
     constexpr size_t CHUNK_D2H_CAP_DOUBLES = 8ULL << 20;  // 64 MiB pinned chunk buffer
     struct NonProjUnpack {
         int target_pair;  // ij or ji
@@ -4335,7 +4354,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             const int npno_u = args.n_pno[ij];
             if (naux_u == 0 || nlmo_u == 0 || npao_u == 0 || npno_u == 0) continue;
             const int upair_idx = pair_to_upair[ij];
-            if (df_on_gpu) {
+            if (df_oq_on_gpu) {
                 h_lmo_off[b] = static_cast<int>(h_chunk_lmos.size());
                 h_pao_off[b] = static_cast<int>(h_chunk_paos.size());
                 h_chunk_lmos.insert(h_chunk_lmos.end(), pl.begin(), pl.end());
@@ -4355,7 +4374,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             P_max_chk = std::max(P_max_chk, npno_u);
             valid_small_b.push_back(b);
         }
-        if (df_on_gpu) {
+        if (df_oq_on_gpu) {
             if (!h_chunk_lmos.empty()) {
                 d_chunk_lmos.ensure(h_chunk_lmos.size(), "CCSD chunk_lmos");
                 CHECK_CUDA(cudaMemcpyAsync(d_chunk_lmos.get(), h_chunk_lmos.data(), h_chunk_lmos.size() * sizeof(int),
@@ -4382,7 +4401,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         const size_t small_stride = static_cast<size_t>(A) * static_cast<size_t>(W_max_chk);
         const size_t small_tot_el = static_cast<size_t>(B) * small_stride;
         const bool chunk_small_batched =
-            df_on_gpu && !valid_small_b.empty() && (2 * small_tot_el * sizeof(double) <= tile_scratch_budget);
+            df_oq_on_gpu && !valid_small_b.empty() && (2 * small_tot_el * sizeof(double) <= tile_scratch_budget);
 
         if (chunk_small_batched) {
             d_small_B_chunk.ensure(small_tot_el, "CCSD small_B_chunk");
@@ -4548,10 +4567,10 @@ std::vector<int> compute_pno_integrals_gpu_impl(
             const int npao_ext = is_strong ? static_cast<int>(ext_paos.size()) : npao_u;
 
             // Chunk-level device pointers for this pair (uploaded once per chunk!)
-            const int* d_ribfs_b = df_on_gpu ? (d_chunk_ribfs.get() + h_spans[b].ribf_off) : nullptr;
-            const int* d_lmos_b = df_on_gpu ? (d_chunk_lmos.get() + h_lmo_off[b]) : nullptr;
-            const int* d_paos_b = df_on_gpu ? (d_chunk_paos.get() + h_pao_off[b]) : nullptr;
-            const int* d_ext_paos_b = (df_on_gpu && is_strong) ? (d_chunk_ext_paos.get() + h_ext_off[b]) : nullptr;
+            const int* d_ribfs_b = df_oq_on_gpu ? (d_chunk_ribfs.get() + h_spans[b].ribf_off) : nullptr;
+            const int* d_lmos_b = df_oq_on_gpu ? (d_chunk_lmos.get() + h_lmo_off[b]) : nullptr;
+            const int* d_paos_b = df_oq_on_gpu ? (d_chunk_paos.get() + h_pao_off[b]) : nullptr;
+            const int* d_ext_paos_b = (df_oq_on_gpu && is_strong) ? (d_chunk_ext_paos.get() + h_ext_off[b]) : nullptr;
             const int* d_ij_in_ext_b = is_strong ? (d_chunk_ij_in_ext.get() + h_ij_in_ext_off[b]) : nullptr;
 
             // ---- Step 3.1: Small DF slices (q_pair, q_io, q_jo, q_iv, q_jv) + TRSMs ----
@@ -4589,7 +4608,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                 d_q_iv_pao.ensure(n_iv_pao, "CCSD q_iv_pao");
                 if (off_diag) d_q_jv_pao.ensure(n_iv_pao, "CCSD q_jv_pao");
 
-                if (df_on_gpu) {
+                if (df_oq_on_gpu) {
                     ccsd_gather_small_df_kernel<<<static_cast<unsigned int>(naux_u), 128, 0, stream_handle>>>(
                         naux_u, nlmo_u, npao_u, i, j, naocc, nbf,
                         d_ribfs_b, d_lmos_b, d_paos_b,
@@ -4699,7 +4718,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
-                    if (df_on_gpu) {
+                    if (df_oq_on_gpu) {
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(nlmo_u), 1);
                         ccsd_gather_qov_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, nlmo_u, npao_u, naocc, nbf,
@@ -4732,7 +4751,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         npno_u, qn * nlmo_u, npao_u,
                         &one, d_X_ij, npno_u, d_ov_tile1.get(), npao_u,
                         &zero, d_B_ov.get() + static_cast<size_t>(q0) * ov_row_elems, npno_u));
-                    if (!df_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    if (!df_oq_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             } else {
                 const size_t m_ext = static_cast<size_t>(nlmo_u) * static_cast<size_t>(npao_ext);
@@ -4752,7 +4771,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
-                    if (df_on_gpu) {
+                    if (df_oq_on_gpu) {
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(nlmo_u), 1);
                         ccsd_gather_qov_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, nlmo_u, npao_ext, naocc, nbf,
@@ -4807,7 +4826,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             d_ov_tile1.get(), static_cast<int>(m_ext),
                             &one, d_K_ovjv.get(), npno_u));
                     }
-                    if (!df_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    if (!df_oq_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             }
 
@@ -4832,7 +4851,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
-                    if (df_on_gpu) {
+                    if (df_ab_on_gpu) {
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(npao_u), 1);
                         ccsd_gather_qab_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, npao_u, npao_u, nbf,
@@ -4850,12 +4869,20 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             const int q = pair_ribfs[q0 + ql];
                             const int cQ = q_to_center[q];
                             const double* qab_p = args.qab[q]->pointer()[0];
-                            const auto& uv_dense = args.riatom_to_pao_pairs_dense[cQ];
+                            const auto& pao_d = args.riatom_to_paos_ext_dense[cQ];
+                            const size_t npao_q = static_cast<size_t>(h_atom_npao[cQ]);
+                            const int* uv_compact = args.riatom_to_pao_pairs_compact[cQ].data();
                             for (int u_i = 0; u_i < npao_u; ++u_i) {
-                                const auto& u_row = uv_dense[pair_paos[u_i]];
+                                const int ul = pao_d[pair_paos[u_i]];
                                 double* dst = hp + (static_cast<size_t>(ql) * npao_u + u_i) * npao_u;
+                                if (ul < 0) {
+                                    std::memset(dst, 0, static_cast<size_t>(npao_u) * sizeof(double));
+                                    continue;
+                                }
+                                const int* u_row = uv_compact + static_cast<size_t>(ul) * npao_q;
                                 for (int v_i = 0; v_i < npao_u; ++v_i) {
-                                    const int uv = u_row[pair_paos[v_i]];
+                                    const int vl = pao_d[pair_paos[v_i]];
+                                    const int uv = (vl >= 0) ? u_row[vl] : -1;
                                     dst[v_i] = (uv >= 0) ? qab_p[uv] : 0.0;
                                 }
                             }
@@ -4879,7 +4906,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                         d_X_ij, npno_u, 0LL,
                         &zero, d_B_vv.get() + static_cast<size_t>(q0) * vv_row_elems, npno_u,
                         static_cast<long long>(vv_row_elems), qn));
-                    if (!df_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    if (!df_ab_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             } else {
                 const size_t n_ext = static_cast<size_t>(npno_u) * static_cast<size_t>(npao_ext);
@@ -4901,7 +4928,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
 
                 for (int q0 = 0; q0 < naux_u; q0 += q_blk) {
                     const int qn = std::min(q_blk, naux_u - q0);
-                    if (df_on_gpu) {
+                    if (df_ab_on_gpu) {
                         dim3 grid(static_cast<unsigned int>(qn), static_cast<unsigned int>(npao_u), 1);
                         ccsd_gather_qab_slice_kernel<<<grid, 128, 0, stream_handle>>>(
                             q0, qn, npao_u, npao_ext, nbf,
@@ -4919,12 +4946,20 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             const int q = pair_ribfs[q0 + ql];
                             const int cQ = q_to_center[q];
                             const double* qab_p = args.qab[q]->pointer()[0];
-                            const auto& uv_dense = args.riatom_to_pao_pairs_dense[cQ];
+                            const auto& pao_d = args.riatom_to_paos_ext_dense[cQ];
+                            const size_t npao_q = static_cast<size_t>(h_atom_npao[cQ]);
+                            const int* uv_compact = args.riatom_to_pao_pairs_compact[cQ].data();
                             for (int u_i = 0; u_i < npao_u; ++u_i) {
-                                const auto& u_row = uv_dense[pair_paos[u_i]];
+                                const int ul = pao_d[pair_paos[u_i]];
                                 double* dst = hp + (static_cast<size_t>(ql) * npao_u + u_i) * npao_ext;
+                                if (ul < 0) {
+                                    std::memset(dst, 0, static_cast<size_t>(npao_ext) * sizeof(double));
+                                    continue;
+                                }
+                                const int* u_row = uv_compact + static_cast<size_t>(ul) * npao_q;
                                 for (int v_i = 0; v_i < npao_ext; ++v_i) {
-                                    const int uv = u_row[ext_paos[v_i]];
+                                    const int vl = pao_d[ext_paos[v_i]];
+                                    const int uv = (vl >= 0) ? u_row[vl] : -1;
                                     dst[v_i] = (uv >= 0) ? qab_p[uv] : 0.0;
                                 }
                             }
@@ -4967,7 +5002,7 @@ std::vector<int> compute_pno_integrals_gpu_impl(
                             d_C_jo.get() + static_cast<size_t>(q0) * nlmo_u, nlmo_u,
                             &one, d_K_jovv.get(), static_cast<int>(n_ext)));
                     }
-                    if (!df_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                    if (!df_ab_on_gpu && q0 + q_blk < naux_u) CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 }
             }
 
@@ -5606,11 +5641,13 @@ std::vector<int> compute_pno_integrals_gpu_impl(
         }
     }
 
+    const char* df_label = df_ab_on_gpu ? "GPU-resident"
+                         : (df_oq_on_gpu ? "oq=GPU/ab=host" : "host-streamed");
     outfile->Printf(
         "\n    cuEST CCSD PNO Integrals summary: upload=%.3fs, chol+small=%.3fs, q_ov+K=%.3fs, q_vv+J=%.3fs, nonproj=%.3fs, contract+d2h=%.3fs\n"
         "      unique_pairs=%d, chol_chunks=%zu, df=%s, q_state=%s (%.1f MiB), ints=%s (%.1f MiB), potrf_fallbacks=%zu\n\n",
         t_upload_s, t_chol_s, t_ov_s, t_vv_s, t_nonproj_s, t_contract_d2h_s,
-        n_upairs, n_chunks, df_on_gpu ? "GPU-resident" : "host-streamed",
+        n_upairs, n_chunks, df_label,
         q_state_label,
         static_cast<double>(q_lccsd_total_bytes) / (1024.0 * 1024.0),
         ints_resident ? "GPU-resident" : "host",

@@ -59,7 +59,7 @@ struct DlpnoGpuCcsdIntArgs {
     const std::vector<std::vector<int>>& riatom_to_paos_ext;
     const std::vector<std::vector<int>>& riatom_to_lmos_ext_dense;
     const std::vector<std::vector<int>>& riatom_to_paos_ext_dense;
-    const std::vector<std::vector<std::vector<int>>>& riatom_to_pao_pairs_dense;
+    const std::vector<std::vector<int>>& riatom_to_pao_pairs_compact;
 
     // Pair maps and PNOs
     const std::vector<std::pair<int, int>>& ij_to_i_j;
