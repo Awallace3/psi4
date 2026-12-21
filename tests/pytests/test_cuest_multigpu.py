@@ -248,6 +248,9 @@ def test_dfmp2(slots, direct):
     psi4.set_options(dict(mp2_type="df", qc_module="dfmp2", df_basis_mp2="cc-pvdz-ri", cuest_ints_direct=direct))
     select(1, 1)
     ref = psi4.energy("mp2", molecule=mol)
+    # CPU DF-MP2 with the same geometry, bases, and convergence thresholds.
+    # Device-count parity alone cannot detect a failed kernel on both runs.
+    check("mp2_cpu", ref, -76.22987637068852, 1.e-8)
     core.clean()
     select(0, slots)
     energy = psi4.energy("mp2", molecule=mol)

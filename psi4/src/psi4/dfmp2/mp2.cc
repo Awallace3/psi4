@@ -1286,7 +1286,8 @@ void RDFMP2::form_energy_cuest() {
     }
     outfile->Printf("\n");
 
-    for (int i = 0; i < naocc; i++) {
+    cudaError_t launch_status = cudaSuccess;
+    for (int i = 0; i < naocc && launch_status == cudaSuccess; i++) {
         for (int j = i; j < naocc; j++) {
             
             double iajb_term = 0.0;
@@ -1303,6 +1304,12 @@ void RDFMP2::form_energy_cuest() {
             // form (i a | j b) / (eps[i] + eps[j] - eps[a] - eps[b])
             pair_amplitudes_ij(i, j, navir, iajb, deps_aocc, deps_avir, iajb_d, stream_handle);
     
+            // A missing kernel image (e.g. a Hopper-only build on Ada) leaves
+            // iajb_d undefined. Restore the shared cuBLAS handle and release
+            // scratch before reporting the launch error.
+            launch_status = cudaGetLastError();
+            if (launch_status != cudaSuccess) break;
+
             // costs a host sync each iteration (expensive in principle, negligble in practice) 
             C_DDOT_CUBLAS(cublas_handle, navir2, iajb, 0, 1, iajb_d, 0, 1, &iajb_term);
             C_DDOT_CUBLAS(cublas_handle, navir2, ibja, 0, 1, iajb_d, 0, 1, &ibja_term);
@@ -1333,6 +1340,7 @@ void RDFMP2::form_energy_cuest() {
 
     CHECK_CUDA(cudaFree((void*) deps_aocc));
     CHECK_CUDA(cudaFree((void*) deps_avir));
+    CHECK_CUDA(launch_status);
 
     variables_["MP2 SAME-SPIN CORRELATION ENERGY"] = e_ss;
     variables_["MP2 OPPOSITE-SPIN CORRELATION ENERGY"] = e_os;
