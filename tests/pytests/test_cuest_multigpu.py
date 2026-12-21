@@ -124,7 +124,7 @@ def test_df_auxiliary_blocks(slots, build_j, build_k):
     jk = core.JK.build_JK(basis, aux)
     jk.set_do_J(build_j)
     jk.set_do_K(build_k)
-    jk.set_omega_alpha(0.25)
+    jk.set_omega_alpha(0.25 if build_k else 0.0)
     jk.initialize()
     try:
         counts = core._cuest_df_block_sizes(jk)

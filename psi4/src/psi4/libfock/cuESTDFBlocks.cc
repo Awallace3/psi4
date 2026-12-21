@@ -119,7 +119,12 @@ bool cuESTJK::initialize_df_blocks(int count) {
     // The metric couples *all* raw auxiliary functions. Use one integral-direct
     // plan over the complete basis and distribute only the already fitted rows.
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
-    auto plan = cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_, !cache_integrals);
+    // This plan is used only to produce B. A zero exchange fraction in a
+    // cached plan cannot be undone by the unweighted MO request. Use unit
+    // Coulomb factors and apply the functional fraction only in the K GEMM.
+    const auto op = range ? cuest_split::Exchange{omega_alpha_, omega_beta_, omega_}
+                          : cuest_split::Exchange{1.0, 0.0, 0.0};
+    auto plan = cuest_split::make_df(pairs, auxiliary_, op, condition_, !cache_integrals);
     const auto fitted = std::chrono::steady_clock::now();
     if (do_J_ || !range) blocks->fit(plan->plan, nq, false, staging);
     if (range) blocks->fit(plan->plan, nq, true, staging);
