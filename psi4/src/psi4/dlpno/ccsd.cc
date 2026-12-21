@@ -30,6 +30,7 @@
 #include "sparse.h"
 #ifdef USING_cuEST
 #include "dlpno_gpu_ccsd.h"
+#include "dlpno_gpu_direct_qab.h"
 #include "dlpno_gpu_lmp2.h"
 #include "dlpno_gpu_pno.h"
 #endif
@@ -935,7 +936,8 @@ void DLPNOCCSD::estimate_memory() {
     outfile->Printf("    *** Common Quantities ***\n");
     outfile->Printf("    (q | i j) [AUX, LMO]          : %8.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
     outfile->Printf("    (q | i a) [AUX, LMO, PAO]     : %8.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-    outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
+    outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]%s\n", qab_memory_ * DOUBLES_TO_GB,
+                    direct_qab_ ? " [direct-streamed]" : "");
     outfile->Printf("    (k_{ij}, l_{ij})-like         : %8.3f [GB]\n", oo * DOUBLES_TO_GB);
     outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]%s\n", ov * DOUBLES_TO_GB,
                     gpu_ints_resident_est ? " [GPU-resident]" : "");
@@ -1046,7 +1048,8 @@ void DLPNOCCSD::estimate_memory() {
         outfile->Printf("    *** Common Quantities ***\n");
         outfile->Printf("    (q | i j) [AUX, LMO]          : %8.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
         outfile->Printf("    (q | i a) [AUX, LMO, PAO]     : %8.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-        outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
+        outfile->Printf("    (q | a b) [AUX, PAO]          : %8.3f [GB]%s\n", qab_memory_ * DOUBLES_TO_GB,
+                    direct_qab_ ? " [direct-streamed]" : "");
         outfile->Printf("    (k_{ij}, l_{ij})-like         : %8.3f [GB]\n", oo * DOUBLES_TO_GB);
         outfile->Printf("    (k_{ij}, c_{ij})-like         : %8.3f [GB]\n", ov * DOUBLES_TO_GB);
         outfile->Printf("    (a_{ij}, b_{ij})-like         : %8.3f [GB]\n", vv * DOUBLES_TO_GB);
@@ -2057,11 +2060,16 @@ void DLPNOCCSD::compute_pno_integrals() {
             lmo_to_paos_, lmopair_to_lmos_, lmopair_to_lmos_dense_, lmopair_to_paos_, lmopair_to_ribfs_,
             X_pno_, e_pno_, n_pno_, K_iajb_,
             options_, write_qia_pno_, write_qab_pno_, psio_, static_cast<size_t>(std::max<long int>(0, memory_)),
+            direct_qab_ ? direct_qab_streamer_.get() : nullptr,
             K_mibj_, J_ijmb_, L_mibj_, L_iajb_,
             J_ikac_non_proj_, K_iakc_non_proj_, K_ivvv_,
             Qma_ij_, Qab_ij_, i_Qk_ij_, i_Qa_ij_
         };
         ij_sorted_by_cost = compute_pno_integrals_gpu(gpu_args, gpu_ccsd_state_);
+        if (direct_qab_ && !ij_sorted_by_cost.empty()) {
+            throw PSIEXCEPTION(
+                "DLPNO cuEST Direct CCSD Integrals returned non-empty CPU fallback list (qab_ is not materialized).");
+        }
         if (ij_sorted_by_cost.empty()) {
             std::time_t time_stop = std::time(nullptr);
             int time_elapsed = (int)time_stop - (int)time_start;
@@ -3729,14 +3737,25 @@ double DLPNOCCSD::compute_energy() {
     recompute_pnos();
 
     timer_on("DF Ints");
+    direct_qab_ = false;
     if (options_.get_bool("USE_CUEST") && options_.get_bool("DLPNO_CUEST_DF_INTS")) {
 #ifdef USING_cuEST
-        compute_qij_qab_cuest();
+        direct_qab_ = direct_qab_decision();
+        if (direct_qab_) {
+            compute_qij_cuest(/*keep_df_cache=*/true);
+            init_direct_qab_streamer();
+        } else {
+            compute_qij_qab_cuest();
+        }
 #else
         throw PSIEXCEPTION(
             "USE_CUEST=True with DLPNO_CUEST_DF_INTS=True was requested, but Psi4 was built without cuEST support.");
 #endif
     } else {
+        if (options_.get_str("DLPNO_DIRECT_QAB") == "TRUE") {
+            throw PSIEXCEPTION(
+                "DLPNO_DIRECT_QAB=TRUE requires USE_CUEST=TRUE and DLPNO_CUEST_DF_INTS=TRUE.");
+        }
         compute_qij();
         compute_qab();
     }
@@ -3745,6 +3764,11 @@ double DLPNOCCSD::compute_energy() {
     timer_on("PNO Integrals");
     estimate_memory();
     compute_pno_integrals();
+#ifdef USING_cuEST
+    if (direct_qab_streamer_) {
+        direct_qab_streamer_->release_device();
+    }
+#endif
     timer_off("PNO Integrals");
 
     timer_on("PNO Overlaps");

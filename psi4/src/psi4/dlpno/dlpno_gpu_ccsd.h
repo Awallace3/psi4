@@ -45,6 +45,8 @@ class PSIO;
 
 namespace dlpno {
 
+class DlpnoDirectQabStreamer;
+
 struct DlpnoGpuCcsdIntArgs {
     // Global static inputs
     const std::shared_ptr<BasisSet>& basisset;
@@ -82,6 +84,7 @@ struct DlpnoGpuCcsdIntArgs {
     bool write_qab_pno;
     std::shared_ptr<PSIO> psio;
     size_t host_memory_bytes;
+    DlpnoDirectQabStreamer* direct_qab_streamer;
 
     // Outputs
     std::vector<SharedMatrix>& K_mibj;

@@ -50,6 +50,7 @@ namespace dlpno {
 
 #ifdef USING_cuEST
 struct CuestDfPlanCache;
+class DlpnoDirectQabStreamer;
 class DlpnoGpuCcsdState;
 class DlpnoGpuLmp2;
 class DlpnoGpuQia;
@@ -157,9 +158,13 @@ class DLPNO : public Wavefunction {
         bool populated = false;
     };
     std::unique_ptr<HostQiaSuperset> qia_host_superset_;
-    /// Optional cached cuESTMOInts plan + J^{+1/2} reused across compute_qia_cuest() -> compute_qij_qab_cuest()
+    /// Optional cached cuESTMOInts plan + J^{+1/2} reused across compute_qia_cuest() -> compute_qij_cuest() -> streamer
     std::unique_ptr<CuestDfPlanCache> cuest_df_cache_;
+    /// Integral-direct (Q|ab) GPU streaming engine (replaces host qab_ when direct_qab_ == true)
+    std::unique_ptr<DlpnoDirectQabStreamer> direct_qab_streamer_;
 #endif
+    /// Whether (Q|ab) is streamed directly on GPU instead of materialized in qab_
+    bool direct_qab_ = false;
     /// PAO/PAO three-index integrals
     std::vector<SharedMatrix> qab_;
 
@@ -309,6 +314,14 @@ class DLPNO : public Wavefunction {
     void compute_qia_cuest();
     /// Scatter GPU-resident (Q|iu) into host sparse qia_ (using current refined domains) and release GPU buffer
     void materialize_host_qia_from_gpu();
+    /// Decide whether to stream (Q|ab) directly on GPU (O(natom*npao_atom), zero dense uv-map allocation)
+    bool direct_qab_decision();
+    /// Compute three-index (Q|ij) integrals on GPU, optionally preserving cuest_df_cache_ for downstream consumers
+    void compute_qij_cuest(bool keep_df_cache = false);
+    /// Compute three-index (Q|ab) integrals on GPU (legacy stored mode)
+    void compute_qab_cuest();
+    /// Initialize DlpnoDirectQabStreamer taking ownership of cuest_df_cache_ (sets qab_memory_ = 0)
+    void init_direct_qab_streamer();
     /// Compute three-index (Q|ij) and (Q|ab) integrals using one shared cuEST plan and J^{1/2} on GPU
     void compute_qij_qab_cuest();
 #endif
