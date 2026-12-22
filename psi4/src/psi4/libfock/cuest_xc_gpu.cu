@@ -24,6 +24,7 @@ namespace {
 
 constexpr int block_size = 256;
 
+// Equal spins double rho and tau; squaring the total gradient gives four times the one-spin norm squared.
 __global__ void prepare_inputs_kernel(std::size_t npoints, std::size_t ncomponents, const double* density,
                                       double* rho, double* gamma, double* tau) {
     const std::size_t point = blockIdx.x * blockDim.x + threadIdx.x;
@@ -38,6 +39,7 @@ __global__ void prepare_inputs_kernel(std::size_t npoints, std::size_t ncomponen
     if (ncomponents >= 5) tau[point] = 2.0 * values[4];
 }
 
+// Interleave spin fields and form the three independent gradient dot products (aa, ab, bb).
 __global__ void prepare_inputs_polarized_kernel(std::size_t npoints, std::size_t ncomponents,
                                                 const double* density_a, const double* density_b, double* rho,
                                                 double* gamma, double* tau) {
@@ -83,6 +85,7 @@ __global__ void accumulate_kernel(std::size_t npoints, double scale, bool has_ex
     for (std::size_t i = 0; i < ntau; ++i) full_f_tau[ntau * point + i] += scale * f_tau[ntau * point + i];
 }
 
+// Match the host GRAC switch: low density selects the asymptotic side without dividing by rho.
 __global__ void apply_grac_kernel(std::size_t npoints, double alpha, double beta, double shift, const double* rho,
                                   const double* gamma, const double* grac_v_rho, double* v_rho,
                                   double* v_gamma) {
@@ -96,6 +99,7 @@ __global__ void apply_grac_kernel(std::size_t npoints, double alpha, double beta
     v_gamma[point] *= sr_grac_fx;
 }
 
+// d sigma / d grad(rho) = 2 grad(rho); the total RKS gradient is twice cuEST's one-spin gradient.
 __global__ void pack_potential_kernel(std::size_t npoints, std::size_t ncomponents, const double* density,
                                       const double* weights, const double* v_rho, const double* v_gamma,
                                       const double* v_tau, double* potential) {
@@ -114,6 +118,7 @@ __global__ void pack_potential_kernel(std::size_t npoints, std::size_t ncomponen
     if (ncomponents >= 5) values[4] = weight * v_tau[point];
 }
 
+// Undo Libxc's spin interleaving and apply the point weight once to each spin's derivatives.
 __global__ void pack_potential_polarized_kernel(std::size_t npoints, std::size_t ncomponents,
                                                 const double* density_a, const double* density_b,
                                                 const double* weights, const double* v_rho, const double* v_gamma,

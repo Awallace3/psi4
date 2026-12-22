@@ -1,5 +1,7 @@
 /*
- * Device-side packing helpers for the CUDA LibXC/cuEST XC path.
+ * Device-side packing helpers for the CUDA LibXC/cuEST XC path. Arrays
+ * reside on the GPU. Each cuEST spin channel stores 1, 4 or 5 values
+ * per grid point: density, optional Cartesian gradient and optional tau.
  */
 
 #ifndef PSI4_LIBFOCK_CUEST_XC_GPU_H
@@ -10,6 +12,7 @@
 
 namespace psi {
 
+// RKS: convert one spin channel to Libxc's total rho, sigma = |grad rho|² and tau.
 cudaError_t cuest_xc_prepare_inputs(std::size_t npoints, std::size_t ncomponents, const double* density,
                                     double* rho, double* gamma, double* tau);
 
@@ -19,6 +22,7 @@ cudaError_t cuest_xc_prepare_inputs_polarized(std::size_t npoints, std::size_t n
                                               const double* density_a, const double* density_b, double* rho,
                                               double* gamma, double* tau);
 
+// Add one scaled Libxc component to the running energy and derivative sums.
 // nrho/ngamma/ntau are components per point: 1/1/1 unpolarized, 2/3/2 polarized.
 // Zero means the ansatz does not carry that field.
 cudaError_t cuest_xc_accumulate(std::size_t npoints, double scale, bool has_exc, std::size_t nrho,
@@ -26,13 +30,16 @@ cudaError_t cuest_xc_accumulate(std::size_t npoints, double scale, bool has_exc,
                                 const double* f_gamma, const double* f_tau, double* full_f, double* full_f_rho,
                                 double* full_f_gamma, double* full_f_tau);
 
+// Blend the RKS potential with its asymptotic model, leaving the XC energy unchanged.
 cudaError_t cuest_xc_apply_grac(std::size_t npoints, double alpha, double beta, double shift, const double* rho,
                                const double* gamma, const double* grac_v_rho, double* v_rho, double* v_gamma);
 
+// RKS: turn Libxc derivatives into weighted Cartesian components for cuEST integration.
 cudaError_t cuest_xc_pack_potential(std::size_t npoints, std::size_t ncomponents, const double* density,
                                    const double* weights, const double* v_rho, const double* v_gamma,
                                    const double* v_tau, double* potential);
 
+// UKS: produce two weighted potentials, including the mixed derivative with respect to sigma_ab.
 cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t ncomponents, const double* density_a,
                                               const double* density_b, const double* weights, const double* v_rho,
                                               const double* v_gamma, const double* v_tau, double* potential_a,

@@ -884,6 +884,52 @@ def test_cuest_non_df_scf_type_keeps_hybrid_alpha(reference, methodname, ref_ene
 @pytest.mark.quick
 @uusing("cuest")
 @uusing("cuda_cc8")
+@pytest.mark.parametrize("reference", ["rhf", "uhf"])
+@pytest.mark.parametrize("method", ["svwn", "b3lyp", "tpss", "wb97x"])
+def test_cuest_libxc_device(tmp_path, reference, method):
+    """Compare host and CUDA Libxc with identical cuEST grids and DF-J/K."""
+    # Avoid degenerate open-shell solutions in OH.
+    geom = __alpha_geoms["rhf"] if reference == "rhf" else """
+        0 2
+        symmetry c1
+        N
+        H 1 1.024
+        H 1 1.024 2 103.4
+    """
+
+    def run(device):
+        outfile = tmp_path / f"libxc-{device}.out"
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.core.set_output_file(str(outfile), False)
+        try:
+            psi4.set_options({
+                "basis": "cc-pvdz", "scf_type": "df", "df_basis_scf": "cc-pvdz-jkfit",
+                "reference": reference, "e_convergence": 11, "d_convergence": 9, "maxiter": 200,
+                "use_cuest": True, "cuest_mixed_precision": False, "cuest_xc_device": device,
+            })
+            if method == "wb97x":
+                psi4.set_options({"dft_omega": 0.25})
+            energy, wfn = psi4.energy(method, molecule=psi4.geometry(geom), return_wfn=True)
+            result = energy, wfn.variable("DFT XC ENERGY"), wfn.Fa().np.copy(), wfn.Fb().np.copy()
+        finally:
+            psi4.core.close_outfile()
+            psi4.core.clean()
+        text = outfile.read_text()
+        if "built without CUDA Libxc" in text:
+            pytest.skip("cuEST build without CUDA Libxc")
+        backend = "CUDA" if device else "host"
+        assert f"cuEST XC potential: {backend} Libxc" in text
+        return result
+
+    host, device = run(False), run(True)
+    np.testing.assert_allclose(device[:2], host[:2], rtol=0, atol=1e-8)
+    np.testing.assert_allclose(device[2:], host[2:], rtol=0, atol=1e-7)
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
 def test_cuest_grid_reports_its_size():
     """A GPU-resident grid must report a real point count, not a bare zero."""
     psi4.core.clean()

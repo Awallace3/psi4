@@ -79,7 +79,7 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
 
     xc_functional_ = std::make_unique<xc_func_type>();
 
-#ifdef USING_Libxc_CUDA
+#ifdef XC_FLAGS_ON_HOST
     // A CUDA-enabled LibXC defaults to device arrays. Psi4's general DFT paths
     // still use host arrays, so select the backend explicitly and keep a
     // separately initialized device functional for the cuEST path.
@@ -90,10 +90,6 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
         outfile->Printf("Functional '%s' not found\n", xc_name.c_str());
         throw PSIEXCEPTION("Could not find required LibXC functional");
     }
-#ifdef USING_Libxc_CUDA
-    // The matching device functional is built lazily; see xc_functional_device().
-    device_polar_value_ = polar_value;
-#endif
 
     // Psi4 does not compute the Laplacian of the density: functionals that
     // need it would be evaluated with a zero Laplacian, giving wrong results.
@@ -214,35 +210,27 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
         needs_vv10_ = true;
     }
 }  // namespace psi
-LibXCFunctional::~LibXCFunctional() {
+LibXCFunctional::~LibXCFunctional() { xc_func_end(xc_functional_.get()); }
 #ifdef USING_Libxc_CUDA
-    if (xc_functional_device_) xc_func_end(xc_functional_device_.get());
-#endif
-    xc_func_end(xc_functional_.get());
+void LibXCFunctional::DeviceDeleter::operator()(xc_func_type* func) const {
+    xc_func_end(func);
+    delete func;
 }
-#ifdef USING_Libxc_CUDA
+
 const xc_func_type* LibXCFunctional::xc_functional_device() {
     if (xc_functional_device_) return xc_functional_device_.get();
 
+    const auto* host = xc_functional_.get();
+    std::vector<double> params(xc_func_info_get_n_ext_params(host->info));
+    if (!params.empty()) xc_func_get_ext_params(host, params.data());
     auto device = std::make_unique<xc_func_type>();
-    if (xc_func_init_flags(device.get(), func_id_, device_polar_value_, XC_FLAGS_ON_DEVICE) != 0) {
+    if (xc_func_init_flags(device.get(), func_id_, host->nspin, XC_FLAGS_ON_DEVICE) != 0) {
         outfile->Printf("Functional '%s' has no CUDA LibXC implementation\n", xc_func_name_.c_str());
         throw PSIEXCEPTION("Could not initialize required CUDA LibXC functional");
     }
-    for (auto& setting : device_settings_) {
-        switch (setting.kind) {
-            case DeviceSetting::Kind::DensityThreshold:
-                xc_func_set_dens_threshold(device.get(), setting.value);
-                break;
-            case DeviceSetting::Kind::Omega:
-                xc_func_set_ext_params_name(device.get(), "_omega", setting.value);
-                break;
-            case DeviceSetting::Kind::ExtParams:
-                xc_func_set_ext_params(device.get(), setting.params.data());
-                break;
-        }
-    }
-    xc_functional_device_ = std::move(device);
+    xc_functional_device_.reset(device.release());
+    if (!params.empty()) xc_func_set_ext_params(xc_functional_device_.get(), params.data());
+    xc_func_set_dens_threshold(xc_functional_device_.get(), host->dens_threshold);
     return xc_functional_device_.get();
 }
 #endif
@@ -316,7 +304,7 @@ void LibXCFunctional::set_density_cutoff(double cut) {
     if (density_cutoff_ > 0) {
         xc_func_set_dens_threshold(xc_functional_.get(), cut);
 #ifdef USING_Libxc_CUDA
-        device_settings_.push_back({DeviceSetting::Kind::DensityThreshold, cut, {}});
+        xc_functional_device_.reset();
 #endif
     }
 }
@@ -336,7 +324,7 @@ void LibXCFunctional::set_omega(double omega) {
     if (match) {
         xc_func_set_ext_params_name(xc_functional_.get(), "_omega", omega);
 #ifdef USING_Libxc_CUDA
-        device_settings_.push_back({DeviceSetting::Kind::Omega, omega, {}});
+        xc_functional_device_.reset();
 #endif
     } else {
         std::ostringstream oss;
@@ -415,7 +403,7 @@ void LibXCFunctional::set_tweak(std::map<std::string, double> values, bool quiet
 
     xc_func_set_ext_params(xc_functional_.get(), tweakers_list.data());
 #ifdef USING_Libxc_CUDA
-    device_settings_.push_back({DeviceSetting::Kind::ExtParams, 0.0, tweakers_list});
+    xc_functional_device_.reset();
 #endif
     user_tweakers_ = tweakers_dict;
 }

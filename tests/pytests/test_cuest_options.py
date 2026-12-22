@@ -23,6 +23,19 @@ def test_cuest_opt_in_defaults(option):
         psi4.set_options({option: False})
 
 
+def test_cuest_xc_device_default():
+    """The SCF functional switch must not disable the grid or change XC response."""
+    psi4.core.clean_options()
+    try:
+        assert psi4.core.get_global_option("CUEST_XC_DEVICE")
+        psi4.set_options({"cuest_xc_device": False})
+        assert not psi4.core.get_global_option("CUEST_XC_DEVICE")
+        assert psi4.core.get_global_option("CUEST_XC")
+        assert not psi4.core.get_global_option("CUEST_XC_RESPONSE_HOST_LIBXC")
+    finally:
+        psi4.core.clean_options()
+
+
 def test_cuest_response_symmetric_k_default():
     psi4.core.clean_options()
     assert psi4.core.get_global_option("CUEST_RESPONSE_SYMMETRIC_K")

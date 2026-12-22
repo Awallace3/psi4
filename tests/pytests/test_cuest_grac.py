@@ -19,10 +19,10 @@ def test_cuest_grac_scf(functional, tmp_path):
     densities and orbital energies too: GRAC modifies the potential, not the
     underlying XC energy expression. Also require a nonzero shift effect.
     """
-    def run(gpu_xc, shift, threads=4):
+    def run(gpu_xc, shift, threads=4, device=True):
         psi4.core.clean()
         psi4.core.clean_options()
-        psi4.core.set_output_file(str(tmp_path / f"{functional}-{gpu_xc}-{shift}-{threads}.out"), False)
+        psi4.core.set_output_file(str(tmp_path / f"{functional}-{gpu_xc}-{shift}-{threads}-{device}.out"), False)
         psi4.set_num_threads(threads)
         molecule = psi4.geometry("""
             0 1
@@ -37,6 +37,7 @@ def test_cuest_grac_scf(functional, tmp_path):
             "reference": "rhf",
             "use_cuest": True,
             "cuest_xc": gpu_xc,
+            "cuest_xc_device": device,
             "cuest_mixed_precision": False,
             "dft_grac_shift": shift,
             "dft_grac_alpha": 0.6,
@@ -66,7 +67,8 @@ def test_cuest_grac_scf(functional, tmp_path):
     if functional == "pbe0":
         # The cuEST GRAC host functional is block-parallel. Pin agreement with
         # its serial execution so worker ownership/order cannot change results.
-        serial = run(True, 0.136, threads=1)
-        np.testing.assert_allclose(gpu[0], serial[0], atol=1.e-10, rtol=0)
-        np.testing.assert_allclose(gpu[1], serial[1], atol=1.e-10, rtol=0)
-        np.testing.assert_allclose(gpu[2], serial[2], atol=1.e-10, rtol=0)
+        host = run(True, 0.136, device=False)
+        serial = run(True, 0.136, threads=1, device=False)
+        for gpu_value, host_value, serial_value in zip(gpu, host, serial):
+            np.testing.assert_allclose(host_value, serial_value, atol=1.e-10, rtol=0)
+            np.testing.assert_allclose(gpu_value, host_value, atol=1.e-7, rtol=0)

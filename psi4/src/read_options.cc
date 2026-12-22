@@ -185,6 +185,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     J/K matrices while the XC grid and functional workers run on the CPU.
     No effect unless |globals__use_cuest| is true. -*/
     options.add_bool("CUEST_XC", true);
+    /*- Evaluate the SCF potential with CUDA Libxc when available. Set false to use
+    host Libxc on the same cuEST grid, keeping density, potential integration and
+    J/K on the GPU. Requires |globals__use_cuest| and |globals__cuest_xc|.
+    XC response is controlled separately by |globals__cuest_xc_response_host_libxc|. -*/
+    options.add_bool("CUEST_XC_DEVICE", true);
     /*- Enable detailed XC profiling: individual cuEST API calls, workspace
     allocation, transfers, CUDA XC kernels, and per-component LibXC evaluation.
     Diagnostic mode only; disable for production speed comparisons. -*/

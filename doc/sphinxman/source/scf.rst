@@ -855,6 +855,15 @@ route with ``USE_CUEST=true`` and ``CUEST_J_BUILD=DIRECT``. Ordinary ``DF``
 still defaults to DF-J/DF-K with either provider; bare ``DIRECT`` is not a
 grid-exchange selector.
 
+For DFT with |globals__use_cuest| and |globals__cuest_xc| enabled, a
+CUDA-enabled Libxc (7.1 or newer) evaluates the semilocal SCF potential
+on the GPU by default. Set |globals__cuest_xc_device| to ``false`` to
+evaluate just the functional on the CPU. This keeps the same cuEST grid,
+density construction, potential integration, and J/K settings. A CPU-only
+Libxc always uses this host path. In contrast, setting |globals__cuest_xc|
+to ``false`` moves the entire XC quadrature to the CPU. The separate
+|globals__cuest_xc_response_host_libxc| option controls XC response.
+
 For some of these algorithms, Schwarz and/or density sieving can be used to
 identify negligible integral contributions in extended systems. To activate
 sieving, set the |scf__ints_tolerance| keyword to your desired cutoff

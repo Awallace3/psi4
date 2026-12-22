@@ -53,6 +53,7 @@ class PointFunctions;
 class SuperFunctional;
 class BlockOPoints;
 struct CuestXCResponseWorkspace;
+struct CuestXCDeviceWorkspace;
 class CuestXCDeviceResponse;
 
 /// One XC response density: Dx = left * right^T when both factors are set, else dense.
@@ -124,6 +125,10 @@ class PSI_API VBase {
     int cuest_Cocc_matches_D_ = -1;
     /// Scratch of the cuEST-grid XC response kernel; released before the plan/grid.
     std::unique_ptr<CuestXCResponseWorkspace> cuest_response_;
+#ifdef USING_Libxc_CUDA
+    /// SCF Libxc scratch is private to this potential and its current grid.
+    std::unique_ptr<CuestXCDeviceWorkspace> cuest_xc_workspace_;
+#endif
     /// Bumped by set_D, set_Cocc and initialize. The XC response reuses its reference density and
     /// derivative kernel only while this is unchanged.
     uint64_t cuest_reference_epoch_ = 0;

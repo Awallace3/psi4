@@ -52,16 +52,12 @@ class LibXCFunctional : public Functional {
     // Initialized on demand. xc_func_init_flags(XC_FLAGS_ON_DEVICE) talks to the
     // CUDA driver and aborts the process where there is none, so a CUDA-enabled
     // Libxc build would otherwise be unable to run DFT on CPU-only hardware.
-    // The setters below record what they applied to the host functional and
-    // replay it, in order, when the device functional is first asked for.
-    struct DeviceSetting {
-        enum class Kind { DensityThreshold, Omega, ExtParams } kind;
-        double value = 0.0;
-        std::vector<double> params;
+    // Setters invalidate this copy. Recreate it from the effective host
+    // parameters, including changes made after the first SCF evaluation.
+    struct DeviceDeleter {
+        void operator()(xc_func_type* func) const;
     };
-    std::unique_ptr<xc_func_type> xc_functional_device_;
-    std::vector<DeviceSetting> device_settings_;
-    int device_polar_value_ = 1;
+    std::unique_ptr<xc_func_type, DeviceDeleter> xc_functional_device_;
 #endif
     int func_id_;
     bool user_omega_;

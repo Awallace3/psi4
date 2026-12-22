@@ -14,6 +14,8 @@ if(Libxc_ENABLE_CUDA)
     message(FATAL_ERROR "CUDA LibXC integration requires LibXC 7.1.0 or newer for explicit host/device dispatch")
   endif()
   target_compile_definitions(psi4_required_deps INTERFACE USING_Libxc_CUDA)
+  # LibXCFunctional and VBase have conditional members in installed headers.
+  target_compile_definitions(core INTERFACE USING_Libxc_CUDA)
 endif()
 
 set(PSI4_CUDA_ENABLED OFF)

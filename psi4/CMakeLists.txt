@@ -278,7 +278,6 @@ if(NOT ${Libxc_FOUND})
     find_package( Libxc 6.1.0 COMPONENTS C CONFIG REQUIRED)
 endif()
 get_property(_loc TARGET Libxc::xc PROPERTY LOCATION)
-list(APPEND _addons ${_loc})
 message(STATUS "${Cyan}Using Libxc${ColourReset}: ${_loc} (version ${Libxc_VERSION})")
 
 # A CUDA-enabled Libxc is installed outside the conda prefix, but that prefix
@@ -289,6 +288,10 @@ message(STATUS "${Cyan}Using Libxc${ColourReset}: ${_loc} (version ${Libxc_VERSI
 # gcc searches ahead of every -isystem directory.
 if(Libxc_ENABLE_CUDA)
     set_target_properties(Libxc::xc PROPERTIES SYSTEM FALSE)
+    # Keep the selected library ahead of a CPU libxc with the same SONAME in core's RPATH.
+    list(PREPEND _addons ${_loc})
+else()
+    list(APPEND _addons ${_loc})
 endif()
 
 option(PSI4_ENABLE_CUDA "Enables CUDA language compilation for Psi4 CUDA kernels (also triggered automatically when Libxc_ENABLE_CUDA is active)" OFF)
