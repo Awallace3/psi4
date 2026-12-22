@@ -1425,6 +1425,7 @@ def build_functional_and_disp(name, restricted, save_pairwise_disp=False, **kwar
     else:
         return superfunc, None
 
+@p4util.timer("SCF: Wfn factory")
 def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
     """Builds the correct (R/U/RO/CU HF/KS) wavefunction from the
     provided information, sets relevant auxiliary basis sets on it,
@@ -1432,20 +1433,22 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
 
     """
     # Figure out functional and dispersion
-    superfunc, _disp_functor = build_functional_and_disp(name, restricted=(reference in ["RKS", "RHF"]), **kwargs)
+    with p4util.timer("SCF: Functional"):
+        superfunc, _disp_functor = build_functional_and_disp(name, restricted=(reference in ["RKS", "RHF"]), **kwargs)
 
     # Build the wavefunction
     core.prepare_options_for_module("SCF")
-    if reference in ["RHF", "RKS"]:
-        wfn = core.RHF(ref_wfn, superfunc)
-    elif reference == "ROHF":
-        wfn = core.ROHF(ref_wfn, superfunc)
-    elif reference in ["UHF", "UKS"]:
-        wfn = core.UHF(ref_wfn, superfunc)
-    elif reference == "CUHF":
-        wfn = core.CUHF(ref_wfn, superfunc)
-    else:
-        raise ValidationError("SCF: Unknown reference (%s) when building the Wavefunction." % reference)
+    with p4util.timer("SCF: Native constructor"):
+        if reference in ["RHF", "RKS"]:
+            wfn = core.RHF(ref_wfn, superfunc)
+        elif reference == "ROHF":
+            wfn = core.ROHF(ref_wfn, superfunc)
+        elif reference in ["UHF", "UKS"]:
+            wfn = core.UHF(ref_wfn, superfunc)
+        elif reference == "CUHF":
+            wfn = core.CUHF(ref_wfn, superfunc)
+        else:
+            raise ValidationError("SCF: Unknown reference (%s) when building the Wavefunction." % reference)
 
     if _disp_functor and _disp_functor.engine != 'nl':
         wfn._disp_functor = _disp_functor
@@ -1456,17 +1459,18 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
     df_needed |= "DFDIRJ" in core.get_global_option("SCF_TYPE")
     df_needed |= (core.get_global_option("SCF_TYPE") == "DIRECT" and core.get_option("SCF", "DF_SCF_GUESS"))
     if df_needed:
-        if (dfbs := kwargs.get("_force_df_basis_scf", False)):
-            key, target, fitrole = dfbs
-            aux_basis = core.BasisSet.build(wfn.molecule(), key, target, fitrole,
-                                        core.get_global_option('BASIS'),
-                                        puream=wfn.basisset().has_puream())
-        else:
-            aux_basis = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SCF",
-                                        core.get_option("SCF", "DF_BASIS_SCF"),
-                                        "JKFIT", core.get_global_option('BASIS'),
-                                        puream=wfn.basisset().has_puream())
-        wfn.set_basisset("DF_BASIS_SCF", aux_basis)
+        with p4util.timer("SCF: Auxiliary basis"):
+            if (dfbs := kwargs.get("_force_df_basis_scf", False)):
+                key, target, fitrole = dfbs
+                aux_basis = core.BasisSet.build(wfn.molecule(), key, target, fitrole,
+                                            core.get_global_option('BASIS'),
+                                            puream=wfn.basisset().has_puream())
+            else:
+                aux_basis = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SCF",
+                                            core.get_option("SCF", "DF_BASIS_SCF"),
+                                            "JKFIT", core.get_global_option('BASIS'),
+                                            puream=wfn.basisset().has_puream())
+            wfn.set_basisset("DF_BASIS_SCF", aux_basis)
     else:
         wfn.set_basisset("DF_BASIS_SCF", core.BasisSet.zero_ao_basis_set())
 
@@ -1480,22 +1484,7 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
 
     # Set the multitude of SAD basis sets
     if (core.get_option("SCF", "GUESS") in ["SAD", "SADNO", "HUCKEL", "MODHUCKEL"]):
-        sad_basis_list = core.BasisSet.build(wfn.molecule(), "ORBITAL",
-                                             core.get_global_option("BASIS"),
-                                             puream=wfn.basisset().has_puream(),
-                                             return_atomlist=True)
-        wfn.set_sad_basissets(sad_basis_list)
-
-        if ("DF" in core.get_option("SCF", "SAD_SCF_TYPE")):
-            # We need to force this to spherical regardless of any user or other demands.
-            optstash = p4util.OptionsState(['PUREAM'])
-            core.set_global_option('PUREAM', True)
-            sad_fitting_list = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SAD",
-                                                   core.get_option("SCF", "DF_BASIS_SAD"),
-                                                   puream=True,
-                                                   return_atomlist=True)
-            wfn.set_sad_fitting_basissets(sad_fitting_list)
-            optstash.restore()
+        _set_sad_basissets(wfn)
 
     if core.get_option("SCF", "GUESS") == "SAPGAU":
         # Populate sapgau basis
@@ -1512,6 +1501,26 @@ def scf_wavefunction_factory(name, ref_wfn, reference, **kwargs):
         _set_external_potentials_to_wavefunction(ep, wfn)
 
     return wfn
+
+
+@p4util.timer("SCF: SAD bases")
+def _set_sad_basissets(wfn):
+    """Use identical SAD bases for an explicit guess and a missing READ file."""
+    sad_basis_list = core.BasisSet.build(wfn.molecule(), "ORBITAL",
+                                         core.get_global_option("BASIS"),
+                                         puream=wfn.basisset().has_puream(),
+                                         return_atomlist=True)
+    wfn.set_sad_basissets(sad_basis_list)
+    if "DF" in core.get_option("SCF", "SAD_SCF_TYPE"):
+        # The SAD fit is spherical even for Cartesian orbitals. This also
+        # satisfies the cuEST DF-plan contract when READ falls back to SAD.
+        with p4util.OptionsStateCM(['PUREAM']):
+            core.set_global_option('PUREAM', True)
+            sad_fitting_list = core.BasisSet.build(wfn.molecule(), "DF_BASIS_SAD",
+                                                   core.get_option("SCF", "DF_BASIS_SAD"),
+                                                   puream=True,
+                                                   return_atomlist=True)
+            wfn.set_sad_fitting_basissets(sad_fitting_list)
 
 
 def validate_external_potential(external_potential) -> Dict:
@@ -1716,6 +1725,40 @@ def _set_external_potentials_to_wavefunction(external_potential: Union[List, Dic
     #   `set_potential_variable("C", total_ep)` is needed for the FSAPT procedure.
 
 
+def _seed_scf_orbitals(scf_wfn, old_wfn, scf_molecule, source):
+    """Hand the occupied orbitals of ``old_wfn`` to ``scf_wfn`` as its SCF guess,
+    projecting between basis sets when they differ. ``source`` only names the
+    origin for the output file.
+
+    """
+    Ca_occ = old_wfn.Ca_subset("SO", "OCC")
+    Cb_occ = old_wfn.Cb_subset("SO", "OCC")
+
+    if old_wfn.molecule().schoenflies_symbol() != scf_molecule.schoenflies_symbol():
+        raise ValidationError("Cannot compute projection of different symmetries.")
+
+    if old_wfn.basisset().name() == scf_wfn.basisset().name():
+        core.print_out(f"  Reading orbitals from {source}, no projection.\n\n")
+        scf_wfn.guess_Ca(Ca_occ)
+        scf_wfn.guess_Cb(Cb_occ)
+    else:
+        core.print_out(f"  Reading orbitals from {source}, projecting to new basis.\n\n")
+        core.print_out("  Computing basis projection from %s to %s\n\n" % (old_wfn.basisset().name(), scf_wfn.basisset().name()))
+
+        pCa = scf_wfn.basis_projection(Ca_occ, old_wfn.nalphapi(), old_wfn.basisset(), scf_wfn.basisset())
+        pCb = scf_wfn.basis_projection(Cb_occ, old_wfn.nbetapi(), old_wfn.basisset(), scf_wfn.basisset())
+        scf_wfn.guess_Ca(pCa)
+        scf_wfn.guess_Cb(pCb)
+
+    # Strip off headers to only get R, RO, U, CU. A changed reference means the
+    # guess carries the wrong occupations, so let the iterator restore them.
+    old_ref = old_wfn.name().replace("KS", "").replace("HF", "")
+    new_ref = scf_wfn.name().replace("KS", "").replace("HF", "")
+    if old_ref != new_ref or (old_wfn.nalpha(), old_wfn.nbeta()) != (scf_wfn.nalpha(), scf_wfn.nbeta()):
+        scf_wfn.reset_occ_ = True
+
+
+@p4util.timer("SCF: Driver")
 def scf_helper(name, post_scf=True, **kwargs):
     """Function serving as helper to SCF, choosing whether to cast
     up or just run SCF with a standard guess. This preserves
@@ -1754,6 +1797,12 @@ def scf_helper(name, post_scf=True, **kwargs):
     # Grab a few kwargs
     use_c1 = kwargs.get('use_c1', False)
     scf_molecule = kwargs.get('molecule', core.get_active_molecule())
+    # An in-memory wavefunction to start from, bypassing the scratch-file round trip
+    # that GUESS READ needs. Announcing it as READ up front keeps the driver from
+    # building SAD atomic basis sets for a guess that is about to be overwritten.
+    guess_wfn = kwargs.pop('guess_wfn', None)
+    if guess_wfn is not None:
+        core.set_local_option('SCF', 'GUESS', 'READ')
     read_orbitals = core.get_option('SCF', 'GUESS') == "READ"
     do_timer = kwargs.pop("do_timer", True)
     ref_wfn = kwargs.pop('ref_wfn', None)
@@ -1943,7 +1992,8 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # the SECOND scf call
     _t_driver0 = time.perf_counter()
-    base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
+    with p4util.timer("SCF: Wavefunction build"):
+        base_wfn = core.Wavefunction.build(scf_molecule, core.get_global_option('BASIS'))
     if banner:
         core.print_out("\n         ---------------------------------------------------------\n")
         core.print_out("         " + banner.center(58))
@@ -1954,49 +2004,17 @@ def scf_helper(name, post_scf=True, **kwargs):
     # The wfn from_file routine adds the npy suffix if needed, but we add it here so that
     # we can use os.path.isfile to query whether the file exists before attempting to read
     read_filename = scf_wfn.get_scratch_filename(180) + '.npy'
-    if ((core.get_option('SCF', 'GUESS') == 'READ') and os.path.isfile(read_filename)):
+    if guess_wfn is not None:
+        _seed_scf_orbitals(scf_wfn, guess_wfn, scf_molecule, "a previous computation")
+
+    elif ((core.get_option('SCF', 'GUESS') == 'READ') and os.path.isfile(read_filename)):
         old_wfn = core.Wavefunction.from_file(read_filename)
-
-        Ca_occ = old_wfn.Ca_subset("SO", "OCC")
-        Cb_occ = old_wfn.Cb_subset("SO", "OCC")
-
-        if old_wfn.molecule().schoenflies_symbol() != scf_molecule.schoenflies_symbol():
-            raise ValidationError("Cannot compute projection of different symmetries.")
-
-        if old_wfn.basisset().name() == scf_wfn.basisset().name():
-            core.print_out(f"  Reading orbitals from file {read_filename}, no projection.\n\n")
-            scf_wfn.guess_Ca(Ca_occ)
-            scf_wfn.guess_Cb(Cb_occ)
-        else:
-            core.print_out(f"  Reading orbitals from file {read_filename}, projecting to new basis.\n\n")
-            core.print_out("  Computing basis projection from %s to %s\n\n" % (old_wfn.basisset().name(), scf_wfn.basisset().name()))
-
-            pCa = scf_wfn.basis_projection(Ca_occ, old_wfn.nalphapi(), old_wfn.basisset(), scf_wfn.basisset())
-            pCb = scf_wfn.basis_projection(Cb_occ, old_wfn.nbetapi(), old_wfn.basisset(), scf_wfn.basisset())
-            scf_wfn.guess_Ca(pCa)
-            scf_wfn.guess_Cb(pCb)
-
-        # Strip off headers to only get R, RO, U, CU
-        old_ref = old_wfn.name().replace("KS", "").replace("HF", "")
-        new_ref = scf_wfn.name().replace("KS", "").replace("HF", "")
-        if old_ref != new_ref:
-            scf_wfn.reset_occ_ = True
+        _seed_scf_orbitals(scf_wfn, old_wfn, scf_molecule, f"file {read_filename}")
 
     elif (core.get_option('SCF', 'GUESS') == 'READ') and not os.path.isfile(read_filename):
         core.print_out(f"\n !!!  Unable to find file {read_filename}, defaulting to SAD guess. !!!\n\n")
         core.set_local_option('SCF', 'GUESS', 'SAD')
-        sad_basis_list = core.BasisSet.build(scf_wfn.molecule(), "ORBITAL",
-                                             core.get_global_option("BASIS"),
-                                             puream=scf_wfn.basisset().has_puream(),
-                                             return_atomlist=True)
-        scf_wfn.set_sad_basissets(sad_basis_list)
-
-        if ("DF" in core.get_option("SCF", "SAD_SCF_TYPE")):
-            sad_fitting_list = core.BasisSet.build(scf_wfn.molecule(), "DF_BASIS_SAD",
-                                                   core.get_option("SCF", "DF_BASIS_SAD"),
-                                                   puream=scf_wfn.basisset().has_puream(),
-                                                   return_atomlist=True)
-            scf_wfn.set_sad_fitting_basissets(sad_fitting_list)
+        _set_sad_basissets(scf_wfn)
 
 
     if cast:
@@ -2071,29 +2089,30 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # We always would like to print a little property information
     if kwargs.get('scf_do_properties', True):
-        oeprop = core.OEProp(scf_wfn)
-        oeprop.set_title("SCF")
+        with p4util.timer("SCF: Properties"):
+            oeprop = core.OEProp(scf_wfn)
+            oeprop.set_title("SCF")
 
-        # Figure our properties, if empty do dipole
-        props = [x.upper() for x in core.get_option("SCF", "SCF_PROPERTIES")]
-        if "DIPOLE" not in props:
-            props.append("DIPOLE")
+            # Figure our properties, if empty do dipole
+            props = [x.upper() for x in core.get_option("SCF", "SCF_PROPERTIES")]
+            if "DIPOLE" not in props:
+                props.append("DIPOLE")
 
-        proc_util.oeprop_validator(props)
-        for x in props:
-            oeprop.add(x)
+            proc_util.oeprop_validator(props)
+            for x in props:
+                oeprop.add(x)
 
-        # Populate free-atom volumes
-        # if we're doing MBIS
-        if 'MBIS_VOLUME_RATIOS' in props:
-            p4util.free_atom_volumes(scf_wfn)
+            # Populate free-atom volumes
+            # if we're doing MBIS
+            if 'MBIS_VOLUME_RATIOS' in props:
+                p4util.free_atom_volumes(scf_wfn)
 
-        # Compute properties
-        oeprop.compute()
-        for obj in [core, scf_wfn]:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-            obj.set_variable("CURRENT DIPOLE", obj.variable("SCF DIPOLE"))  # P::e SCF
+            # Compute properties
+            oeprop.compute()
+            for obj in [core, scf_wfn]:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                obj.set_variable("CURRENT DIPOLE", obj.variable("SCF DIPOLE"))  # P::e SCF
 
     # Write out MO's
     if core.get_option("SCF", "PRINT_MOS"):
@@ -2109,13 +2128,15 @@ def scf_helper(name, post_scf=True, **kwargs):
 
     # Write checkpoint file (orbitals and basis); Can be disabled, e.g., for findif displacements
     if write_checkpoint_file and isinstance(_chkfile, str):
-        filename = kwargs['write_orbitals']
-        scf_wfn.to_file(filename)
+        with p4util.timer("SCF: Checkpoint"):
+            filename = kwargs['write_orbitals']
+            scf_wfn.to_file(filename)
         # core.set_local_option("SCF", "ORBITALS_WRITE", filename)
     elif write_checkpoint_file:
-        filename = scf_wfn.get_scratch_filename(180)
-        scf_wfn.to_file(filename)
-        extras.register_numpy_file(filename) # retain with -m (messy) option
+        with p4util.timer("SCF: Checkpoint"):
+            filename = scf_wfn.get_scratch_filename(180)
+            scf_wfn.to_file(filename)
+            extras.register_numpy_file(filename) # retain with -m (messy) option
 
     _t_driver4 = time.perf_counter()
     core.print_out("\n  ==> SCF Driver Timing <==\n\n")
@@ -4962,7 +4983,8 @@ def run_sapt(name, **kwargs):
     a SAPT calculation of any level.
 
     """
-    optstash = p4util.OptionsState(['SCF_TYPE'])
+    optstash = p4util.OptionsState(['SCF_TYPE'], ['SAPT', 'SAPT_LEVEL'], ['SAPT', 'SAPT0_E10'],
+                                  ['SAPT', 'SAPT0_E20IND'], ['SAPT', 'SAPT0_E20DISP'])
 
     # Alter default algorithm
     if not core.has_global_option_changed('SCF_TYPE'):
@@ -4990,7 +5012,7 @@ def run_sapt(name, **kwargs):
         raise ValidationError('Only SAPT0 supports a reference different from \"reference rhf\".')
 
     do_delta_mp2 = True if name.endswith('dmp2') else False
-    do_empirical_disp = True if '-d' in name.lower() else False
+    do_empirical_disp = name.lower().startswith('sapt0-d') or name.lower() == 'sapt0-gd4(s)'
 
     if do_empirical_disp:
         ## Make sure we are turning SAPT0 dispersion off
@@ -5073,7 +5095,7 @@ def run_sapt(name, **kwargs):
 
     core.IO.set_default_namespace('dimer')
     # core.set_local_option('SAPT', 'CPHF_R_CONVERGENCE', 10e-10)
-    if name in ['sapt0', 'ssapt0']:
+    if do_empirical_disp or name in ['sapt0', 'ssapt0']:
         core.set_local_option('SAPT', 'SAPT_LEVEL', 'SAPT0')
     elif name == 'sapt2':
         core.set_local_option('SAPT', 'SAPT_LEVEL', 'SAPT2')
@@ -5305,7 +5327,7 @@ def run_fisapt(name, **kwargs):
     an F/ISAPT0 computation
 
     """
-    optstash = p4util.OptionsState(['SCF_TYPE'], ['SCF', 'SAVE_JK'])
+    optstash = p4util.OptionsState(['SCF_TYPE'], ['SCF', 'SAVE_JK'], ['FISAPT', 'FISAPT_DO_FSAPT_DISP'])
     core.timer_on("FISAPT")
 
     # Alter default algorithm
@@ -5360,8 +5382,9 @@ def run_fisapt(name, **kwargs):
     minao = core.BasisSet.build(ref_wfn.molecule(), "BASIS", core.get_global_option("MINAO_BASIS"))
     ref_wfn.set_basisset("MINAO", minao)
 
-    # Turn of dispersion for -d
-    if "-d" in name.lower():
+    # Replace the SAPT dispersion term for both fitted and Grimme variants.
+    do_empirical_disp = name.lower().startswith('fisapt0-d') or name.lower() == 'fisapt0-gd4(s)'
+    if do_empirical_disp:
         core.set_local_option("FISAPT", "FISAPT_DO_FSAPT_DISP", False)
 
     fisapt_wfn = core.FISAPT(ref_wfn)
@@ -5369,7 +5392,7 @@ def run_fisapt(name, **kwargs):
     fisapt_wfn.compute_energy(jk_obj, external_potentials=kwargs.get("external_potentials", None))
 
     # Compute -D dispersion
-    if "-d" in name.lower():
+    if do_empirical_disp:
         proc_util.sapt_empirical_dispersion(name, ref_wfn)
 
     fisapt_wfn.save_variables_to_wfn(ref_wfn, external_potentials=kwargs.get("external_potentials", None))

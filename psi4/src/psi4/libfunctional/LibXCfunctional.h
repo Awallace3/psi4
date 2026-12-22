@@ -32,6 +32,7 @@
 #include "psi4/libfunctional/functional.h"
 #include "psi4/libmints/typedefs.h"
 
+#include <vector>
 #include <map>
 
 struct xc_func_type;
@@ -47,11 +48,23 @@ class LibXCFunctional : public Functional {
    private:
     std::string xc_func_name_;
     std::unique_ptr<xc_func_type> xc_functional_;
+#ifdef USING_Libxc_CUDA
+    // Initialized on demand. xc_func_init_flags(XC_FLAGS_ON_DEVICE) talks to the
+    // CUDA driver and aborts the process where there is none, so a CUDA-enabled
+    // Libxc build would otherwise be unable to run DFT on CPU-only hardware.
+    // Setters invalidate this copy. Recreate it from the effective host
+    // parameters, including changes made after the first SCF evaluation.
+    struct DeviceDeleter {
+        void operator()(xc_func_type* func) const;
+    };
+    std::unique_ptr<xc_func_type, DeviceDeleter> xc_functional_device_;
+#endif
     int func_id_;
     bool user_omega_;
     bool exc_; // Can we compute functional at a point?
     bool vxc_; // Can we compute first derivative at a point?
     bool fxc_; // Can we compute second derivative at a point?
+    bool microtiming_ = false;
 
     // **ONLY** Used to pass information up the chain.
     // Exchange
@@ -107,10 +120,17 @@ class LibXCFunctional : public Functional {
     double vv10_b() { return vv10_b_; }
     double vv10_c() { return vv10_c_; }
     double density_cutoff() { return density_cutoff_; }
+    // False for potential-only functionals (e.g. LB94), whose LibXC entry has no
+    // XC_FLAGS_HAVE_EXC. Asking those for an energy density aborts the process.
+    bool has_exc() const { return exc_; }
+    bool microtiming() const { return microtiming_; }
 
     // Get libxc provenance stamp
     static std::string xclib_description();
     const xc_func_type* xc_functional() { return xc_functional_.get(); }
+#ifdef USING_Libxc_CUDA
+    const xc_func_type* xc_functional_device();
+#endif
 };
 }  // namespace psi
 

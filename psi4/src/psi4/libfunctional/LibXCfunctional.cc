@@ -28,6 +28,8 @@
 
 #include "functional.h"
 #include "LibXCfunctional.h"
+#include "xc_timing.h"
+#include "psi4/libpsi4util/process.h"
 
 #include "psi4/libmints/vector.h"
 #include "psi4/psi4-dec.h"
@@ -60,6 +62,7 @@ bool LibXCFunctional::available(const std::string& xc_name) {
 }
 
 LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
+    microtiming_ = Process::environment.options.get_bool("CUEST_XC_TIMING");
     xc_func_name_ = xc_name;
     func_id_ = xc_functional_get_number(xc_name.c_str());
     unpolarized_ = unpolarized;
@@ -76,9 +79,26 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
 
     xc_functional_ = std::make_unique<xc_func_type>();
 
+#ifdef XC_FLAGS_ON_HOST
+    // A CUDA-enabled LibXC defaults to device arrays. Psi4's general DFT paths
+    // still use host arrays, so select the backend explicitly and keep a
+    // separately initialized device functional for the cuEST path.
+    if (xc_func_init_flags(xc_functional_.get(), func_id_, polar_value, XC_FLAGS_ON_HOST) != 0) {
+#else
     if (xc_func_init(xc_functional_.get(), func_id_, polar_value) != 0) {
+#endif
         outfile->Printf("Functional '%s' not found\n", xc_name.c_str());
         throw PSIEXCEPTION("Could not find required LibXC functional");
+    }
+
+    // Psi4 does not compute the Laplacian of the density: functionals that
+    // need it would be evaluated with a zero Laplacian, giving wrong results.
+    if (xc_functional_->info->flags & XC_FLAGS_NEEDS_LAPLACIAN) {
+        std::string msg = "LibXCFunctional: functional '" + xc_name +
+                          "' depends on the Laplacian of the density, which Psi4 does not support.";
+        outfile->Printf("%s\n", msg.c_str());
+        xc_func_end(xc_functional_.get());
+        throw PSIEXCEPTION(msg);
     }
 
     // Extract citation information
@@ -191,6 +211,29 @@ LibXCFunctional::LibXCFunctional(std::string xc_name, bool unpolarized) {
     }
 }  // namespace psi
 LibXCFunctional::~LibXCFunctional() { xc_func_end(xc_functional_.get()); }
+#ifdef USING_Libxc_CUDA
+void LibXCFunctional::DeviceDeleter::operator()(xc_func_type* func) const {
+    xc_func_end(func);
+    delete func;
+}
+
+const xc_func_type* LibXCFunctional::xc_functional_device() {
+    if (xc_functional_device_) return xc_functional_device_.get();
+
+    const auto* host = xc_functional_.get();
+    std::vector<double> params(xc_func_info_get_n_ext_params(host->info));
+    if (!params.empty()) xc_func_get_ext_params(host, params.data());
+    auto device = std::make_unique<xc_func_type>();
+    if (xc_func_init_flags(device.get(), func_id_, host->nspin, XC_FLAGS_ON_DEVICE) != 0) {
+        outfile->Printf("Functional '%s' has no CUDA LibXC implementation\n", xc_func_name_.c_str());
+        throw PSIEXCEPTION("Could not initialize required CUDA LibXC functional");
+    }
+    xc_functional_device_.reset(device.release());
+    if (!params.empty()) xc_func_set_ext_params(xc_functional_device_.get(), params.data());
+    xc_func_set_dens_threshold(xc_functional_device_.get(), host->dens_threshold);
+    return xc_functional_device_.get();
+}
+#endif
 std::shared_ptr<Functional> LibXCFunctional::build_polarized() {
     if (!unpolarized_) {
         throw PSIEXCEPTION("LibXCFunctional: Trying to build_polarized_functional from a polarized functional. Are you sure you meant to?");
@@ -260,6 +303,9 @@ void LibXCFunctional::set_density_cutoff(double cut) {
     density_cutoff_ = cut;
     if (density_cutoff_ > 0) {
         xc_func_set_dens_threshold(xc_functional_.get(), cut);
+#ifdef USING_Libxc_CUDA
+        xc_functional_device_.reset();
+#endif
     }
 }
 double LibXCFunctional::query_density_cutoff() { return xc_functional_->dens_threshold; }
@@ -277,6 +323,9 @@ void LibXCFunctional::set_omega(double omega) {
 
     if (match) {
         xc_func_set_ext_params_name(xc_functional_.get(), "_omega", omega);
+#ifdef USING_Libxc_CUDA
+        xc_functional_device_.reset();
+#endif
     } else {
         std::ostringstream oss;
         oss << "LibXCfunctional: set_omega is not defined for functional " << xc_func_name_ << "!\n";
@@ -353,6 +402,9 @@ void LibXCFunctional::set_tweak(std::map<std::string, double> values, bool quiet
     }
 
     xc_func_set_ext_params(xc_functional_.get(), tweakers_list.data());
+#ifdef USING_Libxc_CUDA
+    xc_functional_device_.reset();
+#endif
     user_tweakers_ = tweakers_dict;
 }
 std::vector<std::tuple<std::string, int, double>> LibXCFunctional::get_mix_data() {
@@ -377,6 +429,13 @@ std::vector<std::tuple<std::string, int, double>> LibXCFunctional::get_mix_data(
 }
 void LibXCFunctional::compute_functional(const std::map<std::string, SharedVector>& in,
                                          const std::map<std::string, SharedVector>& out, int npoints, int deriv) {
+    const int timing_rank = xc_timing::worker_rank();
+    std::unique_ptr<xc_timing::Scope> component_timer;
+    if (microtiming_) {
+        component_timer = std::make_unique<xc_timing::Scope>(
+            (name_ + " / wrapper").c_str(), false, timing_rank);
+    }
+    // API timers isolate LibXC itself, including potential-only GRAC components.
     // Uncomment below to enable the parallel_timer calls (which must individually be uncommented).
     /*
             int rank = 0;
@@ -425,10 +484,8 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
     }
     if (meta_) {
         tau_ap = in.find("TAU_A")->second->pointer();
-        // lapl_ap = in.find("LAPL_RHO_A")->second->pointer();
         if (!unpolarized_) {
             tau_bp = in.find("TAU_B")->second->pointer();
-            // lapl_bp = in.find("LAPL_RHO_B")->second->pointer();
         }
     }
 
@@ -498,8 +555,6 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             if (!unpolarized_) {
                 v_tau_b = out.find("V_TAU_B")->second->pointer();
             }
-            // v_lapl_a = out.find("V_LAPL_A")->second->pointer();
-            // v_lapl_b = out.find("V_LAPL_B")->second->pointer();
         }
     }
     if (deriv >= 2) {
@@ -581,10 +636,8 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             }
 
             // Meta
-            std::vector<double> flapl, fv_lapl, fv_tau;
+            std::vector<double> fv_tau;
             if (meta_) {
-                flapl.resize(npoints);
-                fv_lapl.resize(npoints);
                 fv_tau.resize(npoints);
             }
 
@@ -595,13 +648,16 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
 
             // Compute
             if (meta_) {
-                xc_mgga_exc_vxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, flapl.data(), tau_ap, fvp,
-                                fv_rho.data(), fv_gamma.data(), fv_lapl.data(), fv_tau.data());
+                // No Laplacian: functionals that need it are rejected in the constructor
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_mgga_exc_vxc").c_str() : "", [&]() {
+                    xc_mgga_exc_vxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, nullptr, tau_ap, fvp,
+                                    fv_rho.data(), fv_gamma.data(), nullptr, fv_tau.data());
+                }, false, timing_rank);
             } else if (gga_) {
-                xc_gga_exc_vxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, fvp, fv_rho.data(), fv_gamma.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_gga_exc_vxc").c_str() : "", [&]() { xc_gga_exc_vxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, fvp, fv_rho.data(), fv_gamma.data()); }, false, timing_rank);
 
             } else {
-                xc_lda_exc_vxc(xc_functional_.get(), npoints, rho_ap, fvp, fv_rho.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_lda_exc_vxc").c_str() : "", [&]() { xc_lda_exc_vxc(xc_functional_.get(), npoints, rho_ap, fvp, fv_rho.data()); }, false, timing_rank);
             }
             // printf("%s | %lf %lf\n", xc_func_name_.c_str(), fv_rho[0], fv_gamma[0]);
 
@@ -696,8 +752,8 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
                 std::vector<double> fv2_rho_gamma(npoints);
                 std::vector<double> fv2_gamma2(npoints);
 
-                xc_gga_fxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, fv2_rho2.data(), fv2_rho_gamma.data(),
-                           fv2_gamma2.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_gga_fxc").c_str() : "", [&]() { xc_gga_fxc(xc_functional_.get(), npoints, rho_ap, gamma_aap, fv2_rho2.data(), fv2_rho_gamma.data(),
+                           fv2_gamma2.data()); }, false, timing_rank);
 
                 C_DAXPY(npoints, alpha_, fv2_rho2.data(), 1, v_rho_a_rho_a, 1);
                 C_DAXPY(npoints, alpha_, fv2_gamma2.data(), 1, v_gamma_aa_gamma_aa, 1);
@@ -706,7 +762,7 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             } else {
                 std::vector<double> fv2_rho2(npoints);
 
-                xc_lda_fxc(xc_functional_.get(), npoints, rho_ap, fv2_rho2.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_lda_fxc").c_str() : "", [&]() { xc_lda_fxc(xc_functional_.get(), npoints, rho_ap, fv2_rho2.data()); }, false, timing_rank);
 
                 C_DAXPY(npoints, alpha_, fv2_rho2.data(), 1, v_rho_a_rho_a, 1);
             }
@@ -770,11 +826,9 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             C_DCOPY(npoints, gamma_bbp, 1, (fgamma.data() + 2), 3);
         }
 
-        std::vector<double> ftau, flapl, fv_lapl, fv_tau;
+        std::vector<double> ftau, fv_tau;
         if (meta_) {
             ftau.resize(npoints * 2);
-            flapl.resize(npoints * 2);
-            fv_lapl.resize(npoints * 2);
             fv_tau.resize(npoints * 2);
 
             C_DCOPY(npoints, tau_ap, 1, ftau.data(), 2);
@@ -795,15 +849,18 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             }
 
             if (meta_) {
-                xc_mgga_exc_vxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), flapl.data(), ftau.data(),
-                                fvp, fv_rho.data(), fv_gamma.data(), fv_lapl.data(), fv_tau.data());
+                // No Laplacian: functionals that need it are rejected in the constructor
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_mgga_exc_vxc").c_str() : "", [&]() {
+                    xc_mgga_exc_vxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), nullptr, ftau.data(),
+                                    fvp, fv_rho.data(), fv_gamma.data(), nullptr, fv_tau.data());
+                }, false, timing_rank);
 
             } else if (gga_) {
-                xc_gga_exc_vxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fvp, fv_rho.data(),
-                               fv_gamma.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_gga_exc_vxc").c_str() : "", [&]() { xc_gga_exc_vxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fvp, fv_rho.data(),
+                               fv_gamma.data()); }, false, timing_rank);
 
             } else {
-                xc_lda_exc_vxc(xc_functional_.get(), npoints, frho.data(), fvp, fv_rho.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_lda_exc_vxc").c_str() : "", [&]() { xc_lda_exc_vxc(xc_functional_.get(), npoints, frho.data(), fvp, fv_rho.data()); }, false, timing_rank);
             }
 
             // Re-apply
@@ -881,7 +938,10 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
                 std::vector<double> fv2_lapltau(npoints * 4);
                 std::vector<double> fv2_tau2(npoints * 3);
 
-                xc_mgga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), flapl.data(), ftau.data(),
+                // Laplacian input needed by LibXC but unused by Psi4 (zero-filled)
+                std::vector<double> fv2_lapl_in(npoints * 2, 0.0);
+
+                xc_mgga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fv2_lapl_in.data(), ftau.data(),
                             fv2_rho2.data(), fv2_rhosigma.data(), fv2_rholapl.data(), fv2_rhotau.data(),
                             fv2_sigma2.data(), fv2_sigmalapl.data(), fv2_sigmatau.data(),
                             fv2_lapl2.data(), fv2_lapltau.data(), fv2_tau2.data());
@@ -933,8 +993,8 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
                 std::vector<double> fv2_rhogamma(npoints * 6);
                 std::vector<double> fv2_gamma2(npoints * 6);
 
-                xc_gga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fv2_rho2.data(),
-                           fv2_rhogamma.data(), fv2_gamma2.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_gga_fxc").c_str() : "", [&]() { xc_gga_fxc(xc_functional_.get(), npoints, frho.data(), fgamma.data(), fv2_rho2.data(),
+                           fv2_rhogamma.data(), fv2_gamma2.data()); }, false, timing_rank);
 
                 for (size_t i = 0; i < npoints; i++) {
                     // v2rho2(3)       = (u_u, u_d, d_d)
@@ -962,7 +1022,7 @@ void LibXCFunctional::compute_functional(const std::map<std::string, SharedVecto
             } else {
                 std::vector<double> fv2_rho2(npoints * 3);
 
-                xc_lda_fxc(xc_functional_.get(), npoints, frho.data(), fv2_rho2.data());
+                xc_timing::call(microtiming_, microtiming_ ? (name_ + " / xc_lda_fxc").c_str() : "", [&]() { xc_lda_fxc(xc_functional_.get(), npoints, frho.data(), fv2_rho2.data()); }, false, timing_rank);
 
                 for (size_t i = 0; i < npoints; i++) {
                     // v2rho2(3)       = (u_u, u_d, d_d)

@@ -55,10 +55,27 @@ from .sapt_util import (
     print_sapt_dft_summary,
     print_sapt_hf_induction_summary,
     print_sapt_hf_summary,
+    sapt_hf_segment_variables,
     print_sapt_var,
 )
 import qcelemental as qcel
 from ...p4util.exceptions import ConvergenceError
+
+try:
+    import einsums as ein
+
+    if hasattr(ein, "RuntimeTensorD"):
+        from . import sapt_fsapt_ein, sapt_jk_terms_ein
+
+        einsums_available = True
+    else:
+        sapt_fsapt_ein = None
+        sapt_jk_terms_ein = None
+        einsums_available = False
+except ImportError:
+    sapt_fsapt_ein = None
+    sapt_jk_terms_ein = None
+    einsums_available = False
 
 
 # Only export the run_ scripts
@@ -71,11 +88,154 @@ __all__ = ["run_sapt_dft", "sapt_dft", "run_sf_sapt"]
 GRAC_SHIFT_DISABLED = -1.0
 
 
+def _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums):
+    """Guard both public entrypoints using their effective computational mode."""
+    python_disp = core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS"
+    if not python_disp:
+        return
+    if not use_einsums:
+        raise ValidationError("Einsums dispersion requires SAPT_DFT_MP2_DISP_ALG=EINSUMS "
+                              "and SAPT_DFT_USE_EINSUMS=true with Einsums2 available.")
+    if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D4_IE")
+            or core.get_option("SAPT", "SAPT_DFT_D3_IE")):
+        raise ValidationError("EINSUMS dispersion requires SAPT_DFT_FUNCTIONAL=HF "
+                              "and ordinary SAPT_DFT_DO_DISP=true (not D3/D4/FDDS).")
+    if fsapt_type != "NONE":
+        raise ValidationError("EINSUMS scalar dispersion does not yet support F-SAPT. "
+                              "Keep the existing CPU fragment route explicitly selected.")
+    if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
+        raise ValidationError("EINSUMS dispersion does not support DO_DISP_EXCH_SINF.")
+    if core.get_option("SAPT", "SAPT_DFT_EINSUMS_DISP_BLOCK") < 1:
+        raise ValidationError("SAPT_DFT_EINSUMS_DISP_BLOCK must be positive.")
+
+
+def _automatic_cuda_dispersion(do_dft, do_disp, fsapt_type, provider_factory,
+                               block_size, *, factor_cache_bytes=0):
+    """Automatic native FP64 GPU HF Disp0 / F-SAPT0 when USE_CUEST is enabled (independent of Einsums2)."""
+    if (provider_factory is not None
+            and not (isinstance(provider_factory, str) or callable(provider_factory))):
+        raise ValidationError("CUDA dispersion provider factory must be callable.")
+    if type(factor_cache_bytes) is not int or factor_cache_bytes < 0:
+        raise ValidationError("CUDA dispersion factor cache must be a nonnegative integer byte budget.")
+    requested = provider_factory is not None
+    selected = (
+        requested
+        or (core.get_global_option("USE_CUEST")
+            and core.built_with_cuda()
+            and hasattr(core, "_sapt_cuda")
+            and not do_dft
+            and do_disp
+            and not core.get_option("SAPT", "SAPT_DFT_D3_IE")
+            and not core.get_option("SAPT", "SAPT_DFT_D4_IE")
+            and (fsapt_type != "NONE"
+                 or core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") != "EINSUMS"))
+    )
+    if factor_cache_bytes and not selected:
+        raise ValidationError("A positive CUDA dispersion factor cache budget requires automatic cuEST HF dispersion.")
+    if selected:
+        if (do_dft or not do_disp or core.get_option("SAPT", "SAPT_DFT_D3_IE")
+                or core.get_option("SAPT", "SAPT_DFT_D4_IE")):
+            raise ValidationError("GPU CUDA dispersion requires SAPT_DFT_FUNCTIONAL=HF with SAPT_DFT_DO_DISP=true.")
+        if core.get_global_option("CUEST_MIXED_PRECISION"):
+            raise ValidationError("Automatic cuEST HF dispersion requires native FP64: set CUEST_MIXED_PRECISION=false.")
+        if core.get_option("SAPT", "DO_DISP_EXCH_SINF"):
+            raise ValidationError("GPU CUDA dispersion does not support DO_DISP_EXCH_SINF.")
+        if fsapt_type != "NONE":
+            if (fsapt_type not in ("SAPTDFT", "FISAPT")
+                    or core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE") not in ("CPHF", "CPKS")
+                    or str(core.get_option("FISAPT", "FISAPT_LINK_ASSIGNMENT")).upper() != "C"
+                    or not core.get_option("FISAPT", "FISAPT_FSAPT_IND_RESPONSE")
+                    or any(core.get_option("FISAPT", key) for key in (
+                        "SSAPT0_SCALE", "FISAPT_EXCH_PARPERP"))):
+                raise ValidationError(
+                    "Automatic cuEST FISAPT currently requires C-assignment, "
+                    "coupled HF induction, no SSAPT0 or parallel/perpendicular exchange."
+                )
+        if type(block_size) is not int or block_size < 1:
+            raise ValidationError("CUDA dispersion block size must be a positive integer.")
+    return selected
+
+
+def _select_cuest_df_mode_upfront(
+    sapt_dimer, *, do_disp=False, do_fsapt=False, use_cuda_dispersion=False, memory_limit_bytes=None
+):
+    """Pre-compute cached cuEST DF VRAM requirements BEFORE any SCF/JK plan is built.
+
+    If cached DF will not fit comfortably across all required stages, selects
+    CUEST_DF_INTEGRAL_DIRECT=True up-front so every stage uses integral-direct
+    consistently. Otherwise locks CUEST_DF_INTEGRAL_DIRECT=False up-front so no
+    downstream stage can silently switch mid-run.
+    """
+    if not core.get_global_option("USE_CUEST"):
+        return
+    if (core.get_option("SCF", "CUEST_J_BUILD") != "DF"
+            or core.get_option("SCF", "CUEST_K_BUILD") != "DF"):
+        return
+    if (core.has_global_option_changed("CUEST_DF_INTEGRAL_DIRECT")
+            or core.has_option_changed("SCF", "CUEST_DF_INTEGRAL_DIRECT")):
+        return
+    if core.get_option("SCF", "CUEST_DEVICE_CG"):
+        return
+    if not hasattr(core, "cuest_estimate_df_plan_memory"):
+        return
+    if sapt_dimer.point_group().symbol() != "c1":
+        return
+
+    basis_name = core.get_global_option("BASIS")
+    primary = core.BasisSet.build(sapt_dimer, "ORBITAL", basis_name)
+    jkfit = core.BasisSet.build(
+        sapt_dimer, "DF_BASIS_SCF", core.get_option("SCF", "DF_BASIS_SCF"), "JKFIT", basis_name
+    )
+    if not jkfit.has_puream():
+        return
+    jk_scf = core.cuest_estimate_df_plan_memory(primary, jkfit)
+    if not jk_scf.get("integral_direct_supported") or int(jk_scf.get("free_device_bytes", 0)) <= 0:
+        return
+    avail = int(jk_scf["free_device_bytes"])
+    if memory_limit_bytes is not None:
+        avail = min(avail, int(memory_limit_bytes))
+
+    jk_scf_p = int(jk_scf["persistent_device_bytes"])
+    jk_scf_t = int(jk_scf["temporary_device_bytes"])
+    max_persist = jk_scf_p
+    max_peak = jk_scf_p + jk_scf_t
+
+    if use_cuda_dispersion:
+        if do_fsapt:
+            jk_dfmo = core.cuest_estimate_df_plan_memory(primary, jkfit, False, 0.0)
+            p1_persist = jk_scf_p + int(jk_dfmo["persistent_device_bytes"])
+            p1_peak = p1_persist + int(jk_dfmo["temporary_device_bytes"])
+            max_persist = max(max_persist, p1_persist)
+            max_peak = max(max_peak, p1_peak)
+        if do_disp:
+            rifit = core.BasisSet.build(
+                sapt_dimer, "DF_BASIS_MP2", core.get_option("DFMP2", "DF_BASIS_MP2"), "RIFIT", basis_name
+            )
+            if rifit.has_puream():
+                ri_dfmo = core.cuest_estimate_df_plan_memory(primary, rifit, False, 0.0)
+                p2_persist = int(ri_dfmo["persistent_device_bytes"])
+                p2_peak = p2_persist + int(ri_dfmo["temporary_device_bytes"])
+                max_persist = max(max_persist, p2_persist)
+                max_peak = max(max_peak, p2_peak)
+
+    need_direct = (max_peak > int(0.80 * avail)) or (max_persist > int(0.60 * avail))
+    core.set_global_option("CUEST_DF_INTEGRAL_DIRECT", bool(need_direct))
+    if need_direct:
+        gib = float(1024**3)
+        core.print_out(
+            f"\n   => cuEST DF up-front memory estimate: cached DF needs "
+            f"{max_persist / gib:.2f} GiB persistent ({max_peak / gib:.2f} GiB peak) "
+            f"vs {avail / gib:.2f} GiB available GPU VRAM; "
+            f"selecting CUEST_DF_INTEGRAL_DIRECT=True up-front before SCF <= \n\n"
+        )
+
+
 def run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     """Run SAPT(DFT) while restoring all driver-managed options and timers."""
     optstash = p4util.OptionsState(
         ["DF_INTS_IO"],
         ["SCF_TYPE"],
+        ["CUEST_DF_INTEGRAL_DIRECT"],
         ["SCF", "REFERENCE"],
         ["SCF", "DFT_GRAC_SHIFT"],
         ["SCF", "SAVE_JK"],
@@ -122,7 +282,8 @@ def _check_fsapt_coupled_ks_induction(external_potentials) -> None:
     options = core.get_global_option_list()
     need(not external_potentials and not any(k in options and opt("SCF", k) for k in ("PCM", "PE", "DDX")),
          "no external potentials or embedding")
-    need(not ("BRIANQC_ENABLE" in options and core.get_global_option("BRIANQC_ENABLE")), "CPU monomers")
+    need(not core.get_global_option("USE_CUEST")
+         and not ("BRIANQC_ENABLE" in options and core.get_global_option("BRIANQC_ENABLE")), "CPU monomers")
 
 
 def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
@@ -146,7 +307,13 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     core.Wavefunction
         The dimer wavefunction with SAPT(DFT) results stored as variables.
     """
-    if _fsapt_coupled_ks_induction():
+    if _fsapt_coupled_ks_induction() and not (
+        core.get_global_option("USE_CUEST")
+        and core.built_with_cuda()
+        and hasattr(core, "_sapt_cuda")
+        and core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL").upper() == "HF"
+        and core.get_option("SAPT", "SAPT_DFT_DO_DISP")
+    ):
         _check_fsapt_coupled_ks_induction(kwargs.get("external_potentials"))
     core.prepare_options_for_module("SAPT")
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
@@ -155,7 +322,13 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     do_fsapt = fsapt_type != "NONE"
     if induction_type == "NONE" and do_fsapt:
         raise ValidationError("F-SAPT requires induction; SAPT_DFT_INDUCTION_TYPE=NONE is unavailable.")
-    jk_terms = sapt_jk_terms
+    if induction_type == "CPHF" and fsapt_type == "SAPTDFT":
+        raise ValidationError(
+            "SAPTDFT F-SAPT requires SAPT(DFT) fragment induction; "
+            "use SAPT_DFT_DO_FSAPT=FISAPT with SAPT_DFT_INDUCTION_TYPE=CPHF."
+        )
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
 
     # Alter default algorithm
     if not core.has_global_option_changed("SCF_TYPE"):
@@ -223,120 +396,24 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_functional = core.get_option("SAPT", "SAPT_DFT_FUNCTIONAL")
     sapt_sup = build_superfunctional(sapt_dft_functional.lower(), True, npoints=1, deriv=1)[0]
     functional_needs_vv10 = sapt_sup.needs_vv10()
-    e_disp_param_name = None
     do_vv10 = False
-    supported_functionals_edisp = ["hf", "pbe0", "b3lyp"]
-
-    # SAPT_DFT_D4_IE and SAPT_DFT_D3_IE control whether to run -D3/-D4.
-    # Explicit user settings are honored for plain SAPT(DFT); method aliases
-    # below temporarily override them and the public wrapper restores them.
-    # Need to identify which flavor of -D we are using
-    if "-D4" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D4(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(S): -D4(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D4(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D4(I): -D4(I) for dispersion")
-            # D4(I) uses intermolecular atom-pair summation together with the
-            # SAPT functional's dedicated (I) damping-parameter record.
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D4 with D4(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D4(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D4" in name.upper():
-            core.print_out(r"DFT-D4(SAPT): $\Delta$-DFT+D4 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D4_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd4_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D4 must be specified as 'SAPT(DFT)-D4(S)' or "
-                "'SAPT(DFT)-D4(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-    elif "-D3" in name.upper():
-        d4_type = core.get_option("SAPT", "SAPT_DFT_D_TYPE").lower()
-        if "-D3(S)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(S): -D3(S) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(s)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(S) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(S) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "supermolecular")
-        elif "-D3(I)" in name.upper():
-            core.print_out(r"SAPT(DFT)-D3(I): -D3(I) for dispersion")
-            e_disp_param_name = (
-                f"sapt({sapt_dft_functional.lower()})(i)"
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-            if sapt_dft_functional.lower() not in supported_functionals_edisp:
-                raise ValueError(
-                    "SAPT(DFT)-D3 with D3(I) parameters is currently only available for PBE0 and B3LYP."
-                    f" Functional {sapt_dft_functional.lower()} does not have D3(I) parameters defined."
-                )
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 0)
-            core.set_global_option("SAPT_DFT_D_TYPE", "intermolecular")
-        elif "DFT-D3" in name.upper():
-            core.print_out(r"DFT-D3(SAPT): $\Delta$-DFT+D3 for dispersion")
-            core.set_global_option("SAPT_DFT_DO_DISP", 0)
-            core.set_global_option("SAPT_DFT_D3_IE", 1)
-            core.set_global_option("SAPT_DFT_DO_DDFT", 1)
-            core.set_global_option("SAPT_DFT_D_TYPE", "gd3_supermolecular")
-            e_disp_param_name = (
-                sapt_dft_functional.lower()
-                if sapt_dft_functional.lower() != "hf"
-                else "hf"
-            )
-        else:
-            raise ValueError(
-                "SAPT(DFT)-D3 must be specified as 'SAPT(DFT)-D3(S)' or "
-                "'SAPT(DFT)-D3(I)' through setting SAPT_DFT_D_TYPE to "
-                "'supermolecular' or 'intermolecular'."
-            )
-        # # Re-prepare options after local option changes
-        # core.prepare_options_for_module("SAPT")
+    # Method aliases set the decomposition and summation rule. The shared
+    # interaction helper selects the QCEngine record, including for HF monomers.
+    variants = {
+        "sapt(dft)-d3(i)": ("D3", "intermolecular"),
+        "sapt(dft)-d3(s)": ("D3", "supermolecular"),
+        "sapt(dft)-d4(i)": ("D4", "intermolecular"),
+        "sapt(dft)-d4(s)": ("D4", "supermolecular"),
+        "dft-d3(sapt)": ("D3", "gd3_supermolecular"),
+        "dft-d4(sapt)": ("D4", "gd4_supermolecular"),
+    }
+    if name.lower() in variants:
+        model, mode = variants[name.lower()]
+        core.set_global_option("SAPT_DFT_DO_DISP", False)
+        core.set_global_option("SAPT_DFT_D3_IE", model == "D3")
+        core.set_global_option("SAPT_DFT_D4_IE", model == "D4")
+        core.set_global_option("SAPT_DFT_DO_DDFT", name.lower().startswith("dft-"))
+        core.set_global_option("SAPT_DFT_D_TYPE", mode)
     elif "-VV10" in name.upper():
         core.print_out(r"DFT-VV10(SAPT): $\Delta$-DFT+VV10 for dispersion")
         core.set_global_option("SAPT_DFT_DO_DISP", 0)
@@ -356,6 +433,36 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
     sapt_dft_D4_IE = core.get_option("SAPT", "SAPT_DFT_D4_IE")
     sapt_dft_D3_IE = core.get_option("SAPT", "SAPT_DFT_D3_IE")
     do_dft = sapt_dft_functional != "HF"
+    cuda_provider_factory = kwargs.pop("cuda_provider_factory", None)
+    cuda_dispersion_block_size = kwargs.pop("cuda_dispersion_block_size", 24)
+    cuda_dispersion_factor_cache_bytes = kwargs.pop("cuda_dispersion_factor_cache_bytes", 0)
+    cuda_memory_limit_bytes = kwargs.pop("cuda_memory_limit_bytes", None)
+    if cuda_memory_limit_bytes is not None and (
+        isinstance(cuda_memory_limit_bytes, bool)
+        or not isinstance(cuda_memory_limit_bytes, int)
+        or cuda_memory_limit_bytes <= 0
+    ):
+        raise ValidationError("cuda_memory_limit_bytes must be a positive integer.")
+    use_cuda_dispersion = _automatic_cuda_dispersion(
+        do_dft, do_disp, fsapt_type, cuda_provider_factory, cuda_dispersion_block_size,
+        factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+    )
+    if use_cuda_dispersion and cuda_provider_factory is None and cuda_memory_limit_bytes is not None:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+
+        def _bounded_factory(pri, aux, _lim=int(cuda_memory_limit_bytes)):
+            return default_cuda_provider_factory(pri, aux, memory_limit_bytes=_lim)
+
+        cuda_provider_factory = _bounded_factory
+    _validate_einsums_dispersion(do_dft, do_disp, fsapt_type, use_einsums)
+    if kwargs.get("jk") is None:
+        _select_cuest_df_mode_upfront(
+            sapt_dimer,
+            do_disp=do_disp and not (sapt_dft_D3_IE or sapt_dft_D4_IE),
+            do_fsapt=do_fsapt,
+            use_cuda_dispersion=use_cuda_dispersion,
+            memory_limit_bytes=cuda_memory_limit_bytes,
+        )
     if shift_only and grac_compute == "NONE":
         raise ValidationError("SAPT_DFT_GRAC_SHIFT_ONLY=true contradicts SAPT_DFT_GRAC_COMPUTE=NONE.")
     if shift_only and not do_dft:
@@ -717,6 +824,8 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             )
             if do_delta_hf:
                 data["DHF VALUE"] = dhf_value
+            # The DFT segment reuses these term names, so keep the HF values.
+            data.update(sapt_hf_segment_variables(hf_data))
 
             core.print_out("\n")
             if induction_type == "NONE":
@@ -758,6 +867,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
                     )
             sapt_jk.finalize()
 
+            del hf_cache
             del hf_wfn_A, hf_wfn_B, sapt_jk
             core.release_freed_memory()
 
@@ -969,7 +1079,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd4_functional_name=e_disp_param_name,
+            dftd4_functional_name=sapt_dft_functional,
             d4_type=d4_type,
             data=data,
         )
@@ -991,7 +1101,7 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
             monomerA=monomerA,
             monomerB=monomerB,
             dimer_wfn=dimer_wfn,
-            dftd3_functional_name=e_disp_param_name,
+            dftd3_functional_name=sapt_dft_functional,
             d3_type=d3_type,
             data=data,
         )
@@ -1071,6 +1181,10 @@ def _run_sapt_dft(name: str, **kwargs) -> core.Wavefunction:
         do_delta_dft=do_delta_dft,
         do_disp=do_disp,
         fsapt_induction_data=fsapt_induction_data,
+        cuda_provider_factory=cuda_provider_factory,
+        cuda_dispersion_block_size=cuda_dispersion_block_size,
+        cuda_dispersion_factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+        cuda_memory_limit_bytes=cuda_memory_limit_bytes,
     )
 
     # Copy data back into globals
@@ -1349,9 +1463,19 @@ def compute_GRAC_shift(
                 core.print_out(
                     f"\n\n  ==> GRAC {label} Electron Removed Molecule: charge={mol_cation.molecular_charge()} mult={mol_cation.multiplicity()} <==\n\n"
                 )
-                wfn_cation = _grac_cation_ground_state(
-                    dft_functional, mol_cation, jk_obj, wfn_given, scf_kwargs
-                )
+                if core.get_option("SAPT", "SAPT_DFT_GRAC_SEED_CATION"):
+                    cation_kwargs = dict(scf_kwargs)
+                    cation_kwargs["guess_wfn"] = wfn_given
+                    wfn_cation = run_scf(
+                        dft_functional.lower(),
+                        molecule=mol_cation,
+                        jk=jk_obj,
+                        **cation_kwargs,
+                    )
+                else:
+                    wfn_cation = _grac_cation_ground_state(
+                        dft_functional, mol_cation, jk_obj, wfn_given, scf_kwargs
+                    )
                 core.set_local_option("SCF", "GUESS", neutral_guess)
             except ConvergenceError:
                 core.set_local_option("SCF", "GUESS", neutral_guess)
@@ -1483,6 +1607,10 @@ def sapt_dft(
     do_delta_dft: bool = False,
     do_disp: bool = True,
     fsapt_induction_data: tuple | None = None,
+    cuda_provider_factory=None,
+    cuda_dispersion_block_size: int = 24,
+    cuda_dispersion_factor_cache_bytes: int = 0,
+    cuda_memory_limit_bytes: int | None = None,
 ) -> dict:
     """Compute the SAPT(DFT) interaction energy components.
 
@@ -1553,6 +1681,21 @@ def sapt_dft(
 
     induction_type = core.get_option("SAPT", "SAPT_DFT_INDUCTION_TYPE").upper()
     fsapt_type = core.get_option("SAPT", "SAPT_DFT_DO_FSAPT").upper()
+    use_cuda_dispersion = _automatic_cuda_dispersion(
+        do_dft, do_disp, fsapt_type, cuda_provider_factory, cuda_dispersion_block_size,
+        factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+    )
+    if use_cuda_dispersion and cuda_provider_factory is None and cuda_memory_limit_bytes is not None:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+
+        def _bounded_factory(pri, aux, _lim=int(cuda_memory_limit_bytes)):
+            return default_cuda_provider_factory(pri, aux, memory_limit_bytes=_lim)
+
+        cuda_provider_factory = _bounded_factory
+    _validate_einsums_dispersion(
+        do_dft, do_disp, fsapt_type,
+        einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS"),
+    )
     if induction_type == "CPHF" and do_dft and "Ind20,r" not in data:
         raise ValidationError(
             "SAPT_DFT_INDUCTION_TYPE=CPHF reuses the SAPT0 induction terms computed by the "
@@ -1648,6 +1791,22 @@ def sapt_dft(
                 "full 1/r12 exchange matrix. Set WCOMBINE to false."
             )
 
+    if lrc_A:
+        if core.get_global_option("USE_CUEST"):
+            raise ValidationError(
+                "SAPT(DFT) with a range-separated SAPT_DFT_FUNCTIONAL is not supported under "
+                "USE_CUEST: cuEST returns the full- and long-range exchange summed into a single "
+                "K, so the separate K and wK the SAPT exchange formulas need are not available. "
+                "Use a global hybrid (e.g. PBE0) for SAPT_DFT_FUNCTIONAL, or set USE_CUEST false."
+            )
+    else:
+        # SAPT needs bare K, not the hybrid-weighted K used by the monomer SCF.
+        # cuEST folds x_alpha into its DF plan (0.25 for PBE0), so these setters
+        # must rebuild an inherited cuEST plan with weights (1, 0). CPU builders
+        # already return bare K for global hybrids.
+        sapt_jk.set_omega_alpha(1.0)
+        sapt_jk.set_omega_beta(0.0)
+
     # Monomer B needs its own JK whenever its omega differs from the one sapt_jk
     # was built with -- including the case where A is not range separated at all.
     if lrc_B and omega_B != omega_A and sapt_jk_B is None:
@@ -1656,7 +1815,8 @@ def sapt_dft(
         sapt_jk_B = _build_sapt_jk(omega_B)
 
     # Build SAPT cache
-    jk_terms = sapt_jk_terms
+    use_einsums = einsums_available and core.get_option("SAPT", "SAPT_DFT_USE_EINSUMS")
+    jk_terms = sapt_jk_terms_ein if use_einsums else sapt_jk_terms
     sapt_mp2 = sapt_mp2_terms
     cache = jk_terms.build_sapt_jk_cache(
         dimer_wfn, wfn_A, wfn_B, sapt_jk, True, external_potentials
@@ -1695,6 +1855,11 @@ def sapt_dft(
     else:
         core.print_out(f"\n   SAPT(DFT) induction skipped ({induction_type}).\n")
 
+    # Nested timer: callers reporting disjoint term costs must subtract this
+    # interval from :ind. For HF-reference SAPT0 the additional dimer SCF is
+    # separately timed above; the monomer references are shared by all terms.
+    if delta_hf:
+        core.timer_on("SAPT(DFT):delta HF assembly")
     if induction_type == "NONE":
         if delta_hf:
             if "Delta HF Correction" not in data:
@@ -1713,6 +1878,8 @@ def sapt_dft(
         sapt_hf_delta = data["DHF VALUE"] - total_sapt
         core.set_variable("SAPT(DFT) Delta HF", sapt_hf_delta)
         data["Delta HF Correction"] = sapt_hf_delta
+    if delta_hf:
+        core.timer_off("SAPT(DFT):delta HF assembly")
 
     # Set Delta DFT for SAPT(DFT) if requested
     if do_delta_dft:
@@ -1728,7 +1895,81 @@ def sapt_dft(
 
     core.timer_off("SAPT(DFT):ind")
 
-    if do_fsapt:
+    if do_fsapt and use_cuda_dispersion:
+        from .sapt_cuda_runtime import default_cuda_provider_factory
+        from .sapt_fisapt_cuda import fisapt_cuda
+
+        effective_provider_factory = cuda_provider_factory or default_cuda_provider_factory
+
+        def _release_sapt_jk():
+            nonlocal cleanup_jk
+            if cleanup_jk and sapt_jk is not None:
+                core.print_out("\n   => Finalizing SAPT JK object before GPU RIFIT dispersion <= \n\n")
+                sapt_jk.finalize()
+                core.release_freed_memory()
+                cleanup_jk = False
+
+        core.timer_on("SAPT(DFT): GPU F-SAPT")
+        cache, fragment_data = fisapt_cuda(
+            cache,
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            provider_factory=effective_provider_factory,
+            block_size=cuda_dispersion_block_size,
+            scalars=data,
+            factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+            external_potentials=external_potentials,
+            release_sapt_jk=_release_sapt_jk,
+        )
+        dimer_wfn._sapt_cuda_fisapt_execution = fragment_data.pop("FISAPT execution")
+        data.update(fragment_data)
+        core.timer_off("SAPT(DFT): GPU F-SAPT")
+    elif do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+        core.timer_on("SAPT(DFT):Localize Orbitals")
+        sapt_fsapt_ein.localization(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT):Localize Orbitals")
+        core.timer_on("SAPT(DFT):Partition")
+        cache = sapt_fsapt_ein.partition(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT):Partition")
+
+        core.timer_on("SAPT(DFT): F-SAPT Localization (IBO)")
+        sapt_fsapt_ein.flocalization(cache, dimer_wfn)
+        core.timer_off("SAPT(DFT): F-SAPT Localization (IBO)")
+        # Primary return is stored as cache['Elst_AB']
+        core.timer_on("SAPT(DFT): F-SAPT Electrostatics")
+        cache = sapt_fsapt_ein.felst(
+            cache,
+            elst["Elst10,r"] + extern_extern_IE,
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            sapt_jk,
+            True,
+        )
+        core.timer_off("SAPT(DFT): F-SAPT Electrostatics")
+        core.timer_on("SAPT(DFT): F-SAPT Exchange")
+        cache = sapt_fsapt_ein.fexch(
+            cache,
+            exch["Exch10(S^2)"],
+            exch["Exch10"],
+            dimer_wfn,
+            wfn_A,
+            wfn_B,
+            sapt_jk,
+            True,
+        )
+        core.timer_off("SAPT(DFT): F-SAPT Exchange")
+
+        core.timer_on("SAPT(DFT): F-SAPT Induction")
+        cache = sapt_fsapt_ein.find(cache, data, dimer_wfn, wfn_A, wfn_B, sapt_jk, True)
+        core.timer_off("SAPT(DFT): F-SAPT Induction")
+
+    elif do_fsapt:
+        if fsapt_type == "SAPTDFT":
+            core.print_out(
+                "\n  => Einsums is not available, switching to using FISAPT0 object for FSAPT <= \n\n"
+            )
         # Build auxiliary basis for FISAPT
         aux_basis = core.BasisSet.build(
             dimer_wfn.molecule(),
@@ -1785,26 +2026,36 @@ def sapt_dft(
         )
         core.timer_off("SAPT(DFT): F-SAPT Setup + Localization (IBO)")
 
-        core.timer_on("SAPT(DFT): F-SAPT Electrostatics")
-        FISAPT_obj.felst()
-        core.timer_off("SAPT(DFT): F-SAPT Electrostatics")
-        core.timer_on("SAPT(DFT): F-SAPT Exchange")
-        FISAPT_obj.fexch()
-        core.timer_off("SAPT(DFT): F-SAPT Exchange")
-        core.timer_on("SAPT(DFT): F-SAPT Induction")
-        if induction_matrices is None:
-            coupled_ks = _fsapt_coupled_ks_induction()
-            if coupled_ks:
-                _check_fsapt_coupled_ks_induction(external_potentials)
-                # find() solves with these monomers' own Hessians, XC kernel included.
-                FISAPT_obj.set_cpks_monomers(wfn_A, wfn_B)
-            # The per-source solve must use the kernel of the SAPT(DFT) induction total it sums to.
-            keep_lr = core.get_option("SAPT", "SAPT_DFT_IND_LR_EXCH_KERNEL")
-            with _without_lr_exchange_kernel([wfn_A, wfn_B], active=coupled_ks and do_dft and not keep_lr):
-                FISAPT_obj.find()
-        else:
-            FISAPT_obj.set_matrix(induction_matrices)
-        core.timer_off("SAPT(DFT): F-SAPT Induction")
+        empirical_fragments = (not do_disp and core.get_global_option("USE_CUEST")
+                               and not core.get_option("FISAPT", "FISAPT_FSAPT_IND_RESPONSE"))
+        reuse_jk = empirical_fragments and FISAPT_obj.reuse_sapt_jk(sapt_jk)
+        if empirical_fragments and cleanup_jk and not reuse_jk:
+            sapt_jk.finalize()
+            core.release_freed_memory()
+            cleanup_jk = False
+        try:
+            with p4util.timer("SAPT(DFT): F-SAPT Electrostatics"):
+                FISAPT_obj.felst()
+            with p4util.timer("SAPT(DFT): F-SAPT Exchange"):
+                FISAPT_obj.fexch()
+            with p4util.timer("SAPT(DFT): F-SAPT Induction"):
+                if induction_matrices is None:
+                    coupled_ks = _fsapt_coupled_ks_induction()
+                    if coupled_ks:
+                        _check_fsapt_coupled_ks_induction(external_potentials)
+                        # find() solves with these monomers' own Hessians, XC kernel included.
+                        FISAPT_obj.set_cpks_monomers(wfn_A, wfn_B)
+                    # The per-source solve must use the kernel of the SAPT(DFT) induction total it sums to.
+                    keep_lr = core.get_option("SAPT", "SAPT_DFT_IND_LR_EXCH_KERNEL")
+                    with _without_lr_exchange_kernel([wfn_A, wfn_B], active=coupled_ks and do_dft and not keep_lr):
+                        FISAPT_obj.find()
+                else:
+                    FISAPT_obj.set_matrix(induction_matrices)
+        finally:
+            if reuse_jk and cleanup_jk:
+                sapt_jk.finalize()
+                core.release_freed_memory()
+                cleanup_jk = False
         matrices = FISAPT_obj.matrices()
         for k, v in matrices.items():
             cache[k] = v
@@ -1874,7 +2125,32 @@ def sapt_dft(
 
         if not do_fsapt:
             core.timer_on("MP2 disp")
-            if core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "FISAPT":
+            if use_cuda_dispersion:
+                from .sapt_cuda_runtime import default_cuda_provider_factory
+                from .sapt_dispersion_cuda import dispersion0_cuda
+
+                if cleanup_jk and sapt_jk is not None:
+                    sapt_jk.finalize()
+                    core.release_freed_memory()
+                    cleanup_jk = False
+                factory = default_cuda_provider_factory if cuda_provider_factory is None else cuda_provider_factory
+                mp2_disp = dispersion0_cuda(
+                    cache,
+                    dimer_wfn,
+                    provider_factory=factory,
+                    nfrozen_A=nfrozen_A,
+                    nfrozen_B=nfrozen_B,
+                    block_size=cuda_dispersion_block_size,
+                    do_print=True,
+                    factor_cache_bytes=cuda_dispersion_factor_cache_bytes,
+                )
+                if "Disp0 execution" in mp2_disp:
+                    dimer_wfn._sapt_cuda_disp0_execution = mp2_disp.pop("Disp0 execution")
+            elif core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "EINSUMS":
+                mp2_disp = sapt_mp2.df_mp2_einsums_dispersion(
+                    dimer_wfn, cache, nfrozen_A, nfrozen_B, do_print=True
+                )
+            elif core.get_option("SAPT", "SAPT_DFT_MP2_DISP_ALG") == "FISAPT":
                 mp2_disp = sapt_mp2.df_mp2_fisapt_dispersion(
                     wfn_A,
                     primary_basis,
@@ -1927,7 +2203,18 @@ def sapt_dft(
         core.timer_off("SAPT(DFT):disp")
 
     # Now do F-SAPT on dispersion if requested
-    if do_fsapt and do_disp:
+    if do_fsapt and use_cuda_dispersion:
+        pass  # All fragment terms, including dispersion, consumed the same device IBO gauge above.
+    elif do_fsapt and fsapt_type == "SAPTDFT" and use_einsums:
+        if do_disp:
+            core.timer_on("SAPT(DFT): F-SAPT Dispersion")
+            cache = sapt_fsapt_ein.fdisp0(
+                cache, data, dimer_wfn, wfn_A, wfn_B, sapt_jk, do_print=True
+            )
+            data["Exch-Disp20,u"] = cache["Exch-Disp20,u"]
+            data["Disp20,u"] = cache["Disp20,u"]
+            core.timer_off("SAPT(DFT): F-SAPT Dispersion")
+    elif do_fsapt and do_disp:
         core.timer_on("SAPT(DFT): F-SAPT Dispersion")
         FISAPT_obj.fdisp()
         core.timer_off("SAPT(DFT): F-SAPT Dispersion")
@@ -1968,7 +2255,8 @@ def sapt_dft(
     )
 
     # because FISAPT_obj drop sets core variables, avoid setting them twice
-    if core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE" and do_fsapt:
+    if (core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE"
+            and do_fsapt and not use_cuda_dispersion):
         FISAPT_obj = saptdft_fisapt.drop_saptdft_variables(
             dimer_wfn, wfn_A, wfn_B, cache, data
         )
@@ -1998,6 +2286,18 @@ def sapt_dft(
             _set_fsapt_var("FSAPT_DISP_AB", disp_ab)
         if sapt_dft_D4_IE or sapt_dft_D3_IE:
             _set_fsapt_var("FSAPT_EMPIRICAL_DISP", cache["FSAPT_EMPIRICAL_DISP"])
+        if use_cuda_dispersion and core.get_option("FISAPT", "FISAPT_FSAPT_FILEPATH").upper() != "NONE":
+            from .sapt_fisapt_cuda import fisapt_cuda_drop
+
+            fisapt_cuda_drop(cache, dimer_wfn, external_potentials=external_potentials)
+    if do_fsapt and external_potentials:
+        # The fragment analysis uses these centers to include the external
+        # row/column in its functional-group totals. Coordinates are in bohr.
+        for side, field in external_potentials.items():
+            if field:
+                centers = [row[1:4] for kind in ("points", "diffuse") for row in field.get(kind, [])]
+                if centers:
+                    dimer_wfn.set_variable(f"FSAPT_EXTERN_POTENTIAL_{side}", np.asarray(centers))
     return data
 
 

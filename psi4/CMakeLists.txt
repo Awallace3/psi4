@@ -117,7 +117,7 @@ else()
 endif()
 
 if(${ENABLE_ecpint})
-    find_package(ecpint 1.0.7 CONFIG REQUIRED)  # edit in codedeps
+    find_package(ecpint 1.1.0 CONFIG REQUIRED)  # edit in codedeps
     get_property(_loc TARGET ECPINT::ecpint PROPERTY LOCATION)
     list(APPEND _addons ${_loc})
     message(STATUS "${Cyan}Using ecpint${ColourReset}: ${_loc} (version ${ecpint_VERSION})")
@@ -278,8 +278,26 @@ if(NOT ${Libxc_FOUND})
     find_package( Libxc 6.1.0 COMPONENTS C CONFIG REQUIRED)
 endif()
 get_property(_loc TARGET Libxc::xc PROPERTY LOCATION)
-list(APPEND _addons ${_loc})
 message(STATUS "${Cyan}Using Libxc${ColourReset}: ${_loc} (version ${Libxc_VERSION})")
+
+# A CUDA-enabled Libxc is installed outside the conda prefix, but that prefix
+# also ships a plain Libxc whose xc.h predates the host/device dispatch API.
+# CMake passes an imported target's includes as -isystem, and GCC discards any
+# -I that duplicates an -isystem directory, so while Libxc::xc stays SYSTEM the
+# conda entry shadows the device header. Dropping SYSTEM emits a plain -I, which
+# gcc searches ahead of every -isystem directory.
+if(Libxc_ENABLE_CUDA)
+    set_target_properties(Libxc::xc PROPERTIES SYSTEM FALSE)
+    # Keep the selected library ahead of a CPU libxc with the same SONAME in core's RPATH.
+    list(PREPEND _addons ${_loc})
+else()
+    list(APPEND _addons ${_loc})
+endif()
+
+option(PSI4_ENABLE_CUDA "Enables CUDA language compilation for Psi4 CUDA kernels (also triggered automatically when Libxc_ENABLE_CUDA is active)" OFF)
+if(PSI4_ENABLE_CUDA OR Libxc_ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
 
 if(APPLE)
     set(PRE_LIBRARY_OPTION -Wl,-all_load)

@@ -9,10 +9,30 @@ target_link_libraries(psi4_required_deps
     gau2grid::gg    # Required for DFT grid generation
 )
 
+if(Libxc_ENABLE_CUDA)
+  if(Libxc_VERSION VERSION_LESS 7.1.0)
+    message(FATAL_ERROR "CUDA LibXC integration requires LibXC 7.1.0 or newer for explicit host/device dispatch")
+  endif()
+  target_compile_definitions(psi4_required_deps INTERFACE USING_Libxc_CUDA)
+  # LibXCFunctional and VBase have conditional members in installed headers.
+  target_compile_definitions(core INTERFACE USING_Libxc_CUDA)
+endif()
+
+set(PSI4_CUDA_ENABLED OFF)
+if(PSI4_ENABLE_CUDA OR Libxc_ENABLE_CUDA)
+  enable_language(CUDA)
+  set(PSI4_CUDA_ENABLED ON)
+  message(STATUS "${Cyan}Enabling Psi4 CUDA compilation${ColourReset}: PSI4_ENABLE_CUDA=${PSI4_ENABLE_CUDA}, Libxc_ENABLE_CUDA=${Libxc_ENABLE_CUDA}")
+endif()
+
 set (CMAKE_OPTIMIZE_DEPENDENCIES ON)
 
 # Create interface library for common optional dependencies to avoid repeating if(TARGET...) blocks
 add_library(psi4_optional_deps INTERFACE)
+
+if(PSI4_CUDA_ENABLED)
+  target_compile_definitions(core PRIVATE PSI4_CUDA_ENABLED)
+endif()
 
 if(TARGET gauxc::gauxc)
   target_link_libraries(psi4_optional_deps INTERFACE gauxc::gauxc)
@@ -89,6 +109,42 @@ if(TARGET cuEST::cuEST)
 
   # cuEST adds members to public Psi4 classes, so plugins must use the same ABI.
   target_compile_definitions(core INTERFACE USING_cuEST)
+
+  # The XC response kernel needs the nonsymmetric XC density (cuEST 0.2.2). Require the
+  # declaration, the parameter type and a resolvable symbol, so an older SDK keeps the
+  # explicit unsupported diagnostic instead of failing to link or silently changing grids.
+  # The define changes no class layout.
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_LIBRARIES cuEST::cuEST)
+  check_cxx_source_compiles("
+#include <cuest.h>
+int main() {
+    cuestXCNonsymmetricDensityComputeParameters_t parameters{};
+    (void)parameters;
+    const auto type = CUEST_XCNONSYMMETRICDENSITYCOMPUTE_PARAMETERS;
+    auto compute = &cuestXCNonsymmetricDensityCompute;
+    auto query = &cuestXCNonsymmetricDensityComputeWorkspaceQuery;
+    return (compute && query && type) ? 0 : 1;
+}" PSI4_CUEST_HAS_NONSYMMETRIC_XC)
+  check_cxx_source_compiles("
+#include <cuest.h>
+int main() {
+    const auto attr = CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_USAGE_MODE;
+    const auto off = CUEST_EMULATION_USAGE_MODE_OFF;
+    return (attr >= 0 && off >= 0) ? 0 : 1;
+}
+" PSI4_CUEST_HAS_DF_EMULATION_MODE)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  if(PSI4_CUEST_HAS_DF_EMULATION_MODE)
+    target_compile_definitions(psi4_optional_deps INTERFACE PSI_CUEST_HAS_DF_EMULATION_MODE)
+    message(STATUS "cuEST DF three-index fitting emulation control detected")
+  endif()
+  if(PSI4_CUEST_HAS_NONSYMMETRIC_XC)
+    target_compile_definitions(psi4_optional_deps INTERFACE PSI4_CUEST_NONSYMMETRIC_XC)
+    message(STATUS "cuEST nonsymmetric XC density found: GPU XC response kernel enabled")
+  else()
+    message(STATUS "cuEST nonsymmetric XC density not found: GPU XC response kernel disabled")
+  endif()
 
 endif()
 

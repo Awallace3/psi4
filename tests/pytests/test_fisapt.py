@@ -1017,31 +1017,27 @@ no_com"""
     )
 
     au2kcal = psi4.constants.hartree2kcalmol
-    ref_d4 = -0.0341589
-    ref_d4m = -0.0306317
-    ref_d4mi = -0.0307515
-    fEref_d4m = {
+    ref_gd4 = -0.0341589
+    ref_d4i = -0.03005619
+    fEref_d4i = {
         "Disp": 0.0,
-        "EDisp": -0.03075154988953616,
+        "EDisp": ref_d4i,
         "Elst": -0.002386784037923917,
         "Exch": 0.00011242418594963763,
         "IndAB": -1.2055159739737895e-05,
         "IndBA": -1.1984673456927851e-05,
-        "Total": -0.033049949574937065,
+        "Total": -0.03235459,
     }
 
     try:
+        psi4.energy("fisapt0-gd4(s)", molecule=mol)
+        d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
+        assert compare_values(ref_gd4, d4_disp, 6, "Methane dimer GD4(S)")
+
+        # For (I), the F-SAPT cross pairs sum to the dispersion interaction.
         psi4.energy("fisapt0-d4(i)", molecule=mol)
         d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4mi, d4_disp, 5, "Ethene-Ethyne -d4")
-
-        psi4.energy("fisapt0-d4(s)", molecule=mol)
-        d4_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4, d4_disp, 5, "Ethene-Ethyne -d4")
-
-        psi4.energy("fisapt0-d4bj2b(s)", molecule=mol)
-        d4m_disp = variable("FISAPT0-D DISP ENERGY") * au2kcal
-        assert compare_values(ref_d4m, d4m_disp, 5, "Ethene-Ethyne -d4M")
+        assert compare_values(ref_d4i, d4_disp, 6, "Methane dimer D4(I)")
 
         fsapt_data = psi4.fsapt_analysis(
             source=fsapt_dirname,
@@ -1065,7 +1061,7 @@ no_com"""
         }
         pp(f_energies)
         for key in ["Elst", "Exch", "IndAB", "IndBA", "Disp", "Total", "EDisp"]:
-            assert compare_values(fEref_d4m[key], f_energies[key], 6, key)
+            assert compare_values(fEref_d4i[key], f_energies[key], 6, key)
     finally:
         if os.path.exists(fsapt_dirname):
             shutil.rmtree(fsapt_dirname)
@@ -1073,11 +1069,12 @@ no_com"""
 
 @pytest.mark.fsapt
 @pytest.mark.parametrize("freeze_core", [False, True])
-def test_fsapt_fdisp_blocked_matches_pair(freeze_core):
+def test_fsapt_fdisp_blocked_matches_pair(freeze_core, monkeypatch):
     """
-    The BLOCKED F-SAPT dispersion kernel reproduces the original PAIR loop,
-    pair partition and scalars alike. A block edge of 5 forces several
-    compute blocks, including short trailing ones.
+    The BLOCKED F-SAPT dispersion kernel reproduces the original PAIR loop.
+    Compare both signed components and the partition on the *same* localized
+    wavefunction. Edges 1 and 5 force multiple/short blocks; 500 clips to the
+    available virtual and DF dimensions.
     """
     mol = psi4.geometry(
         """
@@ -1101,28 +1098,43 @@ no_reorient
 no_com
 """
     )
-    results = {}
-    for alg in ("PAIR", "BLOCKED"):
-        psi4.core.clean()
-        psi4.core.clean_variables()
-        psi4.set_options(
-            {
-                "basis": "cc-pvdz",
-                "scf_type": "df",
-                "guess": "sad",
-                "freeze_core": freeze_core,
-                "FISAPT_FSAPT_FILEPATH": "none",
-                "FISAPT_FDISP_ALGORITHM": alg,
-                "FISAPT_FDISP_BLOCK": 5,
-            }
-        )
-        psi4.energy("fisapt0", molecule=mol)
-        results[alg] = (
-            variable("SAPT DISP ENERGY"),
-            np.asarray(variable("FSAPT_DISP_AB")),
-        )
-    assert compare_values(results["PAIR"][0], results["BLOCKED"][0], 12, "Disp energy")
-    assert compare_values(results["PAIR"][1], results["BLOCKED"][1], 12, "Disp_AB")
+    original = psi4.core.FISAPT.fdisp
+    objects = []
+
+    def capture(obj):
+        original(obj)
+        objects.append(obj)
+
+    monkeypatch.setattr(psi4.core.FISAPT, "fdisp", capture)
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "scf_type": "df",
+            "guess": "sad",
+            "freeze_core": freeze_core,
+            "FISAPT_FSAPT_FILEPATH": "none",
+            "FISAPT_FDISP_ALGORITHM": "PAIR",
+        }
+    )
+    psi4.energy("fisapt0", molecule=mol)
+    assert len(objects) == 1
+    obj = objects[0]
+
+    def snapshot():
+        scalars = obj.scalars()
+        return (scalars["Disp20"], scalars["Exch-Disp20"],
+                np.array(obj.matrices()["Disp_AB"]))
+
+    reference = snapshot()
+    for edge in (1, 5, 500):
+        psi4.set_options({"FISAPT_FDISP_ALGORITHM": "BLOCKED", "FISAPT_FDISP_BLOCK": edge})
+        original(obj)
+        actual = snapshot()
+        for label, ref, value in zip(("Disp20", "Exch-Disp20", "Disp_AB"), reference, actual):
+            np.testing.assert_allclose(value, ref, rtol=1e-11, atol=1e-12,
+                                       err_msg=f"{label}, block={edge}, frozen={freeze_core}")
+        np.testing.assert_allclose(actual[2].sum(), actual[0] + actual[1],
+                                   rtol=1e-11, atol=1e-12)
 
 
 if __name__ == "__main__":

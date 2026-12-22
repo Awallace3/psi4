@@ -145,6 +145,7 @@ option(ENABLE_gpu_dfcc "Enables GPU_DFCC plugin for gpu-accelerated df-cc (requi
 option(ENABLE_mdi "Enables MolSSI driver interface" OFF)
 option(ENABLE_BrianQC "Enables the BrianQC GPU module (requires CUDA; requires separate installation and licensing of the BrianQC module)" OFF)
 option(ENABLE_cuEST "Enables the cuEST GPU module (requires CUDA; requires separate installation and licensing of the cuEST module)" OFF)
+option(PSI4_ENABLE_CUDA "Enables CUDA language compilation for Psi4 CUDA kernels (also triggered automatically when Libxc_ENABLE_CUDA is active)" OFF)
 # These options are relevant to pasture, expert only
 option(ENABLE_ccsort "Enables ccsort plugin installed from psi4pasture" OFF)
 option(ENABLE_transqt2 "Enables transqt2 plugin installed from psi4pasture" OFF)
@@ -238,8 +239,35 @@ message(STATUS "Psi4 install: ${CMAKE_INSTALL_PREFIX}")
 set(Python_ADDITIONAL_VERSIONS 3.15 3.14 3.13 3.12 3.11)  # adjust with CMake minimum FindPythonInterp
 find_package(Python 3.11 COMPONENTS Interpreter Development NumPy REQUIRED)
 message(STATUS "${Cyan}Found Python ${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}${ColourReset}: ${Python_EXECUTABLE} (found version ${Python_VERSION}; NumPy version: ${Python_NumPy_VERSION})")
-if (ENABLE_cuEST)
+set(_psi4_CUDA_ARGS "")
+if (ENABLE_cuEST OR PSI4_ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
+    if (NOT CUDAToolkit_ROOT AND CUDAToolkit_NVCC_EXECUTABLE)
+        get_filename_component(_psi4_nvcc_bindir "${CUDAToolkit_NVCC_EXECUTABLE}" DIRECTORY)
+        get_filename_component(CUDAToolkit_ROOT "${_psi4_nvcc_bindir}" DIRECTORY)
+        unset(_psi4_nvcc_bindir)
+    endif()
+    if (CUDAToolkit_ROOT)
+        list(APPEND _psi4_CUDA_ARGS "-DCUDAToolkit_ROOT=${CUDAToolkit_ROOT}")
+    endif()
+    if (NOT CMAKE_CUDA_COMPILER AND CUDAToolkit_NVCC_EXECUTABLE)
+        set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}")
+    endif()
+    message(STATUS "${Cyan}Found CUDAToolkit ${CUDAToolkit_VERSION}${ColourReset}: ${CUDAToolkit_ROOT}")
+endif()
+# Only forward non-empty CUDA cache variables to psi4-core; an empty
+# -DCMAKE_CUDA_COMPILER= prevents enable_language(CUDA) from locating nvcc.
+if (CMAKE_CUDA_COMPILER)
+    list(APPEND _psi4_CUDA_ARGS "-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+endif()
+if (CMAKE_CUDA_HOST_COMPILER)
+    list(APPEND _psi4_CUDA_ARGS "-DCMAKE_CUDA_HOST_COMPILER=${CMAKE_CUDA_HOST_COMPILER}")
+endif()
+if (CMAKE_CUDA_ARCHITECTURES)
+    list(APPEND _psi4_CUDA_ARGS "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+if (CMAKE_CUDA_FLAGS)
+    list(APPEND _psi4_CUDA_ARGS "-DCMAKE_CUDA_FLAGS=${CMAKE_CUDA_FLAGS}")
 endif()
 set(STAGED_INSTALL_PREFIX ${CMAKE_BINARY_DIR}/stage)
 message(STATUS "Psi4 staging: ${STAGED_INSTALL_PREFIX}")
@@ -304,6 +332,7 @@ ExternalProject_Add(psi4-core
               -DCMAKE_C_FLAGS_RELEASE=${CMAKE_C_FLAGS_RELEASE}
               -DCMAKE_C_FLAGS_RELWITHDEBINFO=${CMAKE_C_FLAGS_RELWITHDEBINFO}
               -DCMAKE_C_FLAGS_MINSIZEREL=${CMAKE_C_FLAGS_MINSIZEREL}
+              ${_psi4_CUDA_ARGS}
               -DCMAKE_CXX_STANDARD=${psi4_CXX_STANDARD}
               -DCMAKE_CXX_STANDARD_REQUIRED=ON
               -DCMAKE_CXX_EXTENSIONS=OFF
@@ -348,6 +377,7 @@ ExternalProject_Add(psi4-core
               -DENABLE_mdi=${ENABLE_mdi}
               -DENABLE_BrianQC=${ENABLE_BrianQC}
               -DENABLE_cuEST=${ENABLE_cuEST}
+              -DPSI4_ENABLE_CUDA=${PSI4_ENABLE_CUDA}
               -DENABLE_OpenOrbitalOptimizer=${ENABLE_OpenOrbitalOptimizer}
               -DENABLE_OPENMP=${ENABLE_OPENMP}
               -DENABLE_OpenTrustRegion=${ENABLE_OpenTrustRegion}

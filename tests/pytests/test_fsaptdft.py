@@ -5,11 +5,141 @@ from psi4 import compare_values
 from psi4 import core
 import numpy as np
 from pprint import pprint as pp
-from addons import uusing
+from addons import using, uusing
 import os
 
 hartree_to_kcalmol = constants.conversion_factor("hartree", "kcal/mol")
 pytestmark = [pytest.mark.psi, pytest.mark.api]
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("dftd4")
+@pytest.mark.parametrize("functional", ["HF", "PBE0"])
+@pytest.mark.parametrize("integrals", ["DF", pytest.param("AUTO", marks=using("cuest")),
+                                      pytest.param("CUEST_JK", marks=using("cuest")),
+                                      pytest.param("CUEST_DFMO", marks=using("cuest")),
+                                      pytest.param("CUEST_DFMO_DIRECT", marks=using("cuest")),
+                                      pytest.param("CUEST_DFMO_UNSCREENED", marks=using("cuest"))])
+def test_fsapt_d4i_external_fragment(functional, integrals, monkeypatch):
+    explicit_unscreened = integrals == "CUEST_DFMO_UNSCREENED"
+    if explicit_unscreened:
+        integrals = "CUEST_DFMO"
+        core.set_local_option("FISAPT", "INTS_TOLERANCE", 0.0)
+    use_gpu = integrals != "DF"
+    mol = psi4.geometry("""
+        0 1
+        O -0.702196054 -0.056060256  0.009942262
+        H -1.022193224  0.846775782 -0.011488714
+        H  0.257521062  0.042121496 -0.005218999
+        --
+        0 1
+        O  2.268880784  0.026340101 -0.000508029
+        H  2.645502399 -0.412039965  0.766632411
+        H  2.641145101 -0.449872874 -0.744894473
+        symmetry c1
+        units angstrom
+        no_reorient
+        no_com
+    """)
+    psi4.set_options({
+        "basis": "cc-pvdz", "scf_type": "df", "freeze_core": True, "use_cuest": use_gpu,
+        "fisapt_fsapt_integral_algorithm": integrals,
+        "sapt_dft_functional": functional, "sapt_dft_do_dhf": True,
+        "sapt_dft_grac_compute": "ITERATIVE" if functional == "PBE0" else "NONE",
+        "sapt_dft_do_fsapt": "FISAPT", "sapt_dft_use_einsums": False,
+        "fisapt_fsapt_filepath": "none", "orbital_optimizer_package": "internal",
+    })
+    charges = {"B": [[0.1, 8, 1, 1], [-0.1, 8, -1, 0]]}
+    accepted = []
+    reuse = core.FISAPT.reuse_sapt_jk
+
+    def record_reuse(fisapt, jk):
+        accepted.append(reuse(fisapt, jk))
+        return accepted[-1]
+
+    monkeypatch.setattr(core.FISAPT, "reuse_sapt_jk", record_reuse)
+    monkeypatch.setenv("PSI4_CUEST_SCF_TIMERS", "1")
+    core.clean_timers()
+    try:
+        _, wfn = psi4.energy("sapt(dft)-d4(i)", molecule=mol, external_potentials=charges, return_wfn=True)
+    except RuntimeError as err:
+        if integrals == "CUEST_DFMO_DIRECT" and "requires cuEST 0.3 or later" in str(err):
+            pytest.skip(str(err))
+        raise
+    if use_gpu:
+        cached = integrals != "CUEST_DFMO_DIRECT" and not explicit_unscreened
+        assert accepted == [cached]
+        creations = [r for r in core.get_timer_records().values() if r["timer_name"] == "cuEST JK DF plan create"]
+        assert creations
+        fragment_creations = sum(r["n_calls"] for r in creations
+                                 if any("F-SAPT " in part for part in r["timer_path"]))
+        assert fragment_creations == (0 if cached else 3)
+    elst = np.asarray(wfn.variable("FSAPT_ELST_AB"))
+    ind_ab = np.asarray(wfn.variable("FSAPT_INDAB_AB"))
+    ind_ba = np.asarray(wfn.variable("FSAPT_INDBA_AB"))
+    np.testing.assert_allclose(wfn.variable("FSAPT_EXTERN_POTENTIAL_B").np, np.asarray(charges["B"])[:, 1:])
+    assert np.max(np.abs(elst[:, -1])) > 1.e-5
+    assert np.max(np.abs(ind_ab[:, -1])) > 1.e-8
+    for term, total in {
+        "ELST": elst.sum(), "EXCH": wfn.variable("FSAPT_EXCH_AB").np.sum(),
+        "IND": ind_ab.sum() + ind_ba.sum(), "DISP": wfn.variable("FSAPT_EMPIRICAL_DISP").np.sum(),
+    }.items():
+        assert total == pytest.approx(wfn.variable(f"SAPT {term} ENERGY"), abs=1.e-8, rel=0)
+
+    if use_gpu:
+        psi4.set_options({"fisapt_fsapt_integral_algorithm": "DF"})
+        _, reference = psi4.energy("sapt(dft)-d4(i)", molecule=mol, external_potentials=charges, return_wfn=True)
+        for term in ("ELST_AB", "EXCH_AB", "INDAB_AB", "INDBA_AB"):
+            key = "FSAPT_" + term
+            np.testing.assert_allclose(wfn.variable(key).np, reference.variable(key).np, atol=2.e-7, rtol=0)
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@uusing("dftd4")
+def test_fsapt_d4i_external_groups_from_wfn_and_flat_qcvars():
+    from qcelemental.models import v1
+
+    mol = psi4.geometry("""
+        0 1
+        O 0 0 0
+        H 0 0 0.96
+        H 0.93 0 -0.24
+        --
+        0 1
+        H 3.1 0 0
+        H 3.84 0 0
+        symmetry c1
+        no_reorient
+        no_com
+    """)
+    psi4.set_options({"basis": "cc-pvdz", "scf_type": "df", "use_cuest": False,
+                      "sapt_dft_functional": "HF", "sapt_dft_do_fsapt": "FISAPT",
+                      "fisapt_fsapt_filepath": "none", "sapt_dft_use_einsums": False})
+    energy, wfn = psi4.energy("sapt(dft)-d4(i)", molecule=mol, return_wfn=True,
+                              external_potentials={"B": [[0.1, 8, 1, 0], [-0.1, 9, 2, 0]]})
+    elst = wfn.variable("FSAPT_ELST_AB").np
+    assert elst.shape[0] != elst.shape[1]
+    groups = dict(fragments_a={"Water": [1, 2, 3]}, fragments_b={"Hydrogen": [4, 5]},
+                  print_output=False)
+    grouped = psi4.fsapt_analysis(source=wfn, **groups)
+    fields = {key.lower(): value.np.ravel().tolist() for key, value in wfn.array_variables().items()
+              if key.startswith("FSAPT_")}
+    record = v1.AtomicResult(molecule=mol.to_schema(dtype=2), driver="energy",
+                             model={"method": "sapt(dft)-d4(i)", "basis": "cc-pvdz"}, properties={},
+                             provenance={"creator": "Psi4", "version": psi4.__version__, "routine": "energy"},
+                             return_result=energy, success=True, extras={"extra_properties": fields})
+    stored = psi4.fsapt_analysis(source=record, **groups)
+    pairs = list(zip(grouped["Frag1"], grouped["Frag2"]))
+    external = pairs.index(("Water", "Extern-B"))
+    total = pairs.index(("All", "All"))
+    assert grouped["EDisp"][external] == 0.0
+    assert grouped["Elst"][external] == pytest.approx(elst[:, -1].sum() * constants.hartree2kcalmol, abs=1e-6)
+    assert grouped["Total"][total] == pytest.approx(energy * constants.hartree2kcalmol, abs=1e-5)
+    assert list(zip(stored["Frag1"], stored["Frag2"])) == pairs
+    for key in ("Elst", "Exch", "IndAB", "IndBA", "EDisp", "Total"):
+        np.testing.assert_allclose(stored[key], grouped[key], atol=1e-9, rtol=0)
 
 
 @pytest.mark.saptdft
@@ -468,6 +598,10 @@ no_com
 def test_fsaptdftd4_psivars():
     """Validate SAPT(DFT)-D4(s) scalar variables and qualitative FSAPT terms."""
     import pandas as pd
+    from qcengine.programs.empirical_dispersion_resources import dashcoeff
+
+    if "sapt0-d4(s)" not in dashcoeff["d4bjeeqtwo"]["definitions"]:
+        pytest.skip("QCEngine lacks the SAPT0-D4(S) two-body fit")
 
     mol = psi4.geometry(
         """
@@ -524,12 +658,12 @@ no_com
 
     keys = ["Enuc", "Eelst", "Eexch", "Eind", "Edisp", "Etot"]
     Eref = {
-        "Edisp": -0.004568534767691285,
+        "Edisp": -0.004905647719618406,
         "Eelst": -0.0019765266134612602,
         "Eexch": 0.006335438658900877,
         "Eind": -0.0004635353246623952,
         "Enuc": 474.74808217020274,
-        "Etot": -0.0006731581723675157,
+        "Etot": -0.001010271124294637,
     }
     Epsi = {
         "Enuc": mol.nuclear_repulsion_energy(),
@@ -562,15 +696,15 @@ no_com
     ref_data = {
         "Disp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "EDisp": [
-            -0.01301450872859415,
-            -0.27084948543172516,
-            -0.04866416123143305,
-            -2.4459445415531187,
-            -0.2838639941603193,
-            -2.494608702784552,
-            -0.0616786699600272,
-            -2.716794026984844,
-            -2.778472696944871,
+            -0.013132552145275414,
+            -0.27543742070768074,
+            -0.04928191295733523,
+            -2.6679477996292977,
+            -0.28856997285295616,
+            -2.7172297125866334,
+            -0.062414465102610645,
+            -2.943385220336979,
+            -3.0057996854395896,
         ],
         "Elst": [
             0.7173658713369733,
@@ -661,15 +795,15 @@ no_com
             -0.06737037689735248,
         ],
         "Total": [
-            0.6977436680167427,
-            -0.4301052921347477,
-            -0.8627506894690783,
-            0.2610253266522511,
-            0.267638375881995,
-            -0.6017253628168272,
-            -0.1650070214523356,
-            -0.1690799654824966,
-            -0.3340869869348322,
+            0.6976256246000614,
+            -0.43469322741070326,
+            -0.8633684411949805,
+            0.039022068576072044,
+            0.2629323971893581,
+            -0.8243463726189089,
+            -0.16574281659491902,
+            -0.3956711588346318,
+            -0.5614139754295508,
         ],
     }
 
@@ -1212,15 +1346,15 @@ no_com
     ref_data = {
         "Disp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "EDisp": [
-            -0.01301450872859415,
-            -0.27084948543172516,
-            -0.04866416123143305,
-            -2.4459445415531187,
-            -0.2838639941603193,
-            -2.494608702784552,
-            -0.0616786699600272,
-            -2.716794026984844,
-            -2.778472696944871,
+            -0.012775645190894854,
+            -0.26083647573012425,
+            -0.04739594440982915,
+            -2.53281098923947,
+            -0.2736121209210191,
+            -2.580206933649299,
+            -0.06017158960072401,
+            -2.7936474649695944,
+            -2.853819054570318,
         ],
         "Elst": [
             0.7150991989031183,
@@ -1267,15 +1401,15 @@ no_com
             -0.06737037678582578,
         ],
         "Total": [
-            0.6954856149378384,
-            -0.4228829336993627,
-            -0.8609926109811682,
-            0.25430294407805487,
-            0.27260268123847575,
-            -0.6066896669031133,
-            -0.16550699604332975,
-            -0.16857998962130782,
-            -0.33408698566463757,
+            0.6957244867102591,
+            -0.4128699082634324,
+            -0.8597243881476481,
+            0.16743650653815445,
+            0.2828545784468267,
+            -0.6922878816094936,
+            -0.16399990143738896,
+            -0.24543340172527794,
+            -0.4094333031626669,
         ],
     }
     keys = ["Elst", "Exch", "IndAB", "IndBA", "Disp", "EDisp", "Total"]
@@ -1287,6 +1421,81 @@ no_com
                 6,
                 f"{saptdft_fsapt_data['Frag1'][i]} {saptdft_fsapt_data['Frag2'][i]} {key}",
             )
+
+
+@pytest.mark.saptdft
+@pytest.mark.fsapt
+@pytest.mark.parametrize(
+    "method, extra_opts",
+    [
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": True, "fisapt_fsapt_ind_response": False}),
+        ("sapt(dft)", {"sapt_dft_functional": "HF", "sapt_dft_do_dhf": False, "fisapt_fsapt_ind_response": True}),
+        (
+            "sapt(dft)-d4(i)",
+            {
+                "sapt_dft_functional": "PBE0",
+                "sapt_dft_grac_shift_a": 0.1307,
+                "sapt_dft_grac_shift_b": 0.1307,
+                "sapt_dft_do_dhf": False,
+                "fisapt_fsapt_ind_response": False,
+            },
+        ),
+    ],
+    ids=["hf-disp0", "hf-coupled-ind", "pbe0-d4i"],
+)
+def test_fsapt_einsums_matches_fisapt(method, extra_opts):
+    """Einsums v2 SAPTDFT F-SAPT route matches C++ FISAPT atom-pair matrices."""
+    ein = pytest.importorskip("einsums")
+    if not hasattr(ein, "RuntimeTensorD"):
+        pytest.skip("Requires Einsums v2")
+    if "-d4" in method:
+        pytest.importorskip("dftd4")
+
+    mol = psi4.geometry("""
+        0 1
+        O -0.702196054 -0.056060256  0.009942262
+        H -1.022193224  0.846775782 -0.011488714
+        H  0.257521062  0.042121496 -0.005218999
+        --
+        0 1
+        O  2.268880784  0.026340101 -0.000508029
+        H  2.645502399 -0.412039965  0.766632411
+        H  2.641145101 -0.449872874 -0.744894473
+        symmetry c1
+        units angstrom
+        no_reorient
+        no_com
+    """)
+    base = {
+        "basis": "cc-pvdz",
+        "scf_type": "df",
+        "freeze_core": True,
+        "fisapt_fsapt_filepath": "none",
+        "sapt_dft_use_einsums": True,
+        "orbital_optimizer_package": "internal",
+        **extra_opts,
+    }
+    results = {}
+    for route in ("FISAPT", "SAPTDFT"):
+        psi4.core.clean()
+        psi4.core.clean_variables()
+        psi4.set_options({**base, "sapt_dft_do_fsapt": route})
+        energy, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+        grouped = psi4.fsapt_analysis(
+            source=wfn,
+            fragments_a={"WaterA": [1, 2, 3]},
+            fragments_b={"WaterB": [4, 5, 6]},
+            print_output=False,
+        )
+        results[route] = (energy, wfn, grouped)
+
+    ref_e, ref_wfn, ref_g = results["FISAPT"]
+    ein_e, ein_wfn, ein_g = results["SAPTDFT"]
+    assert compare_values(ref_e, ein_e, 7, f"{method} total energy")
+    for key in ("FSAPT_ELST_AB", "FSAPT_EXCH_AB", "FSAPT_INDAB_AB", "FSAPT_INDBA_AB", "FSAPT_DISP_AB"):
+        np.testing.assert_allclose(ein_wfn.variable(key).np, ref_wfn.variable(key).np, atol=2e-6, rtol=1e-6, err_msg=key)
+    for col in ("Elst", "Exch", "IndAB", "IndBA", "Disp", "EDisp", "Total"):
+        np.testing.assert_allclose(ein_g[col], ref_g[col], atol=2e-4, rtol=1e-5, err_msg=col)
 
 
 if __name__ == "__main__":

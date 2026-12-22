@@ -37,6 +37,7 @@
 #include <cassert>
 
 #include "psi4/libfunctional/LibXCfunctional.h"
+#include "psi4/libfunctional/xc_timing.h"
 #include "psi4/libfunctional/functional.h"
 #include "psi4/libfunctional/superfunctional.h"
 #include "psi4/libqt/qt.h"
@@ -51,12 +52,14 @@
 #include "psi4/libpsi4util/PsiOutStream.h"
 #include "psi4/libpsi4util/process.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <numeric>
 #include <sstream>
 #include <cstdio>
 #include <string>
 #include <algorithm>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -65,9 +68,21 @@
 #ifdef USING_cuEST
 #include <array>
 #include <cuest.h>
+// These wrappers are no-ops unless explicitly profiling. Keep the API argument
+// lists visible at each integration point, and label by the API name alone.
+#define XC_DEVICE_CALL(operation)                                                                    \
+    xc_timing::call(Process::environment.options.get_bool("CUEST_XC_TIMING"), #operation,              \
+                    [&]() { return operation; }, true)
+#define XC_CHECK_CUEST(operation)                                                                    \
+    xc_timing::call(Process::environment.options.get_bool("CUEST_XC_TIMING"), #operation,              \
+                    [&]() { CHECK_CUEST(operation); }, true)
 #include <xc.h>
 #include <cublas_v2.h>
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuest_xc_response.h"
+#ifdef USING_Libxc_CUDA
+#include "psi4/libfock/cuest_xc_gpu.h"
+#endif
 extern cublasHandle_t cublas_handle;
 extern cuestHandle_t cuest_handle;
 #endif
@@ -159,7 +174,213 @@ inline void validate_cuest_xc_components(const std::shared_ptr<SuperFunctional>&
 
     validate(functional->x_functionals());
     validate(functional->c_functionals());
+    if (functional->grac_x_functional()) validate({functional->grac_x_functional()});
+    if (functional->grac_c_functional()) validate({functional->grac_c_functional()});
 }
+
+#ifdef USING_Libxc_CUDA
+}  // namespace
+
+// One allocation per VBase, not a process-wide cache shared by monomers.
+// Prepare the entire layout before handing out slices: no growth can then
+// invalidate the packed potential while cuEST is still using it.
+struct CuestXCDeviceWorkspace {
+    void release() {
+        data_.reset();
+        capacity_ = used_ = 0;
+    }
+
+    void prepare(size_t points, size_t components, size_t spins, bool grac) {
+        // Libxc inputs: rho, optional sigma (aa/ab/bb for UKS), optional tau.
+        // Outputs add the energy density to the corresponding derivatives.
+        const size_t fields = spins + (components >= 4 ? (spins == 2 ? 3 : 1) : 0) + (components >= 5 ? spins : 0);
+        const size_t outputs = (2 + grac) * (1 + fields);  // component, sum, optional RKS GRAC
+        const size_t values = 1 + spins;
+        const size_t count = points * (components * spins + fields + outputs) +
+                             cuest_xc_reduce_scratch(values) + values;
+        if (count > capacity_) {
+            release();
+            double* ptr = nullptr;
+            const auto status = XC_DEVICE_CALL(cudaMalloc(&ptr, count * sizeof(double)));
+            if (status != cudaSuccess)
+                throw PSIEXCEPTION("CUDA LibXC allocation failed: " + std::string(cudaGetErrorString(status)));
+            data_.reset(ptr);
+            capacity_ = count;
+        }
+        used_ = 0;
+    }
+
+    double* take(size_t count) {
+        if (!count) return nullptr;  // optional Libxc fields
+        if (count > capacity_ - used_) throw PSIEXCEPTION("CUDA LibXC workspace layout exceeds capacity");
+        auto* ptr = data_.get() + used_;
+        used_ += count;
+        return ptr;
+    }
+
+   private:
+    struct Free {
+        void operator()(double* ptr) const noexcept { cudaFree(ptr); }
+    };
+    std::unique_ptr<double, Free> data_;
+    size_t capacity_ = 0, used_ = 0;
+};
+
+namespace {
+
+inline void check_cuest_xc_cuda(cudaError_t status, const std::string& operation) {
+    if (status != cudaSuccess) {
+        throw PSIEXCEPTION(operation + " failed: " + std::string(cudaGetErrorString(status)));
+    }
+}
+
+// nrho/ngamma/ntau are the components per point of the LibXC fields: 1/1/1 for an
+// unpolarized evaluation, 2/3/2 for a polarized one.
+void evaluate_cuest_xc_component_device(const std::shared_ptr<Functional>& component, size_t npoints, size_t nrho,
+                                        size_t ngamma, size_t ntau, const double* rho, const double* gamma,
+                                        const double* tau, double* f, double* f_rho, double* f_gamma,
+                                        double* f_tau, double* full_f, double* full_f_rho, double* full_f_gamma,
+                                        double* full_f_tau) {
+    auto* libxc_component = static_cast<LibXCFunctional*>(component.get());
+    auto* xc_functional = libxc_component->xc_functional_device();
+
+    // A potential-only functional (the GRAC exchange model LB94, say) carries no
+    // energy density, and LibXC calls exit(1) if one is asked for. Passing a null
+    // zk asks for the derivatives alone, as the CPU path does.
+    const bool has_exc = libxc_component->has_exc();
+    double* const f_out = has_exc ? f : nullptr;
+
+    if (component->is_meta()) {
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_mgga_exc_vxc").c_str() : "", [&]() { xc_mgga_exc_vxc(xc_functional, npoints, rho, gamma, nullptr, tau, f_out, f_rho, f_gamma, nullptr, f_tau); }, true);
+    } else if (component->is_gga()) {
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_gga_exc_vxc").c_str() : "", [&]() { xc_gga_exc_vxc(xc_functional, npoints, rho, gamma, f_out, f_rho, f_gamma); }, true);
+    } else {
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_lda_exc_vxc").c_str() : "", [&]() { xc_lda_exc_vxc(xc_functional, npoints, rho, f_out, f_rho); }, true);
+    }
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_accumulate(npoints, component->alpha(), has_exc, nrho,
+                                             component->is_gga() ? ngamma : 0, component->is_meta() ? ntau : 0, f,
+                                             f_rho, f_gamma, f_tau, full_f, full_f_rho, full_f_gamma, full_f_tau)),
+                        "CUDA LibXC accumulation");
+}
+
+void evaluate_cuest_xc_device(CuestXCDeviceWorkspace& workspace, const std::shared_ptr<SuperFunctional>& functional,
+                              size_t npoints, size_t ncomponents, const double* density, const double* weights, double* potential,
+                              double& Exc, double& integrated_density) {
+    const bool gga = ncomponents >= 4;
+    const bool meta = ncomponents >= 5;
+    const size_t ng = gga ? npoints : 0, nt = meta ? npoints : 0;
+    auto rho = workspace.take(npoints), gamma = workspace.take(ng), tau = workspace.take(nt);
+    auto f = workspace.take(npoints), f_rho = workspace.take(npoints);
+    auto f_gamma = workspace.take(ng), f_tau = workspace.take(nt);
+    auto full_f = workspace.take(npoints), full_f_rho = workspace.take(npoints);
+    auto full_f_gamma = workspace.take(ng), full_f_tau = workspace.take(nt);
+
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_prepare_inputs(npoints, ncomponents, density, rho, gamma, tau)),
+                        "CUDA LibXC input preparation");
+    // The accumulated energy and all of its derivatives occupy consecutive slices.
+    const size_t output_bytes = (2 * npoints + ng + nt) * sizeof(double);
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cudaMemset(full_f, 0, output_bytes)), "CUDA LibXC sum initialization");
+
+    const auto evaluate_components = [&](const std::vector<std::shared_ptr<Functional>>& components, double* out_f,
+                                         double* out_f_rho, double* out_f_gamma, double* out_f_tau) {
+        for (const auto& component : components) {
+            evaluate_cuest_xc_component_device(component, npoints, 1, 1, 1, rho, gamma, tau,
+                                                f, f_rho, f_gamma, f_tau, out_f,
+                                                out_f_rho, out_f_gamma, out_f_tau);
+        }
+    };
+    evaluate_components(functional->x_functionals(), full_f, full_f_rho, full_f_gamma, full_f_tau);
+    evaluate_components(functional->c_functionals(), full_f, full_f_rho, full_f_gamma, full_f_tau);
+
+    if (functional->needs_grac()) {
+        if (!gga) throw PSIEXCEPTION("CUDA LibXC GRAC requires a GGA density layout.");
+        auto grac_f = workspace.take(npoints), grac_v_rho = workspace.take(npoints);
+        auto unused_gamma = workspace.take(ng), unused_tau = workspace.take(nt);
+        check_cuest_xc_cuda(XC_DEVICE_CALL(cudaMemset(grac_f, 0, output_bytes)), "CUDA LibXC GRAC sum initialization");
+        if (functional->grac_x_functional())
+            evaluate_components({functional->grac_x_functional()}, grac_f, grac_v_rho,
+                                unused_gamma, unused_tau);
+        if (functional->grac_c_functional())
+            evaluate_components({functional->grac_c_functional()}, grac_f, grac_v_rho,
+                                unused_gamma, unused_tau);
+        check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_apply_grac(npoints, functional->grac_alpha(), functional->grac_beta(),
+                                                functional->grac_shift(), rho, gamma, grac_v_rho,
+                                                full_f_rho, full_f_gamma)),
+                            "CUDA LibXC GRAC");
+    }
+
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_pack_potential(npoints, ncomponents, density, weights, full_f_rho,
+                                                full_f_gamma, full_f_tau, potential)),
+                        "CUDA LibXC potential packing");
+
+    // The Exc and <rho> quadratures are the only thing the host wanted the grid for,
+    // so sum them on the device and bring back the two scalars. The blocking copy
+    // below is what orders this against the cuEST potential build that follows, in
+    // place of the cudaDeviceSynchronize the full-grid downloads used to need.
+    const size_t nvalues = 2;
+    double* scratch = workspace.take(cuest_xc_reduce_scratch(nvalues));
+    double* out = workspace.take(nvalues);
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_reduce_rks(npoints, weights, full_f, rho, scratch, out)),
+                        "CUDA LibXC quadrature reduction");
+
+    double host_out[nvalues];
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cudaMemcpy(host_out, out, nvalues * sizeof(double), cudaMemcpyDeviceToHost)),
+                        "CUDA LibXC quadrature download");
+    Exc = host_out[0];
+    integrated_density = host_out[1];
+}
+
+// Spin-polarized counterpart of the above, for UKS. There is no GRAC branch because
+// UV::compute_V rejects GRAC before reaching here. Only the three quadrature scalars
+// come back to the host.
+void evaluate_cuest_xc_device_polarized(CuestXCDeviceWorkspace& workspace, const std::shared_ptr<SuperFunctional>& functional,
+                                        size_t npoints, size_t ncomponents, const double* density_a, const double* density_b,
+                                        const double* weights, double* potential_a, double* potential_b,
+                                        double& Exc, double& integrated_density_a, double& integrated_density_b) {
+    const bool gga = ncomponents >= 4;
+    const bool meta = ncomponents >= 5;
+    const size_t nrho = 2, ngamma = 3, ntau = 2;
+    const size_t nr = nrho * npoints, ng = gga ? ngamma * npoints : 0, nt = meta ? ntau * npoints : 0;
+    auto rho = workspace.take(nr), gamma = workspace.take(ng), tau = workspace.take(nt);
+    auto f = workspace.take(npoints), f_rho = workspace.take(nr);
+    auto f_gamma = workspace.take(ng), f_tau = workspace.take(nt);
+    auto full_f = workspace.take(npoints), full_f_rho = workspace.take(nr);
+    auto full_f_gamma = workspace.take(ng), full_f_tau = workspace.take(nt);
+
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_prepare_inputs_polarized(npoints, ncomponents, density_a, density_b, rho,
+                                                          gamma, tau)),
+                        "CUDA LibXC input preparation");
+    const size_t output_bytes = (npoints + nr + ng + nt) * sizeof(double);
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cudaMemset(full_f, 0, output_bytes)), "CUDA LibXC sum initialization");
+
+    for (const auto& components : {functional->x_functionals(), functional->c_functionals()}) {
+        for (const auto& component : components) {
+            evaluate_cuest_xc_component_device(component, npoints, nrho, ngamma, ntau, rho, gamma,
+                                                tau, f, f_rho, f_gamma, f_tau,
+                                                full_f, full_f_rho, full_f_gamma,
+                                                full_f_tau);
+        }
+    }
+
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_pack_potential_polarized(npoints, ncomponents, density_a, density_b, weights,
+                                                          full_f_rho, full_f_gamma, full_f_tau,
+                                                          potential_a, potential_b)),
+                        "CUDA LibXC potential packing");
+
+    const size_t nvalues = 3;
+    double* scratch = workspace.take(cuest_xc_reduce_scratch(nvalues));
+    double* out = workspace.take(nvalues);
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cuest_xc_reduce_uks(npoints, weights, full_f, rho, scratch, out)),
+                        "CUDA LibXC quadrature reduction");
+
+    double host_out[nvalues];
+    check_cuest_xc_cuda(XC_DEVICE_CALL(cudaMemcpy(host_out, out, nvalues * sizeof(double), cudaMemcpyDeviceToHost)),
+                        "CUDA LibXC quadrature download");
+    Exc = host_out[0];
+    integrated_density_a = host_out[1];
+    integrated_density_b = host_out[2];
+}
+#endif
 
 // Ensures that cuEST uses the appropriate LibXC component for mixed rung (GGA+metaGGA) functionals
 inline void evaluate_cuest_xc_component(
@@ -171,29 +392,123 @@ inline void evaluate_cuest_xc_component(
     const size_t npoints = end_point - start_point;
 
     if (component->is_meta()) {
-        xc_mgga_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_mgga_exc_vxc").c_str() : "", [&]() { xc_mgga_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
                         gamma + gamma_components * start_point, nullptr, tau + tau_components * start_point,
                         f + start_point, f_rho + rho_components * start_point,
-                        f_gamma + gamma_components * start_point, nullptr, f_tau + tau_components * start_point);
+                        f_gamma + gamma_components * start_point, nullptr, f_tau + tau_components * start_point); }, false, xc_timing::worker_rank());
         accumulate_cuest_xc_component(
             start_point, end_point, component->alpha(),
             std::array{CuestXCField{f, full_f, 1}, CuestXCField{f_rho, full_f_rho, rho_components},
                        CuestXCField{f_gamma, full_f_gamma, gamma_components},
                        CuestXCField{f_tau, full_f_tau, tau_components}});
     } else if (component->is_gga()) {
-        xc_gga_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_gga_exc_vxc").c_str() : "", [&]() { xc_gga_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
                        gamma + gamma_components * start_point, f + start_point,
-                       f_rho + rho_components * start_point, f_gamma + gamma_components * start_point);
+                       f_rho + rho_components * start_point, f_gamma + gamma_components * start_point); }, false, xc_timing::worker_rank());
         accumulate_cuest_xc_component(
             start_point, end_point, component->alpha(),
             std::array{CuestXCField{f, full_f, 1}, CuestXCField{f_rho, full_f_rho, rho_components},
                        CuestXCField{f_gamma, full_f_gamma, gamma_components}});
     } else {
-        xc_lda_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
-                       f + start_point, f_rho + rho_components * start_point);
+        xc_timing::call(libxc_component->microtiming(), libxc_component->microtiming() ? (component->name() + " / xc_lda_exc_vxc").c_str() : "", [&]() { xc_lda_exc_vxc(libxc_component->xc_functional(), npoints, rho + rho_components * start_point,
+                       f + start_point, f_rho + rho_components * start_point); }, false, xc_timing::worker_rank());
         accumulate_cuest_xc_component(
             start_point, end_point, component->alpha(),
             std::array{CuestXCField{f, full_f, 1}, CuestXCField{f_rho, full_f_rho, rho_components}});
+    }
+}
+
+// Evaluate GRAC on cuEST's grid, without CPU collocation blocks. Reusing
+// SuperFunctional keeps the shift, asymptotic blending, and XC energy convention
+// identical to the CPU RKS path. cuEST still builds the AO potential matrix.
+void evaluate_cuest_grac(const std::shared_ptr<SuperFunctional>& functional,
+                         const std::vector<std::shared_ptr<SuperFunctional>>& workers,
+                         const SharedMatrix& density, size_t npoints, size_t ncomponents,
+                         const double* weights, double* energy_density, double* potential) {
+    if (npoints == 0) return;
+    if (workers.empty()) throw PSIEXCEPTION("cuEST GRAC requires at least one functional worker.");
+    const size_t block_size = std::min<size_t>(256, workers.front()->max_points());
+    if (block_size == 0) throw PSIEXCEPTION("cuEST GRAC functional worker has zero max_points.");
+    for (const auto& worker : workers) {
+        if (worker->max_points() < block_size) {
+            throw PSIEXCEPTION("cuEST GRAC functional workers have inconsistent max_points.");
+        }
+    }
+    const size_t required_components = functional->is_meta() ? 5 : 4;
+    if (ncomponents < required_components || density->nrow() < required_components) {
+        throw PSIEXCEPTION("Invalid cuEST restricted GRAC density layout.");
+    }
+    auto density_values = density->pointer();
+
+    // A SuperFunctional owns mutable LibXC scratch, so each OpenMP thread needs
+    // both its own worker and its own input vectors. The output ranges are
+    // disjoint by block and need no reduction or synchronization.
+    const size_t nthreads = std::min(workers.size(), (npoints + block_size - 1) / block_size);
+    std::vector<std::map<std::string, SharedVector>> thread_inputs(nthreads);
+    for (size_t rank = 0; rank < nthreads; ++rank) {
+        for (const auto& key : {"RHO_A", "RHO_AX", "RHO_AY", "RHO_AZ", "GAMMA_AA", "TAU_A"}) {
+            thread_inputs[rank][key] = std::make_shared<Vector>(key, block_size);
+        }
+    }
+    const bool meta = functional->is_meta();
+    const bool microtiming = Process::environment.options.get_bool("CUEST_XC_TIMING");
+
+#pragma omp parallel num_threads(nthreads)
+    {
+        size_t rank = 0;
+#ifdef _OPENMP
+        rank = omp_get_thread_num();
+#endif
+        xc_timing::Stages microstages(microtiming, rank);
+        auto& inputs = thread_inputs[rank];
+        auto* rho = inputs.at("RHO_A")->pointer();
+        auto* rho_x = inputs.at("RHO_AX")->pointer();
+        auto* rho_y = inputs.at("RHO_AY")->pointer();
+        auto* rho_z = inputs.at("RHO_AZ")->pointer();
+        auto* gamma = inputs.at("GAMMA_AA")->pointer();
+        auto* tau = inputs.at("TAU_A")->pointer();
+        double* input_gradients[] = {rho_x, rho_y, rho_z};
+
+#pragma omp for schedule(static)
+        for (size_t start = 0; start < npoints; start += block_size) {
+            microstages.start("GRAC worker input packing");
+            const int count = std::min<size_t>(block_size, npoints - start);
+            for (int i = 0; i < count; ++i) {
+                const auto point = start + i;
+                // cuEST holds one-spin densities; Psi4's RKS functional inputs are spin-summed.
+                rho[i] = 2.0 * density_values[0][point];
+                double sigma = 0.0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double gradient = 2.0 * density_values[axis + 1][point];
+                    input_gradients[axis][i] = gradient;
+                    sigma += gradient * gradient;
+                }
+                gamma[i] = sigma;
+                if (meta) tau[i] = 2.0 * density_values[4][point];
+            }
+            microstages.start("GRAC worker functional");
+            const auto& values = workers[rank]->compute_functional(inputs, count);
+            microstages.start("GRAC worker potential packing");
+            const auto* value = values.at("V")->pointer();
+            const auto* v_rho = values.at("V_RHO_A")->pointer();
+            const auto* v_gamma = values.at("V_GAMMA_AA")->pointer();
+            const auto* v_tau = meta ? values.at("V_TAU_A")->pointer() : nullptr;
+            for (int i = 0; i < count; ++i) {
+                const auto point = start + i;
+                const double w = weights[point];
+                // SuperFunctional returns energy per volume (not LibXC's per particle).
+                // GRAC changes the potential, not the underlying XC energy expression.
+                energy_density[point] = value[i];
+                potential[ncomponents * point] = w * v_rho[i];
+                for (int axis = 0; axis < 3; ++axis) {
+                    potential[ncomponents * point + axis + 1] =
+                        4.0 * w * v_gamma[i] * density_values[axis + 1][point];
+                }
+                // LibXCFunctional halves the tau derivative for CPU AO integration;
+                // cuEST expects the full LibXC derivative instead.
+                if (meta) potential[ncomponents * point + 4] = 2.0 * w * v_tau[i];
+            }
+        }
     }
 }
 
@@ -209,10 +524,13 @@ VBase::~VBase() {
     // finalize() is not (and per the empty RV/UV overrides below, need not be)
     // virtually dispatched here -- it releases the cuEST GPU resources
     // (d_Coccs_AO_, cuest_xcint_plan_/_ws_ptr_, VV10 equivalents) that
-    // otherwise leak permanently, since nothing else ever calls finalize()
-    // on a VBase/RV/UV object (it isn't even exposed to Python). Safe to
-    // call unconditionally: every branch inside is null-checked already.
-    VBase::finalize();
+    // otherwise leak permanently. Explicit finalize() checks and profiles API
+    // calls; destructors instead perform best-effort, unprofiled cleanup.
+    try {
+        finalize_impl(false);
+    } catch (...) {
+        // Never mask an active exception with a destructor cleanup failure.
+    }
 }
 void VBase::common_init() {
     print_ = options_.get_int("PRINT");
@@ -233,9 +551,16 @@ void VBase::common_init() {
     num_threads_ = omp_get_max_threads();
 #endif
 }
+bool VBase::use_cuest_xc() const {
+#ifdef USING_cuEST
+    return options_.get_bool("USE_CUEST") && options_.get_bool("CUEST_XC");
+#else
+    return false;
+#endif
+}
 void VBase::throw_if_cuest_unsupported(const std::string& what) const {
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
         throw PSIEXCEPTION(
             what +
             " has no cuEST implementation.\n"
@@ -243,7 +568,8 @@ void VBase::throw_if_cuest_unsupported(const std::string& what) const {
             "  post-processing, so there are no CPU grid blocks to integrate over.  Falling\n"
             "  back to the CPU code here would silently produce a zero exchange-correlation\n"
             "  contribution rather than a wrong-but-visible answer.\n"
-            "  Re-run this computation with USE_CUEST false.");
+            "  Set CUEST_XC false to run the exchange-correlation quadrature on the CPU while\n"
+            "  keeping the cuEST density-fitted J/K, or re-run with USE_CUEST false.");
     }
 #endif
 }
@@ -270,7 +596,8 @@ std::shared_ptr<VBase> VBase::build_V(std::shared_ptr<BasisSet> primary, std::sh
 }
 void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    ++cuest_reference_epoch_;
+    if (uses_cuest_xc()) {
         cuest_common::ensure_cuest_initialized();
 
         std::vector<uint64_t> d_Cocc_noccs_provided;
@@ -284,8 +611,8 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
             d_Cocc_size_needed += Cocc->size();
         }
         if (d_Cocc_noccs_provided != d_Cocc_noccs_) {
-            cudaFree(d_Coccs_AO_);
-            cudaError_t err = cudaMalloc((void**)&d_Coccs_AO_, d_Cocc_size_needed * sizeof(double));
+            XC_DEVICE_CALL(cudaFree(d_Coccs_AO_));
+            cudaError_t err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Coccs_AO_, d_Cocc_size_needed * sizeof(double)));
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMalloc failed in VBase::set_Cocc");
             }
@@ -293,10 +620,13 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
         }
         uint64_t d_Cocc_offset = 0;
         std::vector<uint64_t> noccs;
+        cuest_Cocc_.clear();
+        cuest_Cocc_matches_D_ = -1;
         for (SharedMatrix Cocc : Coccs) {
+            cuest_Cocc_.push_back(Cocc->clone());
             noccs.push_back(Cocc->colspi()[0]);
             auto CoccT = Cocc->transpose();
-            cudaError_t err = cudaMemcpy(d_Coccs_AO_ + d_Cocc_offset, CoccT->get_pointer(0), Cocc->size() * sizeof(double), cudaMemcpyHostToDevice);
+            cudaError_t err = XC_DEVICE_CALL(cudaMemcpy(d_Coccs_AO_ + d_Cocc_offset, CoccT->get_pointer(0), Cocc->size() * sizeof(double), cudaMemcpyHostToDevice));
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in VBase::set_Cocc");
             }
@@ -309,6 +639,10 @@ void VBase::set_D(std::vector<SharedMatrix> Dvec) {
     if (Dvec.size() > 2) {
         throw PSIEXCEPTION("VBase::set_D: Can only set up to two D vectors.");
     }
+#ifdef USING_cuEST
+    cuest_Cocc_matches_D_ = -1;
+    ++cuest_reference_epoch_;
+#endif
 
     // Build AO2USO matrix, if needed
     if (!AO2USO_ && (Dvec[0]->nirrep() != 1)) {
@@ -341,16 +675,63 @@ void VBase::set_D(std::vector<SharedMatrix> Dvec) {
         }
     }
 }
+void VBase::set_grid(const std::string& name) {
+    if (name != "Initial" && name != "Final") {
+        throw PSIEXCEPTION("DFT grid must be Initial or Final.");
+    }
+    const bool initial = name == "Initial";
+    if (initial) {
+        const int radial = options_.get_int("DFT_RADIAL_POINTS_INITIAL");
+        const int angular = options_.get_int("DFT_SPHERICAL_POINTS_INITIAL");
+        if (radial <= 0 || angular <= 0) {
+            throw PSIEXCEPTION("Set both DFT_RADIAL_POINTS_INITIAL and DFT_SPHERICAL_POINTS_INITIAL positive.");
+        }
+        // DFTGrid validates the angular rule against its private Lebedev table.
+        if (options_.get_str("DFT_GRID_NAME").empty() &&
+            (radial > options_.get_int("DFT_RADIAL_POINTS") ||
+             angular > options_.get_int("DFT_SPHERICAL_POINTS") ||
+             (radial == options_.get_int("DFT_RADIAL_POINTS") &&
+              angular == options_.get_int("DFT_SPHERICAL_POINTS")))) {
+            throw PSIEXCEPTION("The initial DFT grid must be smaller than the final grid.");
+        }
+    }
+    if (grid_ && initial_grid_ == initial) return;
+    // Destroy plans before their grids, and discard every grid-indexed worker/cache.
+    VBase::finalize();
+    point_workers_.clear();
+    functional_workers_.clear();
+    quad_values_.clear();
+    initial_grid_ = initial;
+    initialize();  // virtual: RV/UV must resize their point workers as well
+}
 void VBase::initialize() {
     release_workspaces();
+#ifdef USING_cuEST
+    ++cuest_reference_epoch_;
+#endif
     // VBase is the only consumer of the GPU-resident cuEST grid (via DFTGrid::cuest_grid()), so it
     // is the only place that asks DFTGrid for one. Every other DFTGrid client integrates on the
     // host and gets a host grid, even when USE_CUEST is on.
-    const bool use_cuest = options_.get_bool("USE_CUEST");
+    //
+    // The request must track use_cuest_xc() exactly, not USE_CUEST alone: with USE_CUEST on but
+    // CUEST_XC off the quadrature runs on the host, and a GPU-only grid would leave it with an
+    // empty blocks() list.
+    const bool use_cuest = use_cuest_xc();
     timer_on("V: Grid");
-    grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, use_cuest);
+    if (initial_grid_) {
+        std::map<std::string, int> ints = {
+            {"DFT_RADIAL_POINTS", options_.get_int("DFT_RADIAL_POINTS_INITIAL")},
+            {"DFT_SPHERICAL_POINTS", options_.get_int("DFT_SPHERICAL_POINTS_INITIAL")}};
+        std::map<std::string, std::string> strings = {{"DFT_GRID_NAME", ""}};
+        grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, ints, strings, options_, use_cuest);
+    } else {
+        grid_ = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, use_cuest);
+    }
     timer_off("V: Grid");
-    if (functional_->needs_vv10()) {
+    // DFT_VV10_POSTSCF temporarily disables evaluation during SCF. A grid
+    // transition must still recreate the infrastructure used in finalization.
+    const bool prepare_vv10 = functional_->needs_vv10() || functional_->vv10_b() > 0.0;
+    if (prepare_vv10) {
         timer_on("V: VV10 Grid");
         std::map<std::string, std::string> opt_map;
         opt_map["DFT_PRUNING_SCHEME"] = "FLAT";
@@ -365,12 +746,18 @@ void VBase::initialize() {
     }
 #ifdef USING_cuEST
     // No workers are needed for cuEST, so we can just create the XC Integral Plan here and return
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
         validate_cuest_xc_components(functional_);
         cuest_common::ensure_cuest_initialized();
+#ifdef USING_Libxc_CUDA
+        cuest_xc_workspace_ = options_.get_bool("CUEST_XC_DEVICE") ? std::make_unique<CuestXCDeviceWorkspace>() : nullptr;
+        outfile->Printf("    cuEST XC potential: %s Libxc\n", cuest_xc_workspace_ ? "CUDA" : "host");
+#else
+        outfile->Printf("    cuEST XC potential: host Libxc (built without CUDA Libxc)\n");
+#endif
 
         cuestXCIntPlanParameters_t xcint_params;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTPLAN_PARAMETERS, reinterpret_cast<void**>(&xcint_params)));
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCINTPLAN_PARAMETERS, reinterpret_cast<void**>(&xcint_params)));
 
         cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor {};
         cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor {};
@@ -379,7 +766,7 @@ void VBase::initialize() {
         // This involves using the advanced cuEST interface, wherein the rate-limiting collocation steps are done
         // on the GPU, and the functional evaluation is done on the CPU using LibXC engines exracted from the Psi4
         // functional objects.  Defined the plan's functional as HF here, just as an unused placeholder.
-        CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
             cuest_handle,
             primary_->cuest_basis(),
             grid_->cuest_grid(),
@@ -389,10 +776,10 @@ void VBase::initialize() {
             &temporaryWorkspaceDescriptor,
             nullptr));
 
-        cuest_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+        cuest_xcint_ws_ptr_ = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor));
+        cuestWorkspace_t* temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor));
 
-        CHECK_CUEST(cuestXCIntPlanCreate(
+        XC_CHECK_CUEST(cuestXCIntPlanCreate(
             cuest_handle,
             primary_->cuest_basis(),
             grid_->cuest_grid(),
@@ -401,10 +788,10 @@ void VBase::initialize() {
             cuest_xcint_ws_ptr_,
             temporary_workspace,
             &cuest_xcint_plan_));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
 
-        if (functional_->needs_vv10()) {
-            CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
+        if (prepare_vv10) {
+            XC_CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
                 cuest_handle,
                 primary_->cuest_basis(),
                 vv10_grid_->cuest_grid(),
@@ -413,9 +800,9 @@ void VBase::initialize() {
                 &persistentWorkspaceDescriptor,
                 &temporaryWorkspaceDescriptor,
                 nullptr));
-            temporary_workspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
-            cuest_vv10_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
-            CHECK_CUEST(cuestXCIntPlanCreate(
+            temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor));
+            cuest_vv10_xcint_ws_ptr_ = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor));
+            XC_CHECK_CUEST(cuestXCIntPlanCreate(
                 cuest_handle,
                 primary_->cuest_basis(),
                 vv10_grid_->cuest_grid(),
@@ -424,9 +811,16 @@ void VBase::initialize() {
                 cuest_vv10_xcint_ws_ptr_,
                 temporary_workspace,
                 &cuest_vv10_xcint_plan_));
-            cuest_common::freeWorkspace(temporary_workspace);
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         }
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTPLAN_PARAMETERS, xcint_params));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTPLAN_PARAMETERS, xcint_params));
+        // A grid transition clears workers but preserves the configured GRAC
+        // functional. Reclone its independent host engines for non-CUDA LibXC.
+        if (functional_->needs_grac()) {
+            for (size_t i = 0; i < num_threads_; ++i) {
+                functional_workers_.push_back(functional_->build_worker());
+            }
+        }
         return;
     }
 #endif
@@ -880,6 +1274,7 @@ void VBase::initialize() {
             {
                 std::map<std::string, std::string> opt_map;
                 opt_map["DFT_PRUNING_SCHEME"] = "FLAT";
+                opt_map["DFT_GRID_NAME"] = options_.get_str("DFT_VV10_GRID_NAME");
                 
                 std::map<std::string, int> opt_int_map;
                 opt_int_map["DFT_RADIAL_POINTS"] = options_.get_int("DFT_VV10_RADIAL_POINTS");
@@ -926,14 +1321,45 @@ void VBase::compute_V(std::vector<SharedMatrix> ret) {
 void VBase::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret) {
     throw PSIEXCEPTION("VBase: deriv not implemented for this Vx instance.");
 }
+namespace {
+std::vector<SharedMatrix> form_factored_densities(const std::vector<SharedMatrix>& left,
+                                                  const std::vector<SharedMatrix>& right) {
+    if (left.size() != right.size()) {
+        throw PSIEXCEPTION("Vx: left and right response factors must come in pairs.");
+    }
+    std::vector<SharedMatrix> Dx;
+    Dx.reserve(left.size());
+    for (size_t i = 0; i < left.size(); i++) Dx.push_back(linalg::doublet(left[i], right[i], false, true));
+    return Dx;
+}
+#ifdef USING_cuEST
+std::vector<VxDensity> factored_inputs(const std::vector<SharedMatrix>& left, const std::vector<SharedMatrix>& right) {
+    if (left.size() != right.size()) {
+        throw PSIEXCEPTION("Vx: left and right response factors must come in pairs.");
+    }
+    std::vector<VxDensity> inputs;
+    inputs.reserve(left.size());
+    for (size_t i = 0; i < left.size(); i++) inputs.push_back({left[i], right[i], nullptr});
+    return inputs;
+}
+std::vector<VxDensity> dense_inputs(const std::vector<SharedMatrix>& Dx) {
+    std::vector<VxDensity> inputs;
+    inputs.reserve(Dx.size());
+    for (const auto& D : Dx) inputs.push_back({nullptr, nullptr, D});
+    return inputs;
+}
+#endif
+}  // namespace
+void VBase::compute_Vx_factored(const std::vector<SharedMatrix>& left, const std::vector<SharedMatrix>& right,
+                                std::vector<SharedMatrix> ret) {
+    compute_Vx(form_factored_densities(left, right), ret);
+}
 std::vector<SharedMatrix> VBase::compute_fock_derivatives() {
     throw PSIEXCEPTION("VBase: compute_fock_derivatives not implemented for this Vx instance.");
 }
 void VBase::set_grac_shift(double grac_shift) {
-    throw_if_cuest_unsupported("The GRAC asymptotic correction (DFT_GRAC_SHIFT)");
-    ensure_workspaces();
-    // Well this is a flaw in my plan
     if (!grac_initialized_) {
+        const int old_ansatz = functional_->ansatz();
         double grac_alpha = options_.get_double("DFT_GRAC_ALPHA");
         double grac_beta = options_.get_double("DFT_GRAC_BETA");
         auto grac_x_func = std::make_shared<LibXCFunctional>(options_.get_str("DFT_GRAC_X_FUNC"), functional_->is_unpolarized());
@@ -959,6 +1385,15 @@ void VBase::set_grac_shift(double grac_shift) {
         // Their Eq. 17; only the LB94 splice damps the gradient term, so only it needs the Hessian.
         const bool grac_hessian = options_.get_bool("DFT_GRAC_DENSITY_HESSIAN") && !grac_stretch &&
                                   functional_->ansatz() >= 1;
+        if (grac_hessian) {
+            throw_if_cuest_unsupported("GRAC with density Hessian (DFT_GRAC_DENSITY_HESSIAN)");
+        }
+        if (grac_stretch) {
+            throw_if_cuest_unsupported("GRAC STRETCH splice (DFT_GRAC_SPLICE=STRETCH)");
+        }
+        if (!use_cuest_xc()) {
+            ensure_workspaces();
+        }
 
         functional_->set_lock(false);
         functional_->set_grac_alpha(grac_alpha);
@@ -969,7 +1404,24 @@ void VBase::set_grac_shift(double grac_shift) {
         functional_->set_grac_c_functional(grac_c_func);
         functional_->allocate();
         functional_->set_lock(true);
-        for (size_t i = 0; i < num_threads_; i++) {
+        const size_t workers_requiring_grac_setup = functional_workers_.size();
+#ifdef USING_cuEST
+        // The cuEST initialization path does not otherwise need CPU functional
+        // workers and returns before creating them. GRAC still evaluates the
+        // functional on host grid values, so cache one worker per thread here
+        // rather than constructing and allocating one on every SCF iteration.
+        if (use_cuest_xc()) {
+            functional_workers_.reserve(num_threads_);
+            while (functional_workers_.size() < num_threads_) {
+                // The parent is already configured: build_worker() clones its
+                // independent GRAC LibXC objects and allocates scratch once.
+                functional_workers_.push_back(functional_->build_worker());
+            }
+        }
+#endif
+        // Workers that existed before GRAC was installed still need promotion.
+        // Newly cloned workers already inherited the configured parent.
+        for (size_t i = 0; i < workers_requiring_grac_setup; i++) {
             functional_workers_[i]->set_lock(false);
             functional_workers_[i]->set_grac_alpha(grac_alpha);
             functional_workers_[i]->set_grac_beta(grac_beta);
@@ -983,13 +1435,22 @@ void VBase::set_grac_shift(double grac_shift) {
         if (grac_hessian) {
             for (auto& pworker : point_workers_) pworker->set_density_hessian(true);
         }
+        // HF installs GRAC after initialize() has built the CPU point workers.
+        // An LDA base functional now needs GGA density gradients for GRAC. Leaving
+        // the workers at the old ansatz passes missing gradient data to LibXC.
+        if (functional_->ansatz() != old_ansatz) {
+            for (auto& worker : point_workers_) {
+                worker->set_ansatz(functional_->ansatz());
+            }
+            clear_collocation_cache();
+        }
         grac_initialized_ = true;
     }
 
     functional_->set_lock(false);
     functional_->set_grac_shift(grac_shift);
     functional_->set_lock(true);
-    for (size_t i = 0; i < num_threads_; i++) {
+    for (size_t i = 0; i < functional_workers_.size(); i++) {
         functional_workers_[i]->set_lock(false);
         functional_workers_[i]->set_grac_shift(grac_shift);
         functional_workers_[i]->set_lock(true);
@@ -1003,32 +1464,61 @@ void VBase::print_header() const {
 }
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
-void VBase::finalize() {
+void VBase::finalize() { finalize_impl(true); }
+void VBase::finalize_impl(bool checked) {
+    // Release regenerable workers and collocation cache before destroying the grid.
     release_workspaces();
-    grid_.reset();
 #ifdef USING_cuEST
+    // Response scratch first: it was sized for, and used with, the plan and grid below.
+    cuest_response_.reset();
+#ifdef USING_Libxc_CUDA
+    cuest_xc_workspace_.reset();
+#endif
+    cuest_Cocc_.clear();
+    cuest_Cocc_matches_D_ = -1;
+    auto free_workspace = [checked](cuestWorkspace_t* workspace) {
+        if (checked) {
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(workspace));
+        } else {
+            if (workspace->deviceBuffer) cudaFree(reinterpret_cast<void*>(workspace->deviceBuffer));
+            if (workspace->hostBuffer) std::free(reinterpret_cast<void*>(workspace->hostBuffer));
+            std::free(workspace);
+        }
+    };
     if (d_Coccs_AO_ != nullptr) {
-        cudaFree(d_Coccs_AO_);
-        d_Coccs_AO_ = nullptr;
+        auto* occupied = std::exchange(d_Coccs_AO_, nullptr);
+        if (checked) {
+            XC_DEVICE_CALL(cudaFree(occupied));
+        } else {
+            cudaFree(occupied);
+        }
         d_Cocc_noccs_.clear();
     }
     if (cuest_xcint_plan_ != nullptr) {
-        CHECK_CUEST(cuestXCIntPlanDestroy(cuest_xcint_plan_));
-        cuest_xcint_plan_ = nullptr;
+        auto plan = std::exchange(cuest_xcint_plan_, nullptr);
+        if (checked) {
+            XC_CHECK_CUEST(cuestXCIntPlanDestroy(plan));
+        } else {
+            cuestXCIntPlanDestroy(plan);
+        }
     }
     if (cuest_xcint_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_xcint_ws_ptr_);
-        cuest_xcint_ws_ptr_ = nullptr;
+        free_workspace(std::exchange(cuest_xcint_ws_ptr_, nullptr));
     }
     if (cuest_vv10_xcint_plan_ != nullptr) {
-        CHECK_CUEST(cuestXCIntPlanDestroy(cuest_vv10_xcint_plan_));
-        cuest_vv10_xcint_plan_ = nullptr;
+        auto plan = std::exchange(cuest_vv10_xcint_plan_, nullptr);
+        if (checked) {
+            XC_CHECK_CUEST(cuestXCIntPlanDestroy(plan));
+        } else {
+            cuestXCIntPlanDestroy(plan);
+        }
     }
     if (cuest_vv10_xcint_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_vv10_xcint_ws_ptr_);
-        cuest_vv10_xcint_ws_ptr_ = nullptr;
+        free_workspace(std::exchange(cuest_vv10_xcint_ws_ptr_, nullptr));
     }
 #endif
+    grid_.reset();
+    vv10_grid_.reset();
     // The grid is a block list, i.e. many small allocations, so the same arena retention that
     // hides a released collocation cache hides this too.
     release_freed_memory();
@@ -1040,13 +1530,23 @@ void VBase::ensure_workspaces() const {
     if (!grid_) throw PSIEXCEPTION("VBase: initialize the grid before using workers");
     if (point_workers_.size() == num_threads_ && functional_workers_.size() == num_threads_) return;
 
+    const bool prepare_vv10 = functional_->needs_vv10() || functional_->vv10_b() > 0.0;
     std::vector<std::shared_ptr<PointFunctions>> points;
     std::vector<std::shared_ptr<SuperFunctional>> functionals;
     for (size_t i = 0; i < num_threads_; ++i) {
         auto point = make_point_worker();
         point->set_cache_map(&cache_map_);
         points.push_back(point);
-        functionals.push_back(functional_->build_worker());
+        auto worker = functional_->build_worker();
+        if (prepare_vv10 && !worker->needs_vv10()) {
+            // build_worker() omits VV10 parameters/scratch when the parent's
+            // evaluation flag is temporarily off (DFT_VV10_POSTSCF).
+            worker->set_lock(false);
+            worker->set_vv10_b(functional_->vv10_b());
+            worker->set_vv10_c(functional_->vv10_c());
+            worker->allocate();
+        }
+        functionals.push_back(worker);
     }
     point_workers_.swap(points);
     functional_workers_.swap(functionals);
@@ -1061,9 +1561,14 @@ void VBase::clear_collocation_cache() {
     cache_map_.clear();
     cache_map_deriv_ = -1;
     cache_claim_.set(0);
+    // The cache is many small matrices, so its memory does not come back on free alone.
     if (had_cache) release_freed_memory();
 }
 void VBase::release_workspaces() {
+#if defined(USING_cuEST) && defined(USING_Libxc_CUDA)
+    // A retained SAPT monomer can still need its grid, but not the last SCF's scratch.
+    if (cuest_xc_workspace_) cuest_xc_workspace_->release();
+#endif
     const bool had_workspaces = !point_workers_.empty() || !functional_workers_.empty();
     // Exported workers may outlive this potential or its cache.
     for (const auto& worker : point_workers_) worker->set_cache_map(nullptr);
@@ -1080,6 +1585,7 @@ void VBase::build_collocation_cache(size_t memory) {
     if (memory == 0 || !grid_) {
         return;
     }
+
     const auto& blocks = grid_->blocks();
     const size_t nblock = blocks.size();
     if (nblock == 0) {
@@ -1371,6 +1877,7 @@ SharedMatrix VBase::vv10_nlc_gradient(SharedMatrix D) {
     // => VV10 Grid and Cache <=
     std::map<std::string, std::string> opt_map;
     opt_map["DFT_PRUNING_SCHEME"] = "FLAT";
+    opt_map["DFT_GRID_NAME"] = options_.get_str("DFT_VV10_GRID_NAME");
     // opt_map["DFT_NUCLEAR_SCHEME"] = "BECKE";
 
     std::map<std::string, int> opt_int_map;
@@ -1631,21 +2138,24 @@ void RV::initialize() {
 std::shared_ptr<PointFunctions> RV::make_point_worker() const {
     auto worker = std::make_shared<RKSFunctions>(primary_, grid_->max_points(), grid_->max_functions());
     worker->set_ansatz(functional_->ansatz());
+    if (functional_->needs_grac() && functional_->grac_density_hessian()) worker->set_density_hessian(true);
     if (D_AO_.size() == 1) worker->set_pointers(D_AO_[0]);
     return worker;
 }
 void RV::finalize() { VBase::finalize(); }
 void RV::print_header() const { VBase::print_header(); }
 void RV::compute_V(std::vector<SharedMatrix> ret) {
-    ensure_workspaces();
     // => Validate object <=
-    timer_on("RV: Form V");
+    xc_timing::CoarseScope form_timer("RV: Form V");
     
     if ((ret.size() != 1)) {
         throw PSIEXCEPTION("V: RKS should have only one V Matrix");
     }
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
+        xc_timing::CoarseScope functional_timer;
+        xc_timing::Stages microstages(options_.get_bool("CUEST_XC_TIMING"));
+        microstages.start("RKS setup");
         cuest_common::ensure_cuest_initialized();
 
         if ((d_Cocc_noccs_.size() != 1)) {
@@ -1657,7 +2167,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         // -- i.e. just the first irrep block -- and back-transform AO -> SO at the end.
         const size_t nbf2 = (size_t)nbf_ * (size_t)nbf_;
         double *d_Vxc = nullptr;
-        cudaError_t err = cudaMalloc((void**)&d_Vxc, nbf2 * sizeof(double));
+        cudaError_t err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc, nbf2 * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
@@ -1669,7 +2179,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         };
 
         uint64_t npoints;
-        CHECK_CUEST(cuestQuery(
+        XC_CHECK_CUEST(cuestQuery(
             cuest_handle,
             CUEST_MOLECULARGRID,
             grid_->cuest_grid(),
@@ -1697,13 +2207,14 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         }
     
         // => Compute integration weights <= //
+        microstages.start("RKS integration weights");
         double *d_weights = nullptr;
-        if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
+        if (XC_DEVICE_CALL(cudaMalloc((void**)&d_weights, npoints * sizeof(double))) != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
         cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
-        CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -1711,8 +2222,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             &temporary_workspace_descriptor,
             d_weights
             ));
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCIntegrationWeightCompute(
+        cuestWorkspace_t* temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightCompute(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -1720,18 +2231,13 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             temporary_workspace,
             d_weights
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-        }
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
 
         // => Compute grid density (and derivatives) <= //
+        microstages.start("RKS grid density");
         cuestXCDensityComputeParameters_t density_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
         cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -1747,11 +2253,11 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         uint64_t ncomponents = ncomponents_by_ansatz[functional_->ansatz()];
 
         double *d_rho = nullptr;
-        err = cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -1762,8 +2268,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             d_Coccs_AO_,
             d_rho
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDensityCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -1774,29 +2280,69 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             d_Coccs_AO_,
             d_rho
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         temporary_workspace = nullptr;
 
+        double* d_Vxc_grid = nullptr;
+        std::unique_ptr<double, decltype(&cudaFree)> uploaded_grid(nullptr, cudaFree);
+        double Exc = 0.0;
+        double integrated_density = 0.0;
+        microstages.stop();
+#ifdef USING_Libxc_CUDA
+        if (cuest_xc_workspace_) {
+            functional_timer.start("cuEST XC: CUDA LibXC Functional");
+            microstages.start("RKS device functional");
+            auto& workspace = *cuest_xc_workspace_;
+            workspace.prepare(npoints, ncomponents, 1, functional_->needs_grac());
+            d_Vxc_grid = workspace.take(npoints * ncomponents);
+            evaluate_cuest_xc_device(workspace, functional_, npoints, ncomponents, d_rho, d_weights, d_Vxc_grid,
+                                     Exc, integrated_density);
+        } else {
+#endif
+        double* p_full_f = nullptr;
+        double* rho_0 = nullptr;
+        functional_timer.start("cuEST XC: Host Functional");
+        microstages.start("RKS density download and transpose");
+        auto h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+        double* p_weights = h_weights->pointer()[0];
+        err = XC_DEVICE_CALL(cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost));
+        if (err != cudaSuccess) throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
         SharedMatrix h_rho_matrixT = h_rho_matrix->transpose();
+        microstages.start("RKS host packing and evaluation");
 
         SharedMatrix h_Vxc_grid = std::make_shared<Matrix>("Vxc_grid", npoints, ncomponents);
         double* p_Vxc_grid = h_Vxc_grid->pointer()[0];
-        double* d_Vxc_grid;
         SharedMatrix rho, gamma, tau;
         double* p_rho, *p_gamma, *p_tau;
         SharedMatrix f, f_rho, f_gamma, f_tau;
         double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
         SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
-        double *p_full_f, *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
-        double *rho_0, *rho_x, *rho_y, *rho_z, *tau_0;
-        switch (ansatz_type) {
+        double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
+        double *rho_x, *rho_y, *rho_z, *tau_0;
+        if (functional_->needs_grac()) {
+            // release_workspaces() clears functional_workers_ before SCF iterations;
+            // lazily repopulate only the host GRAC functional clones without CPU point workers.
+            if (functional_workers_.size() < num_threads_) {
+                functional_workers_.reserve(num_threads_);
+                while (functional_workers_.size() < num_threads_) {
+                    functional_workers_.push_back(functional_->build_worker());
+                }
+            }
+            rho_0 = h_rho_matrixT->pointer()[0];
+            full_f = std::make_shared<Matrix>("GRAC energy density", 1, npoints);
+            p_full_f = full_f->pointer()[0];
+            xc_timing::CoarseScope grac_timer("cuEST XC: GRAC Host Functional");
+            evaluate_cuest_grac(functional_, functional_workers_, h_rho_matrixT, npoints, ncomponents,
+                                p_weights, p_full_f, p_Vxc_grid);
+            grac_timer.stop();
+        } else switch (ansatz_type) {
             case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
                 rho = std::make_shared<Matrix>("rho", 1, npoints);
                 p_rho = rho->pointer()[0];
@@ -1820,7 +2366,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 p_f_tau = f_tau->pointer()[0];
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -1881,7 +2427,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -1952,7 +2498,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 p_f_tau = f_tau->pointer()[0];
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -1987,19 +2533,31 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
-        err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        uploaded_grid.reset(d_Vxc_grid);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
+        for (size_t point = 0; point < npoints; point++) {
+            Exc += p_weights[point] * p_full_f[point] *
+                   (functional_->needs_grac() ? 1.0 : 2.0 * rho_0[point]);
+            integrated_density += 2 * p_weights[point] * rho_0[point];
+        }
+#ifdef USING_Libxc_CUDA
+        }
+#endif
+        microstages.stop();
+        functional_timer.stop();
 
         // => Compute the potential matrix from its grid representation <= //
+        microstages.start("RKS AO potential integration");
         cuestXCPotentialComputeParameters_t potential_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
-        CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
+        XC_CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -2009,8 +2567,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             d_Vxc_grid,
             d_Vxc
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCPotentialCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCPotentialCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -2020,26 +2578,19 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             d_Vxc_grid,
             d_Vxc
         ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
-        cudaFree(d_rho);
-        cudaFree(d_weights);
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
+        XC_DEVICE_CALL(cudaFree(d_rho));
+        XC_DEVICE_CALL(cudaFree(d_weights));
 
-
-        cudaFree(d_Vxc_grid);
+        uploaded_grid.reset();
         auto V_AO = std::make_shared<Matrix>("V AO Temp", nbf_, nbf_);
-        err = cudaMemcpy(V_AO->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(V_AO->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
-            cudaFree(d_Vxc);
+            XC_DEVICE_CALL(cudaFree(d_Vxc));
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
-        double Exc = 0.0;
-        double integrated_density = 0.0;
-        for (int point = 0; point < npoints; point++) {
-            Exc += 2 * p_weights[point] * p_full_f[point] * rho_0[point];
-            integrated_density += 2 * p_weights[point] * rho_0[point];
-        }  
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density;
         quad_values_["RHO_B"] = integrated_density;
@@ -2048,31 +2599,31 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         if (functional_->needs_vv10()) {
         
             cuestNonlocalXCPotentialRKSComputeParameters_t vv10_potential_compute_parameters;
-            CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
+            XC_CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
 
             double vv10_scale = 1.0;
             double vv10_C = functional_->vv10_c();
             double vv10_b = functional_->vv10_b();
-            cuestParametersConfigure(
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_SCALE,
                 &vv10_scale,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_C,
                 &vv10_C,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_B,
                 &vv10_b,
-                sizeof(double));
+                sizeof(double)));
             double Evv10 = 0.0;
-            CHECK_CUEST(cuestNonlocalXCPotentialRKSComputeWorkspaceQuery(
+            XC_CHECK_CUEST(cuestNonlocalXCPotentialRKSComputeWorkspaceQuery(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_potential_compute_parameters,
@@ -2083,8 +2634,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 &Evv10,
                 d_Vxc));
 
-            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-            CHECK_CUEST(cuestNonlocalXCPotentialRKSCompute(
+            temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+            XC_CHECK_CUEST(cuestNonlocalXCPotentialRKSCompute(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_potential_compute_parameters,
@@ -2095,21 +2646,21 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
                 &Evv10,
                 d_Vxc
             ));
-            cuest_common::freeWorkspace(temporary_workspace);
-            CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+            XC_CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALRKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
 
             // Add the VV10 contribution to Vxc
             auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
-            err = cudaMemcpy(VV10->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
+            err = XC_DEVICE_CALL(cudaMemcpy(VV10->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
             if (err != cudaSuccess) {
-                cudaFree(d_Vxc);
+                XC_DEVICE_CALL(cudaFree(d_Vxc));
                 throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
             }
             V_AO->add(VV10);
             quad_values_["VV10"] = Evv10;
         }
 
-        cudaFree(d_Vxc);
+        XC_DEVICE_CALL(cudaFree(d_Vxc));
 
         // Fold the dense AO-basis potential back into ret[0]'s (possibly
         // symmetry-blocked) SO storage, exactly as the CPU path below does.
@@ -2119,7 +2670,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             ret[0]->copy(V_AO);
         }
 
-        timer_off("RV: Form V");
+        microstages.stop();
+        form_timer.stop();
         return;
     }
 #endif
@@ -2153,6 +2705,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 #endif
 
     // => Initialize variables, esp. pointers and matrices <=
+    ensure_workspaces();
     // Thread info
     int rank = 0;
 
@@ -2289,7 +2842,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         outfile->Printf("    <\\vec r\\rho_b> : <%24.16E,%24.16E,%24.16E>\n\n", quad_values_["RHO_BX"],
                         quad_values_["RHO_BY"], quad_values_["RHO_BZ"]);
     }
-    timer_off("RV: Form V");
+    form_timer.stop();
 }
 
 std::vector<SharedMatrix> RV::compute_fock_derivatives() {
@@ -2534,10 +3087,25 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
     return Vx;
 }
 
+void RV::compute_Vx_full_factored(const std::vector<SharedMatrix>& left, const std::vector<SharedMatrix>& right,
+                                  std::vector<SharedMatrix> ret, bool singlet) {
+#ifdef USING_cuEST
+    if (uses_cuest_xc()) {
+        compute_Vx_cuest(factored_inputs(left, right), ret, singlet ? VxSpin::RKSSinglet : VxSpin::RKSTriplet);
+        return;
+    }
+#endif
+    compute_Vx_full(form_factored_densities(left, right), ret, singlet);
+}
 void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret, bool singlet) {
+#ifdef USING_cuEST
+    if (uses_cuest_xc()) {
+        compute_Vx_cuest(dense_inputs(Dx), ret, singlet ? VxSpin::RKSSinglet : VxSpin::RKSTriplet);
+        return;
+    }
+#endif
     throw_if_cuest_unsupported("The RKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
     ensure_workspaces();
-    timer_on("RV: Form Vx");
 
     // => Validate object / inputs <=
     if (D_AO_.size() != 1) {
@@ -2557,7 +3125,14 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
 
     // What local XC ansatz are we in?
     int ansatz = functional_->ansatz();
-    // Meta-GGA (ansatz >= 2) is now supported
+    // Meta-GGA (ansatz >= 2) is supported on the CPU path
+    // The triplet kernel's polarized clone cannot carry GRAC. Its constructor would throw
+    // inside the OpenMP loop below, which terminates the process instead of raising.
+    if (!singlet && functional_->needs_grac()) {
+        throw PSIEXCEPTION("GRAC is not implemented for UKS functionals (RKS triplet XC response).");
+    }
+    // Only after validation: a throw with the timer on would leave it running.
+    timer_on("RV: Form Vx");
 
     auto old_point_deriv = point_workers_[0]->deriv();
     auto old_func_deriv = functional_->deriv();
@@ -2729,12 +3304,6 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
 
             // ===> Compute tau_k for meta-GGA <=== //
             // τk = 1/4 * Σ_i Σ_mn (Dk+Dk^T)_mn ∂ᵢφ_m ∂ᵢφ_n = 1/2 * dτ/dλ
-            //
-            // N.B. the leading 1/2 on the derivative is deliberate and matches rho_k and
-            // gamma_k above, both of which hold 1/2 d(.)/dλ rather than the full derivative.
-            // compute_Vx_full is defined to return 1/2 dV/dλ, so carrying the 1/2 on every
-            // perturbed density quantity keeps the LSDA/GGA/meta rows on one convention.
-            // Reuse Tp as scratch since rho_k and gamma_k are already extracted
             if (ansatz >= 2) {
                 for (int P = 0; P < npoints; P++) tau_k[P] = 0.0;
 
@@ -2834,7 +3403,6 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, Vx_localp[0],
                     max_functions);
 
-
             // ===> Add the adjoint to complete the LDA and GGA contributions  <===
             for (int m = 0; m < nlocal; m++) {
                 for (int n = 0; n <= m; n++) {
@@ -2843,19 +3411,6 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             }
 
             // ===> Meta-GGA contribution: τ W-type block <=== //
-            // Vx += 1/2 Σ_i ∂ᵢφᵀ · [w * v2_tau_val * ∂ᵢφ]
-            // where v2_tau_val = v2_rho_tau * rho_k + v2_gamma_tau * gamma_k + v2_tau_tau * tau_k
-            //
-            // N.B. this block MUST come after the adjoint above. ∂ᵢφ_m ∂ᵢφ_n is already
-            // symmetric in (m, n), so running it through the adjoint would double it.
-            // dft_integrators::rks_integrator places its τ term after its own adjoint for the
-            // same reason; compute_V and this routine therefore agree term by term.
-            //
-            // The leading 1/2 matches the 1/2 carried by the ρ-row terms: V_TAU_A is stored
-            // as 1/2 ∂f/∂τ (LibXCfunctional.cc) while the second derivatives from xc_mgga_fxc
-            // are stored bare, so d(V_TAU_A)/dλ = 1/2 (f_τρ dρ + f_τγ dγ + f_ττ dτ)
-            //                                     = (f_τρ ρk + f_τγ γk + f_ττ τk),
-            // and Vx returns 1/2 dV/dλ.
             if (ansatz >= 2) {
                 auto v2_rho_tau = vals["V_RHO_A_TAU_A"]->pointer();
                 auto v2_gamma_tau = vals["V_GAMMA_AA_TAU_A"]->pointer();
@@ -2910,14 +3465,17 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
     timer_off("RV: Form Vx");
 }
 SharedMatrix RV::compute_gradient() {
-    ensure_workspaces();
     // => Validation <= //
     if ((D_AO_.size() != 1)) throw PSIEXCEPTION("V: RKS should have only one D Matrix");
+    if (use_cuest_xc() && functional_->needs_grac()) {
+        throw PSIEXCEPTION("cuEST analytic gradients with GRAC are not implemented; "
+                           "GRAC support currently covers restricted SCF potentials and energies only.");
+    }
 
     // => Setup <= //
     int natom = primary_->molecule()->natom();
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
         cuest_common::ensure_cuest_initialized();
 
         if ((d_Cocc_noccs_.size() != 1)) {
@@ -2932,7 +3490,7 @@ SharedMatrix RV::compute_gradient() {
         };
 
         uint64_t npoints;
-        CHECK_CUEST(cuestQuery(
+        XC_CHECK_CUEST(cuestQuery(
             cuest_handle,
             CUEST_MOLECULARGRID,
             grid_->cuest_grid(),
@@ -2942,12 +3500,12 @@ SharedMatrix RV::compute_gradient() {
             ));
 
         double *d_Vxc_grad_atom = nullptr;
-        cudaError_t err = cudaMalloc((void**)&d_Vxc_grad_atom, 3 * natom * sizeof(double));
+        cudaError_t err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_atom, 3 * natom * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_gradient");
         }
         double *d_Vxc_grad_grid = nullptr;
-        err = cudaMalloc((void**)&d_Vxc_grad_grid, 3 * npoints * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_grid, 3 * npoints * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_gradient");
         }
@@ -2972,12 +3530,12 @@ SharedMatrix RV::compute_gradient() {
     
         // => Compute integration weights <= //
         double *d_weights = nullptr;
-        if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
+        if (XC_DEVICE_CALL(cudaMalloc((void**)&d_weights, npoints * sizeof(double))) != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
         cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
-        CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -2985,8 +3543,8 @@ SharedMatrix RV::compute_gradient() {
             &temporary_workspace_descriptor,
             d_weights
             ));
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCIntegrationWeightCompute(
+        cuestWorkspace_t* temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightCompute(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -2994,18 +3552,18 @@ SharedMatrix RV::compute_gradient() {
             temporary_workspace,
             d_weights
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
         double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
         cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -3021,11 +3579,11 @@ SharedMatrix RV::compute_gradient() {
         uint64_t ncomponents = ncomponents_by_ansatz[functional_->ansatz()];
 
         double *d_rho = nullptr;
-        err = cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_gradient");
         }
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -3036,8 +3594,8 @@ SharedMatrix RV::compute_gradient() {
             d_Coccs_AO_,
             d_rho
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDensityCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -3048,13 +3606,13 @@ SharedMatrix RV::compute_gradient() {
             d_Coccs_AO_,
             d_rho
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         temporary_workspace = nullptr;
 
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
@@ -3261,19 +3819,19 @@ SharedMatrix RV::compute_gradient() {
                 throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
-        err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
         // => Compute the potential matrix from its grid representation <= //
         cuestXCDerivativeComputeParameters_t derivative_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, &derivative_compute_parameters));
-        CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, &derivative_compute_parameters));
+        XC_CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -3286,8 +3844,8 @@ SharedMatrix RV::compute_gradient() {
             d_Vxc_grad_atom,
             d_Vxc_grad_grid
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDerivativeCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDerivativeCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -3300,30 +3858,30 @@ SharedMatrix RV::compute_gradient() {
             d_Vxc_grad_atom,
             d_Vxc_grad_grid
             ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, derivative_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, derivative_compute_parameters));
 
         for (int point = 0; point < npoints; point++) {
             p_full_f[point] *= rho_0[point];
         }
         double *d_exc = nullptr;
-        err = cudaMalloc((void**)&d_exc, npoints * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_exc, npoints * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
         }
-        err = cudaMemcpy(d_exc, p_full_f, npoints * sizeof(double), cudaMemcpyHostToDevice);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_exc, p_full_f, npoints * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
         // Copy the atom gradient to the result matrix - we still need to work out the chain rule terms involving the grid below
-        err = cudaMemcpy(grad->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(grad->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
         cuestXCGridDerivativeComputeParameters_t grid_derivative_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, &grid_derivative_compute_parameters));
-        CHECK_CUEST(cuestXCGridDerivativeComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, &grid_derivative_compute_parameters));
+        XC_CHECK_CUEST(cuestXCGridDerivativeComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             grid_derivative_compute_parameters,
@@ -3332,8 +3890,8 @@ SharedMatrix RV::compute_gradient() {
             d_Vxc_grad_grid,
             d_Vxc_grad_atom
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCGridDerivativeCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCGridDerivativeCompute(
             cuest_handle,
             cuest_xcint_plan_,
             grid_derivative_compute_parameters,
@@ -3342,12 +3900,12 @@ SharedMatrix RV::compute_gradient() {
             d_Vxc_grad_grid,
             d_Vxc_grad_atom
             ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, grid_derivative_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, grid_derivative_compute_parameters));
 
         // Combine the atom gradient and the grid gradient
         SharedMatrix grad_atom_from_grid = grad->clone();
-        err = cudaMemcpy(grad_atom_from_grid->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(grad_atom_from_grid->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
         grad->add(grad_atom_from_grid);
         grad->scale(2.0);
 
@@ -3357,30 +3915,30 @@ SharedMatrix RV::compute_gradient() {
                 throw PSIEXCEPTION("RV::compute_gradient: analytic gradient for DFT_VV10_POSTSCF=True is not supported.");
             }
             cuestNonlocalXCDerivativeRKSComputeParameters_t vv10_derivative_compute_parameters;
-            CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, &vv10_derivative_compute_parameters));
+            XC_CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, &vv10_derivative_compute_parameters));
 
             double vv10_scale = 1.0;
             double vv10_C = functional_->vv10_c();
             double vv10_b = functional_->vv10_b();
-            cuestParametersConfigure(
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS_VV10_SCALE,
                 &vv10_scale,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS_VV10_C,
                 &vv10_C,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS_VV10_B,
                 &vv10_b,
-                sizeof(double));
-            CHECK_CUEST(cuestNonlocalXCDerivativeRKSComputeWorkspaceQuery(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestNonlocalXCDerivativeRKSComputeWorkspaceQuery(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_derivative_compute_parameters,
@@ -3390,8 +3948,8 @@ SharedMatrix RV::compute_gradient() {
                 d_Coccs_AO_,
                 d_Vxc_grad_atom));
 
-            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-            CHECK_CUEST(cuestNonlocalXCDerivativeRKSCompute(
+            temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+            XC_CHECK_CUEST(cuestNonlocalXCDerivativeRKSCompute(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_derivative_compute_parameters,
@@ -3401,21 +3959,21 @@ SharedMatrix RV::compute_gradient() {
                 d_Coccs_AO_,
                 d_Vxc_grad_atom
             ));
-            cuest_common::freeWorkspace(temporary_workspace);
-            CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, vv10_derivative_compute_parameters));
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+            XC_CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCDERIVATIVERKSCOMPUTE_PARAMETERS, vv10_derivative_compute_parameters));
 
             // Add the VV10 contribution to Vxc
             SharedMatrix VV10grad = grad->clone();
-            err = cudaMemcpy(VV10grad->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+            err = XC_DEVICE_CALL(cudaMemcpy(VV10grad->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
             grad->add(VV10grad);
         }
 
-        cudaFree(d_rho);
-        cudaFree(d_weights);
-        cudaFree(d_Vxc_grid);
-        cudaFree(d_exc);
-        cudaFree(d_Vxc_grad_atom);
-        cudaFree(d_Vxc_grad_grid);
+        XC_DEVICE_CALL(cudaFree(d_rho));
+        XC_DEVICE_CALL(cudaFree(d_weights));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grid));
+        XC_DEVICE_CALL(cudaFree(d_exc));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_atom));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_grid));
 
         return grad;
     }
@@ -3425,6 +3983,7 @@ SharedMatrix RV::compute_gradient() {
         throw PSIEXCEPTION("V: RKS cannot compute VV10 gradient contribution.  Either use the cuEST module or set the dertype=0 as an argument to the gradient function.");
     }
 
+    ensure_workspaces();
 
     // Set Hessian derivative level in properties
     int old_deriv = point_workers_[0]->deriv();
@@ -4043,9 +4602,8 @@ std::shared_ptr<PointFunctions> UV::make_point_worker() const {
 void UV::finalize() { VBase::finalize(); }
 void UV::print_header() const { VBase::print_header(); }
 void UV::compute_V(std::vector<SharedMatrix> ret) {
-    ensure_workspaces();
     // => Validate object <=
-    timer_on("UV: Form V");
+    xc_timing::CoarseScope form_timer("UV: Form V");
     if ((D_AO_.size() != 2) || (ret.size() != 2)) {
         throw PSIEXCEPTION("V: UKS should have two D/V Matrices");
     }
@@ -4054,7 +4612,10 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         throw PSIEXCEPTION("V: UKS cannot compute GRAC corrections.");
     }
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
+        xc_timing::CoarseScope functional_timer;
+        xc_timing::Stages microstages(options_.get_bool("CUEST_XC_TIMING"));
+        microstages.start("UKS setup");
         cuest_common::ensure_cuest_initialized();
 
         if ((d_Cocc_noccs_.size() != 2)) {
@@ -4067,12 +4628,12 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         // AO -> SO at the end.
         const size_t nbf2 = (size_t)nbf_ * (size_t)nbf_;
         double *d_Vxc_a = nullptr;
-        cudaError_t err = cudaMalloc((void**)&d_Vxc_a, nbf2 * sizeof(double));
+        cudaError_t err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_a, nbf2 * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
         double *d_Vxc_b = nullptr;
-        err = cudaMalloc((void**)&d_Vxc_b, nbf2 * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_b, nbf2 * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
@@ -4084,7 +4645,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         };
 
         uint64_t npoints;
-        CHECK_CUEST(cuestQuery(
+        XC_CHECK_CUEST(cuestQuery(
             cuest_handle,
             CUEST_MOLECULARGRID,
             grid_->cuest_grid(),
@@ -4112,13 +4673,14 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         }
     
         // => Compute integration weights <= //
+        microstages.start("UKS integration weights");
         double *d_weights = nullptr;
-        if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
+        if (XC_DEVICE_CALL(cudaMalloc((void**)&d_weights, npoints * sizeof(double))) != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
         cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
-        CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -4126,8 +4688,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             &temporary_workspace_descriptor,
             d_weights
             ));
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCIntegrationWeightCompute(
+        cuestWorkspace_t* temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightCompute(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -4135,18 +4697,13 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             temporary_workspace,
             d_weights
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
 
         // => Compute grid density (and derivatives) <= //
+        microstages.start("UKS grid density");
         cuestXCDensityComputeParameters_t density_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
         cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -4163,11 +4720,11 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 
         double *d_rho_a = nullptr;
         double *d_rho_b = nullptr;
-        err = cudaMalloc((void**)&d_rho_a, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho_a, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
-        err = cudaMalloc((void**)&d_rho_b, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho_b, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
@@ -4177,87 +4734,92 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         // only the first irrep block for a symmetry-adapted Va_/Vb_.
         assert (nbf == nbf_);
 
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            density_compute_parameters,
-            &variable_buffersize_descriptor,
-            &temporary_workspace_descriptor,
-            d_Cocc_noccs_[0],
-            d_Coccs_AO_,
-            d_rho_a
-            ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            density_compute_parameters,
-            &variable_buffersize_descriptor,
-            temporary_workspace,
-            d_Cocc_noccs_[0],
-            d_Coccs_AO_,
-            d_rho_a
-            ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        temporary_workspace = nullptr;
+        double* spin_densities[] = {d_rho_a, d_rho_b};
+        uint64_t occupied_offset = 0;
+        for (size_t spin = 0; spin < 2; ++spin) {
+            const uint64_t nocc = d_Cocc_noccs_[spin];
+            if (nocc == 0) {
+                // cuEST rejects a zero-column coefficient matrix. An empty
+                // spin channel has exactly zero density and all derivatives,
+                // including tau; do not ask the library to collocate it.
+                if (XC_DEVICE_CALL(cudaMemset(spin_densities[spin], 0,
+                                               npoints * ncomponents * sizeof(double))) != cudaSuccess) {
+                    throw PSIEXCEPTION("cudaMemset failed for empty spin density in UV::compute_V");
+                }
+            } else {
+                double* coefficients = d_Coccs_AO_ + occupied_offset;
+                XC_CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
+                    cuest_handle, cuest_xcint_plan_, ansatz_type, density_compute_parameters,
+                    &variable_buffersize_descriptor, &temporary_workspace_descriptor,
+                    nocc, coefficients, spin_densities[spin]));
+                temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+                XC_CHECK_CUEST(cuestXCDensityCompute(
+                    cuest_handle, cuest_xcint_plan_, ansatz_type, density_compute_parameters,
+                    &variable_buffersize_descriptor, temporary_workspace,
+                    nocc, coefficients, spin_densities[spin]));
+                XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+                temporary_workspace = nullptr;
+            }
+            occupied_offset += nocc * nbf;
+        }
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
 
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            density_compute_parameters,
-            &variable_buffersize_descriptor,
-            &temporary_workspace_descriptor,
-            d_Cocc_noccs_[1],
-            d_Coccs_AO_ + d_Cocc_noccs_[0] * nbf,
-            d_rho_b
-            ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            density_compute_parameters,
-            &variable_buffersize_descriptor,
-            temporary_workspace,
-            d_Cocc_noccs_[1],
-            d_Coccs_AO_ + d_Cocc_noccs_[0] * nbf,
-            d_rho_b
-            ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        temporary_workspace = nullptr;
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
-
+        double* d_Vxc_grid_a = nullptr;
+        double* d_Vxc_grid_b = nullptr;
+        std::unique_ptr<double, decltype(&cudaFree)> uploaded_a(nullptr, cudaFree), uploaded_b(nullptr, cudaFree);
+        double Exc = 0.0;
+        double integrated_density_a = 0.0;
+        double integrated_density_b = 0.0;
+        microstages.stop();
+#ifdef USING_Libxc_CUDA
+        if (cuest_xc_workspace_) {
+            functional_timer.start("cuEST XC: CUDA LibXC Functional");
+            microstages.start("UKS device functional");
+            auto& workspace = *cuest_xc_workspace_;
+            workspace.prepare(npoints, ncomponents, 2, false);
+            d_Vxc_grid_a = workspace.take(npoints * ncomponents);
+            d_Vxc_grid_b = workspace.take(npoints * ncomponents);
+            evaluate_cuest_xc_device_polarized(workspace, functional_, npoints, ncomponents, d_rho_a, d_rho_b,
+                                               d_weights, d_Vxc_grid_a, d_Vxc_grid_b, Exc, integrated_density_a,
+                                               integrated_density_b);
+        } else {
+#endif
+        double* p_full_f = nullptr;
+        double* rho_0_a = nullptr;
+        double* rho_0_b = nullptr;
+        functional_timer.start("cuEST XC: Host Functional");
+        microstages.start("UKS density download and transpose");
+        auto h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+        double* p_weights = h_weights->pointer()[0];
+        err = XC_DEVICE_CALL(cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost));
+        if (err != cudaSuccess) throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
         SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
-        err = cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
         SharedMatrix h_rho_a_matrixT = h_rho_a_matrix->transpose();
         SharedMatrix h_rho_b_matrixT = h_rho_b_matrix->transpose();
+        microstages.start("UKS host packing and evaluation");
 
         SharedMatrix h_Vxc_grid_a = std::make_shared<Matrix>("Vxc_grid_a", npoints, ncomponents);
         SharedMatrix h_Vxc_grid_b = std::make_shared<Matrix>("Vxc_grid_b", npoints, ncomponents);
         double* p_Vxc_grid_a = h_Vxc_grid_a->pointer()[0];
         double* p_Vxc_grid_b = h_Vxc_grid_b->pointer()[0];
-        double* d_Vxc_grid_a;
-        double* d_Vxc_grid_b;
         SharedMatrix rho, gamma, tau;
         double* p_rho, *p_gamma, *p_tau;
         SharedMatrix f, f_rho, f_gamma, f_tau;
         double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
         SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
-        double *p_full_f, *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
-        double *rho_0_a, *rho_x_a, *rho_y_a, *rho_z_a, *tau_0_a;
-        double *rho_0_b, *rho_x_b, *rho_y_b, *rho_z_b, *tau_0_b;
+        double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
+        double *rho_x_a, *rho_y_a, *rho_z_a, *tau_0_a;
+        double *rho_x_b, *rho_y_b, *rho_z_b, *tau_0_b;
         switch (ansatz_type) {
             case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
                 rho = std::make_shared<Matrix>("rho", npoints, 2);
@@ -4285,7 +4847,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 p_f_rho = f_rho->pointer()[0];
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -4363,7 +4925,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 p_f_gamma = f_gamma->pointer()[0];
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -4462,7 +5024,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 p_f_tau = f_tau->pointer()[0];
                 #pragma omp parallel num_threads(num_threads_)
                 {
-                    #ifdef _OPENMP  
+                    #ifdef _OPENMP
                     int tid = omp_get_thread_num();
                     uint64_t start_point = work_per_thread[tid];
                     uint64_t end_point = work_per_thread[tid+1];
@@ -4507,99 +5069,104 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 throw PSIEXCEPTION("UV::compute_V: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
-        err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        uploaded_a.reset(d_Vxc_grid_a);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
-        err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
         }
-        err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        uploaded_b.reset(d_Vxc_grid_b);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
 
-        // => Compute the potential matrix from its grid representation <= //
-        cuestXCPotentialComputeParameters_t potential_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
-        CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            potential_compute_parameters,
-            &variable_buffersize_descriptor,
-            &temporary_workspace_descriptor,
-            d_Vxc_grid_a,
-            d_Vxc_a
-            ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCPotentialCompute(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            potential_compute_parameters,
-            &variable_buffersize_descriptor,
-            temporary_workspace,
-            d_Vxc_grid_a,
-            d_Vxc_a
-        ));
-        cuest_common::freeWorkspace(temporary_workspace);
-
-        CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            potential_compute_parameters,
-            &variable_buffersize_descriptor,
-            &temporary_workspace_descriptor,
-            d_Vxc_grid_b,
-            d_Vxc_b
-            ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCPotentialCompute(
-            cuest_handle,
-            cuest_xcint_plan_,
-            ansatz_type,
-            potential_compute_parameters,
-            &variable_buffersize_descriptor,
-            temporary_workspace,
-            d_Vxc_grid_b,
-            d_Vxc_b
-        ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
-
-        cudaFree(d_rho_a);
-        cudaFree(d_rho_b);
-        cudaFree(d_weights);
-        cudaFree(d_Vxc_grid_a);
-        cudaFree(d_Vxc_grid_b);
-        auto Va_AO = std::make_shared<Matrix>("Va AO Temp", nbf_, nbf_);
-        auto Vb_AO = std::make_shared<Matrix>("Vb AO Temp", nbf_, nbf_);
-        err = cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            cudaFree(d_Vxc_a);
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-        err = cudaMemcpy(Vb_AO->get_pointer(0), d_Vxc_b, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            cudaFree(d_Vxc_b);
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-
-        double Exc = 0.0;
-        double integrated_density_a = 0.0;
-        double integrated_density_b = 0.0;
-        for (int point = 0; point < npoints; point++) {
+        for (size_t point = 0; point < npoints; point++) {
             Exc += p_weights[point] * p_full_f[point] * (rho_0_a[point] + rho_0_b[point]);
             integrated_density_a += p_weights[point] * rho_0_a[point];
             integrated_density_b += p_weights[point] * rho_0_b[point];
-        }        
+        }
+#ifdef USING_Libxc_CUDA
+        }
+#endif
+        microstages.stop();
+        functional_timer.stop();
+        // => Compute the potential matrix from its grid representation <= //
+        microstages.start("UKS AO potential integration");
+        cuestXCPotentialComputeParameters_t potential_compute_parameters;
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
+        XC_CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
+            cuest_handle,
+            cuest_xcint_plan_,
+            ansatz_type,
+            potential_compute_parameters,
+            &variable_buffersize_descriptor,
+            &temporary_workspace_descriptor,
+            d_Vxc_grid_a,
+            d_Vxc_a
+            ));
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCPotentialCompute(
+            cuest_handle,
+            cuest_xcint_plan_,
+            ansatz_type,
+            potential_compute_parameters,
+            &variable_buffersize_descriptor,
+            temporary_workspace,
+            d_Vxc_grid_a,
+            d_Vxc_a
+        ));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+
+        XC_CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(
+            cuest_handle,
+            cuest_xcint_plan_,
+            ansatz_type,
+            potential_compute_parameters,
+            &variable_buffersize_descriptor,
+            &temporary_workspace_descriptor,
+            d_Vxc_grid_b,
+            d_Vxc_b
+            ));
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCPotentialCompute(
+            cuest_handle,
+            cuest_xcint_plan_,
+            ansatz_type,
+            potential_compute_parameters,
+            &variable_buffersize_descriptor,
+            temporary_workspace,
+            d_Vxc_grid_b,
+            d_Vxc_b
+        ));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
+
+        XC_DEVICE_CALL(cudaFree(d_rho_a));
+        XC_DEVICE_CALL(cudaFree(d_rho_b));
+        XC_DEVICE_CALL(cudaFree(d_weights));
+        uploaded_a.reset();
+        uploaded_b.reset();
+        auto Va_AO = std::make_shared<Matrix>("Va AO Temp", nbf_, nbf_);
+        auto Vb_AO = std::make_shared<Matrix>("Vb AO Temp", nbf_, nbf_);
+        err = XC_DEVICE_CALL(cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
+        if (err != cudaSuccess) {
+            XC_DEVICE_CALL(cudaFree(d_Vxc_a));
+            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+        }
+        err = XC_DEVICE_CALL(cudaMemcpy(Vb_AO->get_pointer(0), d_Vxc_b, nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
+        if (err != cudaSuccess) {
+            XC_DEVICE_CALL(cudaFree(d_Vxc_b));
+            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+        }
+
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density_a;
         quad_values_["RHO_B"] = integrated_density_b;
@@ -4608,31 +5175,31 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         if (functional_->needs_vv10()) {
         
             cuestNonlocalXCPotentialUKSComputeParameters_t vv10_potential_compute_parameters;
-            CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
+            XC_CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, &vv10_potential_compute_parameters));
 
             double vv10_scale = 1.0;
             double vv10_C = functional_->vv10_c();
             double vv10_b = functional_->vv10_b();
-            cuestParametersConfigure(
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_SCALE,
                 &vv10_scale,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_C,
                 &vv10_C,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, 
                 vv10_potential_compute_parameters,
                 CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS_VV10_B,
                 &vv10_b,
-                sizeof(double));
+                sizeof(double)));
             double Evv10 = 0.0;
-            CHECK_CUEST(cuestNonlocalXCPotentialUKSComputeWorkspaceQuery(
+            XC_CHECK_CUEST(cuestNonlocalXCPotentialUKSComputeWorkspaceQuery(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_potential_compute_parameters,
@@ -4645,8 +5212,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 &Evv10,
                 d_Vxc_a));
 
-            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-            CHECK_CUEST(cuestNonlocalXCPotentialUKSCompute(
+            temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+            XC_CHECK_CUEST(cuestNonlocalXCPotentialUKSCompute(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_potential_compute_parameters,
@@ -4659,12 +5226,12 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
                 &Evv10,
                 d_Vxc_a));
 
-            cuest_common::freeWorkspace(temporary_workspace);
-            CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+            XC_CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCPOTENTIALUKSCOMPUTE_PARAMETERS, vv10_potential_compute_parameters));
 
             // Add the VV10 contribution to Vxc
             auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
-            err = cudaMemcpy(VV10->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
+            err = XC_DEVICE_CALL(cudaMemcpy(VV10->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost));
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
             }
@@ -4673,8 +5240,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             quad_values_["VV10"] = Evv10;
         }
 
-        cudaFree(d_Vxc_a);
-        cudaFree(d_Vxc_b);
+        XC_DEVICE_CALL(cudaFree(d_Vxc_a));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_b));
 
         // Fold the dense AO-basis potentials back into ret[0]/ret[1]'s (possibly
         // symmetry-blocked) SO storage, exactly as the CPU path below does.
@@ -4686,7 +5253,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             ret[1]->copy(Vb_AO);
         }
 
-        timer_off("UV: Form V");
+        microstages.stop();
+        form_timer.stop();
         return;
     }
 #endif
@@ -4718,6 +5286,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 #endif
 
     // => Initialize variables, esp. pointers and matrices <=
+    ensure_workspaces();
     // Thread info
     int rank = 0;
 
@@ -5002,7 +5571,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         outfile->Printf("    <\\vec r\\rho_b>  : <%24.16E,%24.16E,%24.16E>\n\n", quad_values_["RHO_BX"],
                         quad_values_["RHO_BY"], quad_values_["RHO_BZ"]);
     }
-    timer_off("UV: Form V");
+    form_timer.stop();
 }
 std::vector<SharedMatrix> UV::compute_fock_derivatives() {
     throw_if_cuest_unsupported("UKS Fock derivatives (compute_fock_derivatives)");
@@ -5315,10 +5884,25 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
     timer_off("UV: Form Fx");
     return Vx;
 }
+void UV::compute_Vx_factored(const std::vector<SharedMatrix>& left, const std::vector<SharedMatrix>& right,
+                             std::vector<SharedMatrix> ret) {
+#ifdef USING_cuEST
+    if (uses_cuest_xc()) {
+        compute_Vx_cuest(factored_inputs(left, right), ret, VxSpin::UKS);
+        return;
+    }
+#endif
+    compute_Vx(form_factored_densities(left, right), ret);
+}
 void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret) {
+#ifdef USING_cuEST
+    if (uses_cuest_xc()) {
+        compute_Vx_cuest(dense_inputs(Dx), ret, VxSpin::UKS);
+        return;
+    }
+#endif
     throw_if_cuest_unsupported("The UKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
     ensure_workspaces();
-    timer_on("UV: Form Vx");
 
     // => Validate object / inputs <=
     if (D_AO_.size() != 2) {
@@ -5344,6 +5928,8 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
     if (ansatz >= 2) {
         throw PSIEXCEPTION("Vx: UKS does not support rotated V builds for MGGA's");
     }
+    // Only after validation: a throw with the timer on would leave it running.
+    timer_on("UV: Form Vx");
 
     auto old_point_deriv = point_workers_[0]->deriv();
     auto old_func_deriv = functional_->deriv();
@@ -5811,14 +6397,16 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
         }
     }
 
-    // Set the result
+    // Set the result. Each output follows its own input's representation: indexing the
+    // inputs by pair (Dx[i]) here would read the wrong spin/pair in mixed AO/SO batches.
     for (size_t i = 0; i < (Dx.size() / 2); i++) {
-        if (Dx[i]->nirrep() != 1) {
-            ret[2 * i]->apply_symmetry(Vax_AO[i], AO2USO_);
-            ret[2 * i + 1]->apply_symmetry(Vbx_AO[i], AO2USO_);
-        } else {
-            ret[2 * i]->copy(Vax_AO[i]);
-            ret[2 * i + 1]->copy(Vbx_AO[i]);
+        for (size_t s = 0; s < 2; s++) {
+            const auto& V_AO = s == 0 ? Vax_AO[i] : Vbx_AO[i];
+            if (Dx[2 * i + s]->nirrep() != 1) {
+                ret[2 * i + s]->apply_symmetry(V_AO, AO2USO_);
+            } else {
+                ret[2 * i + s]->copy(V_AO);
+            }
         }
     }
 
@@ -5831,14 +6419,13 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
     timer_off("UV: Form Vx");
 }
 SharedMatrix UV::compute_gradient() {
-    ensure_workspaces();
     // => Validation <= //
     if ((D_AO_.size() != 2)) throw PSIEXCEPTION("gradient: UKS should have two D Matrices");
     // Build the target gradient Matrix
     auto natom = primary_->molecule()->natom();
 
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
+    if (use_cuest_xc()) {
         cuest_common::ensure_cuest_initialized();
 
         if ((d_Cocc_noccs_.size() != 2)) {
@@ -5853,7 +6440,7 @@ SharedMatrix UV::compute_gradient() {
         };
 
         uint64_t npoints;
-        CHECK_CUEST(cuestQuery(
+        XC_CHECK_CUEST(cuestQuery(
             cuest_handle,
             CUEST_MOLECULARGRID,
             grid_->cuest_grid(),
@@ -5863,22 +6450,22 @@ SharedMatrix UV::compute_gradient() {
             ));
 
         double *d_Vxc_grad_atom_a = nullptr;
-        cudaError_t err = cudaMalloc((void**)&d_Vxc_grad_atom_a, 3 * natom * sizeof(double));
+        cudaError_t err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_atom_a, 3 * natom * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
         double *d_Vxc_grad_atom_b = nullptr;
-        err = cudaMalloc((void**)&d_Vxc_grad_atom_b, 3 * natom * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_atom_b, 3 * natom * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
         double *d_Vxc_grad_grid_a = nullptr;
-        err = cudaMalloc((void**)&d_Vxc_grad_grid_a, 3 * npoints * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_grid_a, 3 * npoints * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
         double *d_Vxc_grad_grid_b = nullptr;
-        err = cudaMalloc((void**)&d_Vxc_grad_grid_b, 3 * npoints * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grad_grid_b, 3 * npoints * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
@@ -5903,12 +6490,12 @@ SharedMatrix UV::compute_gradient() {
     
         // => Compute integration weights <= //
         double *d_weights = nullptr;
-        if (cudaMalloc((void**)&d_weights, npoints * sizeof(double)) != cudaSuccess) {
+        if (XC_DEVICE_CALL(cudaMalloc((void**)&d_weights, npoints * sizeof(double))) != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
         cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
-        CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -5916,8 +6503,8 @@ SharedMatrix UV::compute_gradient() {
             &temporary_workspace_descriptor,
             d_weights
             ));
-        cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCIntegrationWeightCompute(
+        cuestWorkspace_t* temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCIntegrationWeightCompute(
             cuest_handle,
             cuest_xcint_plan_,
             CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
@@ -5925,18 +6512,18 @@ SharedMatrix UV::compute_gradient() {
             temporary_workspace,
             d_weights
             ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
         double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
         cuestXCAdvancedComputeParametersApproximation_t ansatz_types[3] = {
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA,
             CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -5953,16 +6540,16 @@ SharedMatrix UV::compute_gradient() {
 
         double *d_rho_a = nullptr;
         double *d_rho_b = nullptr;
-        err = cudaMalloc((void**)&d_rho_a, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho_a, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
-        err = cudaMalloc((void**)&d_rho_b, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_rho_b, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
         
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -5973,8 +6560,8 @@ SharedMatrix UV::compute_gradient() {
             d_Coccs_AO_,
             d_rho_a
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDensityCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -5985,11 +6572,11 @@ SharedMatrix UV::compute_gradient() {
             d_Coccs_AO_,
             d_rho_a
             ));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         temporary_workspace = nullptr;
 
         int nbf = primary_->nbf();
-        CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6000,8 +6587,8 @@ SharedMatrix UV::compute_gradient() {
             d_Coccs_AO_ + d_Cocc_noccs_[0] * nbf,
             d_rho_b
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDensityCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDensityCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6012,18 +6599,18 @@ SharedMatrix UV::compute_gradient() {
             d_Coccs_AO_ + d_Cocc_noccs_[0] * nbf,
             d_rho_b
             ));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         temporary_workspace = nullptr;
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
 
         // Copy the density and its derivatives to host, then transpose it for easier access.
         SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
         SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
-        err = cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
@@ -6293,27 +6880,27 @@ SharedMatrix UV::compute_gradient() {
                 throw PSIEXCEPTION("UV::compute_gradient: Invalid ansatz type.");
         }
 
-        err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
-        err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
-        err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
-        err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
 
         // => Compute the potential matrix from its grid representation <= //
         cuestXCDerivativeComputeParameters_t derivative_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, &derivative_compute_parameters));
-        CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, &derivative_compute_parameters));
+        XC_CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6326,8 +6913,8 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_atom_a,
             d_Vxc_grad_grid_a
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDerivativeCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDerivativeCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6340,9 +6927,9 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_atom_a,
             d_Vxc_grad_grid_a
         ));
-        cuest_common::freeWorkspace(temporary_workspace);
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
         
-        CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestXCDerivativeComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6355,8 +6942,8 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_atom_b,
             d_Vxc_grad_grid_b
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCDerivativeCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCDerivativeCompute(
             cuest_handle,
             cuest_xcint_plan_,
             ansatz_type,
@@ -6369,28 +6956,28 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_atom_b,
             d_Vxc_grad_grid_b
         ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, derivative_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCDERIVATIVECOMPUTE_PARAMETERS, derivative_compute_parameters));
 
         for (int point = 0; point < npoints; point++) {
             p_full_f[point] *= (rho_0_a[point] + rho_0_b[point]);
         }
         double *d_exc = nullptr;
-        err = cudaMalloc((void**)&d_exc, npoints * sizeof(double));
+        err = XC_DEVICE_CALL(cudaMalloc((void**)&d_exc, npoints * sizeof(double)));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMalloc failed in UV::compute_gradient");
         }
-        err = cudaMemcpy(d_exc, p_full_f, npoints * sizeof(double), cudaMemcpyHostToDevice);
+        err = XC_DEVICE_CALL(cudaMemcpy(d_exc, p_full_f, npoints * sizeof(double), cudaMemcpyHostToDevice));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
-        err = cudaMemcpy(grad->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(grad->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
 
         SharedMatrix grad_tmp = grad->clone();
-        err = cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_b, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+        err = XC_DEVICE_CALL(cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_b, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
         if (err != cudaSuccess) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
         }
@@ -6409,8 +6996,8 @@ SharedMatrix UV::compute_gradient() {
             );
 
         cuestXCGridDerivativeComputeParameters_t grid_derivative_compute_parameters;
-        CHECK_CUEST(cuestParametersCreate(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, &grid_derivative_compute_parameters));
-        CHECK_CUEST(cuestXCGridDerivativeComputeWorkspaceQuery(
+        XC_CHECK_CUEST(cuestParametersCreate(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, &grid_derivative_compute_parameters));
+        XC_CHECK_CUEST(cuestXCGridDerivativeComputeWorkspaceQuery(
             cuest_handle,
             cuest_xcint_plan_,
             grid_derivative_compute_parameters,
@@ -6419,8 +7006,8 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_grid_a,
             d_Vxc_grad_atom_a
             ));
-        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-        CHECK_CUEST(cuestXCGridDerivativeCompute(
+        temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+        XC_CHECK_CUEST(cuestXCGridDerivativeCompute(
             cuest_handle,
             cuest_xcint_plan_,
             grid_derivative_compute_parameters,
@@ -6429,10 +7016,10 @@ SharedMatrix UV::compute_gradient() {
             d_Vxc_grad_grid_a,
             d_Vxc_grad_atom_a
             ));
-        cuest_common::freeWorkspace(temporary_workspace);
-        CHECK_CUEST(cuestParametersDestroy(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, grid_derivative_compute_parameters));
+        XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+        XC_CHECK_CUEST(cuestParametersDestroy(CUEST_XCGRIDDERIVATIVECOMPUTE_PARAMETERS, grid_derivative_compute_parameters));
 
-        cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+        XC_DEVICE_CALL(cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
         grad->add(grad_tmp);
 
         if (functional_->needs_vv10()) {
@@ -6442,30 +7029,30 @@ SharedMatrix UV::compute_gradient() {
             }
         
             cuestNonlocalXCDerivativeUKSComputeParameters_t vv10_derivative_compute_parameters;
-            CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, &vv10_derivative_compute_parameters));
+            XC_CHECK_CUEST(cuestParametersCreate(CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, &vv10_derivative_compute_parameters));
 
             double vv10_scale = 1.0;
             double vv10_C = functional_->vv10_c();
             double vv10_b = functional_->vv10_b();
-            cuestParametersConfigure(
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS_VV10_SCALE,
                 &vv10_scale,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS_VV10_C,
                 &vv10_C,
-                sizeof(double));
-            cuestParametersConfigure(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestParametersConfigure(
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, 
                 vv10_derivative_compute_parameters,
                 CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS_VV10_B,
                 &vv10_b,
-                sizeof(double));
-            CHECK_CUEST(cuestNonlocalXCDerivativeUKSComputeWorkspaceQuery(
+                sizeof(double)));
+            XC_CHECK_CUEST(cuestNonlocalXCDerivativeUKSComputeWorkspaceQuery(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_derivative_compute_parameters,
@@ -6477,8 +7064,8 @@ SharedMatrix UV::compute_gradient() {
                 d_Coccs_AO_ + nbf_ * d_Cocc_noccs_[0],
                 d_Vxc_grad_atom_a));
 
-            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
-            CHECK_CUEST(cuestNonlocalXCDerivativeUKSCompute(
+            temporary_workspace = XC_DEVICE_CALL(cuest_common::allocateWorkspace(&temporary_workspace_descriptor));
+            XC_CHECK_CUEST(cuestNonlocalXCDerivativeUKSCompute(
                 cuest_handle,
                 cuest_vv10_xcint_plan_,
                 vv10_derivative_compute_parameters,
@@ -6490,27 +7077,27 @@ SharedMatrix UV::compute_gradient() {
                 d_Coccs_AO_ + nbf_ * d_Cocc_noccs_[0],
                 d_Vxc_grad_atom_a));
 
-            cuest_common::freeWorkspace(temporary_workspace);
-            CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, vv10_derivative_compute_parameters));
+            XC_DEVICE_CALL(cuest_common::freeWorkspace(temporary_workspace));
+            XC_CHECK_CUEST(cuestParametersDestroy(CUEST_NONLOCALXCDERIVATIVEUKSCOMPUTE_PARAMETERS, vv10_derivative_compute_parameters));
 
             // Add the VV10 contribution to the Vxc gradient
-            err = cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
+            err = XC_DEVICE_CALL(cudaMemcpy(grad_tmp->get_pointer(0), d_Vxc_grad_atom_a, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost));
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_gradient");
             }
             grad->add(grad_tmp);
         }
 
-        cudaFree(d_rho_a);
-        cudaFree(d_rho_b);
-        cudaFree(d_weights);
-        cudaFree(d_Vxc_grid_a);
-        cudaFree(d_Vxc_grid_b);
-        cudaFree(d_exc);
-        cudaFree(d_Vxc_grad_atom_a);
-        cudaFree(d_Vxc_grad_atom_b);
-        cudaFree(d_Vxc_grad_grid_a);
-        cudaFree(d_Vxc_grad_grid_b);
+        XC_DEVICE_CALL(cudaFree(d_rho_a));
+        XC_DEVICE_CALL(cudaFree(d_rho_b));
+        XC_DEVICE_CALL(cudaFree(d_weights));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grid_a));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grid_b));
+        XC_DEVICE_CALL(cudaFree(d_exc));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_atom_a));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_atom_b));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_grid_a));
+        XC_DEVICE_CALL(cudaFree(d_Vxc_grad_grid_b));
 
         return grad;
     }
@@ -6519,6 +7106,8 @@ SharedMatrix UV::compute_gradient() {
     if (functional_->needs_vv10()) {
         throw PSIEXCEPTION("V: UKS cannot compute VV10 gradient contribution.  Either use the cuEST module or set the dertype=0 as an argument to the gradient function.");
     }
+
+    ensure_workspaces();
 
     // => Setup <= //
 

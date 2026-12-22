@@ -77,7 +77,9 @@ if(TARGET cuEST::cuEST)
   target_sources(core
     PRIVATE
       cuest_runtime.cc
+      export_sapt_cuda.cc
     )
+  set_source_files_properties(export_sapt_cuda.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 get_property(psi4_binmodules GLOBAL PROPERTY LINKBINLIST)
