@@ -3,6 +3,7 @@
 python bench_cuest_scaling.py --check-gpus 2                   # allocation preflight
 python bench_cuest_scaling.py --gpus 0 --waters 8                 # CPU only
 python bench_cuest_scaling.py --gpus 1 2 --waters 8 24         # within one allocation
+python bench_cuest_scaling.py --c60 --gpus 1 2 --cpus 8 --calls 62 # 64 calls with warmups
 python bench_cuest_scaling.py --report                          # regenerate from samples
 
 Use a fresh Python process and fixed physical cores per configuration. The GPU
@@ -11,7 +12,9 @@ runs require distinct CUDA PCI addresses. Never count simulated slots as GPUs.
 import argparse
 import csv
 import ctypes
+import itertools
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -36,6 +39,25 @@ def water_box(count):
     for i in range(count):
         x, y, z = 3.2 * (i % 2), 3.2 * ((i // 2) % 2), 3.2 * (i // 4)
         lines.extend([f"O {x} {y} {z}", f"H {x} {y + .78} {z + .6}", f"H {x} {y - .78} {z + .6}"])
+    return "\n".join(lines)
+
+
+def fullerene():
+    """Truncate the twelve vertices of an icosahedron, using two C-C bond lengths in angstrom."""
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    vertices = []
+    for sign in (-1, 1):
+        for other in (-1, 1):
+            v = (0.0, sign, other * phi)
+            vertices.extend(v[i:] + v[:i] for i in range(3))
+    # Each directed edge contributes a carbon. The cut forms pentagons
+    # with 1.45 A edges and leaves 1.40 A between adjacent hexagons.
+    lines = ["0 1", "symmetry c1", "no_com", "no_reorient", "units angstrom"]
+    for v in vertices:
+        for w in vertices:
+            if math.isclose(math.dist(v, w), 2.0):
+                xyz = [(2.85 * a + 1.45 * b) / 2 for a, b in zip(v, w)]
+                lines.append("C " + " ".join(f"{x:.14f}" for x in xyz))
     return "\n".join(lines)
 
 
@@ -96,20 +118,21 @@ def measure(args):
     import psi4
 
     core = psi4.core
-    tag = f"w{waters}-g{gpus}-c{cpus}"
+    system = "C60" if args.c60 else f"w{waters}"
+    tag = f"{system}-g{gpus}-c{cpus}"
     core.set_output_file(tag + ".out", False)
     psi4.set_memory("6 GB")
     psi4.set_num_threads(cpus)
     if core.get_num_threads() != cpus:
         raise RuntimeError("Unexpected Psi4 thread count")
-    mol = psi4.geometry(water_box(waters))
+    mol = psi4.geometry(fullerene() if args.c60 else water_box(waters))
     psi4.set_options(dict(basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit", scf_type="df",
                           use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
                           e_convergence=1.e-10, d_convergence=1.e-9, save_jk=True, guess="sad",
                           dft_radial_points=50, dft_spherical_points=194))
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")
-    meta = dict(waters=waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
+    meta = dict(system=system, waters=None if args.c60 else waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
                 host=platform.node(), job=os.getenv("SLURM_JOB_ID"), core=core.__file__,
                 psi4=psi4.__version__, pin=os.getenv("MG_PIN"))
     print(json.dumps(meta), flush=True)
@@ -141,9 +164,11 @@ def measure(args):
             dispatch(expected)
             if i == 0:
                 extra["first_s"] = elapsed
+            elif i == 1:
+                extra["second_s"] = elapsed
             if i >= 2:
                 samples.append(elapsed)
-        path = Path(f"reference-w{waters}-{label}.npy")
+        path = Path(f"reference-{system}-{label}.npy")
         value = np.asarray(output())
         if not np.isfinite(value).all() or np.max(abs(value)) == 0:
             raise ValueError(f"Bad output for {label}")
@@ -152,7 +177,7 @@ def measure(args):
         error = float(np.max(np.abs(value - np.load(path))))
         if error > 1.e-10:
             raise ValueError(f"{label} max absolute error {error}")
-        save(label, samples, max_abs=error, workers=expected, **extra)
+        save(label, samples, max_abs=error, workers=expected, nbf=nbf, nocc=coeff.shape[1], **extra)
 
     for method in ("hf", "b3lyp"):
         samples, iterations, energies = [], [], []
@@ -171,7 +196,7 @@ def measure(args):
                 energies.append(energy)
             if i == args.repeats and method == "b3lyp":
                 basis = wfn.basisset()
-                coeff_path = Path(f"occupied-w{waters}.npy")
+                coeff_path = Path(f"occupied-{system}.npy")
                 if not coeff_path.exists():
                     np.save(coeff_path, wfn.Ca_subset("AO", "OCC").np)
                 coeff = np.load(coeff_path)
@@ -229,11 +254,16 @@ def measure(args):
     core.clean()
 
 
+def cumulative(row):
+    calls = [row["first_s"], row["second_s"], *row["seconds"]]
+    return list(itertools.accumulate(calls, initial=row["setup_s"]))[1:]
+
+
 def report():
     rows = {}
     for line in Path("samples.jsonl").read_text().splitlines():
         r = json.loads(line)
-        key = (r["waters"], r["operation"], r["gpus"], r["cpus"])
+        key = (r.get("system", f"w{r['waters']}"), r["operation"], r["gpus"], r["cpus"])
         if key in rows:
             raise ValueError(f"Duplicate configuration {key}")
         rows[key] = r
@@ -253,9 +283,9 @@ def report():
         return statistics.median(r["seconds"])
 
     data = []
-    for (waters, op, g, c), row in sorted(rows.items()):
+    for (system, op, g, c), row in sorted(rows.items()):
         elapsed = median(row)
-        prefix = (waters, op)
+        prefix = (system, op)
         # A core per worker is required. Use the smallest tested CPU allocation
         # for this GPU count as the CPU scaling reference.
         base_c = min(k[3] for k in rows if k[:3] == (*prefix, g))
@@ -272,7 +302,21 @@ def report():
         gpu_speedup = median(base) / elapsed
         paired = rows.get((*prefix, 1, c // g)) if g and c % g == 0 else None
         paired_speedup = median(paired) / elapsed if paired else None
-        data.append(dict(waters=waters, operation=op, gpus=g, cores=c, workers=row.get("workers", ""),
+        inclusive = {}
+        if "second_s" in row:
+            # Compare equal amounts of work, including both warmups. Record
+            # the first call after which the lead held through the end.
+            one, many = cumulative(base), cumulative(row)
+            if len(one) != len(many):
+                raise ValueError("Different build counts")
+            last_loss = max((i for i, (a, b) in enumerate(zip(one, many), 1) if b >= a), default=0)
+            lead = last_loss + 1 if last_loss < len(one) else None
+            inclusive = dict(setup_s=row["setup_s"], first_s=row["first_s"], calls=len(many),
+                             inclusive_s=many[-1], inclusive_speedup=one[-1] / many[-1],
+                             inclusive_eff_pct=100 * one[-1] / many[-1] / g if g else "",
+                             sustained_lead_from=lead if g > 1 and lead else "")
+        label = "C60" if system == "C60" else f"{row['waters']} water" + ("s" if row["waters"] != 1 else "")
+        data.append(dict(system=label, waters=row["waters"], operation=op, gpus=g, cores=c, workers=row.get("workers", ""),
                          samples=len(row["seconds"]), median_s=elapsed,
                          mad_s=statistics.median(abs(t - elapsed) for t in row["seconds"]),
                          iterations="/".join(map(str, row.get("iterations", []))),
@@ -280,9 +324,9 @@ def report():
                          gpu_speedup=gpu_speedup if g else "", gpu_eff_pct=100 * gpu_speedup / g if g else "",
                          cpu_baseline=base_c, cpu_speedup=cpu_speedup, cpu_eff_pct=100 * cpu_speedup * base_c / c,
                          paired_speedup=paired_speedup or "",
-                         paired_eff_pct=100 * paired_speedup / g if paired else ""))
+                         paired_eff_pct=100 * paired_speedup / g if paired else "", **inclusive))
     with open("scaling.csv", "w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=list(data[0]))
+        writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for d in data for k in d)))
         writer.writeheader()
         writer.writerows(data)
 
@@ -296,19 +340,36 @@ def report():
               "Paired scaling increases GPUs and cores in the same proportion from one GPU. "
               "Efficiencies use the allocated resource ratio, including idle devices. "
               "The CSV includes median absolute deviations and parity checks.\n", file=out)
-        print("| Waters | Operation | GPUs | Cores | Time | Iterations | GPU × | GPU % | CPU base | CPU × | CPU % | Paired × | Paired % |",
+        print("| System | Operation | GPUs | Cores | Time | Iterations | GPU × | GPU % | CPU base | CPU × | CPU % | Paired × | Paired % |",
               file=out)
         print("|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|", file=out)
         for d in data:
-            print(f"| {d['waters']} | {d['operation']} | {d['gpus']} | {d['cores']} | {d['median_s']:.5f} | "
+            print(f"| {d['system']} | {d['operation']} | {d['gpus']} | {d['cores']} | {d['median_s']:.5f} | "
                   f"{d['iterations']} | {fmt(d['gpu_speedup'])} | {fmt(d['gpu_eff_pct'])} | "
                   f"{d['cpu_baseline']} | {fmt(d['cpu_speedup'])} | {fmt(d['cpu_eff_pct'])} | "
                   f"{fmt(d['paired_speedup'])} | {fmt(d['paired_eff_pct'])} |", file=out)
 
+        if any("inclusive_s" in d for d in data):
+            print("\n## Fixed-density throughput including setup and both warmups\n", file=out)
+            print("The lead column gives the first call from which cumulative time stayed below the one-GPU "
+                  "time through the final call. The SCF times above include independent setup and convergence.\n",
+                  file=out)
+            print("| System | Operation | GPUs | Cores | Setup (s) | Calls | Total (s) | Speedup | Efficiency | Lead from |",
+                  file=out)
+            print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|", file=out)
+            for d in data:
+                if "inclusive_s" not in d:
+                    continue
+                print(f"| {d['system']} | {d['operation']} | {d['gpus']} | {d['cores']} | {d['setup_s']:.4f} | "
+                      f"{d['calls']} | {d['inclusive_s']:.4f} | {d['inclusive_speedup']:.3f} | "
+                      f"{fmt(d['inclusive_eff_pct'])} | {d['sustained_lead_from'] or '—'} |", file=out)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--waters", nargs="+", type=int, default=[8])
+    system = parser.add_mutually_exclusive_group()
+    system.add_argument("--waters", nargs="+", type=int, default=[8])
+    system.add_argument("--c60", action="store_true", help="Compact C60 cage in place of the water array")
     parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2])
     parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=3)
@@ -337,7 +398,7 @@ def main():
         parser.error("Use 0 for CPU only or include a one-GPU baseline and at least one atom per GPU")
     if max(args.gpus) > max(args.cpus):
         parser.error("Include enough physical cores for the largest requested GPU count")
-    if Path("samples.jsonl").exists() or list(Path(".").glob("occupied-w*.npy")):
+    if any(list(Path(".").glob(p)) for p in ("samples.jsonl", "occupied-*.npy", "reference-*.npy")):
         parser.error("Run in a fresh directory")
     for waters in sorted(set(args.waters)):
         for gpus in sorted(set(args.gpus)):
