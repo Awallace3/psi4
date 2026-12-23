@@ -168,3 +168,17 @@ def test_atoms_do_not_share_parsed_shells():
         assert len({id(lst) for lst in per_label}) == 3
         assert len({id(sh) for sh in shells}) == len(shells)
         assert len({id(sh.PYexp) for sh in shells}) == len(shells)
+
+
+def test_atomlist_shares_equivalent_atoms():
+    mol = psi4.geometry("0 2\nO 0 0 0\nH1 0 0 1\nH2 0 1 0\nO 0 0 5\nH1 0 0 6\nsymmetry c1\nno_reorient\nno_com")
+
+    def spec(mol, role):
+        mol.set_basis_all_atoms("sto-3g", role=role)
+        mol.set_basis_by_label("H2", "cc-pvdz", role=role)
+        return {}
+
+    basis = qcdb.BasisSet.pyconstruct(mol.to_dict(), "BASIS", spec, return_atomlist=True)
+    assert [b.nbf() for b in basis] == [5, 1, 5, 5, 1]
+    assert basis[0] is basis[3] and basis[1] is basis[4]
+    assert basis[1] is not basis[2]

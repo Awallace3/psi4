@@ -654,7 +654,9 @@ class BasisSet(object):
             Only used when building fitting bases. Like `target` only supplies
             the definitions for the orbital basis.
         return_atomlist : bool, optional
-            Build one-atom basis sets (for SAD) rather than one whole-Mol basis set
+            Build one-atom basis sets (for SAD) rather than one whole-Mol basis set.
+            The list has one entry per atom. Atoms with the same label and basis
+            share an entry, which is centered on the first of them.
         return_dict : bool, optional
             Additionally return the dictionary representation of built BasisSet
 
@@ -734,8 +736,12 @@ class BasisSet(object):
         if return_atomlist:
             if return_dict:
                 atom_basis_list = []
+                built = {}
                 for atbs in bs:
-                    bsdict = {}
+                    if id(atbs) in built:
+                        atom_basis_list.append(built[id(atbs)])
+                        continue
+                    bsdict = built[id(atbs)] = {}
                     bsdict['message'] = text
                     bsdict['key'] = key
                     bsdict['name'] = callby.upper()
@@ -935,20 +941,18 @@ class BasisSet(object):
                     parse_key = (index, entry)
                     if parse_key not in parsed_entries:
                         parsed_entries[parse_key] = parser.parse(entry, lines)
-                    shells, msg, ecp_shells, ecp_msg, ecp_ncore = copy.deepcopy(parsed_entries[parse_key])
+                    shells, msg, ecp_shells, ecp_msg, ecp_ncore = parsed_entries[parse_key]
                     if shells is None:
                         continue
 
                     # Found!
-                    # -- Post-process
-                    if postfunc:
-                        shells = postfunc(shells)
-                        fmsg = 'func {}'.format(postfunc.__name__)
-                    else:
-                        fmsg = ''
-                    # -- Assign to Molecule
-                    atom_basis_shell[label][bastitle] = shells
-                    ecp_atom_basis_shell[label][bastitle] = ecp_shells
+                    fmsg = f'func {postfunc.__name__}' if postfunc else ''
+                    # -- Assign to Molecule. Atoms with the same label share their shells.
+                    if bastitle not in atom_basis_shell[label]:
+                        shells = copy.deepcopy(shells)
+                        # -- Post-process
+                        atom_basis_shell[label][bastitle] = postfunc(shells) if postfunc else shells
+                        ecp_atom_basis_shell[label][bastitle] = copy.deepcopy(ecp_shells)
                     if key == 'BASIS':
                         ecp_atom_basis_ncore[label] = ecp_ncore
                     mol.set_basis_by_number(at, bastitle, role=key)
@@ -993,21 +997,21 @@ class BasisSet(object):
             ecpbasisset = BasisSet(key, mol, ecp_atom_basis_shell, True)
             ecpbasisset.ecp_coreinfo = ecp_atom_basis_ncore
 
-        # Construct all the one-atom BasisSet-s for mol's CoordEntry-s
+        # Construct the one-atom BasisSet-s for mol's CoordEntry-s
         atom_basis_list = []
-        # Atoms with the same label and basis share their shells, and the hash covers nothing else.
-        hashes = {}
+        # Atoms with the same label and basis have the same shells, so one BasisSet and hash serve them all.
+        unique = {}
         for at in range(mol.natom()):
             atom = mol.atom_entry(at)
             shells_key = (atom.label(), atom.basisset(key))
-            if return_atomlist or shells_key not in hashes:
+            if shells_key not in unique:
                 oneatombasis = BasisSet(basisset, at)
-            if shells_key not in hashes:
-                hashes[shells_key] = hashlib.sha1(
-                    oneatombasis.print_detail(numbersonly=True).encode('utf-8')).hexdigest()
-            oneatombasishash = hashes[shells_key]
+                oneatombasishash = hashlib.sha1(oneatombasis.print_detail(numbersonly=True).encode('utf-8')).hexdigest()
+                if return_atomlist:
+                    oneatombasis.molecule.set_shell_by_number(0, oneatombasishash, role=key)
+                unique[shells_key] = oneatombasis, oneatombasishash
+            oneatombasis, oneatombasishash = unique[shells_key]
             if return_atomlist:
-                oneatombasis.molecule.set_shell_by_number(0, oneatombasishash, role=key)
                 atom_basis_list.append(oneatombasis)
             mol.set_shell_by_number(at, oneatombasishash, role=key)
 
