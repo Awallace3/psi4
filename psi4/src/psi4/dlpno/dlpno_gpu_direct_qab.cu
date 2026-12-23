@@ -1215,10 +1215,10 @@ void DlpnoDirectQabStreamer::stream_tiles(
                                         : (64ULL << 20);
             if (cuest_common::device_memory(&free_b, &total_b)) {
                 const size_t live_slab_cap =
-                    (free_b + impl_->d_R_slab.bytes() + impl_->d_Jhalf_sub.bytes()) / 2;
+                    (free_b + impl_->d_R_slab.bytes() + impl_->d_Jhalf_sub.bytes()) / 3;
                 avail_for_slab = std::min(avail_for_slab, std::max<size_t>(live_slab_cap, per_q_slab_bytes));
             }
-            const size_t target_slab_bytes = std::min<size_t>(2ULL << 30, avail_for_slab);
+            const size_t target_slab_bytes = std::min<size_t>(1ULL << 30, avail_for_slab);
             int max_q_slab = static_cast<int>(
                 std::max<size_t>(1ULL, std::min<size_t>(2048ULL, target_slab_bytes / std::max<size_t>(1ULL, per_q_slab_bytes))));
             if (cap_mb > 0 && cap_mb <= 4096 && plan.naux >= 128) {
@@ -1327,6 +1327,14 @@ void DlpnoDirectQabStreamer::stream_tiles(
                 }
             }
             flush_q_slab();
+
+            // Release transient slab buffers (and d_B_batch on the last tile of this super-call)
+            // before on_tile_end(t) so finalization kernels get full transient VRAM headroom.
+            impl_->d_R_slab.reset();
+            impl_->d_Jhalf_sub.reset();
+            if (k + 1 == batch_indices.size()) {
+                impl_->d_B_batch.reset();
+            }
 
             auto tcb_end = clock::now();
             if (on_tile_end) on_tile_end(t);

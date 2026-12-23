@@ -5186,10 +5186,11 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
             env_max_sb = std::atoi(env_sb);
         }
 
-        const size_t direct_streamer_transient = std::max<size_t>(64ULL << 20, (rem_work * 55) / 100);
+        const size_t direct_streamer_transient = std::max<size_t>(64ULL << 20, (rem_work * 40) / 100);
         const size_t direct_streamer_budget = direct_streamer_transient + streamer_res_bytes;
         const size_t direct_active_budget = std::max<size_t>(32ULL << 20, (rem_work * 25) / 100);
-        const size_t direct_scratch_budget = std::max<size_t>(16ULL << 20, std::min<size_t>(2048ULL << 20, (rem_work * 20) / 100));
+        const size_t direct_scratch_budget =
+            std::max<size_t>(16ULL << 20, std::min<size_t>(512ULL << 20, (rem_work * 12) / 100));
 
         const DirectQabTilePlan plan = streamer.build_tile_plan(0, direct_streamer_budget);
         const int n_tiles = static_cast<int>(plan.tiles.size());
@@ -5910,6 +5911,15 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                     bpos = bend;
                 }
+                // Release phase-exclusive Cholesky/projection scratch before Q-slab streaming.
+                d_L_chunk.reset();
+                d_M_stack_chunk.reset();
+                d_S_stack_chunk.reset();
+                d_proj_tmp.reset();
+                d_qo_one.reset();
+                d_Yv_one.reset();
+                d_J_eig_op.reset();
+                d_eig_tmp.reset();
                 t_chol_s += secs_since(tbeg0);
             };
 
@@ -6054,8 +6064,24 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                 std::vector<DirectAtomSubGroup> atom_groups;
                 atom_groups.reserve(static_cast<size_t>(n_sa) * 2);
 
-                const size_t max_per_q_bytes = std::max<size_t>(4ULL << 20, direct_scratch_budget / 4);
-                const size_t max_x_bytes = std::max<size_t>(2ULL << 20, direct_scratch_budget / 8);
+                size_t wave_budget = direct_scratch_budget;
+                {
+                    size_t live_free_b = 0, live_tot_b = 0;
+                    if (cuest_common::device_memory(&live_free_b, &live_tot_b)) {
+                        const size_t wave_held =
+                            (d_X_U_stack.capacity() + d_X_V_stack.capacity() + d_R_diag.capacity() +
+                             d_R_up.capacity() + d_Y_diag.capacity() + d_Y_up.capacity() +
+                             d_dQ_vv.capacity() + d_M_up.capacity() + d_zv_nc.capacity()) *
+                            sizeof(double);
+                        const size_t wave_headroom = std::min<size_t>(512ULL << 20, live_tot_b / 16);
+                        const size_t avail_wave = (live_free_b + wave_held > wave_headroom)
+                                                      ? (live_free_b + wave_held - wave_headroom)
+                                                      : (32ULL << 20);
+                        wave_budget = std::max<size_t>(16ULL << 20, std::min(direct_scratch_budget, (avail_wave * 3) / 4));
+                    }
+                }
+                const size_t max_per_q_bytes = std::max<size_t>(4ULL << 20, wave_budget / 4);
+                const size_t max_x_bytes = std::max<size_t>(2ULL << 20, wave_budget / 8);
 
                 auto next_mark = [&]() -> int {
                     if (pao_mark_tag >= 2000000000) {
@@ -6237,10 +6263,10 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         const size_t x_b = G.x_el * sizeof(double);
                         const size_t pq_b = std::max<size_t>(1, G.per_q_el * sizeof(double));
                         if (!w_slices.empty()) {
-                            if (used_b + x_b + pq_b > direct_scratch_budget) break;
+                            if (used_b + x_b + pq_b > wave_budget) break;
                             if (w_slices.size() >= 32768 || tot_members + G.s_list.size() > 32768) break;
                         }
-                        const size_t avail_b = (direct_scratch_budget > used_b + x_b) ? (direct_scratch_budget - used_b - x_b) : 0;
+                        const size_t avail_b = (wave_budget > used_b + x_b) ? (wave_budget - used_b - x_b) : 0;
                         const int take = static_cast<int>(std::min<size_t>(
                             static_cast<size_t>(std::min(rq, 256)),
                             std::max<size_t>(1, avail_b / pq_b)));
@@ -6267,6 +6293,31 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         max_qb = std::max(max_qb, take);
                         G.q_cur += take;
                         if (take < rq) break;
+                    }
+
+                    // If any wave buffer must grow, release all 9 first so high-watermarks from
+                    // prior differently-shaped waves never stack above wave_budget.
+                    const bool need_wave_realloc =
+                        (std::max<size_t>(1, w_xU) > d_X_U_stack.capacity()) ||
+                        (w_xV > d_X_V_stack.capacity()) ||
+                        (std::max<size_t>(1, w_rdiag) > d_R_diag.capacity()) ||
+                        (w_rup > d_R_up.capacity()) ||
+                        (std::max<size_t>(1, w_ydiag) > d_Y_diag.capacity()) ||
+                        (w_yup > d_Y_up.capacity()) ||
+                        (std::max<size_t>(1, w_dqvv) > d_dQ_vv.capacity()) ||
+                        (w_mup > d_M_up.capacity()) ||
+                        (w_zv_nc > d_zv_nc.capacity());
+                    if (need_wave_realloc) {
+                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                        d_X_U_stack.reset();
+                        d_X_V_stack.reset();
+                        d_R_diag.reset();
+                        d_R_up.reset();
+                        d_Y_diag.reset();
+                        d_Y_up.reset();
+                        d_dQ_vv.reset();
+                        d_M_up.reset();
+                        d_zv_nc.reset();
                     }
 
                     // Ensure ALL wave buffers BEFORE forming any device pointers into them!
@@ -6544,11 +6595,35 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
 
             // ---- Callback 3: on_tile_end(t) — Batched Eq. 109a/b + W/V/T + (T0) Energy + Cohort Release ----
             auto on_tile_end = [&](int t) {
+                // Always release Q-slab wave scratch before finalization or the next tile's cuEST call.
+                d_X_U_stack.reset();
+                d_X_V_stack.reset();
+                d_R_diag.reset();
+                d_R_up.reset();
+                d_Y_diag.reset();
+                d_Y_up.reset();
+                d_dQ_vv.reset();
+                d_M_up.reset();
+                d_zv_nc.reset();
+
                 const auto& done_s = sb_end_t[t];
                 if (done_s.empty()) return;
                 auto tend0 = clock::now();
 
-                const size_t kw_budget = std::max<size_t>(16ULL << 20, direct_scratch_budget);
+                size_t kw_budget = std::max<size_t>(16ULL << 20, direct_scratch_budget);
+                {
+                    size_t live_free_b = 0, live_tot_b = 0;
+                    if (cuest_common::device_memory(&live_free_b, &live_tot_b)) {
+                        const size_t kw_held =
+                            (d_Wperms.capacity() + (!keep_iter_on_gpu ? (d_W_ijk.capacity() + d_V_ijk.capacity() + d_T_ijk.capacity()) : 0ULL)) *
+                            sizeof(double);
+                        const size_t kw_headroom = std::min<size_t>(512ULL << 20, live_tot_b / 16);
+                        const size_t avail_kw = (live_free_b + kw_held > kw_headroom)
+                                                    ? (live_free_b + kw_held - kw_headroom)
+                                                    : (32ULL << 20);
+                        kw_budget = std::max<size_t>(16ULL << 20, std::min(kw_budget, (avail_kw * 3) / 4));
+                    }
+                }
                 const size_t n_wvt_bufs = args.save_memory ? 3 : 2;
                 const int n_done = static_cast<int>(done_s.size());
                 int v0 = 0;
@@ -6753,10 +6828,16 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     v0 = v1;
                 }
 
-                // Sync stream so all kernels reading cohort buffers complete before freeing cohorts ending at t.
+                // Sync stream so all kernels reading cohort buffers complete before freeing cohorts & W/V/T scratch.
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 for (int cid : cohorts_end_at[t]) {
                     cohorts[cid].d_buf.reset();
+                }
+                d_Wperms.reset();
+                if (!keep_iter_on_gpu) {
+                    d_W_ijk.reset();
+                    d_V_ijk.reset();
+                    d_T_ijk.reset();
                 }
                 t_wvt_s += secs_since(tend0);
             };
