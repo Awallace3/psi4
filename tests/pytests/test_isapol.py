@@ -204,6 +204,75 @@ def test_grid_integrates_atomic_gaussians(h2o):
 # ---------------------------------------------------------------------------
 
 
+def _casimir_reference():
+    """{(omega0, n_freq): {k: (omega, tm1sq, weight)}} from the committed fixture."""
+    ref = {}
+    for line in (DATA / "camcasp_casimir_freq.dat").read_text().splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        omega0, n_freq, k, omega, tm1sq, weight = line.split()
+        ref.setdefault((float(omega0), int(n_freq)), {})[int(k)] = (
+            float(omega),
+            float(tm1sq),
+            float(weight),
+        )
+    return ref
+
+
+CASIMIR_REF = _casimir_reference()
+
+
+@pytest.mark.parametrize("key", sorted(CASIMIR_REF))
+def test_casimir_grid_bit_identical(key):
+    """Every frequency, Jacobian and weight matches CamCASP's `frequencies` exactly.
+
+    The quadrature is 6 lines of arithmetic over a literal table, so there is no
+    excuse for anything less than bit parity here, and getting it means downstream
+    C_n differences can never be blamed on the frequency grid.
+    """
+    omega0, n_freq = key
+    grid = psi4.core.CasimirGrid(n_freq, omega0)
+
+    assert grid.n_freq() == n_freq
+    assert grid.omega0() == omega0
+
+    for k, (omega, tm1sq, weight) in CASIMIR_REF[key].items():
+        assert _ulps(grid.omega(k), omega) == 0, f"omega({k})"
+        assert _ulps(grid.tm1sq(k), tm1sq) == 0, f"tm1sq({k})"
+        assert _ulps(grid.weight(k), weight) == 0, f"weight({k})"
+
+
+def test_casimir_grid_static_point():
+    """Index 0 is the static point: zero frequency, and outside the quadrature."""
+    grid = psi4.core.CasimirGrid(10)
+    assert grid.omega(0) == 0.0
+    assert grid.weight(0) == 0.0
+    assert grid.cp_weight(0) == 0.0
+    assert grid.wsq(0) == 0.0
+    assert len(grid.omegas()) == 11
+
+
+def test_casimir_polder_single_pole():
+    """C_6 for a one-term Unsold model, against its closed form.
+
+    alpha(iw) = a w1^2 / (w1^2 + w^2) gives C_6 = (3/2) a_A a_B w1A w1B / (w1A + w1B).
+    `cp_weight` carries the Gauss-Legendre weight, the Jacobian of the omega mapping
+    and the 1/(2 pi) of the Casimir-Polder formula, so the isotropic C_6 is
+    6 * sum_k cp_weight(k) alpha_A alpha_B -- this test pins that factor down.
+    """
+    grid = psi4.core.CasimirGrid(10)
+    w = np.array([grid.omega(k) for k in range(1, 11)])
+    cw = np.array([grid.cp_weight(k) for k in range(1, 11)])
+
+    for (aA, w1A), (aB, w1B) in [((1.38, 0.85), (1.38, 0.85)), ((10.6, 0.55), (1.38, 0.85))]:
+        alpha_A = aA * w1A**2 / (w1A**2 + w**2)
+        alpha_B = aB * w1B**2 / (w1B**2 + w**2)
+        exact = 1.5 * aA * aB * w1A * w1B / (w1A + w1B)
+        # 1e-4 is the accuracy of a 10-point rule on this integrand, not a parity
+        # tolerance; the grid itself is bit-identical to CamCASP (test above).
+        assert np.isclose(6.0 * np.dot(cw, alpha_A * alpha_B), exact, rtol=1e-4, atol=0)
+
+
 # --- Fit points: the random cloud the point-response refinement samples on ----
 #
 # The generator and the cloud are both bit-exact and stay that way: the
