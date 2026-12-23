@@ -81,7 +81,8 @@ bool cuESTJK::initialize_df_blocks(int count) {
     if (mb < 0) throw PSIEXCEPTION("CUEST_DF_BLOCK_MB must be nonnegative");
     if (size_t(n) * n > std::numeric_limits<int>::max()) return false;
     count = std::min(count, nq);
-    const bool range = do_K_ && omega_beta_ != 0.0;
+    // HF carries beta = 1 with omega = 0, where the long-range operator vanishes.
+    const bool range = do_K_ && omega_beta_ != 0.0 && omega_ != 0.0;
     const size_t row_bytes = size_t(n) * n * sizeof(double);
     auto blocks = std::make_shared<DFBlocks>();
     blocks->nao = n;

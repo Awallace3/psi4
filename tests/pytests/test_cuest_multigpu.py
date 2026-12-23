@@ -235,6 +235,21 @@ def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_t
     check("Fock", fock, fref, fock_tol)
 
 
+@pytest.mark.parametrize("method,plan", [("hf", "cached"), ("b3lyp", "cached"), ("wb97m-v", "direct")])
+def test_df_setup_plan(slots, method, plan, tmp_path):
+    # HF has x_beta=1 but omega=0 and must not take the costlier range-separated setup.
+    output = tmp_path / "setup.out"
+    psi4.set_options({"bench": 1})
+    core.set_output_file(str(output), False)
+    try:
+        psi4.energy(method, molecule=psi4.geometry(WATER))
+    finally:
+        core.set_output_file("pytest_output.dat", True)
+    text = output.read_text()
+    assert text.count("cuEST DF setup slot") == slots
+    assert text.count(f"({plan}) plan") == slots
+
+
 @pytest.mark.parametrize("method", ["hf", "pbe", "b3lyp"])
 def test_mixed(slots, method):
     # The default emulated DF-K loses digits even in the unpartitioned calculation.
