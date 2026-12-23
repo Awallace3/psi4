@@ -1,5 +1,6 @@
 """Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA."""
 from dataclasses import replace
+import hashlib
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ from psi4.driver.procrouting import isapol_df_multipoles as dfm
 from psi4.driver.procrouting import isapol_distribution as dist
 from psi4.driver.procrouting import isapol_native_partition as isa
 from psi4.driver.procrouting.isapol_basis import BasisRecipe, ShellRecipe
+from psi4.driver.procrouting.isapol_bounded_response import _Ledger, BoundedResources
 from psi4.driver.procrouting.isapol_recipes import native_water_recipe
 
 
@@ -35,6 +37,19 @@ def test_df_contract_preserves_analytic_values_and_contraction(small_q):
     old.values[:] = 0.
     assert np.any(copied.values)
     q.validate_for(aux, sites, 1, 'arbitrary state: DF is density independent')
+
+
+def resources():
+    return BoundedResources(4*1024**3, 6_000_000_000_000, 64*1024**3)
+
+
+def multipole_sites(recipe):
+    sites = []
+    for s in recipe.sites:
+        site = core.IsaMultipoleSite()
+        site.label, site.origin, site.rank = s.label, s.origin, 4
+        sites.append(site)
+    return sites
 
 
 def isa_grid(molecule, radial, spherical):
@@ -68,6 +83,57 @@ no_reorient
         yield energy, wfn, recipe, isa_grid(mol, 100, 200)
     finally:
         psi4.set_memory(saved_memory, quiet=True)
+
+
+def test_final_tails_on_a_different_response_aux(molecular_water, monkeypatch):
+    _, wfn, recipe, grid = molecular_water
+    # Different function space and dimension, not a renamed density AUX.
+    auxiliary = replace(recipe.auxiliary, name='response s,p subset',
+                        shells=tuple(s for s in recipe.auxiliary.shells if s.l <= 1))
+    original_partition, original_sample = isa.native_partition, isa.final_shape_samples
+    captured = {}
+    def partition(*args, **kwargs):
+        assert kwargs['build_multipoles'] is False
+        result = original_partition(*args, **kwargs)
+        assert result.q is None and result.shape_samples == () and result.converged
+        captured['partition'] = result
+        return result
+    def sample(shapes, state, sites, points, *, tails):
+        result = captured['partition']
+        fields = lambda values: [(t.defined, t.amplitude, t.exponent, t.cutoff) for t in values]
+        assert fields(tails) == fields(result.trajectory.final_tails)
+        assert fields(tails) != fields(result.trajectory.state.tails)
+        values = original_sample(shapes, state, sites, points, tails=tails)
+        captured['samples'] = values
+        return values
+    monkeypatch.setattr(isa, 'native_partition', partition)
+    monkeypatch.setattr(isa, 'final_shape_samples', sample)
+    caller_grid = grid.copy()
+    q = dist.isa_moments(wfn, recipe, auxiliary, multipole_sites(recipe), 1,
+        caller_converged=True, integration_grid=caller_grid, ledger=_Ledger(resources()))
+    assert q.values.shape == (12, auxiliary.build('MolecularAux').nfunction)
+    assert q.values.shape[1] != recipe.auxiliary.build('MolecularAux').nfunction
+    assert q.auxiliary_sha256 != dict(q.diagnostics)['density_auxiliary_sha256']
+    # The producer owns its grid and Q: mutating the caller grid afterwards
+    # changes neither the returned Q nor its recorded grid identity.
+    before = q.values.copy()
+    caller_grid[:] = 0.
+    np.testing.assert_array_equal(q.values, before)
+    assert dict(q.diagnostics)['integration_grid_sha256'] == hashlib.sha256(grid.tobytes()).hexdigest()
+    total = np.sum(captured['samples'], axis=0)
+    valid = abs(total) > recipe.controller.density_cutoff
+    ratios = np.asarray(captured['samples'])[:, valid]/total[valid]
+    np.testing.assert_allclose(ratios.sum(axis=0), 1., atol=3e-16)
+    # Molecular charge and z,x,y dipoles on the SAME full quadrature, including
+    # the native denominator exclusion; no analytic-integral parity assumption.
+    points, weights = grid[valid, :3], grid[valid, 3]
+    chi = np.asarray(auxiliary.build('MolecularAux').evaluate(points.tolist()))
+    global_q = np.column_stack((np.ones(len(points)), points[:, [2, 0, 1]])).T @ (weights[:, None]*chi)
+    translate = np.zeros((4, 12))
+    for a, origin in enumerate(q.origins_bohr):
+        translate[:, 4*a:4*a+4] = np.eye(4)
+        translate[1:, 4*a] = np.asarray(origin)[[2, 0, 1]]
+    np.testing.assert_allclose(translate @ q.values, global_q, atol=2e-10, rtol=2e-12)
 
 
 def test_isa_tail_fit_policy_water_trajectories(molecular_water):
