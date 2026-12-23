@@ -116,7 +116,7 @@ def test_df_auxiliary_blocks(slots, build_j, build_k):
     mol = psi4.geometry(WATER + "O 3 0 0\nH 3 0.78 0.6\nH 3 -0.78 0.6\n")
     basis, aux = bases(mol)
     n, q = basis.nbf(), aux.nbf()
-    psi4.set_options(dict(cuest_df_block_mb=1))
+    psi4.set_options(dict(cuest_df_block_mb=1, cuest_df_partition="auxiliary"))
     select(1, 1)
     identity = core.Matrix.from_array(np.eye(n))
     b = core.cuest_mo_integrals(basis, aux, identity, identity).np.copy().reshape(q, n, n)
@@ -147,6 +147,78 @@ def test_df_auxiliary_blocks(slots, build_j, build_k):
     finally:
         jk.finalize()
     assert not core._cuest_df_block_sizes(jk)
+
+
+@pytest.mark.parametrize("omega", [0.0, 0.3])
+def test_df_occupied(slots, omega):
+    mol = psi4.geometry(WATER + "O 3 0 0\nH 3 0.78 0.6\nH 3 -0.78 0.6\n")
+    basis, aux = bases(mol)
+    n, q = basis.nbf(), aux.nbf()
+    psi4.set_options({"cuest_df_partition": "occupied"})
+    rng = np.random.default_rng(91)
+    # A single orbital leaves devices idle. The growth from 1 to 40 exercises buffer reuse.
+    coeff = [core.Matrix.from_array(rng.normal(size=(n, c)) / np.sqrt(n)) for c in (10, 1, 40, 9)]
+
+    def build(limit):
+        select(limit, limit or slots)
+        jk = core.JK.build_JK(basis, aux)
+        jk.set_do_J(True)
+        jk.set_do_K(True)
+        jk.set_omega(omega)
+        jk.set_omega_alpha(0.25)
+        jk.set_omega_beta(0.75 if omega else 0.0)
+        jk.initialize()
+        return jk
+
+    def compute(jk, left, right=()):
+        jk.C_clear()
+        for c in left:
+            jk.C_left_add(c)
+        for c in right:
+            jk.C_right_add(c)
+        jk.compute()
+        return [[m.np.copy() for m in matrices] for matrices in (jk.J(), jk.K())]
+
+    one = build(1)
+    assert core._cuest_df_partition(one) == ""
+    ref = [compute(one, batch) for batch in (coeff[:1], coeff, coeff[1:2])]
+    one.finalize()
+    core._cuest_take_parallel_slots()
+    many = build(0)
+    try:
+        assert core._cuest_df_partition(many) == "OCCUPIED"
+        assert not core._cuest_df_block_sizes(many)
+        for batch, expected in zip((coeff[:1], coeff, coeff[1:2]), ref):
+            actual = compute(many, batch)
+            assert core._cuest_take_parallel_slots() == slots
+            for label, got, want in zip(("J", "K"), actual, expected):
+                for g, w in zip(got, want):
+                    check("occupied_" + label, g, w)
+        if not omega:
+            # Different left and right orbitals need the dense factors, built on demand.
+            left, right = [core.Matrix.from_array(rng.normal(size=(n, 7)) / np.sqrt(n)) for _ in range(2)]
+            identity = core.Matrix.from_array(np.eye(n))
+            b = core.cuest_mo_integrals(basis, aux, identity, identity).np.copy().reshape(q, n, n)
+            k = np.einsum("qmi,qni->mn", b @ left.np, b @ right.np)
+            check("nonsymmetric_K", compute(many, [left], [right])[1][0], 0.25 * k)
+            check("symmetric_K", compute(many, coeff[:1])[1][0], ref[0][1][0])
+    finally:
+        many.finalize()
+    assert core._cuest_df_partition(many) == ""
+
+
+def test_df_partition_choice(slots):
+    far = "".join(f"O {x} 0 0\nH {x} 0.78 0.6\nH {x} -0.78 0.6\n" for x in (40, 80))
+    for extra, build_k, omega, expected in (("", True, 0.0, "AUXILIARY"), (far, True, 0.0, "OCCUPIED"),
+                                            ("", True, 0.3, "OCCUPIED"), ("", False, 0.0, "")):
+        jk = core.JK.build_JK(*bases(psi4.geometry(WATER + extra)))
+        jk.set_do_J(True)
+        jk.set_do_K(build_k)
+        jk.set_omega(omega)
+        jk.set_omega_beta(1.0)  # as in the HF functional
+        jk.initialize()
+        assert core._cuest_df_partition(jk) == expected
+        jk.finalize()
 
 
 @pytest.mark.parametrize("unrestricted", [False, True])
@@ -218,6 +290,25 @@ def test_scf(slots, method, route, mode, unrestricted):
     compare_energy_and_fock(slots, mol, method, route)
 
 
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("method", ["hf", "b3lyp", "wb97m-v"])
+def test_scf_occupied(slots, method, unrestricted):
+    mol = psi4.geometry(("1 2\n" if unrestricted else "") + WATER)
+    reference = ("u" if unrestricted else "r") + ("hf" if method == "hf" else "ks")
+    psi4.set_options({"reference": reference, "cuest_df_partition": "occupied"})
+    compare_energy_and_fock(slots, mol, method, "DF")
+
+
+def test_gradient_occupied(slots):
+    mol = psi4.geometry(WATER)
+    psi4.set_options({"cuest_df_partition": "occupied"})
+    select(1, 1)
+    ref = psi4.gradient("hf", molecule=mol).np.copy()
+    core.clean()
+    select(0, slots)
+    check("gradient", psi4.gradient("hf", molecule=mol).np, ref)
+
+
 def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_tol=1.e-10):
     def run(limit):
         select(limit, limit or slots)
@@ -239,7 +330,7 @@ def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_t
 def test_df_setup_plan(slots, method, plan, tmp_path):
     # HF has x_beta=1 but omega=0 and must not take the costlier range-separated setup.
     output = tmp_path / "setup.out"
-    psi4.set_options({"bench": 1})
+    psi4.set_options({"bench": 1, "cuest_df_partition": "auxiliary"})
     core.set_output_file(str(output), False)
     try:
         psi4.energy(method, molecule=psi4.geometry(WATER))
@@ -281,7 +372,8 @@ def test_single_atom_and_caps(slots):
         core.cuest_device_count()
     select(0, slots)
     mol = psi4.geometry("Ne 0 0 0\nsymmetry c1")
-    # No atom splitting is possible. DF-J still runs on the active pool.
+    # No atom splitting is possible. DF-J can still use the active pool.
+    psi4.set_options({"cuest_df_partition": "auxiliary"})
     compare_energy_and_fock(slots, mol, "pbe", "DF")
 
 

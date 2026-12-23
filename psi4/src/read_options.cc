@@ -173,6 +173,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_bool("USE_CUEST", false);
     /*- Maximum number of cuEST GPU devices. Zero uses all visible GPUs with compute capability 8.0 or higher. -*/
     options.add_int("CUEST_NUM_GPUS", 0);
+    /*- How cuEST divides density-fitted exchange among multiple GPUs. ``AUXILIARY`` stores dense fitted
+    integrals split by auxiliary function. Iterations are fastest for compact molecules but setup takes longer.
+    ``OCCUPIED`` gives each GPU the screened integrals and a share of the occupied orbitals. ``AUTO`` selects
+    ``AUXILIARY`` when more than half of the orbital basis function pairs are significant. -*/
+    options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
     /*- Target size in MiB for multi-GPU DF transformation tiles. Zero chooses
     automatically. At least one row is processed. The persistent fitted tensor
     and cuEST scratch are separate from this target. !expert -*/

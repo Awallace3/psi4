@@ -57,6 +57,10 @@ void export_fock(py::module &m) {
         const auto* df = dynamic_cast<const cuESTJK*>(&jk);
         return df ? df->df_block_sizes() : std::vector<int>{};
     });
+    m.def("_cuest_df_partition", [](const JK& jk) {
+        const auto* df = dynamic_cast<const cuESTJK*>(&jk);
+        return df ? df->df_partition() : std::string();
+    });
     m.def("_cuest_take_parallel_slots", [] { return std::exchange(cuest_common::last_parallel_slots, 0); });
     m.def("cuest_mo_integrals", [](std::shared_ptr<BasisSet> basis, std::shared_ptr<BasisSet> aux,
                                    const Matrix& left, const Matrix& right) {

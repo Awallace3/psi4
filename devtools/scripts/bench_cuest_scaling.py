@@ -134,6 +134,8 @@ def measure(args):
                           use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
                           e_convergence=1.e-8, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
                           dft_radial_points=50, dft_spherical_points=194))
+    if gpus:
+        psi4.set_options({"cuest_df_partition": args.partition})
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")
     meta = dict(system=system, basis=args.basis, waters=None if args.c60 else waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
@@ -147,14 +149,22 @@ def measure(args):
             if used != (expected if expected > 1 else 0):
                 raise RuntimeError(f"Expected {expected} devices, parallel dispatch recorded {used}")
 
+    partitions = {}
+
     def df_blocks(jk, naux):
         counts = core._cuest_df_block_sizes(jk) if gpus else []
-        if gpus > 1 and (len(counts) != gpus or sum(counts) != naux or max(counts) - min(counts) > 1):
+        partition = core._cuest_df_partition(jk) if gpus else ""
+        if (partition != "") != (gpus > 1):
+            raise RuntimeError(f"Unexpected DF partition '{partition}' on {gpus} GPUs")
+        partitions[jk.name()] = partition
+        if partition == "AUXILIARY" and (len(counts) != gpus or sum(counts) != naux or max(counts) - min(counts) > 1):
             raise RuntimeError(f"Missing or imbalanced DF blocks for {naux} rows on {gpus} GPUs: {counts}")
         return counts
 
     def save(label, samples, **extra):
         row = dict(meta, operation=label, seconds=samples, **extra)
+        if "df_rows" in extra:
+            row["df_partition"] = partitions.get("cuESTJK", "")
         with open("samples.jsonl", "a") as out:
             print(json.dumps(row, allow_nan=False), file=out)
         print(label, statistics.median(samples), flush=True)
@@ -386,6 +396,8 @@ def main():
     system.add_argument("--waters", nargs="+", type=int, default=[8])
     system.add_argument("--c60", action="store_true", help="Compact C60 cage in place of the water array")
     parser.add_argument("--basis", default="cc-pvdz", help="Orbital basis with a matching -jkfit set")
+    parser.add_argument("--partition", default="auto", choices=["auto", "auxiliary", "occupied"],
+                        help="CUEST_DF_PARTITION for runs on several GPUs")
     parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2])
     parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=3)

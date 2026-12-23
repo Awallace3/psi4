@@ -3,6 +3,7 @@
 
 #ifdef USING_cuEST
 #include "cuESTCommon.h"
+#include "cuESTDFBuffers.h"
 #include "cuESTDFKernels.h"
 #include "psi4/libmints/matrix.h"
 #include "psi4/liboptions/liboptions.h"
@@ -45,36 +46,8 @@ bool enable_peer_access(int count) {
 }  // namespace
 
 struct cuESTJK::DFBlocks {
-    // Retain allocations across SCF iterations, including when the number of
-    // occupied columns changes between the initial guess and the converged density.
-    struct DFBuffer {
-        WorkspacePtr storage;
-        double* data() const { return reinterpret_cast<double*>(storage->deviceBuffer); }
-        double* reserve(size_t elements, int device) {
-            size_t bytes = elements * sizeof(double);
-            if (!storage || storage->deviceBufferSizeInBytes < bytes)
-                storage = cuest_common::allocateWorkspaceSafe({0, bytes}, 0, "cuEST DF block", device);
-            return data();
-        }
-    };
-
-    struct FreePinned {
-        void operator()(double* p) const noexcept { cudaFreeHost(p); }
-    };
-
-    struct PinnedMatrix {
-        std::unique_ptr<double, FreePinned> ptr;
-        size_t capacity = 0;
-        double* reserve(size_t elements) {
-            if (elements > capacity) {
-                double* p = nullptr;
-                CHECK_CUDA(cudaHostAlloc(&p, elements * sizeof(double), cudaHostAllocPortable));
-                ptr.reset(p);
-                capacity = elements;
-            }
-            return ptr.get();
-        }
-    };
+    using DFBuffer = cuest_split::DeviceBuffer;
+    using PinnedMatrix = cuest_split::PinnedBuffer;
 
     struct DFShard {
         int first, rows;
@@ -444,16 +417,17 @@ void cuESTJK::DFBlocks::finish(double* j, double* k) {
         const auto& ctx = cuest_common::device_context(slot);
         ScopedCudaDevice guard(ctx.device_id);
         CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-        auto reduce = [&](double* dst, const double* src) {
-            if (!slot) {
-                std::copy_n(src, nao * nao, dst);
-            } else {
-                for (int i = 0; i < nao * nao; ++i) dst[i] += src[i];
-            }
-        };
-        if (j) reduce(j, shards[slot].host_j.ptr.get());
-        if (k) reduce(k, shards[slot].host_k.ptr.get());
     }
+    auto reduce = [&](double* dst, PinnedMatrix DFShard::*part) {
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < nao * nao; ++i) {
+            double sum = 0.0;
+            for (const auto& shard : shards) sum += (shard.*part).ptr.get()[i];
+            dst[i] = sum;
+        }
+    };
+    if (j) reduce(j, &DFShard::host_j);
+    if (k) reduce(k, &DFShard::host_k);
 }
 
 void cuESTJK::compute_df_blocks() {

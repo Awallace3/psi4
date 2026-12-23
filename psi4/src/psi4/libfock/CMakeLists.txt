@@ -27,6 +27,7 @@ list(APPEND sources
   v.cc
   wrapper.cc
   cuESTDFBlocks.cc
+  cuESTDFOccupied.cc
   )
 
 if(TARGET cuEST::cuEST)

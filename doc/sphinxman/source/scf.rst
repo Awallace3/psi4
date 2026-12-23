@@ -805,21 +805,35 @@ with cuEST, use the following settings.
 8.0 or higher. The default of zero selects all eligible devices. Set it to
 one to use the single-device cuEST routines.
 
-For multi-GPU DF-J/DF-K, every device fits with the complete auxiliary
+Two schemes divide density-fitted exchange among the GPUs. By default,
+``CUEST_DF_PARTITION`` selects one from the fraction of orbital pairs that
+survive screening.
+
+- ``OCCUPIED`` gives every device the screened integrals used on one GPU
+  and a share of the occupied orbitals. The first device also builds J and
+  receives fewer orbitals. Setup costs about the same as on one GPU. It is
+  the default for extended systems, where at most half of the pairs are
+  significant, and for range-separated exchange.
+- ``AUXILIARY`` stores dense fitted integrals, which take longer to set up
+  but make iterations faster for compact systems.
+
+Without exchange, one device builds J. The auxiliary scheme also handles
+different left and right orbitals, and its factors are built on demand.
+
+In the auxiliary scheme, every device fits with the complete auxiliary
 metric but transforms only its share of the unique orbital pairs. The devices
 then exchange the results, directly over NVLink or PCIe where CUDA supports
-peer access, and each one retains a disjoint range of fitted auxiliary rows
-across SCF iterations. It contracts those rows with the full
-density for J and the occupied coefficients for K. |PSIfour| sums the partial
-matrices on the host in device order. The contractions use double precision.
+peer access. Each one retains a disjoint range of fitted auxiliary rows
+across SCF iterations and contracts those rows with the full density for J
+and the occupied coefficients for K. |PSIfour| sums the partial matrices on
+the host in device order. The contractions use double precision.
 Range-separated exchange uses separate operator-weighted factors alongside
 the unweighted Coulomb factors.
 
 Each dense factor needs eight bytes per auxiliary row and ordered pair of
 orbital basis functions. If these factors would occupy more than half of
-the available memory on a device, the builder falls back to screened cuEST
-plans with occupied-orbital partitioning for exchange. The output reports
-the row ranges or the fallback. ``CUEST_DF_BLOCK_MB`` controls the target
+the available memory on a device, the builder falls back to the occupied
+scheme. The output reports the scheme in use. ``CUEST_DF_BLOCK_MB`` controls the target
 size in MiB of temporary transformation tiles. Zero selects automatic sizing.
 This setting excludes persistent factors and SDK scratch space. For a
 Coulomb fit without range separation, each device temporarily caches screened

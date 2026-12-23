@@ -190,10 +190,13 @@ cuESTJK::~cuESTJK() { destroy_cuest_objects(); }
 void cuESTJK::preiterations() {
     gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
-    const int count = cuest_common::active_device_count(options_);
+    int count = cuest_common::active_device_count(options_);
     if (count > 1 && !gridk_ && !directj_ && (do_J_ || do_K_)) {
         cuest_split::configure_math(options_);
-        if (initialize_df_blocks(count)) return;
+        if (prefer_auxiliary_partition() && initialize_df_blocks(count)) return;
+        // cuEST cannot divide a Coulomb build, which is short enough for one device.
+        if (do_K_) initialize_df_occupied(count);
+        count = occupied_ ? 0 : 1;
     }
     const int shards = std::min(count, primary_->molecule()->natom());
     const bool fit = uses_overlap_fit(options_.get_str("CUEST_K_BUILD"));
@@ -237,6 +240,7 @@ cuestDFIntPlan_t cuESTJK::cuest_df_plan() {
 
 void cuESTJK::destroy_cuest_objects() {
     blocks_.reset();
+    occupied_.reset();
     raw_shards_.clear();
     grid_.clear();
     coulomb_.clear();
@@ -275,66 +279,14 @@ void cuESTJK::print_header() const {
     }
 }
 
-void cuESTJK::compute_distributed_df() {
-    const int count = std::max(df_.size(), coulomb_.size());
-    const size_t nbf = primary_->nbf();
-    const size_t bytes = nbf * nbf * sizeof(double);
-    // Each worker writes whole J matrices and a disjoint K contribution.
-    std::vector<std::vector<SharedMatrix>> partial(count);
-    cuest_common::parallel_slots(count, [&](int slot) {
-        const auto& ctx = cuest_common::device_context(slot);
-        if (do_J_) {
-            cuest_split::Matrices d, j, unused;
-            for (size_t i = slot; i < D_ao_.size(); i += count) {
-                d.push_back(D_ao_[i]);
-                j.push_back(J_ao_[i]);
-            }
-            cuest_split::build(d, lr_symmetric_, coulomb_[slot].get(), j, nullptr, unused, false, slot);
-        }
-        if (!do_K_) return;
-        for (const auto& c : C_left_ao_) {
-            int nocc = c->ncol();
-            int first = slot * (nocc / count) + std::min(slot, nocc % count);
-            int rows = nocc / count + (slot < nocc % count);
-            if (!rows) {
-                partial[slot].push_back(nullptr);
-                continue;
-            }
-            std::vector<double> coeff(rows * nbf);
-            for (int i = 0; i < rows; ++i)
-                for (size_t mu = 0; mu < nbf; ++mu)
-                    coeff[i * nbf + mu] = c->pointer()[mu][first + i];
-            auto cbuf = cuest_common::allocateWorkspaceSafe({0, coeff.size() * sizeof(double)});
-            auto kbuf = cuest_common::allocateWorkspaceSafe({0, bytes});
-            auto dc = reinterpret_cast<double*>(cbuf->deviceBuffer);
-            auto dk = reinterpret_cast<double*>(kbuf->deviceBuffer);
-            CHECK_CUDA(cudaMemcpy(dc, coeff.data(), coeff.size() * sizeof(double), cudaMemcpyHostToDevice));
-            size_t free, total;
-            CHECK_CUDA(cudaMemGetInfo(&free, &total));
-            // Logical slots can share physical VRAM.
-            cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(8000000000ULL, free / (2 * cuest_common::slots_on_device(count)))}, scratch{};
-            CHECK_CUEST(cuestDFSymmetricExchangeComputeWorkspaceQuery(ctx.cuest, df_[slot]->plan,
-                cuest_exchange_compute_params_, &variable, &scratch, rows, dc, dk));
-            auto workspace = cuest_common::allocateWorkspaceSafe(scratch);
-            CHECK_CUEST(cuestDFSymmetricExchangeCompute(ctx.cuest, df_[slot]->plan, cuest_exchange_compute_params_,
-                &variable, workspace.get(), rows, dc, dk));
-            CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-            auto k = std::make_shared<Matrix>("Partial DF exchange", nbf, nbf);
-            CHECK_CUDA(cudaMemcpy(k->get_pointer(), dk, bytes, cudaMemcpyDeviceToHost));
-            partial[slot].push_back(std::move(k));
-        }
-    });
-    if (do_K_) {
-        for (size_t i = 0; i < K_ao_.size(); ++i) {
-            K_ao_[i]->zero();
-            for (const auto& part : partial)
-                if (part[i]) K_ao_[i]->add(part[i]);
-        }
-    }
-}
-
 void cuESTJK::compute_JK() {
-    if (blocks_) {
+    if (occupied_ && !blocks_ && do_K_ && !lr_symmetric_) {
+        // cuEST's exchange takes a single set of orbitals. The dense factors allow two.
+        cuest_split::configure_math(options_);
+        if (!initialize_df_blocks(df_.size()))
+            throw PSIEXCEPTION("cuEST DF exchange with different left and right orbitals exceeds the device memory.");
+    }
+    if (blocks_ && !(occupied_ && lr_symmetric_)) {
         compute_df_blocks();
         return;
     }
@@ -343,8 +295,8 @@ void cuESTJK::compute_JK() {
         cuest_split::build_distributed(D_ao_, lr_symmetric_, coulomb_, J_ao_, grid_, K_ao_, raw_shards_, bench_);
         return;
     }
-    if (std::max(df_.size(), coulomb_.size()) > 1) {
-        compute_distributed_df();
+    if (occupied_) {
+        compute_df_occupied();
         return;
     }
     using clock = std::chrono::high_resolution_clock;

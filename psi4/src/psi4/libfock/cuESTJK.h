@@ -65,7 +65,12 @@ class PSI_API cuESTJK : public JK {
     std::shared_ptr<DFBlocks> blocks_;
     bool initialize_df_blocks(int count);
     void compute_df_blocks();
-    void compute_distributed_df();
+    struct DFOccupied;
+    std::shared_ptr<DFOccupied> occupied_;
+    /// Split DF work over devices by auxiliary function instead of occupied orbital?
+    bool prefer_auxiliary_partition() const;
+    void initialize_df_occupied(int count);
+    void compute_df_occupied();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
     bool gridk_ = false, directj_ = false;
 
@@ -101,6 +106,8 @@ class PSI_API cuESTJK : public JK {
 
     cuestDFIntPlan_t cuest_df_plan();
     std::vector<int> df_block_sizes() const;
+    /// AUXILIARY, OCCUPIED, or empty when a single device builds J and K
+    std::string df_partition() const;
 };
 
 #endif // USING_cuEST
