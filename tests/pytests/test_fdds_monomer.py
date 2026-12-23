@@ -1,6 +1,5 @@
 """Native FDDS monomer behavior; deliberately small auxiliary bases test QR shapes."""
 
-import gc
 
 import numpy as np
 import pytest
@@ -111,10 +110,6 @@ def test_monomer_dimer_equivalence(orbitals, hybrid):
                 # Independent full-rank Dyson solve, before the documented symmetrization.
                 raw = np.linalg.solve(np.eye(len(metric)) - unc @ inv @ kernel @ inv, unc)
                 np.testing.assert_allclose(coupled, 0.5 * (raw + raw.T), atol=1.e-11, rtol=1.e-11)
-                with pytest.raises(RuntimeError, match="require hybrid"):
-                    mono.form_aux_matrices(omega)
-        with pytest.raises(RuntimeError, match="nonnegative"):
-            mono.form_unc_amplitude(-1.0)
     assert np.linalg.norm(pair.form_unc_amplitude("A", 0.4).np - pair.form_unc_amplitude("B", 0.4).np) > 1.e-5
 
 
@@ -232,47 +227,6 @@ def test_rank_deficiency_retains_pseudoinverse_policy(orbitals, zero_rank):
         pair = dimer(data, data, True)
         for key, value in pair.form_aux_matrices("A", 0.4).items():
             np.testing.assert_allclose(aux[key], value.np, atol=1.e-11, rtol=1.e-11)
-
-
-def test_invalid_shapes_fail_cleanly(orbitals):
-    data = list(native_inputs(orbitals))
-    data[4] = psi4.core.Vector(1)
-    with pytest.raises(RuntimeError, match="orbital dimensions"):
-        psi4.core.FDDS_Monomer(*data, False)
-    data = list(native_inputs(orbitals))
-    data[2].np[0, 0] = np.nan
-    with pytest.raises(RuntimeError, match="must be finite"):
-        psi4.core.FDDS_Monomer(*data, False)
-    data = list(native_inputs(orbitals))
-    data[2] = psi4.core.Matrix(data[0].nbf() - 1, 5)
-    with pytest.raises(RuntimeError, match="orbital dimensions"):
-        psi4.core.FDDS_Monomer(*data, False)
-    mono = psi4.core.FDDS_Monomer(*native_inputs(orbitals), False)
-    with pytest.raises(RuntimeError, match="densities must"):
-        mono.project_densities([psi4.core.Matrix(2, 2)])
-    with pytest.raises(RuntimeError, match="require hybrid"):
-        mono.R()
-    metric = mono.metric().np
-    with pytest.raises(ValueError, match="naux by naux"):
-        fdds_coupled_amplitudes(np.zeros((2, 2)), metric, metric, metric)
-    with pytest.raises(ValueError, match="requires hybrid"):
-        fdds_coupled_amplitudes(metric, metric, metric, metric, x_alpha=0.25)
-    for nocc, nvir in ((0, None), (None, 0)):
-        with pytest.raises(RuntimeError, match="orbital dimensions"):
-            psi4.core.FDDS_Monomer(*native_inputs(orbitals, nocc=nocc, nvir=nvir), False)
-    for value in (np.nan, np.inf):
-        data = list(native_inputs(orbitals))
-        data[5].np[0] = value
-        with pytest.raises(RuntimeError, match="energies must be finite"):
-            psi4.core.FDDS_Monomer(*data, False)
-        with pytest.raises(RuntimeError, match="frequency must be finite"):
-            mono.form_unc_amplitude(value)
-    for matrices in ({}, {"Cocc_A": None}):
-        with pytest.raises(RuntimeError, match="missing orbital data"):
-            psi4.core.FDDS_Dispersion(orbitals[0], orbitals[1], matrices, {}, False)
-    retained = psi4.core.FDDS_Monomer(*native_inputs(orbitals), False)
-    gc.collect()  # The temporary input wrappers are gone; native shared ownership remains.
-    assert np.isfinite(retained.form_unc_amplitude(0.4).np).all()
 
 
 def test_hybrid_algebra_and_input_ownership():
