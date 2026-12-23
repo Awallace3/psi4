@@ -184,6 +184,25 @@ static class MagicInitializer {
     MagicInitializer() { LebedevGridMgr::Initialize(); }
 } s_magic;
 
+// ==> Public Lebedev accessors (declared in cubature.h) <==
+
+int lebedev_npoints_at_least(int npoints) {
+    int best = -1;
+    for (int i = 0; LebedevGridMgr::grids_[i].mkGridFn != nullptr; i++) {
+        int n = LebedevGridMgr::grids_[i].npoints;
+        if (n < 6) continue;  // the 1-point "grid" is not a usable sphere
+        if (n >= npoints && (best < 0 || n < best)) best = n;
+    }
+    return best;
+}
+
+const MassPoint* lebedev_sphere(int npoints) {
+    if (npoints < 6) return nullptr;
+    for (int i = 0; LebedevGridMgr::grids_[i].mkGridFn != nullptr; i++)
+        if (LebedevGridMgr::grids_[i].npoints == npoints) return LebedevGridMgr::grids_[i].grid;
+    return nullptr;
+}
+
 bool LebedevGridMgr::isUsableOrder(int order) { return findGridByOrder(order) != nullptr; }
 
 const MassPoint *LebedevGridMgr::findGridByOrder(int order) {
