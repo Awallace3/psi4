@@ -807,8 +807,9 @@ one to use the single-device cuEST routines.
 
 For multi-GPU DF-J/DF-K, every device fits with the complete auxiliary
 metric but transforms only its share of the unique orbital pairs. The devices
-then exchange the results, and each one retains a disjoint range of fitted
-auxiliary rows across SCF iterations. It contracts those rows with the full
+then exchange the results, directly over NVLink or PCIe where CUDA supports
+peer access, and each one retains a disjoint range of fitted auxiliary rows
+across SCF iterations. It contracts those rows with the full
 density for J and the occupied coefficients for K. |PSIfour| sums the partial
 matrices on the host in device order. The contractions use double precision.
 Range-separated exchange uses separate operator-weighted factors alongside

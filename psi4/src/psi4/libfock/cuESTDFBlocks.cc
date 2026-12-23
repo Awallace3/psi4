@@ -18,6 +18,32 @@ namespace psi {
 using cuest_common::ScopedCudaDevice;
 using cuest_common::WorkspacePtr;
 
+namespace {
+/// Let every device write to the others over NVLink or PCIe. Without peer access
+/// CUDA stages these copies through host memory. Returns false if any pair must.
+bool enable_peer_access(int count) {
+    bool direct = true;
+    for (int slot = 0; slot < count; ++slot) {
+        const int device = cuest_common::device_context(slot).device_id;
+        ScopedCudaDevice guard(device);
+        for (int other = 0; other < count; ++other) {
+            const int peer = cuest_common::device_context(other).device_id;
+            if (peer == device) continue;
+            int supported = 0;
+            CHECK_CUDA(cudaDeviceCanAccessPeer(&supported, device, peer));
+            if (supported) {
+                const auto status = cudaDeviceEnablePeerAccess(peer, 0);
+                supported = status == cudaSuccess || status == cudaErrorPeerAccessAlreadyEnabled;
+                // Staged copies still work, so do not leave the error for a later check.
+                if (status != cudaSuccess) cudaGetLastError();
+            }
+            direct = direct && supported;
+        }
+    }
+    return direct;
+}
+}  // namespace
+
 struct cuESTJK::DFBlocks {
     // Retain allocations across SCF iterations, including when the number of
     // occupied columns changes between the initial guess and the converged density.
@@ -136,6 +162,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
         pairs.push_back(cuest_split::make_pairs(primary_, pq_threshold_, slot));
         auxiliary_->cuest_basis(slot);
     }
+    const bool direct_copies = enable_peer_access(count);
     // Every destination must exist before the first device starts scattering.
     if (do_J_ || !range) blocks->reserve_factors(false);
     if (range) blocks->reserve_factors(true);
@@ -170,6 +197,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
             outfile->Printf("    cuEST DF setup slot %d (%s) plan %.6f s, transform %.6f s, distribute %.6f s\n", slot,
                             setup[slot].direct ? "direct" : "cached", setup[slot].plan, setup[slot].transform,
                             setup[slot].distribute);
+        outfile->Printf("    cuEST DF setup copies between devices %s\n", direct_copies ? "direct" : "staged");
         outfile->Printf("    cuEST DF setup total %.6f s\n",
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
