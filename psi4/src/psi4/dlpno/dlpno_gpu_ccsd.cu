@@ -1558,7 +1558,9 @@ bool DlpnoGpuCcsdState::q_pack_tri() const noexcept { return impl_ && impl_->q_p
 
 const char* DlpnoGpuCcsdState::q_tier_label() const noexcept {
     if (!impl_) return "uninitialized";
-    if (impl_->q_store.is_initialized()) return impl_->q_store.tier_name();
+    if (impl_->q_store.is_initialized() && (impl_->q_store.has_qma() || impl_->q_store.has_qab())) {
+        return impl_->q_store.tier_name();
+    }
     return impl_->q_resident ? "GPU-resident" : "host/disk-streamed";
 }
 
