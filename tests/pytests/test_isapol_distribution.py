@@ -1,6 +1,7 @@
-"""Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA."""
+"""Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA -> LW -> PFIT -> C6."""
 from dataclasses import replace
 import hashlib
+import json
 
 import numpy as np
 import pytest
@@ -11,6 +12,8 @@ from psi4.driver.procrouting import isapol_distribution as dist
 from psi4.driver.procrouting import isapol_native_partition as isa
 from psi4.driver.procrouting.isapol_basis import BasisRecipe, ShellRecipe
 from psi4.driver.procrouting.isapol_bounded_response import _Ledger, BoundedResources
+from psi4.driver.procrouting.isapol_native import Quadrature
+from psi4.driver.procrouting.isapol_logging import StageLog
 from psi4.driver.procrouting.isapol_recipes import native_water_recipe
 
 
@@ -83,6 +86,63 @@ no_reorient
         yield energy, wfn, recipe, isa_grid(mol, 100, 200)
     finally:
         psi4.set_memory(saved_memory, quiet=True)
+
+
+WATER_ROUTE = dict(atomic_backend='BOUNDED_DF', preset='water', distribution='isa',
+                   quadrature=Quadrature.from_casimir(core.CasimirGrid(2, .5)), npoints=64,
+                   rank_limit=1, hydrogen_rank_limit=1, localization_rank_limit=2,
+                   weight_type=4, weight_coefficient=1e-5, max_order=6)
+
+
+@pytest.mark.parametrize('qgrid', [(200, 590), (300, 974)])
+def test_isa_molecular_properties(molecular_water, tmp_path, qgrid):
+    energy, wfn, recipe, grid = molecular_water
+    integration = isa_grid(wfn.molecule(), *qgrid)
+    psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **WATER_ROUTE,
+        partition_recipe=recipe, partition_grid=integration,
+        auxiliary_recipe=recipe.auxiliary, response_grid=grid,
+        resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
+    result = psi4.atomic_property_result(wfn)
+    partition = result.provenance['partition']
+    diagnostics = partition['diagnostics']
+    assert partition['model'] == 'isa' and dist.ISA_EXPERIMENTAL in partition['provenance']
+    assert diagnostics['status'] == 'experimental' and diagnostics['iteration_converged'] is True
+    assert diagnostics['property_grid_convergence'] == 'not_established'
+    assert diagnostics['q_shape'] == (75, 246)
+    assert np.isfinite(diagnostics['q_charge_row_error'])
+    assert diagnostics['max_delta'] <= 1e-9
+    assert 1 < diagnostics['iterations'] < 120
+    assert diagnostics['drho_metric_condition'] > 1e14  # limitation, not an accuracy certificate
+    assert abs(diagnostics['grid_charge_error']) < 2e-5
+    assert diagnostics['integration_grid_sha256'] == hashlib.sha256(integration.tobytes()).hexdigest()
+    stages = [s['stage'] for s in result.resources['stages']]
+    assert stages.index('ISA iteration and response-AUX Q') < stages.index('retained distributed moments')
+    assert all(r.status == core.IsaPfitStatus.Solved for r in result.refinements)
+    assert max(d['response_residual'] for d in result.diagnostics) < 1e-10
+    assert max(d['localization_residual'] for d in result.diagnostics) < 1e-6
+    assert not list(tmp_path.iterdir())
+    c6 = [c.value for pair in result.dispersion.pairs for c in pair.coefficients]
+    assert np.isfinite(c6).all() and min(c6) > 0
+    # Each explicitly declared quadrature has its own regression. They differ
+    # by up to 2.5e-4 relative in C6; passing LW is not quadrature convergence.
+    oo, oh, hh = ((24.01768063, 4.07528415, .70069657) if qgrid == (200, 590)
+                  else (24.01972453, 4.07494578, .70052119))
+    np.testing.assert_allclose(c6, [oo, oh, oh, oh, hh, hh, oh, hh, hh], rtol=2e-6)
+    if qgrid == (200, 590):
+        gold = np.array(
+            [7.00509272, 6.89215490, 7.41700397, 2.26077379, .00155196, .78850087, .86528699])
+        parameters = np.asarray(result.refinements[0].parameters)
+        others = [0, 1, 2, 3, 5, 6]
+        np.testing.assert_allclose(parameters[others], gold[others], rtol=2e-6, atol=2e-7)
+        # Index 4, H1_10_11c_A (bohr^3), is the small off-diagonal H dipole
+        # polarizability; it does not enter C6. It moves 2e-7 to 5e-7 absolute
+        # with the MKL path downstream of Q, so it has an empirical absolute band
+        # (one host, oneMKL, OFF/COMPATIBLE), not an accuracy statement.
+        assert abs(parameters[4] - gold[4]) <= 1e-6
+    print('MOLECULAR_EVIDENCE', json.dumps(dict(energy=energy, partition=diagnostics,
+        response=result.diagnostics, c6=c6,
+        static_parameters=result.refinements[0].parameters,
+        resources=result.resources)))
 
 
 def test_final_tails_on_a_different_response_aux(molecular_water, monkeypatch):
@@ -208,3 +268,21 @@ def test_isa_fixed_point_solve_is_start_independent(molecular_water):
     np.testing.assert_allclose(final[1], final[0], rtol=0, atol=2e-5)
     published = isa.native_partition(wfn, replace(recipe, sites=sites), caller_converged=True, build_multipoles=False)
     assert np.abs(np.array(published.trajectory.history[-1].shape_charges) - final[0]).max() > 5e-5
+
+
+def test_coarse_q_grid_sum_rule_defect_is_reported_not_fatal(molecular_water, tmp_path):
+    """The coarse Q grid's charge-flow sum-rule defect (Q quadrature) exceeds 1e-6: it is
+    warned about and published as QCVariables; LW's own residuals stay gated at 1e-6."""
+    _, wfn, recipe, grid = molecular_water
+    psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **WATER_ROUTE,
+        partition_recipe=recipe, partition_grid=grid, response_grid=grid,
+        auxiliary_recipe=recipe.auxiliary,
+        resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
+    result = psi4.atomic_property_result(wfn)
+    defects = [d['input_sum_rule_defect'] for d in result.diagnostics]
+    assert max(defects) > 1e-6
+    assert all(d['localization_residual'] <= 1e-6 for d in result.diagnostics)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECT') == max(defects)
+    assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECTS').np.tolist() == [defects]
+    assert wfn.variable('ISAPOL LW LOCAL CHARGE DEFECT') == max(
+        d['local_charge_defect'] for d in result.diagnostics)

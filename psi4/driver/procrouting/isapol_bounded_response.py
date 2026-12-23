@@ -857,6 +857,11 @@ class BoundedResponse:
         self.log.items((('relative response residual', residual),))
         return FrequencyResponse(omega, target, nonlocal_response, residual, self.model)
 
+    @property
+    def retained_bytes(self):
+        """Reservation that outlives the frequency sweep."""
+        return self._retained
+
     def release(self):
         """Return the retained operator allowance; later solves are refused."""
         if self._operator is not None:
