@@ -102,6 +102,8 @@ class PSI_API VBase {
     using CuestValues = std::map<std::string, double>;
     using CuestMatrices = std::vector<SharedMatrix>;
     template<class Evaluate> void compute_cuest_tiles(CuestMatrices& ret, Evaluate evaluate);
+    /// Create the full-grid plan unless it exists
+    void ensure_cuest_xc_plan();
     /// XC Integral Plan
     cuestXCIntPlan_t cuest_xcint_plan_ = nullptr;
     /// XC Integral Plan Persistent Workspace

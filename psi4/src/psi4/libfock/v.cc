@@ -463,6 +463,40 @@ void VBase::set_D(std::vector<SharedMatrix> Dvec) {
         }
     }
 }
+#ifdef USING_cuEST
+void VBase::ensure_cuest_xc_plan() {
+    if (cuest_xcint_plan_) return;
+    auto params = xc_parameters(CUEST_XCINTPLAN_PARAMETERS);
+    auto xcint_params = params.get();
+    cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor{}, temporaryWorkspaceDescriptor{};
+    // We're going to use the native Functional objects to figure out the x/c scale factors, omegas, etc.
+    // This involves using the advanced cuEST interface, wherein the rate-limiting collocation steps are done
+    // on the GPU, and the functional evaluation is done on the CPU using LibXC engines exracted from the Psi4
+    // functional objects.  Defined the plan's functional as HF here, just as an unused placeholder.
+    CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
+        cuest_handle,
+        primary_->cuest_basis(),
+        grid_->cuest_grid(),
+        CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
+        xcint_params,
+        &persistentWorkspaceDescriptor,
+        &temporaryWorkspaceDescriptor,
+        nullptr));
+
+    cuest_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
+    auto temporary_workspace = cuest_common::allocateWorkspaceSafe(temporaryWorkspaceDescriptor);
+
+    CHECK_CUEST(cuestXCIntPlanCreate(
+        cuest_handle,
+        primary_->cuest_basis(),
+        grid_->cuest_grid(),
+        CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
+        xcint_params,
+        cuest_xcint_ws_ptr_,
+        temporary_workspace.get(),
+        &cuest_xcint_plan_));
+}
+#endif
 void VBase::initialize() {
     // VBase is the only consumer of the GPU-resident cuEST grid (via DFTGrid::cuest_grid()), so it
     // is the only place that asks DFTGrid for one. Every other DFTGrid client integrates on the
@@ -496,33 +530,10 @@ void VBase::initialize() {
         cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor {};
         cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor {};
 
-        // We're going to use the native Functional objects to figure out the x/c scale factors, omegas, etc.
-        // This involves using the advanced cuEST interface, wherein the rate-limiting collocation steps are done
-        // on the GPU, and the functional evaluation is done on the CPU using LibXC engines exracted from the Psi4
-        // functional objects.  Defined the plan's functional as HF here, just as an unused placeholder.
-        CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
-            cuest_handle,
-            primary_->cuest_basis(),
-            grid_->cuest_grid(),
-            CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
-            xcint_params,
-            &persistentWorkspaceDescriptor,
-            &temporaryWorkspaceDescriptor,
-            nullptr));
-
-        cuest_xcint_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
-        auto temporary_workspace = cuest_common::allocateWorkspaceSafe(temporaryWorkspaceDescriptor);
-
-        CHECK_CUEST(cuestXCIntPlanCreate(
-            cuest_handle,
-            primary_->cuest_basis(),
-            grid_->cuest_grid(),
-            CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
-            xcint_params,
-            cuest_xcint_ws_ptr_,
-            temporary_workspace.get(),
-            &cuest_xcint_plan_));
-        temporary_workspace.reset();
+        // Shards replace the full-grid plan in the SCF. Gradients create it on demand.
+        const int shards = std::min(cuest_common::active_device_count(options_), primary_->molecule()->natom());
+        if (shards == 1) ensure_cuest_xc_plan();
+        cuest_common::WorkspacePtr temporary_workspace;
 
         if (functional_->needs_vv10()) {
             CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(
@@ -547,7 +558,6 @@ void VBase::initialize() {
                 &cuest_vv10_xcint_plan_));
             temporary_workspace.reset();
         }
-        const int shards = std::min(cuest_common::active_device_count(options_), primary_->molecule()->natom());
         cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
         for (int slot = 0; shards > 1 && slot < shards; ++slot) {
             const auto& ctx = cuest_common::device_context(slot);
@@ -2974,6 +2984,7 @@ SharedMatrix RV::compute_gradient() {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         cuest_common::ensure_cuest_initialized();
+        ensure_cuest_xc_plan();
 
         if ((d_Cocc_noccs_.size() != 1)) {
             throw PSIEXCEPTION("V: RKS should have only one Cocc Matrix");
@@ -5834,6 +5845,7 @@ SharedMatrix UV::compute_gradient() {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         cuest_common::ensure_cuest_initialized();
+        ensure_cuest_xc_plan();
 
         if ((d_Cocc_noccs_.size() != 2)) {
             throw PSIEXCEPTION("gradient: UKS should have only two Cocc Matrices");

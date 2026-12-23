@@ -805,8 +805,9 @@ with cuEST, use the following settings.
 8.0 or higher. The default of zero selects all eligible devices. Set it to
 one to use the single-device cuEST routines.
 
-For multi-GPU DF-J/DF-K, one device fits the three-index tensor with the
-complete auxiliary metric. Each device retains a disjoint range of fitted
+For multi-GPU DF-J/DF-K, every device fits with the complete auxiliary
+metric but transforms only its share of the orbital basis. The devices then
+exchange the results, and each one retains a disjoint range of fitted
 auxiliary rows across SCF iterations. It contracts those rows with the full
 density for J and the occupied coefficients for K. |PSIfour| sums the partial
 matrices on the host in device order. The contractions use double precision.
@@ -820,10 +821,10 @@ plans with occupied-orbital partitioning for exchange. The output reports
 the row ranges or the fallback. ``CUEST_DF_BLOCK_MB`` controls the target
 size in MiB of temporary transformation tiles. Zero selects automatic sizing.
 This setting excludes persistent factors and SDK scratch space. For a
-Coulomb fit without range separation, the first device can cache screened
-integrals to avoid recomputing them for each tile. Larger fits and
-range-separated exchange use an integral-direct plan. A gradient can also
-require a cached plan on the first device.
+Coulomb fit without range separation, each device temporarily caches screened
+integrals if they fit in half of the memory left after its factors. Larger
+fits and range-separated exchange use an integral-direct plan. A gradient can
+also require a cached plan on the first device.
 
 For restricted Kohn--Sham calculations without VV10, the devices evaluate
 the density and potential on separate sets of atomic grids. One OpenMP team

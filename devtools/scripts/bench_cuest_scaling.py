@@ -128,7 +128,7 @@ def measure(args):
     mol = psi4.geometry(fullerene() if args.c60 else water_box(waters))
     psi4.set_options(dict(basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit", scf_type="df",
                           use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
-                          e_convergence=1.e-10, d_convergence=1.e-9, save_jk=True, guess="sad",
+                          e_convergence=1.e-10, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
                           dft_radial_points=50, dft_spherical_points=194))
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")

@@ -61,7 +61,8 @@ struct cuESTJK::DFBlocks {
     int nao;
     double exchange_scale;
 
-    void fit(cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes);
+    void reserve_factors(bool weighted);
+    void fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes, int sharing);
     void enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k);
     void finish(double* j, double* k);
 };
@@ -86,8 +87,8 @@ bool cuESTJK::initialize_df_blocks(int count) {
     blocks->nao = n;
     blocks->exchange_scale = range ? 1.0 : omega_alpha_;
     blocks->tile_bytes = mb ? size_t(mb) << 20 : 256ULL << 20;
-    size_t staging = mb ? size_t(mb) << 20 : 16ULL << 30;
-    bool cache_integrals = false;
+    const int sharing = cuest_common::slots_on_device(count);
+    std::vector<size_t> staging(count, mb ? size_t(mb) << 20 : 16ULL << 30), cache_budget(count);
     const auto start = std::chrono::steady_clock::now();
     int first = 0;
     for (int slot = 0; slot < count; ++slot) {
@@ -98,17 +99,16 @@ bool cuESTJK::initialize_df_blocks(int count) {
         CHECK_CUDA(cudaMemGetInfo(&free, &total));
         // Dense factors replace the SDK's screened pair cache. Keep headroom
         // for scratch, XC and the rest of the wavefunction on every device.
-        if (row_bytes * rows * (1 + int(range && do_J_)) > free / 2 / cuest_common::slots_on_device(count)) {
+        const size_t factor_bytes = row_bytes * rows * (1 + int(range && do_J_));
+        free /= sharing;
+        if (factor_bytes > free / 2) {
             outfile->Printf("    cuEST DF blocks exceed device budget, using screened cuEST plans.\n");
             return false;
         }
-        if (slot == 0) {
-            staging = std::min(staging, free / 8);
-            // A cached plan avoids repeating the three-center build for every
-            // AO slab. Only use it with ample room for the plan, output, and
-            // scratch. Range-separated J needs the unweighted direct plan.
-            cache_integrals = !range && row_bytes * nq <= free / 6;
-        }
+        staging[slot] = std::min(staging[slot], free / 8);
+        // A cached plan avoids repeating the three-center build for every AO
+        // slab. Leave the factors and as much again for output and scratch.
+        cache_budget[slot] = (free - factor_bytes) / 2;
         blocks->shards.emplace_back();
         auto& s = blocks->shards.back();
         s.first = first;
@@ -116,24 +116,48 @@ bool cuESTJK::initialize_df_blocks(int count) {
         first += rows;
     }
 
-    // The metric couples *all* raw auxiliary functions. Fit the complete
-    // basis with one plan and distribute only the already fitted rows.
-    auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
+    // The metric couples *all* raw auxiliary functions, so every device fits
+    // the complete basis. The symmetric inverse square root is unique, which
+    // lets devices transform disjoint AO slabs and exchange the fitted rows.
+    // Basis handles are created here since workers share the BasisSet objects.
+    std::vector<std::shared_ptr<cuest_split::Pairs>> pairs;
+    for (int slot = 0; slot < count; ++slot) {
+        pairs.push_back(cuest_split::make_pairs(primary_, pq_threshold_, slot));
+        auxiliary_->cuest_basis(slot);
+    }
+    // Every destination must exist before the first device starts scattering.
+    if (do_J_ || !range) blocks->reserve_factors(false);
+    if (range) blocks->reserve_factors(true);
     // This plan is used only to produce B. A zero exchange fraction in a
     // cached plan cannot be undone by the unweighted MO request. Use unit
     // Coulomb factors and apply the functional fraction only in the K GEMM.
     const auto op = range ? cuest_split::Exchange{omega_alpha_, omega_beta_, omega_}
                           : cuest_split::Exchange{1.0, 0.0, 0.0};
-    auto plan = cuest_split::make_df(pairs, auxiliary_, op, condition_, !cache_integrals);
-    const auto fitted = std::chrono::steady_clock::now();
-    if (do_J_ || !range) blocks->fit(plan->plan, nq, false, staging);
-    if (range) blocks->fit(plan->plan, nq, true, staging);
+    struct Setup {
+        bool direct;
+        double plan, transform;
+    };
+    std::vector<Setup> setup(count);
+    // The dispatch counter reports completed J/K builds, not initialization.
+    const int dispatched = cuest_common::last_parallel_slots;
+    cuest_common::parallel_slots(count, [&](int slot) {
+        const auto begin = std::chrono::steady_clock::now();
+        // Range-separated J needs the unweighted direct plan.
+        auto plan = cuest_split::make_df(pairs[slot], auxiliary_, op, condition_, range, cache_budget[slot]);
+        const auto fitted = std::chrono::steady_clock::now();
+        if (do_J_ || !range) blocks->fit(slot, plan->plan, nq, false, staging[slot], sharing);
+        if (range) blocks->fit(slot, plan->plan, nq, true, staging[slot], sharing);
+        const auto end = std::chrono::steady_clock::now();
+        setup[slot] = {plan->integral_direct, std::chrono::duration<double>(fitted - begin).count(),
+                       std::chrono::duration<double>(end - fitted).count()};
+    });
+    cuest_common::last_parallel_slots = dispatched;
     if (bench_) {
-        const auto now = std::chrono::steady_clock::now();
-        outfile->Printf("    cuEST DF setup (%s) plan %.6f s, transform and distribute %.6f s\n",
-                        cache_integrals ? "cached" : "direct",
-                        std::chrono::duration<double>(fitted - start).count(),
-                        std::chrono::duration<double>(now - fitted).count());
+        for (int slot = 0; slot < count; ++slot)
+            outfile->Printf("    cuEST DF setup slot %d (%s) plan %.6f s, transform and distribute %.6f s\n", slot,
+                            setup[slot].direct ? "direct" : "cached", setup[slot].plan, setup[slot].transform);
+        outfile->Printf("    cuEST DF setup total %.6f s\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
     if (print_) {
         for (int slot = 0; slot < count; ++slot) {
@@ -145,16 +169,25 @@ bool cuESTJK::initialize_df_blocks(int count) {
     return true;
 }
 
-void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes) {
-    const auto& src = cuest_common::device_context(0);
+void cuESTJK::DFBlocks::reserve_factors(bool weighted) {
+    for (size_t i = 0; i < shards.size(); ++i) {
+        auto& s = shards[i];
+        (weighted ? s.weighted : s.coulomb)
+            .reserve(size_t(nao) * nao * s.rows, cuest_common::device_context(i).device_id);
+    }
+}
+
+// Transform this device's share of the left AO index for all fitted rows, then
+// scatter the rows to their owners. Workers write disjoint AO slabs.
+void cuESTJK::DFBlocks::fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes,
+                            int sharing) {
+    const auto& src = cuest_common::device_context(slot);
     ScopedCudaDevice guard(src.device_id);
     const uint64_t n = nao;
     const size_t pitch = n * n * sizeof(double);
-    const size_t width = std::clamp<size_t>(staging_bytes / (naux * n * sizeof(double)), 1, n);
-    for (size_t i = 0; i < shards.size(); ++i) {
-        auto& s = shards[i];
-        (weighted ? s.weighted : s.coulomb).reserve(n * n * s.rows, cuest_common::device_context(i).device_id);
-    }
+    const size_t begin = n * slot / shards.size(), end = n * (slot + 1) / shards.size();
+    if (begin == end) return;
+    const size_t width = std::clamp<size_t>(staging_bytes / (naux * n * sizeof(double)), 1, end - begin);
 
     // Identity coefficients expose fitted B[Q,mu,nu] via cuEST's public MO API.
     // Split the left AO dimension so the producer need never hold a full tensor.
@@ -176,10 +209,15 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
     // output slab. Respect the current free memory after staging allocations.
     size_t free, total;
     CHECK_CUDA(cudaMemGetInfo(&free, &total));
-    cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(free / 8, 8ULL << 30)};
+    cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(free / 8 / sharing, 8ULL << 30)};
     WorkspacePtr scratch;
-    for (size_t mu = 0; mu < n; mu += width) {
-        const uint64_t rows = std::min<size_t>(width, n - mu);
+    // A failure must not release buffers while copies to a peer are in flight.
+    struct Drain {
+        cudaStream_t stream;
+        ~Drain() { cudaStreamSynchronize(stream); }
+    } drain{src.stream};
+    for (size_t mu = begin; mu < end; mu += width) {
+        const uint64_t rows = std::min<size_t>(width, end - mu);
         cuestWorkspaceDescriptor_t desc{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(src.cuest, plan, params, &variable, &desc,
                                                             1, &rows, &n, id + mu * n, id, out));
@@ -196,9 +234,7 @@ void cuESTJK::DFBlocks::fit(cuestDFIntPlan_t plan, int naux, bool weighted, size
             const int dest = cuest_common::device_context(i).device_id;
             auto* dst = (weighted ? s.weighted : s.coulomb).data() + mu * n;
             auto* from = out + s.first * rows * n;
-            if (rows == n && dest != src.device_id) {
-                CHECK_CUDA(cudaMemcpyPeerAsync(dst, dest, from, src.device_id, bytes * s.rows, src.stream));
-            } else if (dest == src.device_id) {
+            if (dest == src.device_id) {
                 CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, from, bytes, bytes, s.rows,
                                              cudaMemcpyDeviceToDevice, src.stream));
             } else {

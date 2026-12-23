@@ -81,7 +81,8 @@ cuest_split::DFPlan::~DFPlan() {
 
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
-                                                          double condition, bool integral_direct) {
+                                                          double condition, bool integral_direct,
+                                                          size_t cache_budget) {
     cuest_common::ScopedCudaDevice device(pairs->device_id);
     auto df = std::make_shared<DFPlan>();
     df->pairs = pairs;
@@ -105,11 +106,13 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
     auto release = [](void* p) { cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, p); };
     std::unique_ptr<void, decltype(release)> guard(dfint_params, release);
-    if (integral_direct) {
+    auto set_direct = [&] {
         const int32_t direct = 1;
         CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
             CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct, sizeof(direct)));
-    }
+        df->integral_direct = true;
+    };
+    if (integral_direct) set_direct();
 
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
     double exchange_fraction = exchange.alpha;
@@ -156,6 +159,14 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
 
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(pairs->handle, primary_basis, auxiliary_basis, pairs->list,
                                                    dfint_params, &persistent, &temporary, nullptr));
+    if (!integral_direct && cache_budget != std::numeric_limits<size_t>::max() &&
+        persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes > cache_budget) {
+        set_direct();
+        persistent = {};
+        temporary = {};
+        CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(pairs->handle, primary_basis, auxiliary_basis, pairs->list,
+                                                       dfint_params, &persistent, &temporary, nullptr));
+    }
 
     df->workspace = cuest_common::allocateWorkspace(&persistent);
     auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
