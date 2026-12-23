@@ -2867,7 +2867,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Maximum host RAM in GiB for strong-pair Q-state before spilling to NVMe binary file (0.0 = auto) -*/
         options.add_double("DLPNO_Q_HOST_MAX_GB", 0.0);
         /*- Directory for Tier-3 NVMe binary spill of strong-pair Q-state (empty = $PSI_SCRATCH / $TMPDIR / /tmp) -*/
-        options.add_str("DLPNO_Q_SPILL_DIR", "");
+        options.add_str_i("DLPNO_Q_SPILL_DIR", "");
 
         /*- SUBSECTION DOI Grid Options -*/
 
