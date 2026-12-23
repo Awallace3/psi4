@@ -126,9 +126,11 @@ def measure(args):
     if core.get_num_threads() != cpus:
         raise RuntimeError("Unexpected Psi4 thread count")
     mol = psi4.geometry(fullerene() if args.c60 else water_box(waters))
+    # Energies on one device are reproducible to only about 1e-8 Eh for C60. A tighter
+    # energy threshold makes the iteration count depend on noise after the density converged.
     psi4.set_options(dict(basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit", scf_type="df",
                           use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
-                          e_convergence=1.e-10, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
+                          e_convergence=1.e-8, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
                           dft_radial_points=50, dft_spherical_points=194))
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")
@@ -282,6 +284,14 @@ def report():
     def median(r):
         return statistics.median(r["seconds"])
 
+    def speedup(reference, r):
+        # SCF times are comparable only for equal numbers of iterations.
+        counts = set(reference.get("iterations", []) + r.get("iterations", []))
+        return median(reference) / median(r) if len(counts) < 2 else ""
+
+    def percent(value, factor):
+        return 100 * value * factor if value != "" else ""
+
     data = []
     for (system, op, g, c), row in sorted(rows.items()):
         elapsed = median(row)
@@ -298,10 +308,10 @@ def report():
             energy_error = max(abs(e - e0) for e in row["energies"])
             if energy_error > 1.e-8:
                 raise ValueError(f"SCF energy disagreement for {prefix}: {energy_error} Eh")
-        cpu_speedup = median(rows[(*prefix, g, base_c)]) / elapsed
-        gpu_speedup = median(base) / elapsed
+        cpu_speedup = speedup(rows[(*prefix, g, base_c)], row)
+        gpu_speedup = speedup(base, row) if g else ""
         paired = rows.get((*prefix, 1, c // g)) if g and c % g == 0 else None
-        paired_speedup = median(paired) / elapsed if paired else None
+        paired_speedup = speedup(paired, row) if paired else ""
         inclusive = {}
         if "second_s" in row:
             # Compare equal amounts of work, including both warmups. Record
@@ -321,10 +331,10 @@ def report():
                          mad_s=statistics.median(abs(t - elapsed) for t in row["seconds"]),
                          iterations="/".join(map(str, row.get("iterations", []))),
                          energy_error_eh=energy_error, matrix_error=row.get("max_abs", ""),
-                         gpu_speedup=gpu_speedup if g else "", gpu_eff_pct=100 * gpu_speedup / g if g else "",
-                         cpu_baseline=base_c, cpu_speedup=cpu_speedup, cpu_eff_pct=100 * cpu_speedup * base_c / c,
-                         paired_speedup=paired_speedup or "",
-                         paired_eff_pct=100 * paired_speedup / g if paired else "", **inclusive))
+                         gpu_speedup=gpu_speedup, gpu_eff_pct=percent(gpu_speedup, 1 / max(g, 1)),
+                         cpu_baseline=base_c, cpu_speedup=cpu_speedup, cpu_eff_pct=percent(cpu_speedup, base_c / c),
+                         paired_speedup=paired_speedup,
+                         paired_eff_pct=percent(paired_speedup, 1 / max(g, 1)), **inclusive))
     with open("scaling.csv", "w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for d in data for k in d)))
         writer.writeheader()
@@ -339,6 +349,7 @@ def report():
         print("All times are medians in seconds. GPU scaling holds CPU cores fixed. CPU scaling holds GPUs fixed. "
               "Paired scaling increases GPUs and cores in the same proportion from one GPU. "
               "Efficiencies use the allocated resource ratio, including idle devices. "
+              "SCF speedups are left blank when iteration counts differ. "
               "The CSV includes median absolute deviations and parity checks.\n", file=out)
         print("| System | Operation | GPUs | Cores | Time | Iterations | GPU × | GPU % | CPU base | CPU × | CPU % | Paired × | Paired % |",
               file=out)
