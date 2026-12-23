@@ -573,11 +573,15 @@ negative-sign ``amp`` plus the native exchange intermediates.
 spaces smaller than the auxiliary basis, economy QR factors are zero-padded
 to preserve the existing auxiliary-sized interfaces and exact reconstruction.
 This corrects a bug. Earlier versions gave invalid dimensions to LAPACK's
-``DORGQR`` for such wide inputs and read ``R`` out of bounds. Hybrid-kernel
-SAPT(DFT) coupled dispersion from those inputs was therefore wrong and changed
-from run to run; such results now differ from earlier versions. Inputs with at
-least as many occupied-virtual pairs as auxiliary functions give results
-identical to before.
+``DORGQR`` for such wide inputs and read ``R`` out of bounds, so hybrid-kernel
+SAPT(DFT) coupled dispersion was wrong whenever a monomer had fewer
+occupied-virtual pairs than auxiliary functions. Small molecules in small basis
+sets are affected, for example water in 6-31G* (70 pairs, 96 functions). The
+wrong value could repeat from run to run: a water dimer in 6-31G* gave
+-0.000714 hartree where the corrected value is -0.001547. A second error, a
+crash when a monomer has fewer virtual than occupied orbitals, is also fixed.
+Monomers with at least as many pairs as auxiliary functions agree with earlier
+versions to about 1e-9 relative, the threading noise.
 All shapes retain SAPT's ``numpy.linalg.pinv(R, rcond=1.e-13).T`` policy,
 without a new rank threshold.
 The QR step still holds two occupied-virtual by auxiliary arrays in memory.
