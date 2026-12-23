@@ -351,6 +351,8 @@ class HF : public Wavefunction {
     /// Clears memory and closes files (Should they be open) prior to correlated code execution
     /// Derived classes override it for additional operations and then call HF::finalize()
     virtual void finalize();
+    /// W += C_occ diag(eps_occ) C_occ^T, in the SO basis
+    void add_energy_weighted_density(Matrix& W, const Matrix& C, const Vector& eps, const Dimension& nocc) const;
 
     /// Semicanonicalizes ROHF/CUHF orbitals, breaking the alpha-beta degeneracy
     /// On entrance, there's only one set of orbitals and orbital energies.  On

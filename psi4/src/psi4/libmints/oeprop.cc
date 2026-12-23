@@ -898,6 +898,35 @@ void OEProp::compute_multipoles(int order, bool transition) {
     }
 }
 
+/// Fill AO multipole integrals up to the given order, one matrix per component
+static void compute_ao_multipoles(IntegralFactory& factory, int order, const Vector3& origin,
+                                  std::vector<SharedMatrix>& result) {
+    std::vector<std::shared_ptr<OneBodyAOInt>> ints;
+    for (int thread = 0; thread < Process::environment.get_n_threads(); ++thread) {
+        ints.emplace_back(factory.ao_multipoles(order));
+        ints.back()->set_origin(origin);
+    }
+    const auto basis = ints[0]->basis1();
+    const auto& pairs = ints[0]->shellpairs();
+#pragma omp parallel for schedule(guided) num_threads(ints.size())
+    for (size_t pair = 0; pair < pairs.size(); ++pair) {
+        int rank = 0;
+#ifdef _OPENMP
+        rank = omp_get_thread_num();
+#endif
+        const auto& [p, q] = pairs[pair];
+        const int np = basis->shell(p).nfunction(), nq = basis->shell(q).nfunction();
+        const int first_p = basis->shell_to_basis_function(p), first_q = basis->shell_to_basis_function(q);
+        ints[rank]->compute_shell(p, q);
+        for (size_t chunk = 0; chunk < result.size(); ++chunk) {
+            const double* value = ints[rank]->buffers()[chunk];
+            double** out = result[chunk]->pointer();
+            for (int i = first_p; i < first_p + np; ++i)
+                for (int j = first_q; j < first_q + nq; ++j) out[i][j] = out[j][i] = *value++;
+        }
+    }
+}
+
 MultipolePropCalc::MultipoleOutputType MultipolePropCalc::compute_multipoles(int order, bool transition,
                                                                              bool print_output, bool verbose) {
     auto mot = std::make_shared<MultipolePropCalc::MultipoleOutputTypeBase>();
@@ -911,10 +940,15 @@ MultipolePropCalc::MultipoleOutputType MultipolePropCalc::compute_multipoles(int
 
     if (origin_preserves_symmetry_) {
         // We can use symmetry here
-        std::shared_ptr<OneBodySOInt> sompOBI(integral_->so_multipoles(order));
-        sompOBI->ob()->set_origin(origin_);
         mp_ints = mpsymm.create_matrices("", false);
-        sompOBI->compute(mp_ints);
+        if (Da_so_->nirrep() == 1) {
+            // Without symmetry the SO and AO bases coincide
+            compute_ao_multipoles(*integral_, order, origin_, mp_ints);
+        } else {
+            std::shared_ptr<OneBodySOInt> sompOBI(integral_->so_multipoles(order));
+            sompOBI->ob()->set_origin(origin_);
+            sompOBI->compute(mp_ints);
+        }
 
         if (same_dens_) {
             Da = Da_so_;
@@ -926,9 +960,7 @@ MultipolePropCalc::MultipoleOutputType MultipolePropCalc::compute_multipoles(int
     } else {
         // No symmetry
         mp_ints = mpsymm.create_matrices("", true);
-        std::shared_ptr<OneBodyAOInt> aompOBI(integral_->ao_multipoles(order));
-        aompOBI->set_origin(origin_);
-        aompOBI->compute(mp_ints);
+        compute_ao_multipoles(*integral_, order, origin_, mp_ints);
 
         if (same_dens_) {
             Da = wfn_->matrix_subset_helper(Da_so_, Ca_so_, "AO", "D");

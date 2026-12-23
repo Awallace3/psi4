@@ -392,6 +392,17 @@ void HF::initialize_gtfock_jk() {
 #endif
 }
 
+void HF::add_energy_weighted_density(Matrix& W, const Matrix& C, const Vector& eps, const Dimension& nocc) const {
+    for (int h = 0; h < nirrep_; ++h) {
+        const int nso = C.rowdim(h), nmo = C.coldim(h), occ = nocc[h];
+        if (!nso || !occ) continue;
+        std::vector<double> weighted(size_t(nso) * occ);
+        for (int m = 0; m < nso; ++m)
+            for (int i = 0; i < occ; ++i) weighted[size_t(m) * occ + i] = C.get(h, m, i) * eps.get(h, i);
+        C_DGEMM('N', 'T', nso, nso, occ, 1.0, weighted.data(), occ, C.get_pointer(h), nmo, 1.0, W.get_pointer(h), nso);
+    }
+}
+
 void HF::finalize() {
     // Clean memory off, handle diis closeout, etc
 

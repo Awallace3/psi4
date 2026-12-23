@@ -404,19 +404,19 @@ class BasisSet(object):
         self.n_uprimitive = 0
         self.PYnao = 0
         self.PYnbf = 0
-        for shelln in range(bs.nshell()):
-            shell = bs.shell(shelln)
-            if shell.ncenter() == center:
-                nprim = shell.nprimitive()
-                for prim in range(nprim):
-                    uexps.append(shell.exp(prim))
-                    ucoefs.append(shell.coef(prim))
-                    uoriginal_coefs.append(shell.original_coef(prim))
-                    uerd_coefs.append(shell.erd_coef(prim))
-                    self.n_uprimitive += 1
-                self.n_shells += 1
-                self.PYnao += shell.ncartesian()
-                self.PYnbf += shell.nfunction()
+        # Shells are stored by center, so there is no need to search the whole molecule.
+        center_shells = [bs.shell(bs.shell_on_center(center, Q)) for Q in range(bs.nshell_on_center(center))]
+        for shell in center_shells:
+            nprim = shell.nprimitive()
+            for prim in range(nprim):
+                uexps.append(shell.exp(prim))
+                ucoefs.append(shell.coef(prim))
+                uoriginal_coefs.append(shell.original_coef(prim))
+                uerd_coefs.append(shell.erd_coef(prim))
+                self.n_uprimitive += 1
+            self.n_shells += 1
+            self.PYnao += shell.ncartesian()
+            self.PYnbf += shell.nfunction()
         self.PYnprimitive = self.n_uprimitive
 
         # Create a "molecule", i.e., an atom, with 1 fragment
@@ -458,36 +458,34 @@ class BasisSet(object):
         self.PYmax_am = 0
         self.PYmax_nprimitive = 0
         prim_count = 0
-        for shelln in range(bs.nshell()):
-            shell = bs.shell(shelln)
-            if shell.ncenter() == center:
-                self.center_to_nshell[0] = self.n_shells
-                #self.center_to_shell[0] = shell_count  # diff from libmints
-                self.shell_first_ao[shell_count] = ao_count
-                self.shell_first_basis_function[shell_count] = bf_count
-                shell_nprim = shell.nprimitive()
-                am = shell.am()
-                self.PYmax_nprimitive = shell_nprim if shell_nprim > self.PYmax_nprimitive else self.PYmax_nprimitive
-                self.PYmax_am = max(self.PYmax_am, am)
-                self.shell_center[shell_count] = center
-                self.puream = shell.is_pure()
-                tst = prim_count
-                tsp = prim_count + shell_nprim
-                self.shells[shell_count] = ShellInfo(am,
-                    self.uoriginal_coefficients[tst:tsp],
-                    self.uexponents[tst:tsp],
-                    'Pure' if self.puream else 'Cartesian',
-                    center, self.xyz, bf_count, pt='Unnormalized', rpowers=None)
-                self.shells[shell_count].pyprint()
-                for thisbf in range(shell.nfunction()):
-                    self.function_to_shell[bf_count] = shell_count
-                    self.function_center[bf_count] = center
-                    bf_count += 1
-                for thisao in range(shell.ncartesian()):
-                    self.ao_to_shell[ao_count] = shell_count
-                    ao_count += 1
-                shell_count += 1
-                prim_count += shell_nprim
+        for shell in center_shells:
+            self.center_to_nshell[0] = self.n_shells
+            #self.center_to_shell[0] = shell_count  # diff from libmints
+            self.shell_first_ao[shell_count] = ao_count
+            self.shell_first_basis_function[shell_count] = bf_count
+            shell_nprim = shell.nprimitive()
+            am = shell.am()
+            self.PYmax_nprimitive = shell_nprim if shell_nprim > self.PYmax_nprimitive else self.PYmax_nprimitive
+            self.PYmax_am = max(self.PYmax_am, am)
+            self.shell_center[shell_count] = center
+            self.puream = shell.is_pure()
+            tst = prim_count
+            tsp = prim_count + shell_nprim
+            self.shells[shell_count] = ShellInfo(am,
+                self.uoriginal_coefficients[tst:tsp],
+                self.uexponents[tst:tsp],
+                'Pure' if self.puream else 'Cartesian',
+                center, self.xyz, bf_count, pt='Unnormalized', rpowers=None)
+            self.shells[shell_count].pyprint()
+            for thisbf in range(shell.nfunction()):
+                self.function_to_shell[bf_count] = shell_count
+                self.function_center[bf_count] = center
+                bf_count += 1
+            for thisao in range(shell.ncartesian()):
+                self.ao_to_shell[ao_count] = shell_count
+                ao_count += 1
+            shell_count += 1
+            prim_count += shell_nprim
 
     # <<< Methods for Construction by Another Name >>>
 
@@ -997,9 +995,17 @@ class BasisSet(object):
 
         # Construct all the one-atom BasisSet-s for mol's CoordEntry-s
         atom_basis_list = []
+        # Atoms with the same label and basis share their shells, and the hash covers nothing else.
+        hashes = {}
         for at in range(mol.natom()):
-            oneatombasis = BasisSet(basisset, at)
-            oneatombasishash = hashlib.sha1(oneatombasis.print_detail(numbersonly=True).encode('utf-8')).hexdigest()
+            atom = mol.atom_entry(at)
+            shells_key = (atom.label(), atom.basisset(key))
+            if return_atomlist or shells_key not in hashes:
+                oneatombasis = BasisSet(basisset, at)
+            if shells_key not in hashes:
+                hashes[shells_key] = hashlib.sha1(
+                    oneatombasis.print_detail(numbersonly=True).encode('utf-8')).hexdigest()
+            oneatombasishash = hashes[shells_key]
             if return_atomlist:
                 oneatombasis.molecule.set_shell_by_number(0, oneatombasishash, role=key)
                 atom_basis_list.append(oneatombasis)
