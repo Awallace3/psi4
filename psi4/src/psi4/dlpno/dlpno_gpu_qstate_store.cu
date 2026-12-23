@@ -73,8 +73,8 @@ inline void qstore_check_cuda(cudaError_t err, const char* expr, int line) {
 
 constexpr size_t kAlign4K = 4096ULL;
 constexpr size_t kAlign2M = 2ULL << 20;
-constexpr size_t kWriteChunkBytes = 64ULL << 20;   // 64 MiB bounded write staging chunk
-constexpr size_t kMaxPairPrefetchBytes = 512ULL << 20;  // 512 MiB cap for whole-pair NVMe prefetch slot
+constexpr size_t kWriteChunkBytes = 64ULL << 20;        // 64 MiB bounded write staging chunk
+constexpr size_t kMaxPairPrefetchBytes = 256ULL << 20;  // 256 MiB cap for whole-pair NVMe prefetch slot
 
 inline size_t align_up(size_t val, size_t alignment) noexcept {
     return (val + alignment - 1ULL) & ~(alignment - 1ULL);
@@ -403,16 +403,20 @@ struct DlpnoQStateStore::Impl {
     int spill_fd = -1;
     std::string spill_path;
 
-    // Async double-buffered write pipeline (Tier 2 & Tier 3)
+    // Async 3-slot write pipeline (Tier 2 & Tier 3): all CUDA calls stay on the main thread so
+    // background writer_thread executes pure host memcpy / POSIX pwrite (zero multi-threaded CUDA driver locks).
+    static constexpr int kNumWriteSlots = 3;
     QStoreDevBuf<double> d_pack_tmp;
-    QStorePinBuf<uint8_t> h_write_pin[2];
-    cudaEvent_t ev_write_d2h[2] = {nullptr, nullptr};
+    QStorePinBuf<uint8_t> h_write_pin[kNumWriteSlots];
+    cudaEvent_t ev_write_d2h[kNumWriteSlots] = {nullptr, nullptr, nullptr};
     int write_slot = 0;
+    bool has_pending_write = false;
+    WriteJob pending_write;
     std::thread writer_thread;
     std::mutex writer_mtx;
     std::condition_variable writer_cv;
     std::deque<WriteJob> writer_queue;
-    bool write_slot_busy[2] = {false, false};
+    bool write_slot_busy[kNumWriteSlots] = {false, false, false};
     bool writer_stop = false;
     std::exception_ptr writer_err = nullptr;
 
@@ -426,7 +430,9 @@ struct DlpnoQStateStore::Impl {
     bool tile_unpack_armed[2] = {false, false};
     int read_tile_slot = 0;
 
-    // Tier 3 dedicated background NVMe prefetch thread (whole-pair pinned double buffer)
+    // Tier 3 dedicated background NVMe prefetch thread (3-slot pinned ring; all CUDA allocs & event syncs stay on
+    // the main thread so pf_thread executes pure POSIX pread with zero multi-threaded CUDA driver calls).
+    static constexpr int kNumPfSlots = 3;
     enum class PfState { Free, Loading, Ready };
     struct PfSlot {
         PfState state = PfState::Free;
@@ -437,7 +443,8 @@ struct DlpnoQStateStore::Impl {
         cudaEvent_t ev_pin_free = nullptr;
         bool pin_free_armed = false;
     };
-    PfSlot pf_slots[2];
+    PfSlot pf_slots[kNumPfSlots];
+    int pf_in_flight_slot = -1;
     std::vector<int> pf_order;
     size_t pf_consumer_pos = 0;
     bool epoch_active = false;
@@ -451,15 +458,15 @@ struct DlpnoQStateStore::Impl {
         if (writer_thread.joinable()) return;
         writer_stop = false;
         writer_err = nullptr;
-        write_slot_busy[0] = write_slot_busy[1] = false;
-        write_slot = 0;
-        for (int s = 0; s < 2; ++s) {
+        has_pending_write = false;
+        for (int s = 0; s < kNumWriteSlots; ++s) {
+            write_slot_busy[s] = false;
             if (!ev_write_d2h[s]) {
                 QSTORE_CHECK_CUDA(cudaEventCreateWithFlags(&ev_write_d2h[s], cudaEventDisableTiming));
             }
         }
+        write_slot = 0;
         writer_thread = std::thread([this]() {
-            (void)cudaSetDevice(cuda_device);
             while (true) {
                 WriteJob job;
                 {
@@ -474,13 +481,6 @@ struct DlpnoQStateStore::Impl {
                 }
 
                 try {
-                    const cudaError_t cerr = cudaEventSynchronize(ev_write_d2h[job.slot]);
-                    if (cerr != cudaSuccess) {
-                        std::ostringstream oss;
-                        oss << "DLPNO QStateStore writer cudaEventSynchronize failed: "
-                            << cudaGetErrorString(cerr);
-                        throw PSIEXCEPTION(oss.str());
-                    }
                     const uint8_t* src = h_write_pin[job.slot].get();
                     if (tier == QStateTier::HostFlatPacked) {
                         uint8_t* dst = static_cast<uint8_t*>(mmap_base) + job.dst_byte_off;
@@ -500,6 +500,28 @@ struct DlpnoQStateStore::Impl {
                 writer_cv.notify_all();
             }
         });
+    }
+
+    void submit_pending_write() {
+        if (!has_pending_write) return;
+        const WriteJob job = pending_write;
+        has_pending_write = false;
+        const cudaError_t cerr = cudaEventSynchronize(ev_write_d2h[job.slot]);
+        if (cerr != cudaSuccess) {
+            {
+                std::lock_guard<std::mutex> lk(writer_mtx);
+                write_slot_busy[job.slot] = false;
+            }
+            writer_cv.notify_all();
+            std::ostringstream oss;
+            oss << "DLPNO QStateStore writer cudaEventSynchronize failed: " << cudaGetErrorString(cerr);
+            throw PSIEXCEPTION(oss.str());
+        }
+        {
+            std::lock_guard<std::mutex> lk(writer_mtx);
+            writer_queue.push_back(job);
+        }
+        writer_cv.notify_all();
     }
 
     void enqueue_write_chunk(const void* d_src, size_t dst_byte_off, size_t nbytes, cudaStream_t stream) {
@@ -529,19 +551,34 @@ struct DlpnoQStateStore::Impl {
             writer_cv.notify_all();
             throw;
         }
-        {
-            std::lock_guard<std::mutex> lk(writer_mtx);
-            writer_queue.push_back({s, dst_byte_off, nbytes});
+        // Synchronize the PREVIOUS chunk's D2H on the main thread and dispatch it to writer_thread while
+        // slot `s` executes D2H concurrently on the GPU.
+        try {
+            submit_pending_write();
+        } catch (...) {
+            (void)cudaEventSynchronize(ev_write_d2h[s]);
+            {
+                std::lock_guard<std::mutex> lk(writer_mtx);
+                write_slot_busy[s] = false;
+            }
+            writer_cv.notify_all();
+            throw;
         }
-        writer_cv.notify_all();
-        write_slot ^= 1;
+        pending_write = {s, dst_byte_off, nbytes};
+        has_pending_write = true;
+        write_slot = (write_slot + 1) % kNumWriteSlots;
     }
 
     void flush_writes_internal() {
         if (!writer_thread.joinable()) return;
+        submit_pending_write();
         std::unique_lock<std::mutex> lk(writer_mtx);
         writer_cv.wait(lk, [&]() {
-            return writer_queue.empty() && !write_slot_busy[0] && !write_slot_busy[1];
+            if (!writer_queue.empty()) return false;
+            for (int s = 0; s < kNumWriteSlots; ++s) {
+                if (write_slot_busy[s]) return false;
+            }
+            return true;
         });
         if (writer_err) {
             std::exception_ptr err = writer_err;
@@ -552,6 +589,13 @@ struct DlpnoQStateStore::Impl {
     }
 
     void stop_writer_thread() noexcept {
+        if (has_pending_write) {
+            if (ev_write_d2h[pending_write.slot]) {
+                (void)cudaEventSynchronize(ev_write_d2h[pending_write.slot]);
+            }
+            write_slot_busy[pending_write.slot] = false;
+            has_pending_write = false;
+        }
         if (writer_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(writer_mtx);
@@ -561,9 +605,11 @@ struct DlpnoQStateStore::Impl {
             writer_thread.join();
         }
         writer_queue.clear();
-        write_slot_busy[0] = write_slot_busy[1] = false;
+        for (int s = 0; s < kNumWriteSlots; ++s) {
+            write_slot_busy[s] = false;
+        }
         writer_err = nullptr;
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < kNumWriteSlots; ++s) {
             h_write_pin[s].reset();
             if (ev_write_d2h[s]) {
                 cudaEventDestroy(ev_write_d2h[s]);
@@ -571,6 +617,21 @@ struct DlpnoQStateStore::Impl {
             }
         }
         d_pack_tmp.reset();
+    }
+
+    void reclaim_in_flight_pf_slot() {
+        if (pf_in_flight_slot < 0) return;
+        const int prev = pf_in_flight_slot;
+        pf_in_flight_slot = -1;
+        if (pf_slots[prev].pin_free_armed && pf_slots[prev].ev_pin_free) {
+            QSTORE_CHECK_CUDA(cudaEventSynchronize(pf_slots[prev].ev_pin_free));
+            pf_slots[prev].pin_free_armed = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(pf_mtx);
+            pf_slots[prev].state = PfState::Free;
+        }
+        pf_cv.notify_all();
     }
 
     void stop_prefetch_thread() noexcept {
@@ -585,8 +646,9 @@ struct DlpnoQStateStore::Impl {
         epoch_active = false;
         pf_order.clear();
         pf_consumer_pos = 0;
+        pf_in_flight_slot = -1;
         pf_err = nullptr;
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < kNumPfSlots; ++s) {
             if (pf_slots[s].pin_free_armed && pf_slots[s].ev_pin_free) {
                 (void)cudaEventSynchronize(pf_slots[s].ev_pin_free);
                 pf_slots[s].pin_free_armed = false;
@@ -605,6 +667,8 @@ struct DlpnoQStateStore::Impl {
             if (!ev_tile_unpack[s]) {
                 QSTORE_CHECK_CUDA(cudaEventCreateWithFlags(&ev_tile_unpack[s], cudaEventDisableTiming));
             }
+        }
+        for (int s = 0; s < kNumPfSlots; ++s) {
             if (!pf_slots[s].ev_pin_free) {
                 QSTORE_CHECK_CUDA(cudaEventCreateWithFlags(&pf_slots[s].ev_pin_free, cudaEventDisableTiming));
             }
@@ -632,13 +696,15 @@ struct DlpnoQStateStore::Impl {
                 cudaEventDestroy(ev_tile_unpack[s]);
                 ev_tile_unpack[s] = nullptr;
             }
+            d_qab_tri_tmp[s].reset();
+            h_tile_qma_pin[s].reset();
+            h_tile_qab_pin[s].reset();
+        }
+        for (int s = 0; s < kNumPfSlots; ++s) {
             if (pf_slots[s].ev_pin_free) {
                 cudaEventDestroy(pf_slots[s].ev_pin_free);
                 pf_slots[s].ev_pin_free = nullptr;
             }
-            d_qab_tri_tmp[s].reset();
-            h_tile_qma_pin[s].reset();
-            h_tile_qab_pin[s].reset();
             pf_slots[s].h_qma.reset();
             pf_slots[s].h_qab.reset();
         }
@@ -920,10 +986,29 @@ void DlpnoQStateStore::begin_read_epoch(const std::vector<int>& strong_order) {
         impl_->epoch_active = true;
         return;
     }
+    // Pre-allocate all pinned prefetch slot buffers ONCE on the main thread before spawning pf_thread
+    // so pf_thread executes pure POSIX pread with zero CUDA API calls.
+    size_t max_pf_qma_el = 0;
+    size_t max_pf_qab_el = 0;
+    for (int sidx : impl_->pf_order) {
+        const auto& pl = impl_->pairs[sidx];
+        const size_t pair_bytes = (pl.qma_el + pl.qab_stored_el) * sizeof(double);
+        if (pair_bytes <= kMaxPairPrefetchBytes) {
+            max_pf_qma_el = std::max(max_pf_qma_el, pl.qma_el);
+            max_pf_qab_el = std::max(max_pf_qab_el, pl.qab_stored_el);
+        }
+    }
     impl_->pf_consumer_pos = 0;
+    impl_->pf_in_flight_slot = -1;
     impl_->pf_stop = false;
     impl_->pf_err = nullptr;
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < Impl::kNumPfSlots; ++s) {
+        if (max_pf_qma_el > 0) {
+            impl_->pf_slots[s].h_qma.ensure(max_pf_qma_el, "QStateStore pf h_qma");
+        }
+        if (max_pf_qab_el > 0) {
+            impl_->pf_slots[s].h_qab.ensure(max_pf_qab_el, "QStateStore pf h_qab");
+        }
         impl_->pf_slots[s].state = Impl::PfState::Free;
         impl_->pf_slots[s].strong_idx = -1;
         impl_->pf_slots[s].oversized = false;
@@ -932,14 +1017,13 @@ void DlpnoQStateStore::begin_read_epoch(const std::vector<int>& strong_order) {
 
     impl_->epoch_active = true;
     impl_->pf_thread = std::thread([this]() {
-        (void)cudaSetDevice(impl_->cuda_device);
         const size_t n_ord = impl_->pf_order.size();
         for (size_t idx = 0; idx < n_ord; ++idx) {
-            const int slot = static_cast<int>(idx & 1ULL);
+            const int slot = static_cast<int>(idx % static_cast<size_t>(Impl::kNumPfSlots));
             const int sidx = impl_->pf_order[idx];
             auto& pf = impl_->pf_slots[slot];
 
-            // Wait until consumer is done with this slot (from pair idx - 2).
+            // Wait until consumer has synchronized H2D and freed this slot.
             {
                 std::unique_lock<std::mutex> lk(impl_->pf_mtx);
                 impl_->pf_cv.wait(lk, [&]() {
@@ -950,17 +1034,6 @@ void DlpnoQStateStore::begin_read_epoch(const std::vector<int>& strong_order) {
             }
 
             try {
-                if (pf.pin_free_armed && pf.ev_pin_free) {
-                    const cudaError_t cerr = cudaEventSynchronize(pf.ev_pin_free);
-                    pf.pin_free_armed = false;
-                    if (cerr != cudaSuccess) {
-                        std::ostringstream oss;
-                        oss << "DLPNO QStateStore prefetch cudaEventSynchronize failed: "
-                            << cudaGetErrorString(cerr);
-                        throw PSIEXCEPTION(oss.str());
-                    }
-                }
-
                 const auto& pl = impl_->pairs[sidx];
                 const size_t qma_bytes = pl.qma_el * sizeof(double);
                 const size_t qab_bytes = pl.qab_stored_el * sizeof(double);
@@ -970,12 +1043,10 @@ void DlpnoQStateStore::begin_read_epoch(const std::vector<int>& strong_order) {
 
                 if (!oversized) {
                     if (pl.qma_el > 0) {
-                        pf.h_qma.ensure(pl.qma_el, "QStateStore pf h_qma");
                         pread_all(impl_->spill_fd, pf.h_qma.get(), qma_bytes,
                                   static_cast<off_t>(pl.byte_qma_off));
                     }
                     if (pl.qab_stored_el > 0) {
-                        pf.h_qab.ensure(pl.qab_stored_el, "QStateStore pf h_qab");
                         pread_all(impl_->spill_fd, pf.h_qab.get(), qab_bytes,
                                   static_cast<off_t>(pl.byte_qab_off));
                     }
@@ -1052,7 +1123,7 @@ void DlpnoQStateStore::stage_pair_tile_to_device(int strong_idx,
                               impl_->pf_order[impl_->pf_consumer_pos] == strong_idx);
 
     if (use_pf_slot) {
-        const int pf_idx = static_cast<int>(impl_->pf_consumer_pos & 1ULL);
+        const int pf_idx = static_cast<int>(impl_->pf_consumer_pos % static_cast<size_t>(Impl::kNumPfSlots));
         auto& pf = impl_->pf_slots[pf_idx];
         {
             std::unique_lock<std::mutex> lk(impl_->pf_mtx);
@@ -1092,16 +1163,14 @@ void DlpnoQStateStore::stage_pair_tile_to_device(int strong_idx,
                 impl_->tile_unpack_armed[tslot] = true;
             }
 
-            // Release the prefetch pinned buffer as soon as the pair's last q-tile H2D finishes on copy_stream.
+            // Record completion event for this slot, reclaim the previous pair's in-flight slot on the
+            // main thread, and park this slot as the single in-flight slot until the next pair finishes H2D.
             if (q0 + nq >= pl.naux) {
                 QSTORE_CHECK_CUDA(cudaEventRecord(pf.ev_pin_free, copy_stream));
                 pf.pin_free_armed = true;
-                {
-                    std::lock_guard<std::mutex> lk(impl_->pf_mtx);
-                    pf.state = Impl::PfState::Free;
-                }
+                impl_->reclaim_in_flight_pf_slot();
+                impl_->pf_in_flight_slot = pf_idx;
                 impl_->pf_consumer_pos++;
-                impl_->pf_cv.notify_all();
             }
             return;
         }
@@ -1109,6 +1178,7 @@ void DlpnoQStateStore::stage_pair_tile_to_device(int strong_idx,
         // Oversized pair (> kMaxPairPrefetchBytes): fall through to chunked direct pread below,
         // releasing the prefetch slot on the pair's last q-tile.
         if (q0 + nq >= pl.naux) {
+            impl_->reclaim_in_flight_pf_slot();
             pf.pin_free_armed = false;
             {
                 std::lock_guard<std::mutex> lk(impl_->pf_mtx);
