@@ -119,6 +119,8 @@ def measure(args):
 
     core = psi4.core
     system = "C60" if args.c60 else f"w{waters}"
+    if args.basis != "cc-pvdz":
+        system += "-" + args.basis
     tag = f"{system}-g{gpus}-c{cpus}"
     core.set_output_file(tag + ".out", False)
     psi4.set_memory("6 GB")
@@ -128,13 +130,13 @@ def measure(args):
     mol = psi4.geometry(fullerene() if args.c60 else water_box(waters))
     # Energies on one device are reproducible to only about 1e-8 Eh for C60. A tighter
     # energy threshold makes the iteration count depend on noise after the density converged.
-    psi4.set_options(dict(basis="cc-pvdz", df_basis_scf="cc-pvdz-jkfit", scf_type="df",
+    psi4.set_options(dict(basis=args.basis, df_basis_scf=args.basis + "-jkfit", scf_type="df",
                           use_cuest=bool(gpus), cuest_num_gpus=gpus, cuest_mixed_precision=False,
                           e_convergence=1.e-8, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
                           dft_radial_points=50, dft_spherical_points=194))
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")
-    meta = dict(system=system, waters=None if args.c60 else waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
+    meta = dict(system=system, basis=args.basis, waters=None if args.c60 else waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
                 host=platform.node(), job=os.getenv("SLURM_JOB_ID"), core=core.__file__,
                 psi4=psi4.__version__, pin=os.getenv("MG_PIN"))
     print(json.dumps(meta), flush=True)
@@ -230,7 +232,7 @@ def measure(args):
         stage("XC", xc, lambda: out[0].np, gpus, setup_s=xc_setup)
     finally:
         v.finalize()
-    aux = core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "cc-pvdz")
+    aux = core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", args.basis)
     routes = [("DF-JK", "DF", "DF")]
     if gpus and args.grid:
         routes.extend([("DirectJ-rawK", "DIRECTJ+GRIDK", "GRID_RAW"),
@@ -325,7 +327,9 @@ def report():
                              inclusive_s=many[-1], inclusive_speedup=one[-1] / many[-1],
                              inclusive_eff_pct=100 * one[-1] / many[-1] / g if g else "",
                              sustained_lead_from=lead if g > 1 and lead else "")
-        label = "C60" if system == "C60" else f"{row['waters']} water" + ("s" if row["waters"] != 1 else "")
+        label = "C60" if row["waters"] is None else f"{row['waters']} water" + ("s" if row["waters"] != 1 else "")
+        if row.get("basis", "cc-pvdz") != "cc-pvdz":
+            label += " " + row["basis"]
         data.append(dict(system=label, waters=row["waters"], operation=op, gpus=g, cores=c, workers=row.get("workers", ""),
                          samples=len(row["seconds"]), median_s=elapsed,
                          mad_s=statistics.median(abs(t - elapsed) for t in row["seconds"]),
@@ -381,6 +385,7 @@ def main():
     system = parser.add_mutually_exclusive_group()
     system.add_argument("--waters", nargs="+", type=int, default=[8])
     system.add_argument("--c60", action="store_true", help="Compact C60 cage in place of the water array")
+    parser.add_argument("--basis", default="cc-pvdz", help="Orbital basis with a matching -jkfit set")
     parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2])
     parser.add_argument("--cpus", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=3)

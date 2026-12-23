@@ -69,7 +69,8 @@ struct cuESTJK::DFBlocks {
     std::vector<Tile> tiles(int slot, int naux, size_t staging_bytes) const;
     void reserve_factors(bool weighted);
     void mirror();
-    void fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes, int sharing);
+    /// Returns the seconds spent sending fitted rows to their owners.
+    double fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes, int sharing);
     void enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k);
     void finish(double* j, double* k);
 };
@@ -145,7 +146,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
                           : cuest_split::Exchange{1.0, 0.0, 0.0};
     struct Setup {
         bool direct;
-        double plan, transform;
+        double plan, transform, distribute;
     };
     std::vector<Setup> setup(count);
     // The dispatch counter reports completed J/K builds, not initialization.
@@ -155,18 +156,20 @@ bool cuESTJK::initialize_df_blocks(int count) {
         // Range-separated J needs the unweighted direct plan.
         auto plan = cuest_split::make_df(pairs[slot], auxiliary_, op, condition_, range, cache_budget[slot]);
         const auto fitted = std::chrono::steady_clock::now();
-        if (do_J_ || !range) blocks->fit(slot, plan->plan, nq, false, staging[slot], sharing);
-        if (range) blocks->fit(slot, plan->plan, nq, true, staging[slot], sharing);
+        double distribute = 0.0;
+        if (do_J_ || !range) distribute += blocks->fit(slot, plan->plan, nq, false, staging[slot], sharing);
+        if (range) distribute += blocks->fit(slot, plan->plan, nq, true, staging[slot], sharing);
         const auto end = std::chrono::steady_clock::now();
         setup[slot] = {plan->integral_direct, std::chrono::duration<double>(fitted - begin).count(),
-                       std::chrono::duration<double>(end - fitted).count()};
+                       std::chrono::duration<double>(end - fitted).count() - distribute, distribute};
     });
     cuest_common::last_parallel_slots = dispatched;
     blocks->mirror();
     if (bench_) {
         for (int slot = 0; slot < count; ++slot)
-            outfile->Printf("    cuEST DF setup slot %d (%s) plan %.6f s, transform and distribute %.6f s\n", slot,
-                            setup[slot].direct ? "direct" : "cached", setup[slot].plan, setup[slot].transform);
+            outfile->Printf("    cuEST DF setup slot %d (%s) plan %.6f s, transform %.6f s, distribute %.6f s\n", slot,
+                            setup[slot].direct ? "direct" : "cached", setup[slot].plan, setup[slot].transform,
+                            setup[slot].distribute);
         outfile->Printf("    cuEST DF setup total %.6f s\n",
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
@@ -208,10 +211,11 @@ std::vector<cuESTJK::DFBlocks::Tile> cuESTJK::DFBlocks::tiles(int slot, int naux
 
 // Transform this device's tiles for all fitted rows, then scatter the rows to
 // their owners. Workers write disjoint parts of the lower triangle.
-void cuESTJK::DFBlocks::fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes,
-                            int sharing) {
+double cuESTJK::DFBlocks::fit(int slot, cuestDFIntPlan_t plan, int naux, bool weighted, size_t staging_bytes,
+                              int sharing) {
     const auto work = tiles(slot, naux, staging_bytes);
-    if (work.empty()) return;
+    if (work.empty()) return 0.0;
+    double distribute = 0.0;
     const auto& src = cuest_common::device_context(slot);
     ScopedCudaDevice guard(src.device_id);
     const size_t n = nao, pitch = n * sizeof(double);
@@ -288,6 +292,8 @@ void cuESTJK::DFBlocks::fit(int slot, cuestDFIntPlan_t plan, int naux, bool weig
         }
         CHECK_CUEST(cuestDFMOIntegralsCompute(src.cuest, plan, params, &variable, scratch.get(), rows.size(),
                                                rows.data(), columns.data(), left, right, out));
+        CHECK_CUDA(cudaStreamSynchronize(src.stream));
+        const auto transformed = std::chrono::steady_clock::now();
         const double* tensor = out;
         for (size_t t = batch.first; t < batch.last; ++t) {
             const auto& tile = work[t];
@@ -320,7 +326,9 @@ void cuESTJK::DFBlocks::fit(int slot, cuestDFIntPlan_t plan, int naux, bool weig
             tensor += naux * tile.rows * tile.columns;
         }
         CHECK_CUDA(cudaStreamSynchronize(src.stream));
+        distribute += std::chrono::duration<double>(std::chrono::steady_clock::now() - transformed).count();
     }
+    return distribute;
 }
 
 // Complete the symmetric factors after every device has delivered its tiles.
