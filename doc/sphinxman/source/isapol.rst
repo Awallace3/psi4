@@ -224,7 +224,7 @@ Additional keyword arguments accept ``auxiliary_recipe``, ``response_grid``,
 ``sites``, ``bonds``, ``declared_variables``, ``max_refinement_parameters``,
 ``distribution``,
 ``distributed_moments``, ``partition_recipe``, ``partition_grid``,
-``response``, ``resources``,
+``response``, ``fdds``, ``resources``,
 ``max_order``, ``scratch_directory`` and ``log``.  Object
 arguments replace the corresponding generated object; scalar generation options
 then have no effect on that object.  Unknown keyword arguments are rejected.
@@ -336,11 +336,21 @@ the profile with any number.
    ``property_grid_convergence='not_established'``.
 
 ``response='reference_h2h1'`` (the default) solves the original
-:math:`H_2 H_1 + \omega^2 I` equation at every node.
+:math:`H_2 H_1 + \omega^2 I` equation at every node. ``response='native_fdds'`` with
+``fdds=NativeFDDSOptions(nthread, disk_bytes)`` (from
+``isapol_bounded_response``) uses the native declared-AUX FDDS response. Its
+native policies are unchanged: the dual Dyson admission (> 2e-13), the full
+:math:`J^{-1}` S2 form and the metric condition guard, whose refusals propagate
+as ``Stage FAILED``. FDDS localizes under the ``reported_input_sum_rule`` LW
+policy: local charge is report-only and the rank-0 remainder does not enter the
+local tensors, PFIT or :math:`C_n`. ``nthread`` sets native integral threads,
+not a total thread cap. Only toy recipes are admitted at every node; the
+declared molecular water recipe is refused by the dual Dyson admission on the
+MKL paths tested, so no molecular FDDS result is claimed.
 
 .. warning:: LW localization is not rotationally covariant. Rotating the whole
    molecule can change the local tensors and the rank 2 and higher scalars that
-   feed C8 and C10. No canonical orientation is imposed;
+   feed C8 and C10, for both responses. No canonical orientation is imposed;
    record the geometry with every number.
 
 Explicit bounded workflow

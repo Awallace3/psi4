@@ -76,7 +76,7 @@ def settings(preset, overrides):
         # Every variable two rank-2 site types can have; 'explicit' opts in itself.
         max_refinement_parameters=MAX_PARAMETERS if preset == 'explicit' else MAX_PARAMETER_ALLOWANCE,
         refinement_capacity='standard', max_replay_work=None, pfit_maximum_work_bytes=None,
-        response='reference_h2h1',
+        response='reference_h2h1', fdds=None,  # explicit native FDDS only on request
         scratch_directory=None,
         resources=None, log=None)  # None: numeric budget = psi4.set_memory
     unknown = set(overrides)-set(values)
@@ -179,7 +179,7 @@ def run(wfn, tasks, *, preset, **kwargs):
     experimental ``distribution='isa'`` with an explicit ``partition_recipe``
     and ``partition_grid`` (no preset recipe exists), or ``distribution='mbis'``
     with only ``partition_grid`` (native MBIS under the MBIS_* options); the response is
-    the reference H2H1.
+    the reference H2H1 unless ``response='native_fdds'`` and ``fdds`` are given.
     """
     if not tasks or any(task not in TASKS for task in tasks) or len(set(tasks)) != len(tasks):
         raise ValueError('BOUNDED_DF accepts only '+', '.join(sorted(TASKS)))
@@ -249,7 +249,7 @@ def run(wfn, tasks, *, preset, **kwargs):
         keys = ('smoothing', 'shell_cutoff', 'charge_penalty', 'anchor_metric_damping',
                 'localization_rank_limit', 'weight_type', 'weight_coefficient', 'cutoff',
                 'resources', 'scf_correction', 'expected_grac_shift', 'max_order', 'scratch_directory',
-                'distribution', 'distributed_moments', 'response',
+                'distribution', 'distributed_moments', 'response', 'fdds',
                 'partition_recipe', 'partition_grid',
                 'refinement_capacity', 'max_replay_work', 'pfit_maximum_work_bytes')
         result = bounded_properties(wfn, recipe, caller_converged=True,

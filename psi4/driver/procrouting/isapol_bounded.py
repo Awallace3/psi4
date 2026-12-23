@@ -4,7 +4,8 @@
 
 The entry point takes a live converged wavefunction and scientific
 declarations, never reference output or a legacy NativeProperties record.
-The response is ``BoundedResponse`` (reference H2H1), the targets and refinement are
+The response is ``BoundedResponse`` (reference H2H1 by default,
+explicit native FDDS on request), the targets and refinement are
 ``fitted_point_targets``/``refine_streamed`` and the contraction is the
 ``refined_isotropic_dispersion``. This module owns only their order,
 the shared resource ledger and the result record.
@@ -203,7 +204,7 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
                        scf_correction, expected_grac_shift=None,
                        declared_variables=None, max_parameters=MAX_PARAMETERS, max_order=10,
                        scratch_directory=None, log=None,
-                       distributed_moments=None, response='reference_h2h1',
+                       distributed_moments=None, response='reference_h2h1', fdds=None,
                        publish_qcvariables=False, partition_recipe=None, partition_grid=None,
                        refinement_capacity='standard', max_replay_work=None, pfit_maximum_work_bytes=None):
     """Run the complete native chain under one explicit resource contract.
@@ -214,7 +215,10 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
     the eta=0 target/kernel and separately damped anchor legs and localizes
     under the ``reported_input_sum_rule`` LW policy: the input charge-flow defect
     is warned about and recorded, everything LW controls is gated.
-    All sites/bonds/frames/ranks, the full
+    ``response='native_fdds'`` (with
+    ``fdds=NativeFDDSOptions``) uses the native declared-AUX FDDS response; local
+    charge is then report-only and the rank-0 remainder is not carried into the
+    local tensors, PFIT or C_n. All sites/bonds/frames/ranks, the full
     response grid, quadrature, lattice and fit constraints are caller inputs.
     No ambient options, inferred carbon policy or external reference readers.
 
@@ -336,7 +340,7 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
             charge_penalty=charge_penalty, anchor_metric_damping=anchor_metric_damping, resources=resources,
             scf_correction=scf_correction, expected_grac_shift=expected_grac_shift,
             scratch_directory=scratch_directory, log=log, label=distribution, input_bytes=input_bytes,
-            response=response, retained_parameters=max_parameters)
+            response=response, fdds=fdds, retained_parameters=max_parameters)
         with runner as solver:
             ledger, auxiliary = solver.ledger, solver.auxiliary
             p = auxiliary.nfunction
@@ -394,7 +398,10 @@ def bounded_properties(wfn, auxiliary_recipe, *, caller_converged, distribution=
             packed = None
             local_tensors, models, diagnostics = [], [], []
             frames = [s.frame for s in sites]
-            solve_record, localization = 'native Psi4 original H2H1 solve', 'Production'
+            if response == 'reference_h2h1':
+                solve_record, localization = 'native Psi4 original H2H1 solve', 'Production'
+            else:
+                solve_record, localization = 'native Psi4 declared-AUX FDDS solve', 'Reported-input'
             static_penalized = None
             static_reference = None
             reference_bytes = 8*sum(s.component_count**2 for s in sites)
