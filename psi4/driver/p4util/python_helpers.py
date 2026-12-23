@@ -133,7 +133,8 @@ def _pybuild_basis(
         puream and this `puream` argument.
     return_atomlist
         Build one-atom basis sets (e.g., for SAD) rather than one whole-`mol`
-        basis set.
+        basis set. The list has one entry per atom. Atoms with the same label
+        and basis share an entry, which is centered on the first of them.
     quiet
         When True, do not print to the output file.
 
@@ -175,12 +176,12 @@ def _pybuild_basis(
                                               return_atomlist=return_atomlist)
 
     if return_atomlist:
-        atom_basis_list = []
+        built = {}
         for atbs in basisdict:
-            atommol = core.Molecule.from_dict(atbs['molecule'])
-            lmbs = core.BasisSet.construct_from_pydict(atommol, atbs, puream, False)
-            atom_basis_list.append(lmbs)
-        return atom_basis_list
+            if id(atbs) not in built:
+                atommol = core.Molecule.from_dict(atbs['molecule'])
+                built[id(atbs)] = core.BasisSet.construct_from_pydict(atommol, atbs, puream, False)
+        return [built[id(atbs)] for atbs in basisdict]
     if isinstance(resolved_target, str):
         basisdict['name'] = basisdict['name'].split('/')[-1].replace('.gbs', '')
     if callable(resolved_target):
