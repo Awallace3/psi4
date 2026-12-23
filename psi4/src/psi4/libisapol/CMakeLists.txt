@@ -14,6 +14,9 @@ list(APPEND sources
   isa_sweep.cc
   isa_controller.cc
   tables.cc
+  pfit.cc
+  fit_points.cc
+  t_functions.cc
   )
 
 # Keep the heavy Libint2 engine implementation out of the Gaussian-kernel unity TU.

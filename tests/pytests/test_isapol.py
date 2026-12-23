@@ -283,3 +283,118 @@ def test_casimir_polder_single_pole():
 # is the part that constrains the generator most per line: the head of each
 # stream, which pins the lag-table initialization, and far checkpoints, which pin
 # the lag indexing at draws a prefix comparison cannot reach.
+
+
+PRAND_HEAD = {  # first eight dprand() draws after sdprnd(seed)
+    0: [
+        0.7913183967560748, 0.3741928192300996, 0.44861432892185005, 0.7428031178186686,
+        0.6519068277859982, 0.8119357718628364, 0.09214209014210396, 0.8206511920147144,
+    ],
+    1: [
+        0.6249940256745002, 0.4739767236995389, 0.33774460100239345, 0.9689091568136964,
+        0.9894501642012402, 0.370424110430112, 0.8350173508391068, 0.6246675242825115,
+    ],
+    7: [
+        0.6270499875570739, 0.07276176427472626, 0.6755453525578009, 0.4372540904407638,
+        0.14793210299769322, 0.6505653461173164, 0.6730832975142309, 0.5388973351375128,
+    ],
+    9999: [
+        0.7168473754051381, 0.2223250760738269, 0.8897056205590392, 0.5964859634692803,
+        0.4657688706665557, 0.7045823942811531, 0.10825906528783459, 0.4158048498115648,
+    ],
+}
+
+#: (seed, n, value): the n-th draw of the same stream, n up to 1e5.
+PRAND_FAR = [
+    (0, 1000, 0.3558536943794186),
+    (1, 1000, 0.8229176297805547),
+    (7, 1000, 0.5286973905111498),
+    (9999, 1000, 0.7794555606863224),
+    (0, 10000, 0.34760313364902484),
+    (1, 10000, 0.3919020645028068),
+    (7, 10000, 0.2389805735660362),
+    (9999, 10000, 0.5977261887690788),
+    (0, 100000, 0.4218999418199747),
+    (1, 100000, 0.6455312107296698),
+    (7, 100000, 0.16019401789973986),
+    (9999, 100000, 0.20506340327750427),
+]
+
+
+@pytest.mark.parametrize("seed", sorted(PRAND_HEAD))
+def test_maclaren_stream_head_bit_identical(seed):
+    """The start of each reference stream, exactly, straight out of sdprnd."""
+    want = PRAND_HEAD[seed]
+    got = psi4.core.MaclarenRng(seed).take(len(want))
+    assert np.array_equal(got, want), (seed, got, want)
+
+
+@pytest.mark.parametrize("seed,n,want", PRAND_FAR)
+def test_maclaren_far_stream_bit_identical(seed, n, want):
+    """The n-th draw, n up to 1e5, so a lag-index bug cannot hide in a prefix."""
+    rng = psi4.core.MaclarenRng(seed)
+    assert rng.take(n)[-1] == want
+
+
+@pytest.fixture(scope="module")
+def reffit():
+    return np.load(DATA / "camcasp_fit_points.npz")
+
+
+def _fit_molecule(geom):
+    mol = psi4.geometry(
+        "units bohr\nno_com\nno_reorient\nsymmetry c1\n"
+        + "\n".join(f"{int(Z)} {x} {y} {z}" for Z, x, y, z in geom)
+    )
+    mol.update_geometry()
+    return mol
+
+
+@pytest.mark.parametrize("name, npoints", [("h2o", 2000), ("hcl", 2000), ("ref500", 500)])
+def test_fit_points_bit_identical(reffit, name, npoints):
+    """``ref500`` is the cloud the H2O_props reference case's own refinement was fitted on.
+
+    `tests/H2O_props/psi4/H2O-avtz.clt` declares `Options Tests`, and the
+    `properties` run type's generated `SET Lattice` block therefore asks for
+    `Random 500` rather than the production `Random 2000`
+    (cluster_file_interface.F90::write_camcasp_1).
+
+    The stored cloud comes from `oracle/make_lattice_oracle.sh`'s `latticedump`,
+    i.e. from CamCASP's own `generate_lattice` and `random.f90`; it was also
+    checked against those routines linked directly out of a built CamCASP, and
+    all three routes agree bitwise.
+    """
+    mol = _fit_molecule(reffit[f"{name}_geom"])
+    options = psi4.core.FitPointsOptions()
+    options.npoints = npoints
+    options.seed = 1
+    points = psi4.core.FitPoints(mol, options)
+    assert points.npoints() == npoints
+
+    # The cube the candidates are drawn from has to match first: it is built from
+    # the van der Waals radii and the centre of geometry, and if it is off by an
+    # ulp every accept/reject decision downstream is suspect.
+    assert points.dmax() == reffit[f"{name}_dmax"]
+    assert np.array_equal(points.centre(), reffit[f"{name}_centre"])
+
+    got = np.column_stack([points.x(), points.y(), points.z()])
+    assert np.array_equal(got, reffit[f"{name}_points"])
+
+
+def test_fit_points_ghosts_beside_real_atoms_stay_invisible(reffit):
+    """A ghost has no radius, so it neither excludes nor admits points (CamCASP)."""
+    geom = reffit["h2o_geom"]
+    real = _fit_molecule(geom)
+    ghosted = psi4.geometry("units bohr\nno_com\nno_reorient\nsymmetry c1\n"
+                            + "\n".join(f"{int(Z)} {x} {y} {z}" for Z, x, y, z in geom)
+                            + "\n@He 0.0 0.0 9.0")
+    ghosted.update_geometry()
+    options = psi4.core.FitPointsOptions()
+    options.npoints = 300
+    assert psi4.core.FitPoints.max_candidates == 1000000
+    assert psi4.core.FitPoints(real, options).ncandidates() < 1000000
+    b = psi4.core.FitPoints(ghosted, options)
+    xyz = np.column_stack([b.x(), b.y(), b.z()])
+    radii = np.array([psi4.core.isapol_vdw_radius(int(Z)) for Z, *_ in geom])
+    d = np.linalg.norm(xyz[:, None, :] - geom[None, :, 1:], axis=2)
+    assert b.npoints() == 300 and (d >= 2.0 * radii).all() and (d < 4.0 * radii).any(axis=1).all()
