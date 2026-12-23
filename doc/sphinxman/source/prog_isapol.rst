@@ -202,6 +202,46 @@ ISA-A partition
    water at 100x200, 1e-7 at 200x590). The bounded route reports it rather than
    refusing; see :ref:`sec:isapol`.
 
+MBIS partition
+   ``psi4.core.OEProp`` (``MBIS_CHARGES``) runs the native MBIS solver
+   (``PopulationAnalysisCalc::compute_mbis_multipoles`` in
+   ``libmints/oeprop.cc``) and stores the converged model of its latest
+   **native** attempt on the wavefunction: :psivar:`MBIS SHELL COUNTS`,
+   :psivar:`MBIS SHELL POPULATIONS` and :psivar:`MBIS SHELL WIDTHS` (bohr), with
+   :psivar:`MBIS CONVERGED`, :psivar:`MBIS ITERATIONS`,
+   :psivar:`MBIS DENSITY RESIDUAL` and :psivar:`MBIS GRID ELECTRONS`. The
+   attempt removes the shell arrays and clears the flag at entry, and publishes
+   them, flag last, only after all postprocessing succeeds. Ordinary MBIS
+   equations, results and the four-multipole return are unchanged. Nonfinite
+   or nonpositive shell updates, residuals, densities, postprocessed values and
+   free-atom volumes, a nonpositive threshold, ghost sites and ECPs fail the
+   attempt; the MBIS timer is released on failure, so a retry in the same
+   process works. The valence and volume variables are not cleared, so a
+   consumer must check the flag rather than them. A Python
+   ``MBIS_VOLUME_RATIOS`` request can fail in its free-atom SCFs before the
+   native attempt starts, which then leaves the previous snapshot in place.
+
+   ``isapol_distribution.mbis_moments`` therefore calls the native attempt
+   itself (``run_native_mbis``) and accepts only a converged snapshot with
+   integer counts 1..7, finite positive active populations and widths, zero
+   padding, a residual below the threshold and at least one update. It forms
+   ``mbis_log_proatoms`` over all shells, normalizes the weights through
+   ``IsaPartitionedMultipoles`` with denominator cutoff 0 and checks that the
+   density seal is unchanged. Grid and snapshot are copied on entry.
+   ``mbis_resource_plan`` admits two ledger stages before the native attempt.
+   The native stage bounds the MBIS grid by ``natom * MBIS_RADIAL_POINTS *
+   max(MBIS_SPHERICAL_POINTS, 50)`` (region pruning's fixed inner Lebedev
+   orders 7 and 11 can exceed a small requested sphere) and charges every
+   per-point vector, density copies and every ``MBIS_MAXITER - 1`` update over
+   seven shells. The Q stage charges the log-domain proatoms, CPython list
+   conversions, native sample copies and Q. Each stage adds a fixed 256 MiB
+   allowance for DFTGrid, point-function, OpenMP, integrator and OEProp
+   internals, which are not individually known; neither stage is an RSS, time
+   or total-thread bound.
+
+   No point is excluded and nothing is clipped. Site properties are checked for
+   self-consistency only, not against another MBIS program.
+
 LW localization, multipole transforms and frequency grid
    These consume supplied tensors only. No response, partition or external
    CamCASP/ORIENT program is involved. LW is the Lillestolen--Wheatley
@@ -469,5 +509,5 @@ Property orchestration
    semantics above on the direct API; the oeprop route additionally removes
    them when the request raises an ``Exception`` (not on an interrupt).
 
-The ISA partition is a density partition, not an orbital rotation; it feeds the
-same blocks through Q.
+The ISA and MBIS partitions are density partitions, not orbital rotations;
+both feed the same blocks through Q.
