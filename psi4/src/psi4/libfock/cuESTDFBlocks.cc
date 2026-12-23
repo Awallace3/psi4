@@ -116,8 +116,8 @@ bool cuESTJK::initialize_df_blocks(int count) {
         first += rows;
     }
 
-    // The metric couples *all* raw auxiliary functions. Use one integral-direct
-    // plan over the complete basis and distribute only the already fitted rows.
+    // The metric couples *all* raw auxiliary functions. Fit the complete
+    // basis with one plan and distribute only the already fitted rows.
     auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
     // This plan is used only to produce B. A zero exchange fraction in a
     // cached plan cannot be undone by the unweighted MO request. Use unit

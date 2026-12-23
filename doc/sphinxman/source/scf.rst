@@ -819,12 +819,32 @@ the available memory on a device, the builder falls back to screened cuEST
 plans with occupied-orbital partitioning for exchange. The output reports
 the row ranges or the fallback. ``CUEST_DF_BLOCK_MB`` controls the target
 size in MiB of temporary transformation tiles. Zero selects automatic sizing.
-This setting excludes persistent factors and SDK scratch space. A gradient
-can also require a cached plan on the first device.
+This setting excludes persistent factors and SDK scratch space. For a
+Coulomb fit without range separation, the first device can cache screened
+integrals to avoid recomputing them for each tile. Larger fits and
+range-separated exchange use an integral-direct plan. A gradient can also
+require a cached plan on the first device.
+
+For restricted Kohn--Sham calculations without VV10, the devices evaluate
+the density and potential on separate sets of atomic grids. One OpenMP team
+evaluates the semilocal functional across all sets on the CPU. The grid
+weights and temporary buffers are reused across iterations.
 
 Initialization and transfers can outweigh the savings in repeated builds.
 When evaluating performance, compare full SCF times at the same CPU thread
-count as well as the cost of repeated J/K builds.
+count as well as the cost of repeated J/K builds. The benchmark in
+``devtools/scripts/bench_cuest_scaling.py`` reports these times separately.
+For example, run the following command in an empty directory with two GPUs
+visible and eight physical CPU cores available.
+
+.. code-block:: bash
+
+    python /path/to/psi4/devtools/scripts/bench_cuest_scaling.py --c60 --gpus 1 2 --cpus 8 --repeats 3 --calls 62
+
+The fixed-density results in ``scaling.md`` include a cumulative comparison
+over 64 builds, counting setup and both warmup calls. The lead column shows
+the first build from which two GPUs stayed ahead through the last build.
+Compare this count with the number of iterations in the full SCF run.
 
 To use grid exchange with cuEST (SDK 0.3 or newer), select both the algorithm
 and its provider. For example::
