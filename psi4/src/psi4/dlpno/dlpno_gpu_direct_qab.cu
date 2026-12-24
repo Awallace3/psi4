@@ -1328,12 +1328,21 @@ void DlpnoDirectQabStreamer::stream_tiles(
             }
             flush_q_slab();
 
-            // Release transient slab buffers (and d_B_batch on the last tile of this super-call)
-            // before on_tile_end(t) so finalization kernels get full transient VRAM headroom.
-            impl_->d_R_slab.reset();
-            impl_->d_Jhalf_sub.reset();
-            if (k + 1 == batch_indices.size()) {
-                impl_->d_B_batch.reset();
+            // Release transient slab buffers before on_tile_end(t) when free VRAM is tight so
+            // finalization kernels get full headroom, without causing cudaFree/cudaMalloc churn
+            // when plenty of VRAM is free.
+            {
+                size_t free_b = 0, total_b = 0;
+                const bool tight_vram =
+                    cuest_common::device_memory(&free_b, &total_b) &&
+                    (free_b < std::max<size_t>(2ULL << 30, total_b / 4));
+                if (tight_vram) {
+                    impl_->d_R_slab.reset();
+                    impl_->d_Jhalf_sub.reset();
+                    if (k + 1 == batch_indices.size()) {
+                        impl_->d_B_batch.reset();
+                    }
+                }
             }
 
             auto tcb_end = clock::now();

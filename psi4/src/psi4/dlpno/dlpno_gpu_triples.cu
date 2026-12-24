@@ -5911,15 +5911,21 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                     bpos = bend;
                 }
-                // Release phase-exclusive Cholesky/projection scratch before Q-slab streaming.
-                d_L_chunk.reset();
-                d_M_stack_chunk.reset();
-                d_S_stack_chunk.reset();
-                d_proj_tmp.reset();
-                d_qo_one.reset();
-                d_Yv_one.reset();
-                d_J_eig_op.reset();
-                d_eig_tmp.reset();
+                // Release phase-exclusive Cholesky/projection scratch when free VRAM is tight.
+                {
+                    size_t live_free_b = 0, live_tot_b = 0;
+                    if (cuest_common::device_memory(&live_free_b, &live_tot_b) &&
+                        live_free_b < std::max<size_t>(2ULL << 30, live_tot_b / 4)) {
+                        d_L_chunk.reset();
+                        d_M_stack_chunk.reset();
+                        d_S_stack_chunk.reset();
+                        d_proj_tmp.reset();
+                        d_qo_one.reset();
+                        d_Yv_one.reset();
+                        d_J_eig_op.reset();
+                        d_eig_tmp.reset();
+                    }
+                }
                 t_chol_s += secs_since(tbeg0);
             };
 
@@ -6295,9 +6301,20 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         if (take < rq) break;
                     }
 
-                    // If any wave buffer must grow, release all 9 first so high-watermarks from
-                    // prior differently-shaped waves never stack above wave_budget.
-                    const bool need_wave_realloc =
+                    // Only reset all 9 wave buffers when growing a buffer would push their combined
+                    // high-watermark above wave_budget (avoids per-wave cudaFree/cudaMalloc churn).
+                    const size_t projected_wave_b =
+                        (std::max(d_X_U_stack.capacity(), std::max<size_t>(1, w_xU)) +
+                         std::max(d_X_V_stack.capacity(), w_xV) +
+                         std::max(d_R_diag.capacity(), std::max<size_t>(1, w_rdiag)) +
+                         std::max(d_R_up.capacity(), w_rup) +
+                         std::max(d_Y_diag.capacity(), std::max<size_t>(1, w_ydiag)) +
+                         std::max(d_Y_up.capacity(), w_yup) +
+                         std::max(d_dQ_vv.capacity(), std::max<size_t>(1, w_dqvv)) +
+                         std::max(d_M_up.capacity(), w_mup) +
+                         std::max(d_zv_nc.capacity(), w_zv_nc)) *
+                        sizeof(double);
+                    const bool need_wave_grow =
                         (std::max<size_t>(1, w_xU) > d_X_U_stack.capacity()) ||
                         (w_xV > d_X_V_stack.capacity()) ||
                         (std::max<size_t>(1, w_rdiag) > d_R_diag.capacity()) ||
@@ -6307,7 +6324,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         (std::max<size_t>(1, w_dqvv) > d_dQ_vv.capacity()) ||
                         (w_mup > d_M_up.capacity()) ||
                         (w_zv_nc > d_zv_nc.capacity());
-                    if (need_wave_realloc) {
+                    if (need_wave_grow && projected_wave_b > wave_budget) {
                         CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                         d_X_U_stack.reset();
                         d_X_V_stack.reset();
@@ -6595,16 +6612,22 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
 
             // ---- Callback 3: on_tile_end(t) — Batched Eq. 109a/b + W/V/T + (T0) Energy + Cohort Release ----
             auto on_tile_end = [&](int t) {
-                // Always release Q-slab wave scratch before finalization or the next tile's cuEST call.
-                d_X_U_stack.reset();
-                d_X_V_stack.reset();
-                d_R_diag.reset();
-                d_R_up.reset();
-                d_Y_diag.reset();
-                d_Y_up.reset();
-                d_dQ_vv.reset();
-                d_M_up.reset();
-                d_zv_nc.reset();
+                // Release Q-slab wave scratch before finalization/next tile only when VRAM is tight.
+                {
+                    size_t live_free_b = 0, live_tot_b = 0;
+                    if (cuest_common::device_memory(&live_free_b, &live_tot_b) &&
+                        live_free_b < std::max<size_t>(2ULL << 30, live_tot_b / 4)) {
+                        d_X_U_stack.reset();
+                        d_X_V_stack.reset();
+                        d_R_diag.reset();
+                        d_R_up.reset();
+                        d_Y_diag.reset();
+                        d_Y_up.reset();
+                        d_dQ_vv.reset();
+                        d_M_up.reset();
+                        d_zv_nc.reset();
+                    }
+                }
 
                 const auto& done_s = sb_end_t[t];
                 if (done_s.empty()) return;
@@ -6828,16 +6851,22 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     v0 = v1;
                 }
 
-                // Sync stream so all kernels reading cohort buffers complete before freeing cohorts & W/V/T scratch.
+                // Sync stream so all kernels reading cohort buffers complete before freeing cohorts.
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
                 for (int cid : cohorts_end_at[t]) {
                     cohorts[cid].d_buf.reset();
                 }
-                d_Wperms.reset();
-                if (!keep_iter_on_gpu) {
-                    d_W_ijk.reset();
-                    d_V_ijk.reset();
-                    d_T_ijk.reset();
+                {
+                    size_t live_free_b = 0, live_tot_b = 0;
+                    if (cuest_common::device_memory(&live_free_b, &live_tot_b) &&
+                        live_free_b < std::max<size_t>(2ULL << 30, live_tot_b / 4)) {
+                        d_Wperms.reset();
+                        if (!keep_iter_on_gpu) {
+                            d_W_ijk.reset();
+                            d_V_ijk.reset();
+                            d_T_ijk.reset();
+                        }
+                    }
                 }
                 t_wvt_s += secs_since(tend0);
             };
