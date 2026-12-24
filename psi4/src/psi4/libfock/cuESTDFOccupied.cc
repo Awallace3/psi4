@@ -90,7 +90,8 @@ bool cuESTJK::prefer_auxiliary_partition() const {
     // Range separation would need two sets of them from an integral-direct plan.
     if (!do_K_ || (omega_beta_ != 0.0 && omega_ != 0.0)) return false;
     // Dense factors gain nothing from screening. They pay off only for compact systems.
-    return significant_pairs(*primary_, pq_threshold_) > 0.5;
+    // On two H200s they win for 24 waters (0.38) and lose for 24 waters in cc-pVTZ (0.30).
+    return significant_pairs(*primary_, pq_threshold_) > 0.35;
 }
 
 void cuESTJK::initialize_df_occupied(int count) {

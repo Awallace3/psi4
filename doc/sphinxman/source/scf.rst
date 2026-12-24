@@ -812,7 +812,7 @@ survive screening.
 - ``OCCUPIED`` gives every device the screened integrals used on one GPU
   and a share of the occupied orbitals. The first device also builds J and
   receives fewer orbitals. Setup costs about the same as on one GPU. It is
-  the default for extended systems, where at most half of the pairs are
+  the default for extended systems, where at most 35% of the pairs are
   significant, and for range-separated exchange.
 - ``AUXILIARY`` stores dense fitted integrals, which take longer to set up
   but make iterations faster for compact systems.
