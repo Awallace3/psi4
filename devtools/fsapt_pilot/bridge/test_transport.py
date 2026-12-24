@@ -42,6 +42,15 @@ def test_transport(tmp_path, monkeypatch):
     with pytest.raises(worker.InputError):
         worker.unpack(inp.copy(update={"keywords":dict(inp.keywords,cuest_df_integral_direct=True)}),tmp_path/"bad")
     with monkeypatch.context() as ctx:
+        ctx.setenv("FSAPT_GATE",worker.CLUSTER_TAG)
+        kw = dict(water.settings("hf"),groups=water.GROUPS,basis_assignment=water.ASSIGNMENT)
+        assert worker.unpack(inp.copy(update={"keywords":kw}),tmp_path/"iso")=="hf"
+        assert not (tmp_path/"iso/field.json").exists()
+        for extra in (inp.keywords, dict(kw, function_kwargs=inp.keywords["function_kwargs"]),
+                      dict(kw, cuest_df_integral_direct=True), dict(kw,sapt_dft_functional="pbe0")):
+            with pytest.raises(worker.InputError):
+                worker.unpack(inp.copy(update={"keywords":extra}),tmp_path/"unexpected")
+    with monkeypatch.context() as ctx:
         ctx.setenv("FSAPT_GATE","amw_j8_pool_d2b_v1")
         for name in ("a-new-target_0333", "tyk2_0014", "thrombin_0000"):
             kw = dict(inp.keywords,basis_assignment=dict(water.ASSIGNMENT,name=name))

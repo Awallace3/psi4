@@ -13,7 +13,8 @@ server = yaml.safe_load(source.read_text())["server"]
 server["fractal_uri"] = os.environ["QCA_URI"]
 config = dict(cluster=os.environ["FSAPT_GATE"]+"_"+os.environ["SLURM_JOB_ID"], base_folder=str(tmp),
               logfile=str(out/"manager.log"), loglevel="INFO", update_frequency=10,
-              max_idle_time=60, parsl_run_dir=str(tmp/"parsl"), server=server,
+              max_idle_time=360 if os.environ.get("FSAPT_PILOT") else 60,
+              parsl_run_dir=str(tmp/"parsl"), server=server,
               executors={"local":dict(type="local", max_workers=1, compute_tags=[os.environ["FSAPT_GATE"]],
                                       cores_per_worker=int(os.environ["SLURM_CPUS_PER_TASK"]),
                                       memory_per_worker=60, scratch_directory=str(tmp),

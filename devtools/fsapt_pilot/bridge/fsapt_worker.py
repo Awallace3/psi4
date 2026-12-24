@@ -16,22 +16,28 @@ from qcengine.programs.model import ProgramHarness
 from water import PROGRAM, METHOD, BASIS, settings
 
 DRIVER = Path(__file__).resolve().parents[1] / "run.py"
+CLUSTER_TAG = "amw_j8_qm_cluster_d2b_v1"
 
 
 def unpack(inp, src):
     """Reconstruct solely from the server-supplied task, never the reference files."""
     kw = dict(inp.keywords)
-    field = kw.pop("function_kwargs")["external_potentials"]
+    isolated = os.environ.get("FSAPT_GATE") == CLUSTER_TAG
+    field = None if isolated else kw.pop("function_kwargs")["external_potentials"]
     groups, basis = kw.pop("groups"), kw.pop("basis_assignment")
     fn = kw["sapt_dft_functional"]
     # QCFractal dispatches by tag and program. Names and preparation labels
     # are metadata, not routing constraints for this QCEngine program.
-    if not (fn in ("hf","pbe0") and kw == settings(fn) and inp.model.method == METHOD
+    # Keep the archived specification unchanged. Only the entry-level B
+    # potential is omitted. A separate compute tag selects the isolated path.
+    expected = settings("hf" if isolated else fn)
+    if not (fn in ("hf","pbe0") and kw == expected and inp.model.method == METHOD
             and inp.model.basis == BASIS and inp.driver.value == "energy"):
         raise InputError("The task does not match the pinned cached DF specification")
     mol = inp.molecule
     assert mol.fix_com and mol.fix_orientation and len(mol.fragments) == 2
-    assert list(field)==["B"] and np.isfinite(field["B"]).all()
+    if not isolated:
+        assert list(field)==["B"] and np.isfinite(field["B"]).all()
     assert np.array_equal(np.concatenate(mol.fragments), np.arange(len(mol.symbols)))
     lines = []
     for k, frag in enumerate(mol.fragments):
@@ -45,8 +51,10 @@ def unpack(inp, src):
             lines.append(str(mol.symbols[i])+" "+" ".join(f"{x:.12f}" for x in xyz))
     src.mkdir()
     (src/"dimer.geometry").write_text("\n".join(lines+["units angstrom","symmetry c1","no_reorient","no_com",""]))
-    for name, obj in [("groups",groups), ("basis",basis), ("field",field)]:
+    for name, obj in [("groups",groups), ("basis",basis)]:
         (src/f"{name}.json").write_text(json.dumps(obj,allow_nan=False))
+    if not isolated:
+        (src/"field.json").write_text(json.dumps(field,allow_nan=False))
     return fn
 
 
@@ -92,7 +100,9 @@ class CachedFSAPT(ProgramHarness):
                 # failure. Preserve every attempt, including partial diagnostics.
                 parent = tempfile.mkdtemp(prefix="attempt-", dir=os.environ["FSAPT_LOG_DIR"])
                 out = Path(parent) / "calculation"
-            run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),"mixed",fn],
+            isolated = env["FSAPT_GATE"] == CLUSTER_TAG
+            case = "cluster" if isolated else "mixed"
+            run = subprocess.run([sys.executable,"-P",str(DRIVER),str(src),str(out),case,fn],
                                  cwd=d, env=env, capture_output=True, text=True)
             if run.returncode:
                 log = (out/"psi4.out").read_text()[-1600:] if (out/"psi4.out").exists() else ""
@@ -104,6 +114,11 @@ class CachedFSAPT(ProgramHarness):
             meta["transport_pin"] = os.environ["TRANSPORT_PIN"]
             meta["worker_schema_version"] = original.schema_version
             meta["groups_kcal_mol"] = json.loads((out/"groups.json").read_text())
+            if isolated:
+                assert meta["environment"] == "iso" and meta["case"] == "cluster"
+                assert "field.json" not in meta["inputs"]
+                for key in ("Frag1","Frag2"):
+                    assert not any(label.startswith("Extern-") for label in meta["groups_kcal_mol"][key])
             raw = (out/"fragments.npz").read_bytes()
             meta["sha256"] = hashlib.sha256(raw).hexdigest()
             meta["units"] = {"components":"hartree","pair_matrices":"hartree","QA_QB":"population",

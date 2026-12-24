@@ -96,6 +96,9 @@ def main():
     base, dest, case, method = sys.argv[1:]
     src = Path(base)
     frame, env, backend = src.name, "mm", "gpu"
+    if case == "cluster":
+        assert method == "hf" and not (src/"field.json").exists()
+        env = "iso"
     out = Path(dest)
     out.mkdir()
     assert Path(psi4.core.__file__).resolve().is_relative_to(Path(os.environ["STAGE"]).resolve())
@@ -109,7 +112,7 @@ def main():
     expected = [1.,.5606,.6553,1.0645,0.] if method == "hf" else [1.,.9029,.8067,0.,0.]
     assert [fit[k] for k in ("s6","s8","a1","a2","s9")] == expected, fit
     psi4.set_memory("8 GiB" if case == "water" else "55 GB")
-    assert case in ("water", "mixed", "screen")
+    assert case in ("water", "mixed", "screen", "cluster")
     mol, bases, groups, nbf = prepare(src, "water" if case == "water" else "mixed")
     opts = dict(**bases, scf_type="df", freeze_core=True, guess="sad", maxiter=500,
                 orbital_optimizer_package="internal", use_cuest=True,
@@ -137,7 +140,7 @@ def main():
         assert list(field) == ["B"] and field["B"]
         kwargs["external_potentials"] = field
     else:
-        assert env == "iso"
+        assert env == "iso" and not kwargs
     meta = dict(case=case, frame=frame, method=method, environment=env, backend=backend,
                 binary_pin=os.environ["BINARY_PIN"], driver_pin=os.environ["TRANSPORT_PIN"],
                 input_driver_pin=os.environ["DRIVER_PIN"],
@@ -178,6 +181,10 @@ def main():
             # Independent native-FP64 CPU reference at this geometry and B field.
             reference = [-0.01154839008978, 0.00875036248836, -0.00284430307458, -0.00252263506775]
             np.testing.assert_allclose(list(terms.values()), reference, atol=1e-6, rtol=0)
+    if env == "iso":
+        for label in "ABC":
+            key = "FSAPT_EXTERN_POTENTIAL_" + label
+            assert not wfn.has_variable(key) or wfn.variable(key).np.size == 0
     assert np.max(np.abs(wfn.variable("FSAPT_DISP_AB").np)) == 0
     disp = "EMPIRICAL_DISP"
     matrices = {k: np.asarray(wfn.variable("FSAPT_" + k))
