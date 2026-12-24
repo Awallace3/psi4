@@ -127,8 +127,9 @@ std::vector<std::pair<int, int>> build_shell_pair_list_no_spdata(std::shared_ptr
                 if (s12 % nthreads != thread_id) continue;
 
                 auto on_same_center = (bs1->shell(s1).center() == bs2->shell(s2).center());
-                bool significant = on_same_center;
-                if (!on_same_center) {
+                // Without a threshold every pair counts, so the overlap is not needed.
+                bool significant = on_same_center || threshold == 0.0;
+                if (!significant) {
                     auto n2 = bs2->shell(s2).nfunction();
                     engines[thread_id].compute(bs1->l2_shell(s1), bs2->l2_shell(s2));
                     double normsq = std::inner_product(buf[0], buf[0] + n1 * n2, buf[0], 0.0);
