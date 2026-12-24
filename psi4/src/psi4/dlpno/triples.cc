@@ -660,8 +660,9 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
 
         // number of LMOs in the triplet domain
         const int nlmo_ijk = lmotriplet_to_lmos_[ijk].size();
-        // number of PAOs in the triplet domain (before removing linear dependencies)
-        const int npao_ijk = lmotriplet_to_paos_[ijk].size();
+        // PAOs in the triplet domain (before removing linear dependencies)
+        const auto &paos_ijk = lmotriplet_to_paos_[ijk];
+        const int npao_ijk = paos_ijk.size();
         // number of auxiliary functions in the triplet domain
         const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
 
@@ -706,13 +707,14 @@ double DLPNOCCSD_T::compute_lccsd_t0(bool save_memory) {
             const double* qab_q = qab_[q]->get_const_pointer(); // (Q | uv)
 
             for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                int u = lmotriplet_to_paos_[ijk][u_ijk];
+                int u = paos_ijk[u_ijk];
                 const auto &u_pao_pairs = riatom_to_pao_pairs_dense_[centerq][u];
+                double* q_vv_u = &(*q_vv_pao)(u_ijk, 0); // row u_{ijk}
                 for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
-                    int v = lmotriplet_to_paos_[ijk][v_ijk];
+                    int v = paos_ijk[v_ijk];
                     int uv_idx = u_pao_pairs[v];
                     if (uv_idx == -1) continue;
-                    (*q_vv_pao)(u_ijk, v_ijk) = qab_q[uv_idx];
+                    q_vv_u[v_ijk] = qab_q[uv_idx];
                 } // end v_ijk
             } // end u_ijk
             
