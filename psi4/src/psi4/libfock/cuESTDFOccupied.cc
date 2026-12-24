@@ -72,7 +72,7 @@ static double significant_pairs(const BasisSet& basis, double threshold) {
 /// Orbitals per device. Building J costs the first device about as much as
 /// this many orbitals, so it receives fewer.
 static std::vector<int> occupied_ranges(int nocc, int count, bool build_j) {
-    constexpr int J_COST = 32;
+    constexpr int J_COST = 12;
     std::vector<int> load(count, 0), rows(count, 0);
     if (build_j) load[0] = J_COST;
     for (int i = 0; i < nocc; ++i) {
