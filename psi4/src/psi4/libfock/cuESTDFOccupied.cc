@@ -102,9 +102,7 @@ void cuESTJK::initialize_df_occupied(int count) {
         auxiliary_->cuest_basis(slot);
     }
     std::vector<double> plan_seconds(count);
-    // HF requests a long-range fraction with omega = 0, where erf(omega r) vanishes.
-    // cuEST would still weight its factors for that term, which slows J down.
-    const cuest_split::Exchange exchange{omega_alpha_, omega_ != 0.0 ? omega_beta_ : 0.0, omega_};
+    const cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
     df_.resize(count);
     // The dispatch counter reports completed J/K builds, not initialization.
     const int dispatched = cuest_common::last_parallel_slots;

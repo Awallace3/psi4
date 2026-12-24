@@ -116,7 +116,9 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
 
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
     double exchange_fraction = exchange.alpha;
-    double lrc_exchange_fraction = exchange.beta;
+    // Functionals without range separation request beta = 1 with omega = 0, where the second
+    // term vanishes. cuEST would still weight its factors for it, which slows J down and adds noise.
+    double lrc_exchange_fraction = exchange.omega != 0.0 ? exchange.beta : 0.0;
     double lr_exchange_omega = exchange.omega;
 
     // Set omega params if applicable
