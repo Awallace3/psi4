@@ -841,6 +841,11 @@ integrals if they fit in half of the memory left after its factors. Larger
 fits and range-separated exchange use an integral-direct plan. A gradient can
 also require a cached plan on the first device.
 
+``CUEST_DIIS`` keeps the DIIS history on the first GPU and forms the
+orbital gradients and extrapolated Fock matrices there. It helps large systems
+on one or several GPUs. It requires C1 symmetry and an RHF, RKS, UHF or UKS
+reference.
+
 For restricted Kohn--Sham calculations without VV10, the devices evaluate
 the density and potential on separate sets of atomic grids. One OpenMP team
 evaluates the semilocal functional across all sets on the CPU. The grid

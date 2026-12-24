@@ -135,7 +135,7 @@ def measure(args):
                           e_convergence=1.e-8, d_convergence=1.e-9, save_jk=True, guess="sad", bench=1,
                           dft_radial_points=50, dft_spherical_points=194))
     if gpus:
-        psi4.set_options({"cuest_df_partition": args.partition})
+        psi4.set_options({"cuest_df_partition": args.partition, "cuest_diis": args.gpu_diis})
     if gpus and (not psi4.addons("cuest") or core.cuest_device_count() != gpus):
         raise RuntimeError("The requested device count was not activated")
     meta = dict(system=system, basis=args.basis, waters=None if args.c60 else waters, gpus=gpus, cpus=cpus, affinity=mask, pci=devices(gpus),
@@ -214,11 +214,14 @@ def measure(args):
                 if not coeff_path.exists():
                     np.save(coeff_path, wfn.Ca_subset("AO", "OCC").np)
                 coeff = np.load(coeff_path)
+            if gpus and bool(wfn.cuest_diis_stats().get("extrapolations")) != args.gpu_diis:
+                raise RuntimeError("DIIS ran on the wrong device")
             nbf = wfn.basisset().nbf()
             backend = wfn.jk().name()
             sizes = df_blocks(wfn.jk(), wfn.get_basisset("DF_BASIS_SCF").nbf()) if gpus else []
             del wfn
-        save(method, samples, energies=energies, iterations=iterations, nbf=nbf, backend=backend, df_rows=sizes)
+        save(method, samples, energies=energies, iterations=iterations, nbf=nbf, backend=backend, df_rows=sizes,
+             gpu_diis=bool(gpus and args.gpu_diis))
 
     # Timed calls start with the same occupied orbitals from the baseline.
     # Each returns host matrices, so its elapsed time includes the device work.
@@ -396,6 +399,7 @@ def main():
     system.add_argument("--waters", nargs="+", type=int, default=[8])
     system.add_argument("--c60", action="store_true", help="Compact C60 cage in place of the water array")
     parser.add_argument("--basis", default="cc-pvdz", help="Orbital basis with a matching -jkfit set")
+    parser.add_argument("--gpu-diis", action="store_true", help="Keep the SCF DIIS history on the first GPU")
     parser.add_argument("--partition", default="auto", choices=["auto", "auxiliary", "occupied"],
                         help="CUEST_DF_PARTITION for runs on several GPUs")
     parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2])
