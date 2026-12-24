@@ -5282,7 +5282,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
 
         // Reusable device scratch across super-batches (allocated inside scoped Pass-3 lifetime).
         TriplesGpuBuf<double> d_qo_one, d_Yv_one, d_J_eig_op, d_eig_tmp;
-        TriplesGpuBuf<double> d_X_U_stack, d_X_V_stack, d_R_diag, d_R_up, d_Y_diag, d_Y_up, d_dQ_vv, d_M_up, d_zv_nc;
+        TriplesGpuBuf<double> d_wave_arena;
         TriplesGpuBuf<TriplesDirectRAtomGroup> d_dir_r_groups;
         TriplesGpuBuf<int> d_dir_q_sl, d_dir_u_t, d_dir_v_t, d_zv_nc_idx;
         TriplesGpuBuf<TriplesSymAddItem> d_sym_items;
@@ -6074,11 +6074,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                 {
                     size_t live_free_b = 0, live_tot_b = 0;
                     if (cuest_common::device_memory(&live_free_b, &live_tot_b)) {
-                        const size_t wave_held =
-                            (d_X_U_stack.capacity() + d_X_V_stack.capacity() + d_R_diag.capacity() +
-                             d_R_up.capacity() + d_Y_diag.capacity() + d_Y_up.capacity() +
-                             d_dQ_vv.capacity() + d_M_up.capacity() + d_zv_nc.capacity()) *
-                            sizeof(double);
+                        const size_t wave_held = d_wave_arena.capacity() * sizeof(double);
                         const size_t wave_headroom = std::min<size_t>(512ULL << 20, live_tot_b / 16);
                         const size_t avail_wave = (live_free_b + wave_held > wave_headroom)
                                                       ? (live_free_b + wave_held - wave_headroom)
@@ -6301,52 +6297,33 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         if (take < rq) break;
                     }
 
-                    // Only reset all 9 wave buffers when growing a buffer would push their combined
-                    // high-watermark above wave_budget (avoids per-wave cudaFree/cudaMalloc churn).
-                    const size_t projected_wave_b =
-                        (std::max(d_X_U_stack.capacity(), std::max<size_t>(1, w_xU)) +
-                         std::max(d_X_V_stack.capacity(), w_xV) +
-                         std::max(d_R_diag.capacity(), std::max<size_t>(1, w_rdiag)) +
-                         std::max(d_R_up.capacity(), w_rup) +
-                         std::max(d_Y_diag.capacity(), std::max<size_t>(1, w_ydiag)) +
-                         std::max(d_Y_up.capacity(), w_yup) +
-                         std::max(d_dQ_vv.capacity(), std::max<size_t>(1, w_dqvv)) +
-                         std::max(d_M_up.capacity(), w_mup) +
-                         std::max(d_zv_nc.capacity(), w_zv_nc)) *
-                        sizeof(double);
-                    const bool need_wave_grow =
-                        (std::max<size_t>(1, w_xU) > d_X_U_stack.capacity()) ||
-                        (w_xV > d_X_V_stack.capacity()) ||
-                        (std::max<size_t>(1, w_rdiag) > d_R_diag.capacity()) ||
-                        (w_rup > d_R_up.capacity()) ||
-                        (std::max<size_t>(1, w_ydiag) > d_Y_diag.capacity()) ||
-                        (w_yup > d_Y_up.capacity()) ||
-                        (std::max<size_t>(1, w_dqvv) > d_dQ_vv.capacity()) ||
-                        (w_mup > d_M_up.capacity()) ||
-                        (w_zv_nc > d_zv_nc.capacity());
-                    if (need_wave_grow && projected_wave_b > wave_budget) {
-                        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-                        d_X_U_stack.reset();
-                        d_X_V_stack.reset();
-                        d_R_diag.reset();
-                        d_R_up.reset();
-                        d_Y_diag.reset();
-                        d_Y_up.reset();
-                        d_dQ_vv.reset();
-                        d_M_up.reset();
-                        d_zv_nc.reset();
+                    // Sub-slice all 9 wave buffers from ONE single wave arena (256-byte aligned) so
+                    // wave-shape variation causes zero cudaFree/cudaMalloc churn and total wave VRAM
+                    // is strictly bounded by max(tot_wave_el, wave_budget).
+                    auto align32 = [](size_t n) -> size_t { return (n + 31ULL) & ~31ULL; };
+                    const size_t n_xU = align32(std::max<size_t>(1, w_xU));
+                    const size_t n_xV = align32(w_xV);
+                    const size_t n_rd = align32(std::max<size_t>(1, w_rdiag));
+                    const size_t n_ru = align32(w_rup);
+                    const size_t n_yd = align32(std::max<size_t>(1, w_ydiag));
+                    const size_t n_yu = align32(w_yup);
+                    const size_t n_dq = align32(std::max<size_t>(1, w_dqvv));
+                    const size_t n_mu = align32(w_mup);
+                    const size_t n_nc = align32(w_zv_nc);
+                    const size_t tot_wave_el = n_xU + n_xV + n_rd + n_ru + n_yd + n_yu + n_dq + n_mu + n_nc;
+                    if (d_wave_arena.capacity() < tot_wave_el) {
+                        const size_t reserve_el = std::max(tot_wave_el, wave_budget / sizeof(double));
+                        ensure_sync(d_wave_arena, reserve_el, "T0 dir wave_arena");
                     }
-
-                    // Ensure ALL wave buffers BEFORE forming any device pointers into them!
-                    ensure_sync(d_X_U_stack, std::max<size_t>(1, w_xU), "T0 dir X_U_stack");
-                    if (w_xV > 0) ensure_sync(d_X_V_stack, w_xV, "T0 dir X_V_stack");
-                    ensure_sync(d_R_diag, std::max<size_t>(1, w_rdiag), "T0 dir R_diag");
-                    if (w_rup > 0) ensure_sync(d_R_up, w_rup, "T0 dir R_up");
-                    ensure_sync(d_Y_diag, std::max<size_t>(1, w_ydiag), "T0 dir Y_diag");
-                    if (w_yup > 0) ensure_sync(d_Y_up, w_yup, "T0 dir Y_up");
-                    ensure_sync(d_dQ_vv, std::max<size_t>(1, w_dqvv), "T0 dir dQ_vv");
-                    if (w_mup > 0) ensure_sync(d_M_up, w_mup, "T0 dir M_up");
-                    if (w_zv_nc > 0) ensure_sync(d_zv_nc, w_zv_nc, "T0 dir zv_nc");
+                    double* const base_xU = d_wave_arena.get();
+                    double* const base_xV = base_xU + n_xU;
+                    double* const base_rd = base_xV + n_xV;
+                    double* const base_ru = base_rd + n_rd;
+                    double* const base_yd = base_ru + n_ru;
+                    double* const base_yu = base_yd + n_yd;
+                    double* const base_dq = base_yu + n_yu;
+                    double* const base_mu = base_dq + n_dq;
+                    double* const base_nc = base_mu + n_mu;
 
                     h_xstack_items.clear();
                     h_xstack_u_map.clear();
@@ -6379,14 +6356,14 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                         const int qb_c = ws.qb_c;
                         const int q0_c = ws.q0_c;
 
-                        double* p_xU = d_X_U_stack.get() + off_xU;
-                        double* p_xV = (mV > 0) ? (d_X_V_stack.get() + off_xV) : nullptr;
-                        double* p_rd = d_R_diag.get() + off_rd;
-                        double* p_ru = (mV > 0) ? (d_R_up.get() + off_ru) : nullptr;
-                        double* p_yd = d_Y_diag.get() + off_yd;
-                        double* p_yu = (mV > 0) ? (d_Y_up.get() + off_yu) : nullptr;
-                        double* p_dq_grp = d_dQ_vv.get() + off_dq;
-                        double* p_mu_grp = (G.sum_nt2_v > 0) ? (d_M_up.get() + off_mu) : nullptr;
+                        double* p_xU = base_xU + off_xU;
+                        double* p_xV = (mV > 0) ? (base_xV + off_xV) : nullptr;
+                        double* p_rd = base_rd + off_rd;
+                        double* p_ru = (mV > 0) ? (base_ru + off_ru) : nullptr;
+                        double* p_yd = base_yd + off_yd;
+                        double* p_yu = (mV > 0) ? (base_yu + off_yu) : nullptr;
+                        double* p_dq_grp = base_dq + off_dq;
+                        double* p_mu_grp = (G.sum_nt2_v > 0) ? (base_mu + off_mu) : nullptr;
 
                         int a_slot = atom_wave_slot[c];
                         if (a_slot < 0) {
@@ -6496,7 +6473,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                             if (G.contig_list[mi]) {
                                 zv_base = sl.d_Zv + static_cast<size_t>(G.q_match_list[mi] + q0_c) * static_cast<size_t>(T3_s);
                             } else {
-                                double* dst_nc = d_zv_nc.get() + off_nc;
+                                double* dst_nc = base_nc + off_nc;
                                 std::vector<int> ridx(G.q_pos_list[mi].begin() + q0_c,
                                                       G.q_pos_list[mi].begin() + q0_c + qb_c);
                                 nc_zv_tasks.push_back({sl.d_Zv, dst_nc, qb_c, T3_s, std::move(ridx)});
@@ -6554,8 +6531,8 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                                                    h_dir_v_t.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
                     }
 
-                    CHECK_CUDA(cudaMemsetAsync(d_X_U_stack.get(), 0, w_xU * sizeof(double), stream_handle));
-                    if (w_xV > 0) CHECK_CUDA(cudaMemsetAsync(d_X_V_stack.get(), 0, w_xV * sizeof(double), stream_handle));
+                    CHECK_CUDA(cudaMemsetAsync(base_xU, 0, w_xU * sizeof(double), stream_handle));
+                    if (w_xV > 0) CHECK_CUDA(cudaMemsetAsync(base_xV, 0, w_xV * sizeof(double), stream_handle));
                     if (!h_xstack_items.empty()) {
                         triples_scatter_x_stack_kernel<<<static_cast<unsigned int>(h_xstack_items.size()), 128, 0, stream_handle>>>(
                             static_cast<int>(h_xstack_items.size()), d_xstack_items.get(), d_xstack_u_map.get());
@@ -6617,15 +6594,7 @@ double DlpnoGpuTriplesState::compute_lccsd_t0_gpu(DlpnoGpuT0Args& args) {
                     size_t live_free_b = 0, live_tot_b = 0;
                     if (cuest_common::device_memory(&live_free_b, &live_tot_b) &&
                         live_free_b < std::max<size_t>(2ULL << 30, live_tot_b / 4)) {
-                        d_X_U_stack.reset();
-                        d_X_V_stack.reset();
-                        d_R_diag.reset();
-                        d_R_up.reset();
-                        d_Y_diag.reset();
-                        d_Y_up.reset();
-                        d_dQ_vv.reset();
-                        d_M_up.reset();
-                        d_zv_nc.reset();
+                        d_wave_arena.reset();
                     }
                 }
 
