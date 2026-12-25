@@ -70,6 +70,7 @@ class PSI_API cuESTJK : public JK {
     /// Split DF work over devices by auxiliary function instead of occupied orbital?
     bool prefer_auxiliary_partition() const;
     void initialize_df_occupied(int count);
+    std::shared_ptr<cuest_split::DFPlan> make_df_plan(std::shared_ptr<cuest_split::Pairs> pairs) const;
     void compute_df_occupied();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
     cuestDFNonsymmetricExchangeComputeParameters_t cuest_nonsymmetric_exchange_compute_params_ = nullptr;

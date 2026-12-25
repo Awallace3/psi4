@@ -178,6 +178,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     ``OCCUPIED`` gives each GPU the screened integrals and a share of the occupied orbitals. ``AUTO`` selects
     ``AUXILIARY`` when more than 35% of the orbital basis function pairs are significant. -*/
     options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
+    /*- How cuEST inverts the density-fitting metric. ``POWER`` forms the symmetric inverse square root and
+    ``QR`` uses the QR-based inverse. !expert -*/
+    options.add_str("CUEST_DF_FIT", "POWER", "POWER QR");
     /*- Target size in MiB for multi-GPU DF transformation tiles. Zero chooses
     automatically. At least one row is processed. The persistent fitted tensor
     and cuEST scratch are separate from this target. !expert -*/

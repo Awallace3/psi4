@@ -82,7 +82,7 @@ cuest_split::DFPlan::~DFPlan() {
 std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
                                                           std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
                                                           double condition, bool integral_direct,
-                                                          size_t cache_budget) {
+                                                          size_t cache_budget, bool qr) {
     cuest_common::ScopedCudaDevice device(pairs->device_id);
     auto df = std::make_shared<DFPlan>();
     df->pairs = pairs;
@@ -134,7 +134,8 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
                                          CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &lr_exchange_omega,
                                          sizeof(double)));
 
-    cuestDFIntPlanParametersFittingAlgorithm_t fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+    cuestDFIntPlanParametersFittingAlgorithm_t fitting_algorithm =
+        qr ? CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_QR : CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
     int32_t fitting_relative = 1;
     double fitting_cutoff = condition;
 
@@ -189,6 +190,13 @@ void cuest_split::DFPlan::compute(bool, cuestWorkspace_t* scratch, const double*
 
 cuESTJK::~cuESTJK() { destroy_cuest_objects(); }
 
+std::shared_ptr<cuest_split::DFPlan> cuESTJK::make_df_plan(std::shared_ptr<cuest_split::Pairs> pairs) const {
+    // The two factorizations differ by a rotation of the auxiliary index, which J, K and gradients do not see.
+    const bool qr = options_.get_str("CUEST_DF_FIT") == "QR";
+    return cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_, false,
+                                std::numeric_limits<size_t>::max(), qr);
+}
+
 void cuESTJK::preiterations() {
     gridk_ = options_.get_str("CUEST_K_BUILD") != "DF";
     directj_ = options_.get_str("CUEST_J_BUILD") == "DIRECT";
@@ -206,7 +214,7 @@ void cuESTJK::preiterations() {
     for (int slot = 0; slot < count; ++slot) {
         auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, slot);
         if ((do_J_ && !directj_) || (do_K_ && !gridk_))
-            df_.push_back(cuest_split::make_df(pairs, auxiliary_, exchange, condition_));
+            df_.push_back(make_df_plan(pairs));
         if (do_J_) coulomb_.push_back(directj_ ? cuest_split::make_direct(pairs, options_) : df_[slot]);
         if (do_K_ && gridk_) {
             grid_.push_back(cuest_split::make_grid(pairs, options_, exchange, fit, print_));
@@ -245,7 +253,7 @@ cuestDFIntPlan_t cuESTJK::cuest_df_plan() {
     // demand so energy-only calculations never replicate the three-index cache.
     if (blocks_ && df_.empty()) {
         auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
-        df_.push_back(cuest_split::make_df(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_));
+        df_.push_back(make_df_plan(pairs));
     }
     return df_.empty() ? nullptr : df_.front()->plan;
 }

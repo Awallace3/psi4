@@ -96,19 +96,17 @@ bool cuESTJK::prefer_auxiliary_partition() const {
 
 void cuESTJK::initialize_df_occupied(int count) {
     const auto start = clock_type::now();
-    std::vector<std::shared_ptr<cuest_split::Pairs>> pairs;
-    for (int slot = 0; slot < count; ++slot) {
-        pairs.push_back(cuest_split::make_pairs(primary_, pq_threshold_, slot));
-        auxiliary_->cuest_basis(slot);
-    }
-    std::vector<double> plan_seconds(count);
-    const cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
+    std::vector<double> pair_seconds(count), plan_seconds(count);
     df_.resize(count);
     // The dispatch counter reports completed J/K builds, not initialization.
     const int dispatched = cuest_common::last_parallel_slots;
     cuest_common::parallel_slots(count, [&](int slot) {
-        const auto begin = clock_type::now();
-        df_[slot] = cuest_split::make_df(pairs[slot], auxiliary_, exchange, condition_);
+        auto begin = clock_type::now();
+        const auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, slot);
+        auxiliary_->cuest_basis(slot);
+        pair_seconds[slot] = seconds_since(begin);
+        begin = clock_type::now();
+        df_[slot] = make_df_plan(pairs);
         plan_seconds[slot] = seconds_since(begin);
     });
     cuest_common::last_parallel_slots = dispatched;
@@ -116,7 +114,8 @@ void cuESTJK::initialize_df_occupied(int count) {
     occupied_->slots.resize(count);
     if (bench_) {
         for (int slot = 0; slot < count; ++slot)
-            outfile->Printf("    cuEST DF occupied slot %d plan %.6f s\n", slot, plan_seconds[slot]);
+            outfile->Printf("    cuEST DF occupied slot %d pairs %.6f s, plan %.6f s\n", slot, pair_seconds[slot],
+                            plan_seconds[slot]);
         outfile->Printf("    cuEST DF occupied setup total %.6f s\n", seconds_since(start));
     }
     if (print_) outfile->Printf("    cuEST DF exchange splits the occupied orbitals over %d devices\n", count);

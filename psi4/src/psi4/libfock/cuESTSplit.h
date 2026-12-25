@@ -45,7 +45,7 @@ struct DFPlan : Operation {
 // A cached plan needing more than cache_budget device bytes becomes integral direct.
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange,
                                 double condition = 1.0e-12, bool integral_direct = false,
-                                size_t cache_budget = std::numeric_limits<size_t>::max());
+                                size_t cache_budget = std::numeric_limits<size_t>::max(), bool qr = false);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
 void configure_math(Options&);

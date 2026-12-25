@@ -1314,9 +1314,12 @@ struct BasisSet::CuestBasis {
 };
 
 cuestAOBasis_t BasisSet::cuest_basis(int slot) {
-    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
-    if (slot >= 0 && static_cast<size_t>(slot) < cuest_bases_.size() && cuest_bases_[slot])
-        return cuest_bases_[slot]->handle;
+    // Devices build their handles at the same time, so hold the lock only for the lookup and the insertion.
+    {
+        std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
+        if (slot >= 0 && static_cast<size_t>(slot) < cuest_bases_.size() && cuest_bases_[slot])
+            return cuest_bases_[slot]->handle;
+    }
     if (slot == 0) cuest_common::ensure_cuest_initialized();
     const auto& ctx = cuest_common::device_context(slot);
     cuest_common::ScopedCudaDevice guard(ctx.device_id);
@@ -1369,9 +1372,11 @@ cuestAOBasis_t BasisSet::cuest_basis(int slot) {
         throw;
     }
     CHECK_CUEST(cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params));
+    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
     if (cuest_bases_.size() <= slot) cuest_bases_.resize(slot + 1);
-    cuest_bases_[slot] = basis;
-    return basis->handle;
+    // Another thread may have finished first. Its handle could be in use already.
+    if (!cuest_bases_[slot]) cuest_bases_[slot] = basis;
+    return cuest_bases_[slot]->handle;
 }
 
 void BasisSet::cuest_finalize() {

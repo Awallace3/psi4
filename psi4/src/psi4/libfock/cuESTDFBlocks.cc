@@ -129,12 +129,6 @@ bool cuESTJK::initialize_df_blocks(int count) {
     // The metric couples *all* raw auxiliary functions, so every device fits
     // the complete basis. The symmetric inverse square root is unique, which
     // lets devices transform disjoint AO tiles and exchange the fitted rows.
-    // Basis handles are created here since workers share the BasisSet objects.
-    std::vector<std::shared_ptr<cuest_split::Pairs>> pairs;
-    for (int slot = 0; slot < count; ++slot) {
-        pairs.push_back(cuest_split::make_pairs(primary_, pq_threshold_, slot));
-        auxiliary_->cuest_basis(slot);
-    }
     const bool direct_copies = enable_peer_access(count);
     // Every destination must exist before the first device starts scattering.
     if (do_J_ || !range) blocks->reserve_factors(false);
@@ -153,8 +147,9 @@ bool cuESTJK::initialize_df_blocks(int count) {
     const int dispatched = cuest_common::last_parallel_slots;
     cuest_common::parallel_slots(count, [&](int slot) {
         const auto begin = std::chrono::steady_clock::now();
+        const auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, slot);
         // Range-separated J needs the unweighted direct plan.
-        auto plan = cuest_split::make_df(pairs[slot], auxiliary_, op, condition_, range, cache_budget[slot]);
+        auto plan = cuest_split::make_df(pairs, auxiliary_, op, condition_, range, cache_budget[slot]);
         const auto fitted = std::chrono::steady_clock::now();
         double distribute = 0.0;
         if (do_J_ || !range) distribute += blocks->fit(slot, plan->plan, nq, false, staging[slot], sharing);
