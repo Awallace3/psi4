@@ -1,4 +1,4 @@
-"""Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA -> LW -> PFIT -> C6."""
+"""Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA and MBIS -> LW -> PFIT -> C6."""
 from dataclasses import replace
 import hashlib
 import json
@@ -286,3 +286,180 @@ def test_coarse_q_grid_sum_rule_defect_is_reported_not_fatal(molecular_water, tm
     assert wfn.variable('ISAPOL LW INPUT SUM RULE DEFECTS').np.tolist() == [defects]
     assert wfn.variable('ISAPOL LW LOCAL CHARGE DEFECT') == max(
         d['local_charge_defect'] for d in result.diagnostics)
+
+
+# MBIS: native all-shell proatoms feed the same response -> LW -> PFIT -> C6 stages.
+MBIS_OPTIONS = {'mbis_radial_points': 75, 'mbis_spherical_points': 302,
+                'mbis_pruning_scheme': 'robust', 'mbis_d_convergence': 1e-8, 'mbis_maxiter': 500}
+
+
+def clear_mbis(wfn):
+    for name in list(wfn.scalar_variables()):
+        if name.startswith('MBIS'):
+            wfn.del_scalar_variable(name)
+    for name in list(wfn.array_variables()):
+        if name.startswith('MBIS'):
+            wfn.del_array_variable(name)
+
+
+@pytest.fixture
+def mbis_water(molecular_water):
+    """Shared SCF with no MBIS state before or after, and declared MBIS options.
+
+    MBIS reads, but never writes, the density; the seal check proves it is unchanged.
+    conftest restores options after every test.
+    """
+    wfn = molecular_water[1]
+    state = dist_state(wfn)
+    clear_mbis(wfn)
+    psi4.set_options(MBIS_OPTIONS)
+    yield molecular_water
+    clear_mbis(wfn)
+    assert dist_state(wfn) == state
+
+
+def dist_state(wfn):
+    from psi4.driver.procrouting.isapol_native import _context
+    return _context(wfn)
+
+
+def mbis_q(wfn, auxiliary, sites, rank, grid, budget=None):
+    return dist.mbis_moments(wfn, auxiliary, sites, rank, caller_converged=True,
+                             integration_grid=grid, ledger=_Ledger(budget or resources()))
+
+
+def rank1_sites(recipe):
+    sites = multipole_sites(recipe)
+    for s in sites:
+        s.rank = 1
+    return sites
+
+
+def test_mbis_all_shell_weights_and_q(mbis_water, monkeypatch):
+    _, wfn, recipe, grid = mbis_water
+    monkeypatch.setattr(isa, 'native_partition', lambda *a, **k: pytest.fail('MBIS ran ISA'))
+    # A response AUX with a different function space from any density-fit AUX.
+    auxiliary = replace(recipe.auxiliary, name='response s,p subset',
+                        shells=tuple(s for s in recipe.auxiliary.shells if s.l <= 1))
+    sites = rank1_sites(recipe)
+    caller_grid = grid.copy()
+    q = mbis_q(wfn, auxiliary, sites, 1, caller_grid)
+    counts, populations, widths = (wfn.array_variable(n).np.copy() for n in dist.MBIS_SNAPSHOT)
+    np.testing.assert_array_equal(counts[:, 0], [2, 1, 1])
+    diagnostics = dict(q.diagnostics)
+    assert diagnostics['shell_counts'] == (2, 1, 1)
+    np.testing.assert_array_equal(diagnostics['shell_widths_bohr'], widths)
+    np.testing.assert_array_equal(diagnostics['shell_populations'], populations)
+    assert diagnostics['excluded_denominators'] == diagnostics['negative_ratios'] == (0, 0, 0)
+    assert diagnostics['denominator_cutoff'] == 0.
+    assert diagnostics['weight_sum_error'] < 1e-15
+    assert dict(diagnostics['native_options'])['MBIS_SPHERICAL_POINTS'] == 302
+    assert dict(diagnostics['native_grid_options'])['DFT_NUCLEAR_SCHEME'] == 'TREUTLER'
+    assert q.model == 'mbis' and q.state_sha256 == dist_state(wfn)
+    assert q.values.shape == (12, auxiliary.build('MolecularAux').nfunction) and not q.values.flags.writeable
+    q.validate_for(auxiliary, sites, 1, dist_state(wfn))
+    # Owned: later caller-grid or wavefunction-variable changes alter neither Q
+    # nor its recorded identities.
+    before = q.values.copy()
+    caller_grid[:] = 0.
+    wfn.array_variable('MBIS SHELL WIDTHS').np[:] = 1.
+    np.testing.assert_array_equal(q.values, before)
+    assert diagnostics['integration_grid_sha256'] == hashlib.sha256(grid.tobytes()).hexdigest()
+    np.testing.assert_array_equal(dict(q.diagnostics)['shell_widths_bohr'], widths)
+
+    # Independent linear-domain proatoms from the published arrays, every shell.
+    points, weights = grid[:, :3], grid[:, 3]
+    geometry = wfn.molecule().geometry().np
+    distance = np.linalg.norm(points[None] - geometry[:, None], axis=2)
+    def proatoms(shells):
+        return np.array([sum(populations[a, s]*np.exp(-distance[a]/widths[a, s])/(8*np.pi*widths[a, s]**3)
+                             for s in shells(a)) for a in range(3)])
+    rho = proatoms(lambda a: range(int(counts[a, 0])))
+    total = rho.sum(axis=0)
+    valid = total > 1e-300
+    chi = np.asarray(auxiliary.build('MolecularAux').evaluate(points.tolist()))
+    # Where the linear sum underflows, every AUX function has vanished too.
+    assert np.abs(chi[~valid]).max(initial=0.) < 1e-100
+    def direct(rho):
+        share = rho[:, valid]/rho[:, valid].sum(axis=0)
+        rows = []
+        for a in range(3):
+            r = points[valid] - geometry[a]
+            harmonics = np.column_stack((np.ones(valid.sum()), r[:, [2, 0, 1]]))  # Racah 00,10,11c,11s
+            rows.append(harmonics.T @ ((weights[valid]*share[a])[:, None]*chi[valid]))
+        return np.vstack(rows)
+    np.testing.assert_allclose(q.values, direct(rho), atol=1e-12, rtol=1e-10)
+    # Site charge and z,x,y dipole rows translate back to the molecular moments
+    # on the same quadrature: the weights partition unity.
+    global_q = np.column_stack((np.ones(len(points)), points[:, [2, 0, 1]])).T @ (weights[:, None]*chi)
+    translate = np.zeros((4, 12))
+    for a, origin in enumerate(q.origins_bohr):
+        translate[:, 4*a:4*a+4] = np.eye(4)
+        translate[1:, 4*a] = np.asarray(origin)[[2, 0, 1]]
+    np.testing.assert_allclose(translate @ q.values, global_q, atol=2e-10, rtol=2e-12)
+    # A valence-only model is a different Q (observed 7.7e-4), far outside the match above.
+    valence = proatoms(lambda a: [int(counts[a, 0]) - 1])
+    assert np.abs(direct(valence) - q.values).max() > 1e-4
+
+
+def test_mbis_log_domain_tail():
+    snapshot = dict(counts=(2, 1), populations=((2., 6.), (1.,)), widths_bohr=((.05, .4), (.3,)))
+    origins = ((0., 0., 0.), (0., 0., 2.))
+    far = np.array([[0., 0., 1e3], [0., 0., -1e4], [1e5, 0., 0.]])
+    logs = dist.mbis_log_proatoms(snapshot, origins, far)
+    assert np.isfinite(logs).all()
+    with np.errstate(under='ignore'):
+        assert np.all(np.exp(logs) == 0)  # the linear stockholder ratio would be 0/0 here
+    shares = np.exp(logs - logs.max(axis=0))
+    shares /= shares.sum(axis=0)
+    np.testing.assert_array_equal(shares[0], 1.)  # the most diffuse shell owns the far tail
+    near = np.array([[0., 0., 1.]])
+    expected = [np.log(2/(8*np.pi*.05**3)*np.exp(-1/.05) + 6/(8*np.pi*.4**3)*np.exp(-1/.4)),
+                np.log(1/(8*np.pi*.3**3)*np.exp(-1/.3))]
+    np.testing.assert_allclose(dist.mbis_log_proatoms(snapshot, origins, near)[:, 0], expected, rtol=1e-14)
+
+
+MBIS_ROUTE = dict(WATER_ROUTE, distribution='mbis')
+
+
+def test_mbis_molecular_properties(mbis_water, tmp_path):
+    energy, wfn, recipe, grid = mbis_water
+    # 100x200 has a reported (not gated) LW sum-rule defect (test above); 200x590 is the declared
+    # acceptance Q grid.
+    integration = isa_grid(wfn.molecule(), 200, 590)
+    psi4.oeprop(wfn, 'ATOMIC_REFINED_DISPERSION', **MBIS_ROUTE, partition_grid=integration,
+        auxiliary_recipe=recipe.auxiliary, response_grid=grid,
+        resources=resources(), scratch_directory=tmp_path, log=StageLog(0))
+    result = psi4.atomic_property_result(wfn)
+    partition = result.provenance['partition']
+    diagnostics = partition['diagnostics']
+    assert partition['model'] == 'mbis' and 'MBIS_SPHERICAL_POINTS=302' in partition['provenance']
+    assert diagnostics['q_shape'] == (75, 246) and diagnostics['shell_counts'] == (2, 1, 1)
+    assert diagnostics['excluded_denominators'] == diagnostics['negative_ratios'] == (0, 0, 0)
+    assert diagnostics['density_residual'] < 1e-8 and 1 <= diagnostics['iterations'] < 500
+    assert abs(diagnostics['grid_electrons'] - 10) < 1e-6
+    assert diagnostics['q_charge_row_error'] < 2e-7
+    assert diagnostics['integration_grid_sha256'] == hashlib.sha256(integration.tobytes()).hexdigest()
+    stages = [s['stage'] for s in result.resources['stages']]
+    assert (stages.index('native MBIS partition') < stages.index('MBIS stockholder response-AUX Q')
+            < stages.index('retained distributed moments') < stages.index('native factors'))
+    assert all(r.status == core.IsaPfitStatus.Solved for r in result.refinements)
+    assert max(d['response_residual'] for d in result.diagnostics) < 1e-10
+    assert max(d['localization_residual'] for d in result.diagnostics) < 1e-6
+    assert not list(tmp_path.iterdir())
+    c6 = [c.value for pair in result.dispersion.pairs for c in pair.coefficients]
+    # Later nodes penalize the static node's selection (CamCASP's sweep): at the
+    # last node H1_10_11c_A's anchor (1.9e-6) is within the cutoff but stays
+    # penalized. The per-node cutoff rule this replaced left it free and gave
+    # 25.66199432, 3.79986053, .56625895.
+    oo, oh, hh = 25.66224939, 3.79969683, .56621263
+    np.testing.assert_allclose(c6, [oo, oh, oh, oh, hh, hh, oh, hh, hh], rtol=2e-6)
+    np.testing.assert_allclose(result.refinements[0].parameters,
+        [7.30577867, 7.19150699, 7.71292004, 2.08822061, -.00364998, .65936187, .71967940],
+        rtol=2e-6, atol=1e-6)
+    # Equality that is expected: a fresh native retry reproduces the consumed Q bitwise.
+    retry = mbis_q(wfn, recipe.auxiliary, multipole_sites(recipe), 4, integration)
+    assert hashlib.sha256(retry.values.tobytes()).hexdigest() == partition['q_sha256']
+    print('MBIS_MOLECULAR_EVIDENCE', json.dumps(dict(energy=energy, partition=diagnostics,
+        response=result.diagnostics, c6=c6, static_parameters=result.refinements[0].parameters,
+        resources=result.resources)))
