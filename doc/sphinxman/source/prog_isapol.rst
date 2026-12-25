@@ -191,12 +191,17 @@ ISA-A partition
    100x200 partition grid:
 
    * ``native_water_recipe``: the water regression model (absolute 1.5 bohr tails).
-   * ``native_monomer_recipe(molecule, profile=...)``: neutral CHNO singlets of 3
-     to 17 atoms, tails at 1.5 Bragg--Slater radii. ``s66-chno-isa-a-v1`` keeps
-     CamCASP's stop; ``s66-chno-isa-a-v2`` is the same model solved to its fixed
-     point. For water, methanol and methylamine, v1 reproduces CamCASP at its
-     default stop to 0.4% in site C6, and v2 reproduces CamCASP converged tightly
-     to 0.04% (both on CamCASP's molecular ISA grid).
+   * ``native_monomer_recipe(molecule, profile=...)``: closed-shell singlets
+     of 1 to 24 atoms and any charge from H, Li, C, N, O, F, Na, S, Cl and Br, tails
+     at 1.5 Bragg--Slater radii. ``s66-chno-isa-a-v1`` keeps CamCASP's stop;
+     ``s66-chno-isa-a-v2`` is the same model solved to its fixed point. For
+     water, methanol and methylamine, v1 reproduces CamCASP at its default stop
+     to 0.4% in site C6, and v2 reproduces CamCASP converged tightly to 0.04%
+     (both on CamCASP's molecular ISA grid).
+     S, Cl and Br are fitted with aug-cc-pVTZ-JKFIT and tighter shape functions,
+     because the RI set cannot fit their cores, and Li and Na with cc-pwCVTZ-RI;
+     molecules containing them use spherical fitting functions. CamCASP gives no
+     reference there (its ISA diverges for CH3Cl).
 
    The Q quadrature leaves a small charge-flow sum-rule defect (2e-4 electrons for
    water at 100x200, 1e-7 at 200x590). The bounded route reports it rather than

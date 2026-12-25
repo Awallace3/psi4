@@ -133,3 +133,32 @@ def test_synthetic_qcschema_route_preserves_extras_and_standard_dipole(
     if version == 2:
         stored_input = stored_input['specification']
     assert stored_input['keywords']['function_kwargs']['native_monomer'] == request_data()
+
+
+@pytest.mark.long
+def test_hydrogen_bromide_c6_matches_experiment():
+    """C6 from dipole oscillator strength distributions: Kumar and Meath, Mol. Phys. 54, 823 (1985).
+
+    CamCASP gives no reference for S, Cl and Br."""
+    import psi4
+    from psi4.driver.procrouting.isapol_schema import implementation_identity
+    identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+    request = dict(
+        schema='native-monomer-request/3', point_group='c1',
+        declaration=dict(schema='native-monomer-declaration/1', profile='s66-chno-isa-a-v2',
+                         frames=[identity, identity], bonds=[[0, 1]]),
+        resources=dict(capacity='large', max_bytes=4*2**30, max_work=6*10**12, max_io_bytes=16*2**30),
+        max_replay_work=10**12, pfit_maximum_work_bytes=2**28,
+        implementation_sha256=dict(implementation_identity()['sha256']))
+    psi4.set_memory('5 GiB')
+    result = psi4.schema_wrapper.run_qcschema(dict(
+        schema_name='qcschema_input', schema_version=1, driver='properties',
+        model=dict(method='pbe0', basis='aug-cc-pvtz'),
+        molecule=dict(symbols=['Br', 'H'], geometry=[0., 0., 0., 0., 0., 2.67],
+                      fix_com=True, fix_orientation=True),
+        keywords=dict(reference='rhf', scf_type='df', guess='sad', puream=True, e_convergence=1e-10,
+                      d_convergence=1e-10, function_kwargs=dict(properties=['dipole'], native_monomer=request))),
+        return_dict=True)
+    assert result['success'], result.get('error')
+    variables = result['extras']['qcvars']
+    assert variables['ATOMIC REFINED DISPERSION C6 TOTAL'] == pytest.approx(216.6, rel=.02)

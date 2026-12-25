@@ -207,7 +207,10 @@ def isa_resource_plan(wfn, recipe, auxiliary, integration_grid, rank):
     a2 = sum(k*k for k in a)
     q = ns*(rank+1)**2
     numeric = 8*(g*(sum(a)+40*ns+40)+(it+12)*(a2+16*sum(a)+16*s)
-                 +h*(32*ns+16)+8*p*q+16*d*d+8*d*b*b+64*b*b)+256*1024**2
+                 +h*(32*ns+16)+8*p*q+16*d*d+64*b*b)+256*1024**2
+    # fit_drho_c holds one auxiliary shell of (P|mu nu) per thread, 512 MiB in all or one thread.
+    shell = max((x.l+1)*(x.l+2)//2 for x in recipe.auxiliary.shells)
+    numeric += max(512*1024**2, 8*shell*b*b)
     numeric += _q_accumulation_workspace_bytes(p, rank, h)
     work = (it*(8*g*(a2+ns*s)+8*sum(k**3 for k in a))
             +16*d*b**3+8*d**3+4*h*q*p)

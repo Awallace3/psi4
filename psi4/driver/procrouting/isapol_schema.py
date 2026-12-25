@@ -23,11 +23,13 @@ import tempfile
 import zipfile
 
 import numpy as np
+import qcelemental as qcel
 
 from psi4 import core
 
 from .isapol_bounded import BoundedResources
 from .isapol_molecular import MolecularDeclaration, independent_sites, plan_molecular_refinement
+from .isapol_recipes import MONOMER_ATOMS, element_symbol, supported_monomer
 
 REQUEST_SCHEMA = 'native-monomer-request/2'
 EXPLICIT_WORKSPACE_REQUEST_SCHEMA = 'native-monomer-request/3'
@@ -47,6 +49,7 @@ NATIVE_SCF_TYPES = frozenset(('pk', 'df', 'direct'))
 class GeometrySnapshot:
     symbols: tuple
     geometry_bohr: tuple
+    charge: int = 0
 
 
 @dataclass(frozen=True)
@@ -164,8 +167,8 @@ def validate_native_request(value, *, method, basis, molecule):
         raise ValueError('native monomer request requires spherical restricted orbital options')
     if not isinstance(molecule, core.Molecule):
         raise TypeError('live native Molecule required')
-    if molecule.molecular_charge() != 0 or molecule.multiplicity() != 1:
-        raise ValueError('native monomer request requires a neutral singlet')
+    if molecule.multiplicity() != 1:
+        raise ValueError('native monomer request requires a singlet')
     if (molecule.schoenflies_symbol().lower() != 'c1'
             or not molecule.com_fixed() or not molecule.orientation_fixed()):
         raise ValueError('native monomer request requires fixed COM/orientation and explicit C1')
@@ -232,19 +235,19 @@ def admit_native_schema(specification, molecule_schema):
     symbols = tuple(molecule_schema.get('symbols', ()))
     count = len(symbols)
     geometry = np.asarray(molecule_schema.get('geometry'), dtype=float)
-    if (count != len(request.declaration.frames) or any(s not in ('C', 'H', 'N', 'O') for s in symbols)
+    if (count != len(request.declaration.frames) or not supported_monomer(symbols)
             or geometry.size != count*3 or not np.isfinite(geometry).all()):
-        raise ValueError('native schema geometry must match the declared CHNO atoms')
-    if (molecule_schema.get('molecular_charge', 0.) != 0
-            or molecule_schema.get('molecular_multiplicity', 1) != 1):
-        raise ValueError('native schema requires a neutral singlet')
+        raise ValueError('native schema geometry must match the declared atoms')
+    charge = molecule_schema.get('molecular_charge', 0.)
+    if charge != int(charge) or molecule_schema.get('molecular_multiplicity', 1) != 1:
+        raise ValueError('native schema requires an integer charge and a singlet')
     real = np.asarray(molecule_schema.get('real', [True]*count))
     if real.shape != (count,) or real.dtype != np.dtype('bool') or not np.all(real):
         raise ValueError('native schema forbids ghost atoms')
     numbers = molecule_schema.get('atomic_numbers')
     if numbers is not None and not np.array_equal(
-            numbers, [dict(H=1, C=6, N=7, O=8)[s] for s in symbols]):
-        raise ValueError('native schema atomic numbers differ from CHNO symbols')
+            numbers, [qcel.periodictable.to_Z(s) for s in symbols]):
+        raise ValueError('native schema atomic numbers differ from the symbols')
     fragments = molecule_schema.get('fragments')
     if fragments is not None and (len(fragments) != 1
             or not np.array_equal(fragments[0], np.arange(count))):
@@ -252,7 +255,8 @@ def admit_native_schema(specification, molecule_schema):
     if molecule_schema.get('connectivity') is not None:
         raise ValueError('native schema uses only the explicit declaration bonds')
     return request, GeometrySnapshot(
-        symbols, tuple(tuple(float(v) for v in xyz) for xyz in geometry.reshape(count, 3)))
+        symbols, tuple(tuple(float(v) for v in xyz) for xyz in geometry.reshape(count, 3)),
+        int(charge))
 
 
 def native_molecule_schema(molecule_schema, request):
@@ -274,9 +278,9 @@ def check_native_geometry(molecule, snapshot):
     """Compare against admitted coordinates, never an overwritten schema."""
     if (not isinstance(snapshot, GeometrySnapshot)
             or molecule.natom() != len(snapshot.symbols)
-            or tuple(molecule.symbol(i) for i in range(molecule.natom())) != snapshot.symbols
+            or tuple(element_symbol(molecule, i) for i in range(molecule.natom())) != snapshot.symbols
             or not np.allclose(molecule.geometry().np, snapshot.geometry_bohr, rtol=0, atol=1e-10)
-            or molecule.molecular_charge() != 0 or molecule.multiplicity() != 1):
+            or molecule.molecular_charge() != snapshot.charge or molecule.multiplicity() != 1):
         raise ValueError('native molecule geometry/order/state differs from admitted input')
     return float(np.max(np.abs(molecule.geometry().np-np.asarray(snapshot.geometry_bohr))))
 
@@ -327,7 +331,7 @@ def decode_tensor_artifact(artifact):
                 shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
             else:
                 raise ValueError('unsupported tensor NPY version')
-            if (len(shape) != 4 or shape[0] != 11 or not 3 <= shape[1] <= 17
+            if (len(shape) != 4 or shape[0] != 11 or not MONOMER_ATOMS[0] <= shape[1] <= MONOMER_ATOMS[1]
                     or shape[2:] != (width, width) or dtype != np.dtype('float64') or fortran):
                 raise ValueError('tensor artifact requires native finite float64 layouts')
             expected_size = stream.tell() + int(np.prod(shape))*8

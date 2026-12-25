@@ -323,7 +323,8 @@ still held to 1e-6.
 
 ``isapol_recipes`` builds two complete ISA recipes from native |PSIfour| basis data:
 ``native_water_recipe`` (a regression model) and ``native_monomer_recipe`` for
-neutral CHNO singlets of 3 to 17 atoms. The latter needs an explicit profile.
+closed-shell singlets of 1 to 24 atoms, neutral or charged, made of H, Li, C, N,
+O, F, Na, S, Cl and Br. The latter needs an explicit profile.
 ``s66-chno-isa-a-v1`` stops where CamCASP does. ``s66-chno-isa-a-v2`` solves the
 same equations to their fixed point, so its result does not depend on the
 iteration path; use it unless you are reproducing CamCASP's default stop. Quote
@@ -518,7 +519,8 @@ native work. For example, at 24 GiB:
                    capacity="large",
                ))
 
-``capacity="extended"`` is the same with a 128-trillion-unit ceiling. The tier
+``capacity="extended"`` raises the ceilings to 1000 trillion units and 256 GiB of
+I/O, for monomers beyond about 500 orbital functions. The tier
 changes only these admission ceilings, not the calculation or its
 accuracy. Its budgets remain accounting of planned buffers and nominal work,
 not RSS, thread or wall-time caps; bound those externally. Admission is still
@@ -559,7 +561,7 @@ request in ``function_kwargs`` ::
         "max_replay_work": 1000000000000,
         "implementation_sha256": {"core": "...", "isapol_python": "..."}}}}}
 
-The molecule must be a neutral CHNO singlet of 3 to 17 atoms with ``fix_com`` and
+The molecule must be one that ``native_monomer_recipe`` accepts, with ``fix_com`` and
 ``fix_orientation`` set. ``isapol_geometry.resolve_local_frames`` builds
 frames from axes declared between atoms, and ``isapol_schema.implementation_identity()["sha256"]``
 gives the two hashes, which pin the installed code that may answer the request.
