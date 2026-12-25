@@ -841,6 +841,12 @@ integrals if they fit in half of the memory left after its factors. Larger
 fits and range-separated exchange use an integral-direct plan. A gradient can
 also require a cached plan on the first device.
 
+``CUEST_DF_FIT`` selects how cuEST factorizes the auxiliary metric. ``QR`` is
+faster to set up than the default, ``POWER``, on one or several GPUs. The two
+differ by a rotation of the auxiliary index, so energies and gradients agree
+up to numerical error. The auxiliary scheme always uses ``POWER`` because its
+devices need the same symmetric factor.
+
 ``CUEST_DIIS`` keeps the DIIS history on the first GPU and forms the
 orbital gradients and extrapolated Fock matrices there. It helps large systems
 on one or several GPUs. It requires C1 symmetry and an RHF, RKS, UHF or UKS
