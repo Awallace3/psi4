@@ -1,12 +1,13 @@
-#! Tests SAPT0-D corrections, with a variety of damping functions/parameters
+#! F-SAPT0-D4 supermolecular and pairwise dispersion for the methane dimer
 
-# ref values are [disp, total]
 memory 1 GB
 
-ref_d4     = -0.0341589
-ref_d4m    = -0.0306317
+# DFT-D4 with the SAPT0(I) and HF+ATM coefficients, kcal/mol
+ref_d4i = -0.0300561900
+ref_gd4 = -0.0341588843
+ref_pairs = -0.0340067321
 
-molecule eneyne {
+molecule methane_dimer {
 0 1
 C 0.00000000 0.00000000 0.00000000
 H 1.09000000 0.00000000 0.00000000
@@ -36,21 +37,18 @@ import qcelemental as qcel
 
 au2kcal = qcel.constants.conversion_factor('hartree', 'kcal/mol')
 
-e_d4_total = energy('fisapt0-d4')
-e_d4_disp = core.variable('FISAPT0-D DISP ENERGY') * au2kcal
+energy('fisapt0-d4(i)')
+compare_values(ref_d4i, core.variable('FISAPT0-D DISP ENERGY') * au2kcal, 7, 'Methane dimer D4(I)') #TEST
 
-e_d4m = energy('fisapt0-d4bj2b')
-e_d4m_disp = core.variable('FISAPT0-D DISP ENERGY') * au2kcal
-print("Ethyne-Ethene -d4: ", e_d4_total)
+energy('fisapt0-d4')
+disp_s = core.variable('FISAPT0-D DISP ENERGY') * au2kcal
+compare_values(ref_gd4, disp_s, 7, 'Methane dimer D4 (HF + ATM)') #TEST
 
-
-compare_values(ref_d4,   e_d4_disp, 5, 'Ethene-Ethyne -d4')              #TEST
-compare_values(ref_d4m,     e_d4m_disp, 5, 'Ethene-Ethyne -d4M')              #TEST
-
-final_Eedisp_compare = core.variable('FISAPT0-D DISP ENERGY') * au2kcal
-final_total_energy = core.variable('FISAPT0-D TOTAL ENERGY') * au2kcal
-print("Final Dispersion Energy: ", final_Eedisp_compare)
-print("Final Total Energy: ", final_total_energy)
+# F-SAPT reduces only two-body A-B pairs of the dimer. Unlike E(AB)-E(A)-E(B),
+# this excludes ATM and changes to intramonomer energies on forming the dimer.
+pair_disp = 2 * core.variable('FSAPT_EMPIRICAL_DISP').np[:5, 5:].sum() * au2kcal
+compare_values(ref_pairs, pair_disp, 7, 'Methane dimer GD4(S) cross pairs') #TEST
+pair_total = core.variable('FISAPT0-D TOTAL ENERGY') * au2kcal - disp_s + pair_disp
 
 import os
 import sys
@@ -78,18 +76,10 @@ fEref = {               #TEST
     'fEindAB': -0.000,  #TEST 
     'fEindBA': -0.000,  #TEST 
     'fEdisp' :  0.000,  #TEST 
-    'fEedisp': -0.03063170995242843,  #TEST 
-    'fEtot'  : -0.03293010952987361 #TEST,
+    'fEedisp': pair_disp,  #TEST
+    'fEtot'  : pair_total, #TEST
     }  #TEST
 
-# compare_values(fEref['fEedisp'])
-
+# fsapt.dat is printed to three decimal places.
 for key in fkeys:                                      #TEST
-    compare_values(fEref[key], fEnergies[key], 2, key) #TEST                  
-
-fEref = { 
-    'fEedisp': final_Eedisp_compare,  #TEST 
-    'fEtot'  : final_total_energy  #TEST,
-    }  #TEST
-for key in fEref.keys():                                      #TEST
-    compare_values(fEref[key], fEnergies[key], 2, key) #TEST                  
+    compare_values(fEref[key], fEnergies[key], 3, key) #TEST
