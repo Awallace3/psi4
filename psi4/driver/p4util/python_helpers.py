@@ -432,7 +432,13 @@ def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> 
 
     if filename is not None:
         if not filename.endswith('.npy'): filename += '.npy'
-        np.save(filename, wfn_data, allow_pickle=True)
+        # Restricted wavefunctions share the alpha and beta matrices. The file stores an array once if both entries
+        # refer to it, while the returned dictionary keeps independent copies.
+        stored = {**wfn_data, 'matrix': dict(wfn_data['matrix'])}
+        for alpha, beta in [('Ca', 'Cb'), ('Da', 'Db'), ('Fa', 'Fb')]:
+            if getattr(wfn, alpha)() is getattr(wfn, beta)():
+                stored['matrix'][beta] = stored['matrix'][alpha]
+        np.save(filename, stored, allow_pickle=True)
 
     return wfn_data
 
