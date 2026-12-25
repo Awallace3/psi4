@@ -182,6 +182,10 @@ def test_df_occupied(slots, omega):
     one = build(1)
     assert core._cuest_df_partition(one) == ""
     ref = [compute(one, batch) for batch in (coeff[:1], coeff, coeff[1:2])]
+    # Response densities: different left and right orbitals, with several ranks in one batch.
+    left, right = [[core.Matrix.from_array(rng.normal(size=(n, c)) / np.sqrt(n)) for c in (7, 1, 23)]
+                   for _ in range(2)]
+    ref_response = compute(one, left, right)
     one.finalize()
     core._cuest_take_parallel_slots()
     many = build(0)
@@ -194,14 +198,20 @@ def test_df_occupied(slots, omega):
             for label, got, want in zip(("J", "K"), actual, expected):
                 for g, w in zip(got, want):
                     check("occupied_" + label, g, w)
+        # Different left and right orbitals need the dense factors, built on demand.
+        response = compute(many, left, right)
+        for label, got, want in zip(("J", "K"), response, ref_response):
+            for g, w in zip(got, want):
+                check("nonsymmetric_" + label, g, w)
         if not omega:
-            # Different left and right orbitals need the dense factors, built on demand.
-            left, right = [core.Matrix.from_array(rng.normal(size=(n, 7)) / np.sqrt(n)) for _ in range(2)]
             identity = core.Matrix.from_array(np.eye(n))
             b = core.cuest_mo_integrals(basis, aux, identity, identity).np.copy().reshape(q, n, n)
-            k = np.einsum("qmi,qni->mn", b @ left.np, b @ right.np)
-            check("nonsymmetric_K", compute(many, [left], [right])[1][0], 0.25 * k)
-            check("symmetric_K", compute(many, coeff[:1])[1][0], ref[0][1][0])
+            for l, r, one_k, many_k in zip(left, right, ref_response[1], response[1]):
+                k = 0.25 * np.einsum("qmi,qni->mn", b @ l.np, b @ r.np)
+                assert np.max(np.abs(k - k.T)) > 1.e-3
+                check("nonsymmetric_K_one_device", one_k, k)
+                check("nonsymmetric_K", many_k, k)
+        check("symmetric_K", compute(many, coeff[:1])[1][0], ref[0][1][0])
     finally:
         many.finalize()
     assert core._cuest_df_partition(many) == ""
