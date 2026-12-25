@@ -93,6 +93,8 @@ std::shared_ptr<JKGrad> JKGrad::build_JKGrad(int deriv, std::shared_ptr<MintsHel
 {
     Options& options = Process::environment.options;
 
+    if (CompositeJK::is_cuest_type(options.get_str("SCF_TYPE")))
+        throw PSIEXCEPTION("Analytic derivatives are not supported for cuEST composite JK.");
     if (options.get_str("SCF_TYPE").find("DF") != std::string::npos && !options.get_bool("USE_CUEST")) {
         DFJKGrad* jk = new DFJKGrad(deriv, mints);
 

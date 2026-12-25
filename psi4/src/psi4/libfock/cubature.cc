@@ -3261,10 +3261,13 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
                         );
                     for (int i = 0; i < opt.nradpts; i++) {
                         if (opt.prunetype == "REGION") {
+                            // Region boundaries are counted from the outside, whatever order the radial
+                            // scheme lists its shells in.
+                            const int rank = rvalues.front() > rvalues.back() ? i : opt.nradpts - 1 - i;
                             if (opt.prunescheme == "TREUTLER") {
-                                nangpts[i] = prune.TreutlerShellPruning(i, Z, opt.nradpts);
+                                nangpts[i] = prune.TreutlerShellPruning(rank, Z, opt.nradpts);
                             } else if (opt.prunescheme == "ROBUST") {
-                                nangpts[i] = prune.ShellPruning(i, Z, opt.nradpts);
+                                nangpts[i] = prune.ShellPruning(rank, Z, opt.nradpts);
                             }
                         } else if (opt.prunetype == "FUNCTION" || opt.prunescheme == "NONE") {
                             nangpts[i] = prune.GetPrunedNumAngPts(rvalues[i] / alpha);
