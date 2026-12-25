@@ -82,7 +82,15 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
       composite_algos.cbegin(),
       composite_algos.cend(),
       [&](std::string composite_algo) { return jk_type.find(composite_algo) != std::string::npos; }
-    );
+    ) || CompositeJK::is_cuest_type(jk_type);
+
+    // SCF_SUBTYPE is a storage choice on the CPU and a kernel choice for cuEST Direct-J.
+    const auto subtype = options.get_str("SCF_SUBTYPE");
+    const bool jit = subtype == "JIT_ON" || subtype == "JIT_OFF";
+    if (jit && jk_type != "DIRECTJ+GRIDK")
+        throw PSIEXCEPTION("SCF_SUBTYPE=" + subtype + " requires cuEST Direct-J (SCF_TYPE=DIRECTJ+GRIDK).");
+    if (CompositeJK::is_cuest_type(jk_type) && !jit && subtype != "AUTO")
+        throw PSIEXCEPTION("SCF_SUBTYPE=" + subtype + " is a CPU storage choice, not a cuEST kernel choice.");
 
     // exit calculation if density screening is selected for incompatible JK algo
     bool do_density_screen = options.get_str("SCREENING") == "DENSITY";
@@ -203,7 +211,7 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
 
     /// handle composite methods
     } else if (is_composite) {
-        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options);
+        auto jk = std::make_shared<CompositeJK>(primary, auxiliary, options, jk_type);
         // INTS_TOLERANCE handling in CompositeJK::common_init() to better account for behavior when SCREENING=NONE
 
         if (options["SCREENING"].has_changed()) jk->set_csam(options.get_str("SCREENING") == "CSAM");

@@ -182,6 +182,32 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_MODULI", 8);
+    /*- Fit the grid exchange of |globals__scf_type| DFJ+GRIDK and DIRECTJ+GRIDK to the
+    analytic overlap (cuEST Grid-K; Hohenstein, Alkan, Wu and Parrish, arXiv:2611.16420)?
+    The fit makes the quadrature reproduce the overlap on the retained subspace, which
+    removes most of the grid error. Set to false for plain collocation. The exchange grid
+    follows the DFT grid options, also for Hartree--Fock. -*/
+    options.add_bool("CUEST_GRIDK_FIT", true);
+    /*- Density-weighted Schwarz threshold for |globals__scf_type| DIRECTJ+GRIDK Coulomb. When not set,
+    follows INTS_TOLERANCE, which still controls the AO pair list. Zero disables
+    the additional density-weighted screening. !expert -*/
+    options.add_double("CUEST_DIRECTJ_DENSITY_THRESHOLD", 1.0e-14);
+    /*- AO collocation screening threshold for Grid-K. !expert -*/
+    options.add_double("CUEST_GRIDK_COLLOCATION_THRESHOLD", 1.0e-18);
+    /*- Variable device scratch budget for Grid-K, in decimal MB. Must
+    be positive. Smaller values make cuEST tile more and may run slower; they do
+    not change the result. This is not a cap on total device memory: plans, AO
+    matrices and fixed SDK workspace come on top. !expert -*/
+    options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
+    /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
+    (|globals__cuest_gridk_fit|). Must be positive. Independent of |scf__s_tolerance|;
+    changing this cutoff affects only the exchange fit, not the SCF orbital
+    space or the quadrature grid. !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF", 1.0e-7);
+    /*- Cutoff on the eigenvalues of the quadrature overlap in the orthonormalized
+    basis (unity for an exact grid) for |globals__cuest_gridk_fit|; directions
+    below it are left out of the fit. Must be in (0, 1). !expert -*/
+    options.add_double("CUEST_GRIDK_FIT_CUTOFF", 1.0e-2);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly
@@ -204,8 +230,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_str("QC_MODULE", "", "CCENERGY DETCI DFMP2 FNOCC OCC CCT3 BUILTIN MRCC F12");
     /*- What algorithm to use for the SCF computation. See Table :ref:`SCF
     Convergence & Algorithm <table:conv_scf>` for default algorithm for
-    different calculation types. -*/
-    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK");
+    different calculation types. DFJ+GRIDK and DIRECTJ+GRIDK pair density-fitted or
+    four-center integral-direct Coulomb with seminumerical grid exchange; they run
+    only on the GPU, so they require |globals__use_cuest|. They support neither
+    |scf__incfock| nor analytic derivatives. -*/
+    options.add_str("SCF_TYPE", "PK", "DIRECT DF MEM_DF DISK_DF PK OUT_OF_CORE CD GTFOCK DFDIRJ DFDIRJ+COSX DFDIRJ+LINK DFDIRJ+SNLINK DFJ+GRIDK DIRECTJ+GRIDK");
 #if defined(USING_OpenOrbitalOptimizer)
     /*- Package driving the first-order SCF iterations. If compiled with
         OpenOrbitalOptimizer support, change this to use it or the internal code. The
@@ -1537,8 +1566,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 	        can have ``INCORE`` and ``OUT_OF_CORE`` selected; and ``SCF_TYPE=PK``  can have ``INCORE``,
 	        ``OUT_OF_CORE``, ``YOSHIMINE_OUT_OF_CORE``, and ``REORDER_OUT_OF_CORE`` selected.
 	        ``SCF_TYPE=CD`` has no out-of-core sub-algorithm, so it accepts only ``AUTO`` and
-	        ``INCORE``; any other value raises an exception. !expert -*/
-	    options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE");
+	        ``INCORE``; any other value raises an exception. For cuEST integral-direct J,
+            ``AUTO`` keeps the SDK's kernel policy; ``JIT_ON`` and ``JIT_OFF``
+            force JIT or ahead-of-time kernels without changing screening or precision. !expert -*/
+        options.add_str("SCF_SUBTYPE", "AUTO", "AUTO INCORE OUT_OF_CORE YOSHIMINE_OUT_OF_CORE REORDER_OUT_OF_CORE JIT_ON JIT_OFF");
         /*- Keep JK object for later use? -*/
         options.add_bool("SAVE_JK", false);
         /*- Memory safety factor for allocating JK -*/

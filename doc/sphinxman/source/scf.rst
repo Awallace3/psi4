@@ -759,6 +759,9 @@ SNLINK
     owing to more highly-optimized integral contraction kernels; and supports execution
     on Graphics Processing Units (GPUs). See :ref:`sec:scfsnlink` for more information.
 
+Two further pairs, ``DFJ+GRIDK`` and ``DIRECTJ+GRIDK``, run only on the GPU through
+cuEST. See :ref:`sec:cuest_jk`.
+
 In some cases the above algorithms have multiple implementations that return
 the same result, but are optimal under different molecules sizes and hardware
 configurations. Psi4 will automatically detect the correct algorithm to run and

@@ -244,15 +244,14 @@ def scf_initialize(self):
         core.print_out("\n  ==> Pre-Iterations <==\n\n")
 
         # force SCF_SUBTYPE to AUTO during SCF guess
-        optstash = p4util.OptionsState(["SCF", "SCF_SUBTYPE"])
-        core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
-
-        core.timer_on("HF: Guess")
-        self.guess()
-        core.timer_off("HF: Guess")
+        with p4util.OptionsStateCM(["SCF", "SCF_SUBTYPE"]):
+            core.set_local_option("SCF", "SCF_SUBTYPE", "AUTO")
+            core.timer_on("HF: Guess")
+            try:
+                self.guess()
+            finally:
+                core.timer_off("HF: Guess")
         _t4 = time.perf_counter()
-
-        optstash.restore()
 
         # Print out initial docc/socc/etc data
         if self.get_print():

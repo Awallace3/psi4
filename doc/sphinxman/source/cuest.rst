@@ -47,6 +47,55 @@ moves parts of an SCF or DFT computation onto the GPU.
    routes exercised by the test suite should be considered supported; others
    raise an error rather than fall back to the CPU.
 
+.. _`sec:cuest_jk`:
+
+Coulomb and exchange
+~~~~~~~~~~~~~~~~~~~~
+
+|globals__scf_type| names the algorithm and |globals__use_cuest| says whether
+the GPU runs it:
+
+.. list-table::
+   :header-rows: 1
+
+   * - |globals__scf_type|
+     - |globals__use_cuest| ``false``
+     - |globals__use_cuest| ``true``
+   * - ``DF``, ``MEM_DF``, ``DISK_DF``
+     - CPU
+     - GPU, density-fitted J and K
+   * - ``DFJ+GRIDK``
+     - error
+     - GPU, density-fitted J and grid K
+   * - ``DIRECTJ+GRIDK``
+     - error
+     - GPU, four-center integral-direct J and grid K
+   * - any other
+     - CPU
+     - J and K on the CPU, DFT quadrature on the GPU
+
+For example::
+
+    set {
+        scf_type   directj+gridk
+        use_cuest  true
+    }
+
+``DIRECTJ+GRIDK`` uses no fitting basis. ``DFJ+GRIDK`` needs the usual
+|scf__df_basis_scf|, which must be spherical. Both run Hartree--Fock, global
+hybrids, and range-separated hybrids.
+
+Grid exchange integrates one electron on the DFT grid, also for Hartree--Fock,
+so its error is controlled by |scf__dft_radial_points| and
+|scf__dft_spherical_points|. By default the exchange is fitted to the analytic
+overlap, which removes most of that error; set |globals__cuest_gridk_fit| to
+``false`` for plain collocation.
+
+For ``DIRECTJ+GRIDK``, |scf__scf_subtype| ``JIT_ON`` or ``JIT_OFF`` overrides
+cuEST's choice between just-in-time and precompiled Coulomb kernels.
+
+Neither grid-exchange type supports analytic derivatives or |scf__incfock|.
+
 .. _`sec:cuest_grid`:
 
 The DFT quadrature grid

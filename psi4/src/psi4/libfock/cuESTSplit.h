@@ -42,7 +42,28 @@ struct DFPlan : Operation {
     void compute(bool, cuestWorkspace_t*, const double*, double*) override;
 };
 std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet>, Exchange);
+std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print);
 void configure_math(Options&);
 
+// Execute sequential operators on the same uploaded density and max(J,K) scratch.
+using Matrices = std::vector<SharedMatrix>;
+void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
+           bool bench);
+
+class Component final : public SplitJK {
+    std::string type_;
+    bool fit_;
+    std::shared_ptr<Operation> op_;
+
+   public:
+    Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit);
+    void initialize(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet> aux, Exchange, int print);
+    void finalize() { op_.reset(); }
+    Operation* operation() const;
+    std::string name() override { return type_; }
+    void print_header() const override;
+    void build_G_component(Matrices&, Matrices&, std::vector<std::shared_ptr<TwoBodyAOInt>>&) override;
+};
 }  // namespace psi::cuest_split
 #endif
