@@ -498,9 +498,15 @@ void Wavefunction::common_init() {
 
     nirrep_ = nsopi_.n();
 
-    S_ = factory_->create_shared_matrix("S");
-    std::shared_ptr<OneBodySOInt> Sint(integral_->so_overlap());
-    Sint->compute(S_);
+    if (nirrep_ == 1) {
+        // The AO and SO bases are the same, and the AO integrals run in parallel.
+        S_ = mintshelper_->ao_overlap(basisset_, basisset_);
+        S_->set_name("S");
+    } else {
+        S_ = factory_->create_shared_matrix("S");
+        std::shared_ptr<OneBodySOInt> Sint(integral_->so_overlap());
+        Sint->compute(S_);
+    }
 
     // Initialize array that hold dimensionality information
     nmopi_ = Dimension(nirrep_, "MOs per irrep");
