@@ -1044,6 +1044,23 @@ def test_cuest_every_pruning_scheme_builds(scheme):
 @pytest.mark.quick
 @uusing("cuest")
 @uusing("cuda_cc8")
+@pytest.mark.parametrize("pruning", ["ROBUST", "TREUTLER"])
+@pytest.mark.parametrize("radial", ["TREUTLER", "EM"])
+def test_cuest_region_pruning_matches_host(radial, pruning):
+    """Region pruning counts shells from the outside; TREUTLER and EM list them in opposite orders."""
+    energies = {}
+    for use_cuest in (False, True):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_options({**__grid_base, "use_cuest": use_cuest, "dft_nuclear_scheme": "STRATMANN",
+                          "dft_radial_scheme": radial, "dft_pruning_scheme": pruning})
+        energies[use_cuest] = psi4.energy("pbe", molecule=psi4.geometry(__grid_geom))
+    assert energies[True] == pytest.approx(energies[False], abs=1.e-6, rel=0)
+
+
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
 @pytest.mark.parametrize("keyword,value", [
     ("dft_weights_tolerance", 1.0e-8),
     ("dft_basis_tolerance", 1.0e-6),
