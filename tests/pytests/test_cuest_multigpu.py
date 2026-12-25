@@ -149,8 +149,9 @@ def test_df_auxiliary_blocks(slots, build_j, build_k):
     assert not core._cuest_df_block_sizes(jk)
 
 
+@pytest.mark.parametrize("fit", ["POWER", "QR"])
 @pytest.mark.parametrize("omega", [0.0, 0.3])
-def test_df_occupied(slots, omega):
+def test_df_occupied(slots, omega, fit):
     mol = psi4.geometry(WATER + "O 3 0 0\nH 3 0.78 0.6\nH 3 -0.78 0.6\n")
     basis, aux = bases(mol)
     n, q = basis.nbf(), aux.nbf()
@@ -167,6 +168,8 @@ def test_df_occupied(slots, omega):
         jk.set_omega(omega)
         jk.set_omega_alpha(0.25)
         jk.set_omega_beta(0.75 if omega else 0.0)
+        # J and K do not depend on the factorization of the metric, so every fit shares the reference.
+        psi4.set_options({"cuest_df_fit": fit if limit != 1 else "POWER"})
         jk.initialize()
         return jk
 
@@ -309,13 +312,15 @@ def test_scf_occupied(slots, method, unrestricted):
     compare_energy_and_fock(slots, mol, method, "DF")
 
 
-def test_gradient_occupied(slots):
+@pytest.mark.parametrize("fit", ["POWER", "QR"])
+def test_gradient_occupied(slots, fit):
     mol = psi4.geometry(WATER)
     psi4.set_options({"cuest_df_partition": "occupied"})
     select(1, 1)
     ref = psi4.gradient("hf", molecule=mol).np.copy()
     core.clean()
     select(0, slots)
+    psi4.set_options({"cuest_df_fit": fit})
     check("gradient", psi4.gradient("hf", molecule=mol).np, ref)
 
 
