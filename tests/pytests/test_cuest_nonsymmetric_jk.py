@@ -85,6 +85,51 @@ def test_cuest_jk_nonsymmetric(symmetric, omega, atol):
     assert np.allclose(K_gpu, K_cpu, rtol=0, atol=atol)
 
 
+@pytest.mark.quick
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_jk_nonsymmetric_batch():
+    """One cuESTJK object handles several densities of different rank, including zero, over repeated calls."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options({**_options, "use_cuest": False})
+    mol = psi4.geometry(_water)
+    basis = psi4.core.BasisSet.build(mol, "ORBITAL", _options["basis"])
+    aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", _options["df_basis_scf"])
+
+    rng = np.random.default_rng(2)
+    # The second call reuses the matrices of the first, with the zero rank moved to another slot.
+    calls = [[(0.1 * rng.normal(size=(basis.nbf(), rank)), 0.1 * rng.normal(size=(basis.nbf(), rank)))
+              for rank in ranks] for ranks in [(3, 0, 11), (0, 7, 2)]]
+
+    results = {}
+    for use_cuest in (False, True):
+        psi4.set_options({"use_cuest": use_cuest})
+        jk = psi4.core.JK.build(basis, aux, "MEM_DF")
+        jk.initialize()
+        results[use_cuest] = []
+        for call in calls:
+            jk.C_clear()
+            for left, right in call:
+                jk.C_left_add(psi4.core.Matrix.from_array(left))
+                jk.C_right_add(psi4.core.Matrix.from_array(right))
+            jk.compute()
+            results[use_cuest].append([(np.array(J), np.array(K)) for J, K in zip(jk.J(), jk.K())])
+
+    for call, ref_call, gpu_call in zip(calls, results[False], results[True]):
+        for (left, _), (J_cpu, K_cpu), (J_gpu, K_gpu) in zip(call, ref_call, gpu_call):
+            if left.shape[1] == 0:
+                assert not K_gpu.any()
+            assert np.allclose(J_gpu, J_cpu, rtol=0, atol=1.0e-9)
+            assert np.allclose(K_gpu, K_cpu, rtol=0, atol=1.0e-9)
+
+    # A right-hand matrix without a partner must not be dropped silently.
+    jk.C_right_add(psi4.core.Matrix.from_array(calls[-1][-1][1]))
+    with pytest.raises(RuntimeError, match="same number of matrices"):
+        jk.compute()
+    jk.finalize()
+
+
 def _response(calc, use_cuest):
     psi4.core.clean()
     psi4.core.clean_options()

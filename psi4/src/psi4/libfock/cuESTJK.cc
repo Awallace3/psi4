@@ -193,6 +193,20 @@ void cuESTJK::preiterations()
         &dfk_moduli_,
         sizeof(uint64_t)));
 
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+        cuest_nonsymmetric_exchange_compute_params_,
+        CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_SLICE_COUNT,
+        &dfk_slices_,
+        sizeof(uint64_t)));
+
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+        cuest_nonsymmetric_exchange_compute_params_,
+        CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_MODULUS_COUNT,
+        &dfk_moduli_,
+        sizeof(uint64_t)));
+
     // Set global math mode, if CUEST_NATIVE_FP64_MATH_MODE, all forms of mixed precision emulation will be turned off
     if (!options_.get_bool("CUEST_MIXED_PRECISION")) {
         CHECK_CUEST(cuestSetMathMode(
@@ -257,6 +271,14 @@ void cuESTJK::compute_JK() {
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  
+    // Densities of rank zero are skipped below, so clear what a previous call left in J and K.
+    zero();
+
+    // JK::compute() checks each left/right pair, but not that every right-hand matrix has a partner.
+    if (!lr_symmetric_ && C_left_.size() != C_right_.size()) {
+        throw PSIEXCEPTION("cuESTJK: C_left and C_right must hold the same number of matrices.");
+    }
+
     int nbf = primary_->nbf();
     size_t nbf2_bytes = static_cast<size_t>(nbf) * nbf * sizeof(double);
  
@@ -308,18 +330,6 @@ void cuESTJK::compute_JK() {
                     nullptr,
                     d_K));
             } else {
-                CHECK_CUEST(cuestParametersConfigure(
-                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
-                    cuest_nonsymmetric_exchange_compute_params_,
-                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_SLICE_COUNT,
-                    &dfk_slices_,
-                    sizeof(uint64_t)));
-                CHECK_CUEST(cuestParametersConfigure(
-                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
-                    cuest_nonsymmetric_exchange_compute_params_,
-                    CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS_INT8_MODULUS_COUNT,
-                    &dfk_moduli_,
-                    sizeof(uint64_t)));
                 CHECK_CUEST(cuestDFNonsymmetricExchangeComputeWorkspaceQuery(
                     cuest_handle,
                     cuest_df_plan_,
