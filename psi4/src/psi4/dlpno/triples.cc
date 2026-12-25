@@ -1164,18 +1164,30 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
         ijk_sorted_by_cost[ijk_idx] = ijk_cost_tuple[ijk_idx].first;
     }
 
+    // EXPERIMENT: order in which the tasks are created, "color" => (i + j + k) mod naocc first, then cost
+    const char *order = std::getenv("DLPNO_T3_ORDER");
+    if (!order || std::string(order) == "color") {
+        std::stable_sort(ijk_sorted_by_cost.begin(), ijk_sorted_by_cost.end(), [&](int a, int b) {
+            auto &[ia, ja, ka] = ijk_to_i_j_k_[a];
+            auto &[ib, jb, kb] = ijk_to_i_j_k_[b];
+            return (ia + ja + ka) % naocc < (ib + jb + kb) % naocc;
+        });
+    }
+
+    // Triplets coupled through the residual (ijk with ijl, ilk, or ljk) always share a pair of LMOs. Each triplet is a task
+    // that depends on its three pairs, so coupled triplets are updated one after the other, in a fixed order
+    std::vector<char> pair_dep(naocc * naocc);
+    char *dep = pair_dep.data();
+
     while (!(e_converged && r_converged)) {
         // RMS of residual per single LMO, for assesing convergence
         std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
 
         std::time_t time_start = std::time(nullptr);
 
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ijk_idx = 0; ijk_idx < n_lmo_triplets; ++ijk_idx) {
-            // Triplets assigned to threads dynamically, sorted in descending order of cost
-            // This maximizes parallel efficiency
-            int ijk = ijk_sorted_by_cost[ijk_idx];
-
+#pragma omp parallel
+#pragma omp single
+        for (int ijk : ijk_sorted_by_cost) {
             int i, j, k;
             std::tie(i, j, k) = ijk_to_i_j_k_[ijk];
 
@@ -1183,6 +1195,8 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
 
             if (std::fabs(e_ijk_[ijk] - e_ijk_old[ijk]) < std::fabs(e_ijk_old[ijk] * T_CUT_ITER)) continue;
 
+#pragma omp task depend(inout : dep[i * naocc + j], dep[j * naocc + k], dep[i * naocc + k])
+            {
             // S integrals
             std::vector<int> triplet_ext_domain;
             for (int l = 0; l < naocc; ++l) {
@@ -1352,6 +1366,7 @@ double DLPNOCCSD_T::lccsd_t_iterations() {
             }
             
             R_iajbkc_rms[ijk] = R_ijk->rms();
+            } // end task
         }
 
         // evaluate convergence
