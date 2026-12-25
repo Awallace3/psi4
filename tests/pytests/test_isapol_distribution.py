@@ -1,12 +1,15 @@
-"""Owned distributed-moment contract; analytic DF-centre producer."""
+"""Owned distributed-moment contract; analytic DF-centre and fresh molecular ISA."""
 from dataclasses import replace
 
 import numpy as np
 import pytest
+import psi4
 from psi4 import core
 from psi4.driver.procrouting import isapol_df_multipoles as dfm
 from psi4.driver.procrouting import isapol_distribution as dist
+from psi4.driver.procrouting import isapol_native_partition as isa
 from psi4.driver.procrouting.isapol_basis import BasisRecipe, ShellRecipe
+from psi4.driver.procrouting.isapol_recipes import native_water_recipe
 
 
 @pytest.fixture
@@ -32,3 +35,110 @@ def test_df_contract_preserves_analytic_values_and_contraction(small_q):
     old.values[:] = 0.
     assert np.any(copied.values)
     q.validate_for(aux, sites, 1, 'arbitrary state: DF is density independent')
+
+
+def isa_grid(molecule, radial, spherical):
+    options = core.IsaGridOptions()
+    options.radial_points, options.spherical_points = radial, spherical
+    grid = core.IsaGrid(molecule.clone(), options)
+    return np.column_stack((grid.x(), grid.y(), grid.z(), grid.w()))
+
+
+@pytest.fixture(scope='module')
+def molecular_water():
+    # import psi4 sets one thread, so this runs serially whatever the runner's
+    # OMP/MKL settings; memory is restored after the module.
+    core.be_quiet()
+    saved_memory = core.get_memory()
+    psi4.set_memory('4 GiB')
+    mol = psi4.geometry('''0 1
+O 0 0 0
+H -1.45365196 0 -1.12168732
+H 1.45365196 0 -1.12168732
+units bohr
+symmetry c1
+no_com
+no_reorient
+''')
+    psi4.set_options({'basis': 'aug-cc-pvtz', 'puream': True, 'reference': 'rks',
+        'scf_type': 'pk', 'e_convergence': 1e-12, 'd_convergence': 1e-12})
+    energy, wfn = psi4.energy('pbe0', molecule=mol, return_wfn=True)
+    recipe = native_water_recipe(mol)
+    try:
+        yield energy, wfn, recipe, isa_grid(mol, 100, 200)
+    finally:
+        psi4.set_memory(saved_memory, quiet=True)
+
+
+def test_isa_tail_fit_policy_water_trajectories(molecular_water):
+    """Default vs opt-in gated tail fitting on the 1e-6 tail-activation water recipe.
+
+    Tails at 1.5 x Bragg-Slater. The default refits every step (53 steps). The
+    opt-in 'when_enabled' policy fits only when the entering tail fix is on and
+    keeps the last tails otherwise (49 steps, as in CamCASP's run of this
+    recipe). Iteration counts and flag sequences come from the native Psi4
+    trajectories in the diagnostic evidence, not from CamCASP output.
+    """
+    _, wfn, recipe, _ = molecular_water
+    sites = tuple(replace(s, tail_cutoff=1.5*core.isapol_slater_radius(int(wfn.molecule().Z(i))))
+                  for i, s in enumerate(recipe.sites))
+    runs = {}
+    for policy in ('always', 'when_enabled'):
+        controller = replace(recipe.controller, tail_activation=1e-6, tail_fit_policy=policy)
+        r = isa.native_partition(wfn, replace(recipe, sites=sites, controller=controller),
+                                 caller_converged=True, build_multipoles=False)
+        assert r.converged and f'tail fit policy {policy}' in r.provenance
+        runs[policy] = r.trajectory
+    flags = {p: ''.join(str(int(h.next.apply_tails)) for h in t.history) for p, t in runs.items()}
+    assert flags['always'] == '00000000000000100000' + '1' * 33
+    assert flags['when_enabled'] == '00000000000000110000' + '1' * 29
+    always, gated = runs['always'].history, runs['when_enabled'].history
+    # First activation (step 16): the default consumes a tail fitted at step 15;
+    # the gated run has none defined yet, clips, and fits its first tail.
+    assert always[15].raw_sweep.clipped_shape_points[0] == 0
+    assert gated[15].raw_sweep.clipped_shape_points[0] > 0
+    assert [f.status for f in gated[14].tail_fits] == ['skipped_tail_fix_off'] * 3
+    assert not any(t.defined for t in gated[14].next.tails)
+    assert all(f.status == 'fitted' for f in gated[15].tail_fits)
+    np.testing.assert_allclose([always[15].next.max_delta, gated[15].next.max_delta],
+                               [1.104572e-4, 4.286127e-7], rtol=1e-3)
+    # Off steps 18-21 keep the step-17 tail; the final refit is separate in both.
+    for k in range(17, 21):
+        assert [f.status for f in gated[k].tail_fits] == ['skipped_tail_fix_off'] * 3
+        assert [t.amplitude for t in gated[k].next.tails] == [t.amplitude for t in gated[16].next.tails]
+    for t in runs.values():
+        assert all(f.status == 'fitted' for f in t.final_tail_fits)
+
+
+def test_isa_fixed_point_solve_is_start_independent(molecular_water):
+    """The Anderson route reaches the fixed point: two entry states give the same
+    charges, and further plain sweeps leave them there. The published stop does not."""
+    _, wfn, recipe, _ = molecular_water
+    sites = tuple(replace(s, tail_cutoff=1.5*core.isapol_slater_radius(int(wfn.molecule().Z(i))))
+                  for i, s in enumerate(recipe.sites))
+    solved = replace(recipe, sites=sites, controller=replace(
+        recipe.controller, tail_fit_policy='when_enabled', anderson_depth=10))
+
+    def charges(run, state):
+        return np.array(run.controller.step(state).shape_charges)
+
+    # The solve is entered from two different states of the opening recurrence.
+    runs = [isa.native_partition(wfn, replace(solved, controller=replace(solved.controller, anderson_start=start)),
+                                 caller_converged=True, build_multipoles=False) for start in (12, 20)]
+    final = []
+    for run in runs:
+        assert run.converged and run.trajectory.state.iteration < 45
+        state = run.trajectory.state
+        state.converged = False
+        state.iteration = 0
+        first = charges(run, state)
+        for _ in range(20):
+            state = run.controller.step(state).next
+            state.converged = False
+            state.active_w_eps, state.active_positive_lambda = solved.controller.w_eps, solved.controller.positive_lambda
+            state.apply_tails = True
+        np.testing.assert_allclose(charges(run, state), first, rtol=0, atol=2e-5)
+        final.append(first)
+    np.testing.assert_allclose(final[1], final[0], rtol=0, atol=2e-5)
+    published = isa.native_partition(wfn, replace(recipe, sites=sites), caller_converged=True, build_multipoles=False)
+    assert np.abs(np.array(published.trajectory.history[-1].shape_charges) - final[0]).max() > 5e-5

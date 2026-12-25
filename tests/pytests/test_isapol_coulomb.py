@@ -1,0 +1,421 @@
+"""Analytic native Libint2 AUX checks, the analytic Drho-C fit, and exact-residual Drho-C refinement against rational, Hilbert and frozen-water references; not end-to-end acceptance."""
+from fractions import Fraction
+from math import erf, exp, pi, sqrt
+import hashlib
+import itertools
+import json
+import os
+import struct
+import sys
+import numpy as np
+import pytest
+from psi4 import core
+pytestmark=[pytest.mark.psi,pytest.mark.api,pytest.mark.quick]
+
+
+def basis(shells, centres, role=None, representation=None):
+    data=[]
+    for site,l,exponents,coefficients in shells:
+        s=core.IsaGaussianShell()
+        s.centre,s.l,s.exponents,s.coefficients=site,l,exponents,coefficients
+        data.append(s)
+    return core.IsaExplicitBasis(role if role is not None else core.IsaBasisRole.MolecularAux,
+        representation if representation is not None else core.IsaBasisRepresentation.Cartesian,centres,data)
+
+
+def boys0(t):
+    return 1. if t==0 else sqrt(pi)*erf(sqrt(t))/(2*sqrt(t))
+
+
+@pytest.mark.parametrize("representation,width", [
+    (core.IsaBasisRepresentation.Cartesian, 6),
+    (core.IsaBasisRepresentation.Spherical, 5)])
+def test_native_shell_layout_preserves_centres_and_representation(representation, width):
+    auxiliary = basis([(1, 2, [.7], [.5]), (0, 0, [.8], [.6]),
+                       (1, 1, [.9], [.4])], [[0., 0., 0.], [.2, -.3, .4]],
+                      representation=representation)
+    expected = [[0, width, 1, 2], [width, 1, 0, 0], [width+1, 3, 1, 1]]
+    layout = auxiliary.shell_layout()
+    assert layout == expected
+    layout[0][2] = 0
+    assert auxiliary.shell_layout() == expected
+
+
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+def test_alda_shell_screen_uses_effective_coefficients_and_signed_sum(representation):
+    aux = basis([(0, 4, [1.], [2.]), (1, 2, [1.], [-.5]),
+                 (0, 1, [1., 1.], [1., -1.])],
+                [[0., 0., 0.], [2., 0., 0.]], representation=representation)
+    # Equal exponents: normalized-s overlap is exp(-R²/2). The screen
+    # deliberately uses stored effective coefficients, not unit shell norms.
+    expected = np.array([[4., -exp(-2.), 0.],
+                         [-exp(-2.), .25, 0.], [0., 0., 0.]])
+    screened = aux.screening_s_overlap(max_bytes=9*8)
+    np.testing.assert_allclose(screened, expected, atol=1e-15, rtol=1e-15)
+    np.asarray(screened)[:] = 0.
+    np.testing.assert_allclose(aux.screening_s_overlap(), expected, atol=1e-15, rtol=1e-15)
+
+
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+def test_three_center_shell_blocks_reassemble_full_integrals(representation):
+    centres = [[0., 0., 0.], [.2, -.3, .4]]
+    auxiliary = basis([(0, 0, [.8], [.6]), (1, 2, [.7], [.5]),
+                       (0, 1, [.9], [.4])], centres, representation=representation)
+    main = basis([(0, 0, [1.1], [.7]), (1, 1, [.6], [.3])], centres,
+                 role=core.IsaBasisRole.Orbital,
+                 representation=core.IsaBasisRepresentation.Spherical)
+    provider = core.IsaAuxCoulomb(auxiliary)
+    whole = np.asarray(provider.three_center(main))
+    chunks = [np.asarray(provider.three_center_shell_block(main, i, 1)) for i in range(3)]
+    np.testing.assert_array_equal(np.concatenate(chunks), whole)
+    np.testing.assert_array_equal(provider.three_center_shell_block(main, 1, 2),
+                                   np.concatenate(chunks[1:]))
+
+
+def ss(a,b,A,B):
+    t=a*b/(a+b)*sum((x-y)**2 for x,y in zip(A,B))
+    return 2*pi**2.5/(a*b*sqrt(a+b))*boys0(t)
+
+
+@pytest.mark.parametrize('displacement', [[0.,0.,0.],[.3,-.4,1.2]])
+def test_raw_contracted_ss_metric_and_charges(displacement):
+    A=[.2,.5,-.3]; B=(np.asarray(A)+displacement).tolist()
+    shells=[(0,0,[.7,1.4],[2.,-.3]),(1,0,[.9],[.4])]
+    provider=core.IsaAuxCoulomb(basis(shells,[A,B]))
+    expected=np.zeros((2,2))
+    for i,(ci,_,ai,di) in enumerate(shells):
+        for j,(cj,_,aj,dj) in enumerate(shells):
+            expected[i,j]=sum(x*y*ss(a,b,[A,B][ci],[A,B][cj]) for a,x in zip(ai,di) for b,y in zip(aj,dj))
+    got=provider.metric().np
+    np.testing.assert_allclose(got,expected,rtol=3e-14,atol=2e-13)
+    np.testing.assert_array_equal(got,got.T)
+    np.testing.assert_allclose(provider.charges(),[sum(c*(pi/a)**1.5 for a,c in zip(s[2],s[3])) for s in shells],rtol=2e-15)
+    moved=core.IsaAuxCoulomb(basis(shells,(np.asarray([A,B])+[2.,-3.,4.]).tolist()))
+    np.testing.assert_allclose(moved.metric().np,got,rtol=3e-14,atol=2e-13)
+    got[:]=99.
+    np.testing.assert_allclose(provider.metric().np,expected,rtol=3e-14,atol=2e-13)
+
+
+def test_displaced_d_s_mapping_and_mixed_component_scaling():
+    a,b=.7,1.1
+    A=np.array([.3,.6,-.2]); B=np.array([-.2,.4,.7]); R=A-B
+    rho=a*b/(a+b); t=rho*np.dot(R,R)
+    x,w=np.polynomial.legendre.leggauss(80); u=(x+1)/2
+    f=[np.dot(w/2,u**(2*n)*np.exp(-t*u*u)) for n in range(3)]
+    k=2*pi**2.5/(a*b*sqrt(a+b))
+    diagonal=[k*(2*a*f[0]-2*rho*f[1]+4*rho*rho*r*r*f[2])/(4*a*a) for r in R]
+    mixed=[sqrt(3)*k*rho*rho*R[i]*R[j]*f[2]/(a*a) for i,j in [(0,1),(0,2),(1,2)]]
+    p=core.IsaAuxCoulomb(basis([(0,2,[a],[1.]),(1,0,[b],[1.])],[A.tolist(),B.tolist()]))
+    np.testing.assert_allclose(p.metric().np[:6,6],diagonal+mixed,rtol=5e-13,atol=2e-13)
+    np.testing.assert_allclose(p.charges()[:6],[(pi/a)**1.5/(2*a)]*3+[0.]*3,rtol=2e-15)
+
+
+@pytest.mark.parametrize('l',range(5))
+def test_s_through_g_charge_by_independent_hermite_quadrature(l):
+    a,c=.8,-.37
+    b=basis([(0,l,[a],[c])],[[0.,0.,0.]])
+    x,w=np.polynomial.hermite.hermgauss(6)
+    triples=list(itertools.product(range(6),repeat=3))
+    points=np.array([[x[i],x[j],x[k]] for i,j,k in triples])/sqrt(a)
+    # Remove Gaussian weight already supplied by Hermite quadrature.
+    values=b.evaluate(points.tolist()).np*np.exp(a*np.sum(points*points,axis=1))[:,None]
+    weights=np.array([w[i]*w[j]*w[k] for i,j,k in triples])/a**1.5
+    expected=weights@values
+    np.testing.assert_allclose(core.IsaAuxCoulomb(b).charges(),expected,rtol=2e-14,atol=2e-14)
+
+
+def test_native_three_center_contracted_s_and_closed_shell_trace():
+    A=[0.,0.,0.]; B=[.2,.4,.7]; C=[-.1,.6,-.2]
+    aux=basis([(0,0,[.7,1.4],[2.,-.3])],[A])
+    main=basis([(0,0,[.9],[.4]),(1,0,[1.3],[-.7])],[B,C],
+               role=core.IsaBasisRole.Orbital,representation=core.IsaBasisRepresentation.Spherical)
+    p=core.IsaAuxCoulomb(aux)
+    expected=np.zeros((2,2))
+    for i,(b,db,X) in enumerate([(.9,.4,B),(1.3,-.7,C)]):
+        for j,(c,dc,Y) in enumerate([(.9,.4,B),(1.3,-.7,C)]):
+            centre=((b*np.array(X)+c*np.array(Y))/(b+c)).tolist()
+            factor=db*dc*exp(-b*c/(b+c)*sum((x-y)**2 for x,y in zip(X,Y)))
+            expected[i,j]=factor*sum(d*ss(a,b+c,A,centre) for a,d in [(.7,2.),(1.4,-.3)])
+    actual=p.three_center(main).np.reshape(2,2)
+    np.testing.assert_allclose(actual,expected,rtol=3e-14,atol=2e-13)
+    np.testing.assert_array_equal(actual,actual.T)
+    occupied=np.array([[.8,.2],[-.3,.7]])
+    rhs=p.closed_shell_rhs(main,core.Matrix.from_array(occupied))
+    np.testing.assert_allclose(rhs,[2*np.einsum('mi,mn,ni',occupied,expected,occupied)],rtol=5e-14)
+
+
+@pytest.mark.parametrize('l',range(1,5))
+def test_dalton_main_transform_by_coulomb_potential_quadrature(l):
+    a,b=.7,1.1
+    A=np.array([.2,-.3,.5]); centre=np.array([-.1,.4,-.2])
+    main=basis([(0,l,[b],[1.]),(0,0,[b],[1.])],[centre.tolist()],
+               role=core.IsaBasisRole.Orbital,representation=core.IsaBasisRepresentation.Spherical)
+    p=core.IsaAuxCoulomb(basis([(0,0,[a],[1.])],[A.tolist()]))
+    n=main.nfunction
+    got=p.three_center(main).np.reshape(n,n)
+    def quadrature(order):
+        x,w=np.polynomial.hermite.hermgauss(order)
+        triples=np.array(list(itertools.product(range(order),repeat=3)))
+        local=x[triples]/sqrt(2*b)
+        points=local+centre
+        radius=np.linalg.norm(points-A,axis=1)
+        potential=(pi/a)**1.5*np.array([erf(sqrt(a)*r)/r if r else 2*sqrt(a/pi) for r in radius])
+        weights=np.prod(w[triples],axis=1)/(2*b)**1.5
+        poly=main.evaluate(points.tolist()).np*np.exp(b*np.sum(local*local,axis=1))[:,None]
+        return np.einsum('p,pi,pj->ij',weights*potential,poly,poly)
+    lo,hi=quadrature(24),quadrature(28)
+    np.testing.assert_allclose(lo,hi,rtol=2e-11,atol=2e-11)
+    np.testing.assert_allclose(got,hi,rtol=2e-11,atol=2e-11)
+
+
+@pytest.mark.parametrize('penalty',[.25,1000.])
+@pytest.mark.parametrize('aux_coefficient',[1.,-.7])
+def test_native_drho_c_analytic_finite_penalty(penalty,aux_coefficient):
+    a,b=.7,.9
+    aux=basis([(0,0,[a],[aux_coefficient])],[[0.,0.,0.]])
+    main=basis([(0,0,[b],[1.])],[[0.,0.,0.]],role=core.IsaBasisRole.Orbital,
+               representation=core.IsaBasisRepresentation.Spherical)
+    c=(2*b/pi)**.75
+    p=core.IsaAuxCoulomb(aux)
+    result=p.fit_drho_c(main,core.Matrix.from_array(np.array([[c]])),penalty)
+    q=aux_coefficient*(pi/a)**1.5
+    j=aux_coefficient**2*ss(a,a,[0.]*3,[0.]*3)
+    raw=2*c*c*aux_coefficient*ss(a,2*b,[0.]*3,[0.]*3)
+    metric=j+(penalty*q)*q
+    rhs=raw+penalty*2*q
+    expected=rhs/metric
+    np.testing.assert_allclose(result.raw_rhs,[raw],rtol=5e-14)
+    np.testing.assert_allclose(result.metric.np,[[metric]],rtol=5e-14)
+    np.testing.assert_allclose(result.coefficients,[expected],rtol=5e-14)
+    assert result.fitted_electrons==pytest.approx(q*expected,rel=5e-14)
+    assert abs(result.fitted_electrons-2)>1e-8  # Not silently rescaled.
+    assert result.relative_residual<1e-14
+    density=core.IsaFixedDensity(aux,result.coefficients)
+    np.testing.assert_allclose(density.evaluate([[0.,0.,0.],[1.,0.,0.]],[0]),
+                               [expected*aux_coefficient,expected*aux_coefficient*exp(-a)],rtol=5e-14)
+
+
+@pytest.mark.parametrize('l',[0,1,2,3])
+def test_spherical_aux_metric_and_charges_contract_the_cartesian_ones(l):
+    """A spherical AUX shell is a fixed linear combination of its Cartesian one.
+
+    The combination is read off the *samples* of the two declared bases, then
+    required to carry the Coulomb metric, the analytic charges and the
+    three-centre integrals -- so integrals and grid values of a spherical shell
+    are shown to share one convention, and the GAMINT mixed-component factor is
+    shown never to reach a transformed index. The two bases remain DIFFERENT
+    declared bases: the spherical one spans 2l+1 of the (l+1)(l+2)/2 Cartesian
+    functions, and their fits may never be quoted as agreeing.
+    """
+    A=[.2,.5,-.3]; B=[.1,-.4,.7]
+    shells=[(0,l,[.8],[1.]),(1,l,[1.3],[1.])]
+    centres=[A,B]
+    cb=basis(shells,centres)
+    sb=basis(shells,centres,representation=core.IsaBasisRepresentation.Spherical)
+    rng=np.random.default_rng(20260912)
+    points=(np.array(centres)[rng.integers(0,2,600)]+rng.normal(scale=.9,size=(600,3))).tolist()
+    cart_values=cb.evaluate(points).np
+    sph_values=sb.evaluate(points).np
+    M,*_=np.linalg.lstsq(cart_values,sph_values,rcond=None)
+    assert np.max(np.abs(cart_values@M-sph_values))<1e-12*max(1.,np.max(np.abs(sph_values)))
+    cart=core.IsaAuxCoulomb(cb); sph=core.IsaAuxCoulomb(sb)
+    jc=cart.metric().np; qc=np.asarray(cart.charges())
+    np.testing.assert_allclose(sph.metric().np,M.T@jc@M,rtol=1e-11,atol=1e-12)
+    np.testing.assert_allclose(np.asarray(sph.charges()),M.T@qc,rtol=1e-11,atol=1e-12)
+    main=basis([(0,0,[.9],[.4]),(1,0,[1.3],[-.7])],centres,
+               role=core.IsaBasisRole.Orbital,representation=core.IsaBasisRepresentation.Spherical)
+    bc=cart.three_center(main).np
+    np.testing.assert_allclose(sph.three_center(main).np,M.T@bc,rtol=1e-11,atol=1e-12)
+    if l:   # Only l=0 rows of a spherical AUX carry charge; l>0 cancels exactly.
+        assert np.max(np.abs(np.asarray(sph.charges())))<1e-13
+
+
+def _operands(aux, main):
+    p=core.IsaAuxCoulomb(aux)
+    return [p.metric().np, p.three_center(main).np,
+            np.concatenate([p.three_center_shell_block(main,i,1).np for i in range(len(aux.shell_layout()))])]
+
+
+# Centres 0 and 2 coincide; centre 3 sits inside Molecule.add_atom's 0.05 bohr guard.
+IDENTITY_CENTRES=[[0.,0.,0.],[.31,-.42,.53],[0.,0.,0.],[.01,0.,0.]]
+IDENTITY_AUX=[(2,2,[.73,1.91],[.37,-.12]),(0,1,[.43,2.3],[1.7,-.21]),(3,3,[.84],[.62]),
+              (1,0,[.62,1.8],[-.8,.19]),(0,4,[.95],[.51]),(2,0,[1.1],[-.4])]
+IDENTITY_MAIN=[(3,1,[.91,1.81],[.42,-.17]),(0,2,[.75],[1.3]),(2,0,[1.03,1.9],[.31,-.12]),(1,1,[.69],[.55])]
+
+
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+def test_native_integrals_keep_explicit_shell_order_and_coincident_centres(representation):
+    """Native shells are grouped by centre: explicit order must survive through a map.
+
+    Interleaved shells are compared bitwise with the same shells declared in
+    grouped order (rows permuted back), and coincident distinct centres with
+    the merged single centre. Row order, not integral values, is under test;
+    only the metric, whose mirrored shell pairs swap bra and ket, may round.
+    """
+    main=basis(IDENTITY_MAIN,IDENTITY_CENTRES,core.IsaBasisRole.Orbital,core.IsaBasisRepresentation.Spherical)
+    aux=basis(IDENTITY_AUX,IDENTITY_CENTRES,representation=representation)
+    got=_operands(aux,main)
+    order=sorted(range(len(IDENTITY_AUX)),key=lambda s:IDENTITY_AUX[s][0])
+    assert order!=list(range(len(IDENTITY_AUX)))
+    grouped=basis([IDENTITY_AUX[s] for s in order],IDENTITY_CENTRES,representation=representation)
+    layout=aux.shell_layout()
+    rows=np.concatenate([np.arange(layout[s][0],layout[s][0]+layout[s][1]) for s in order])
+    ref=_operands(grouped,main)
+    np.testing.assert_allclose(got[0][np.ix_(rows,rows)],ref[0],rtol=1e-14,atol=1e-15)
+    for g,r in zip(got[1:],ref[1:]):
+        np.testing.assert_array_equal(g[rows],r)
+    merged=[(0 if c==2 else c,l,a,d) for c,l,a,d in IDENTITY_AUX]
+    for g,r in zip(got,_operands(basis(merged,IDENTITY_CENTRES,representation=representation),main)):
+        np.testing.assert_array_equal(g,r)
+
+
+def test_native_integrals_ignore_ambient_screening_options():
+    """INTS_TOLERANCE/SCREENING only shape a native sieve these operands never consult."""
+    import psi4
+    main=basis(IDENTITY_MAIN,IDENTITY_CENTRES,core.IsaBasisRole.Orbital,core.IsaBasisRepresentation.Spherical)
+    aux=basis(IDENTITY_AUX,IDENTITY_CENTRES)
+    ref=_operands(aux,main)
+    saved={k:(core.get_global_option(k),core.has_global_option_changed(k)) for k in ("INTS_TOLERANCE","SCREENING")}
+    try:
+        for tolerance,screening in [(1e-1,"SCHWARZ"),(1e-1,"CSAM"),(0.,"NONE")]:
+            psi4.set_options({"ints_tolerance":tolerance,"screening":screening})
+            for g,r in zip(_operands(aux,main),ref):
+                np.testing.assert_array_equal(g,r)
+    finally:
+        for k,(value,changed) in saved.items():
+            core.set_global_option(k,value)
+            if not changed: core.revoke_global_option_changed(k)
+
+
+# Drho-C exact residual and LU refinement. core._isa_exact_residual and
+# core._isa_refined_lu_solve are test hooks into the production routines, not API.
+_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data_isapol')
+_U = 2.**-53
+_DBL_MAX = sys.float_info.max
+
+
+def _bits(values):
+    return [struct.unpack('<Q', struct.pack('<d', float(v)))[0] for v in values]
+
+
+def _oracle_residual(A, x, b):
+    """Correctly rounded b - A x from exact rationals (float(Fraction) rounds half-even)."""
+    return [float(Fraction(bi) - sum(Fraction(a)*Fraction(xj) for a, xj in zip(row, x)))
+            for row, bi in zip(A, b)]
+
+
+def _random_system(seed, n, spread):
+    rng = np.random.default_rng(seed)
+    def draw(*shape):
+        return rng.choice([-1., 1.], shape)*np.ldexp(rng.uniform(1., 2., shape), rng.integers(-spread, spread+1, shape))
+    return draw(n, n), draw(n), draw(n)
+
+
+def _residual_cases():
+    A, x, b = _random_system(20261006, 40, 300)
+    tiny = 2.**-1074
+    return {
+        'random 40x40, exponents +-300': (A, x, b),
+        'catastrophic cancellation': ([[1., 1.], [1., -1.]], [2.**60, 1+2.**-52], [2.**60, 2.**60]),
+        'subnormal inputs and results': ([[tiny, 0.], [2.**-1060, 0.]], [3., 3.], [2.**-1073, 2.**-1058]),
+        'products below 2^-1074': ([[tiny, 0.], [tiny, tiny]], [2.**-3, 1.5], [0., 0.]),
+        'half-way subnormal ties': ([[tiny, 0.], [0., tiny]], [.5, 1.5], [0., 0.]),
+        'signed zeros': ([[-0., 0.], [0., -0.]], [0., -0.], [-0., 0.]),
+        'half-way normal ties': ([[1., 0.], [0., 1.]], [-1., -1.], [2.**53, 2.**53+2]),
+        'products beyond binary64 range cancel': ([[_DBL_MAX, -_DBL_MAX], [_DBL_MAX, -_DBL_MAX]], [2., 2.], [1., -0.]),
+    }
+
+
+@pytest.mark.parametrize('case', list(_residual_cases()))
+def test_exact_residual_matches_rational_oracle_bitwise(case):
+    A, x, b = _residual_cases()[case]
+    got = core._isa_exact_residual(A, x, b)
+    assert _bits(got) == _bits(_oracle_residual(np.asarray(A).tolist(), list(x), list(b)))
+
+
+def test_native_drho_c_refinement_on_the_analytic_fit():
+    a, b, penalty = .7, .9, 1000.
+    aux = basis([(0, 0, [a], [1.])], [[0., 0., 0.]])
+    main = basis([(0, 0, [b], [1.])], [[0., 0., 0.]], role=core.IsaBasisRole.Orbital,
+                 representation=core.IsaBasisRepresentation.Spherical)
+    occupied = core.Matrix.from_array(np.array([[(2*b/pi)**.75]]))
+    p = core.IsaAuxCoulomb(aux)
+    default, plain, refined = (p.fit_drho_c(main, occupied, penalty), p.fit_drho_c(main, occupied, penalty, 0),
+                               p.fit_drho_c(main, occupied, penalty, max_refinement_iterations=10))
+    for name in ('coefficients', 'raw_rhs', 'rhs', 'charges'):
+        assert _bits(getattr(plain, name)) == _bits(getattr(default, name))
+    assert (plain.relative_residual, plain.fitted_electrons) == (default.relative_residual, default.fitted_electrons)
+    assert default.refinement_iterations == 0 and default.refinement_displacement == 0.
+    q = (pi/a)**1.5
+    expected = (2*(2*b/pi)**1.5*ss(a, 2*b, [0.]*3, [0.]*3)+penalty*2*q)/(ss(a, a, [0.]*3, [0.]*3)+penalty*q*q)
+    np.testing.assert_allclose(refined.coefficients, [expected], rtol=5e-14)
+    assert 1 <= refined.refinement_iterations <= 3 and refined.refinement_displacement < 1e-14
+    assert _bits(refined.metric.np.ravel()) == _bits(default.metric.np.ravel())
+
+
+def _exact_solution(A, b):
+    """Exact rational solution of the stored binary64 system (Gaussian elimination)."""
+    n = len(b)
+    rows = [[Fraction(v) for v in row] + [Fraction(bi)] for row, bi in zip(A, b)]
+    for k in range(n):
+        pivot = next(i for i in range(k, n) if rows[i][k] != 0)
+        rows[k], rows[pivot] = rows[pivot], rows[k]
+        for i in range(k+1, n):
+            factor = rows[i][k]/rows[k][k]
+            rows[i] = [v-factor*w for v, w in zip(rows[i], rows[k])]
+    x = [Fraction(0)]*n
+    for i in reversed(range(n)):
+        x[i] = (rows[i][n]-sum(rows[i][j]*x[j] for j in range(i+1, n)))/rows[i][i]
+    return np.array([float(v) for v in x])
+
+
+def _hilbert(n):
+    return [[1./(i+j+1) for j in range(n)] for i in range(n)]
+
+
+def test_refined_solve_hilbert10_reaches_the_exact_solution():
+    # Regression target (kappa ~ 1.6e13), not a forward-error guarantee.
+    A, b = _hilbert(10), [1.]*10
+    reference = _exact_solution(A, b)
+    x, iterations, _ = core._isa_refined_lu_solve(A, b, 10)
+    assert 1 <= iterations <= 10
+    assert np.max(np.abs(np.array(x)-reference)) <= 8*_U*np.max(np.abs(reference))
+
+
+def _water_operands():
+    record = json.load(open(os.path.join(_DATA, 'drhoc_water_reference.json')))
+    with np.load(os.path.join(_DATA, 'drhoc_water_operands.npz')) as data:
+        A, b = data['A'], data['b']
+    for name, array in (('A', A), ('b', b)):
+        assert hashlib.sha256(np.ascontiguousarray(array, dtype='<f8').tobytes()).hexdigest() == \
+            record['operand_sha256'][name]
+    return A, b, np.array([float(v) for v in record['solution_100_digits']])
+
+
+def test_refined_solve_frozen_water_reaches_the_100_digit_reference():
+    # Regression target on the frozen water Drho-C operands (kappa ~ 6e15), not a guarantee.
+    A, b, reference = _water_operands()
+    x, iterations, _ = core._isa_refined_lu_solve(A, b, 10)
+    assert 1 <= iterations <= 10
+    assert np.max(np.abs(np.array(x)-reference)) <= 8*_U*np.max(np.abs(reference))
+    rows = np.random.default_rng(246).choice(len(b), 16, replace=False)
+    assert _bits(np.array(core._isa_exact_residual(A, reference, b))[rows]) == \
+        _bits(_oracle_residual(A[rows].tolist(), reference.tolist(), b[rows].tolist()))
+
+
+def test_refined_solve_same_process_threads_agree():
+    hilbert = (np.array(_hilbert(10)), np.ones(10))
+    water = _water_operands()[:2]
+    saved = core.get_num_threads()
+    try:
+        for A, b in (hilbert, water):
+            core.set_num_threads(1)
+            x1 = np.array(core._isa_refined_lu_solve(A, b, 10)[0])
+            core.set_num_threads(8)
+            x8 = np.array(core._isa_refined_lu_solve(A, b, 10)[0])
+            assert np.max(np.abs(x1-x8)) <= 8*_U*np.max(np.abs(x1))
+    finally:
+        core.set_num_threads(saved)
