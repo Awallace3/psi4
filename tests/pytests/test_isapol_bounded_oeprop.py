@@ -47,7 +47,7 @@ def test_presets_share_camcasp_defaults(preset):
     assert v['auxiliary_basis'] == 'aug-cc-pVTZ-RI'
     assert v['anchor_metric_damping'] == .0005
     assert v['scf_correction'] == 'AUTO'
-    assert (v['distribution'], v['response']) == ('df_centre_analytic', 'reference_h2h1')
+    assert (v['distribution'], v['response'], v['fdds']) == ('df_centre_analytic', 'reference_h2h1', None)
 
 
 def test_registered_defaults_are_the_preset_and_each_option_activates():
@@ -109,7 +109,7 @@ def test_public_dispatch_owned_result_and_unchanged_return(water, monkeypatch):
     assert psi4.atomic_property_result(water) is sentinel
     assert captured['lattice_options'].npoints == 32
     assert (captured['distribution'], captured['distributed_moments']) == ('df_centre_analytic', None)
-    assert captured['response'] == 'reference_h2h1'
+    assert (captured['response'], captured['fdds']) == ('reference_h2h1', None)
     assert captured['declared_variables'] is None
     assert captured['scf_correction'] == 'NONE' and captured['expected_grac_shift'] is None
     assert captured['weight_type'] == 3

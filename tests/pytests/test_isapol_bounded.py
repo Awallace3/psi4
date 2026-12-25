@@ -181,6 +181,33 @@ def test_streamed_refinement_and_c6_match_independent_dense_oracles(small_water,
 
 
 @pytest.mark.parametrize('small_water', ['water'], indirect=True)
+def test_explicit_native_fdds_toy_chain(small_water, tmp_path):
+    """The explicit FDDS choice reaches LW (reported-input policy), PFIT and C_n on the admitted toy."""
+    wfn, recipe, args = small_water
+    fdds = backend.NativeFDDSOptions(1, 1 << 30)
+    reference = driver.bounded_properties(wfn, recipe, **args, scratch_directory=tmp_path, log=StageLog(0))
+    messages = []
+    result = driver.bounded_properties(wfn, recipe, **args, scratch_directory=tmp_path, response='native_fdds',
+                                       fdds=fdds, log=StageLog(1, writer=messages.append))
+    text = ''.join(messages)
+    assert 'Stage complete: Reported-input LW localization: node 3/3' in text
+    assert result.provenance['response'] == 'native_fdds'
+    assert result.provenance['lw_residual_policy'] == 'reported_input_sum_rule'
+    assert 'rank-0 remainder' in result.provenance['lw_disclosure']
+    guard = result.provenance['response_provenance']['metric_guard']
+    assert guard['metric_lu_rcond'] >= backend.FDDS_METRIC_RCOND_CUTOFF
+    for d in result.diagnostics:
+        ratios = dict(d['response_diagnostics'])
+        assert ratios['native_dyson_ratio'] > 2e-13 and ratios['s2_dyson_ratio'] > 2e-13
+    assert all(r.status == core.IsaPfitStatus.Solved for r in result.refinements)
+    assert result.resources['frequency_rhs'] is None
+    assert 'complete-cloud refinement' in _stage_names(result)
+    assert 'reported-input localization' in _stage_names(result)
+    assert all(np.isfinite(_c6(result))) and not np.allclose(_c6(result), _c6(reference))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('small_water', ['water'], indirect=True)
 def test_later_nodes_penalize_exactly_the_static_node_selection(small_water, tmp_path, monkeypatch):
     """CamCASP selects the penalized variables on the static (first) node and
     writes a Penalties line for each at every later node, with that node's

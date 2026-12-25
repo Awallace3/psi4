@@ -256,3 +256,70 @@ def native_constrained_ov(operators, *, charge_penalty, offsite_metric_damping,
         del rhs, solution
     return NativeConstrainedOV(_freeze(coefficients), float(charge_penalty),
                                float(offsite_metric_damping), worst, planned)
+
+
+def native_plain_density(auxiliary, main, coefficients, *, nocc, shell_count, max_bytes=512*1024**2):
+    """``native_plain_df_operators(...).plain_density_coefficients`` without its factors.
+
+    The same per-shell native MO integrals, occupied trace, Coulomb metric LU and
+    solve residual gate are applied in the same order, so the result is the same
+    float64 vector; only one AUX shell block and the trace vector are live, never
+    the OO/OV factors or the solved OV/VV tiles. Returns (density, planned_bytes).
+    """
+    from psi4 import core
+    from scipy.linalg import LinAlgWarning, lu_factor, lu_solve
+
+    if (not isinstance(auxiliary, core.IsaExplicitBasis)
+            or auxiliary.role != core.IsaBasisRole.MolecularAux
+            or not isinstance(main, core.IsaExplicitBasis)
+            or main.role != core.IsaBasisRole.Orbital):
+        raise ValueError("explicit MolecularAux and Orbital bases required")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    nao, naux = main.nfunction, auxiliary.nfunction
+    if type(shell_count) is not int or not 1 <= shell_count <= naux:
+        raise ValueError("shell_count must be a positive integer at most naux")
+    if (not isinstance(coefficients, np.ndarray) or coefficients.dtype != np.float64
+            or coefficients.ndim != 2 or coefficients.shape[0] != nao):
+        raise ValueError("coefficients must be float64 (nmain,nmo)")
+    nmo = coefficients.shape[1]
+    if type(nocc) is not int or not 0 < nocc < nmo:
+        raise ValueError("nocc must leave nonempty occupied and virtual spaces")
+    transform = 8*(24*nao**2+18*nmo**2+4*nao*nmo)
+    # trace vector, one MO shell block (<= 15 rows), metric/LU/residual copies, solve vectors
+    planned = 8*naux + 8*15*nmo*nmo + 24*naux*naux + transform + 32*(naux+nmo)
+    if planned > max_bytes:
+        raise ValueError("native plain density byte resource limit exceeded")
+    if not np.isfinite(coefficients).all():
+        raise ValueError("finite coefficients required")
+    provider = core.IsaAuxCoulomb(auxiliary)
+    trace = np.empty(naux)
+    offset = 0
+    for shell in range(shell_count):
+        block = mo_three_center_shell(provider, main, coefficients, shell, max_bytes=transform)
+        stop = offset+len(block)
+        if stop > naux:
+            raise ValueError("AUX shell coverage exceeds naux")
+        trace[offset:stop] = np.trace(block[:, :nocc, :nocc], axis1=1, axis2=2)
+        offset = stop
+        del block
+    if offset != naux:
+        raise ValueError("incomplete AUX shell coverage")
+    metric = np.asarray(provider.metric())
+    if not np.isfinite(metric).all():
+        raise ValueError("nonfinite Coulomb metric")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LinAlgWarning)
+        lu, pivots = lu_factor(metric, overwrite_a=False, check_finite=False)
+    if not np.isfinite(lu).all():
+        raise ValueError("nonfinite Coulomb metric factorization")
+    metric_norm = np.linalg.norm(metric, ord=np.inf)
+    rhs = (2*trace)[:, None]
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        solution = lu_solve((lu, pivots), rhs, check_finite=False)
+        residual = np.linalg.norm(metric @ solution-rhs, ord=np.inf)
+        scale = metric_norm*np.linalg.norm(solution, ord=np.inf) + np.linalg.norm(rhs, ord=np.inf)
+    if (not np.isfinite(solution).all() or not np.isfinite(residual)
+            or not np.isfinite(scale) or residual > 1.e-10*scale):
+        raise ValueError("plain DF metric solve residual failed")
+    return _freeze(solution).reshape(naux), planned

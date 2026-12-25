@@ -311,7 +311,8 @@ Bounded DF response
    context manager: enter (seal, state, preflight, private scratch),
    ``prepare(provider)``, ``solve(omega)`` per node, then ``release()``. The
    entry preflight mirrors the byte admissions of the frequency sweep (operator
-   formation and every node) and the planned total work; ``prepare`` stages are admitted as
+   formation and every node for the reference; native admission, W and every
+   node for FDDS) and the planned total work; ``prepare`` stages are admitted as
    they are reached, so a budget can still be refused during ``prepare``. A
    failed ``prepare`` is final: ``solve`` then refuses. Leaving
    the context removes the private scratch directory, on failure too. Each
@@ -323,11 +324,41 @@ Bounded DF response
    * ``response='reference_h2h1'`` (the default) is the reference model:
      constrained OV fits, the fitted-density Slater/PW92 ALDA kernel, H1/H2 with
      reciprocity/stability gates and the H2H1 residual gate.
+   * ``response='native_fdds'`` must be explicit and needs
+     ``fdds=NativeFDDSOptions(nthread, disk_bytes, subalgo)``. Each node is solved
+     by the native declared-AUX ``FDDS_Monomer`` (:ref:`sec:sapt`) on the Psi4
+     AO-order orbitals, with W = J_d + 0.75 K and x_alpha = 0.25. K is the same
+     kernel, grid, smoothing and shell mask as the reference. J_d is the native
+     instance's own metric; its maximum difference from ``IsaAuxCoulomb.metric()``
+     is recorded in ``provenance``. The target is chi and the nonlocal response
+     is -Q chi Q^T. Both are symmetrized, but negative or positive
+     semidefiniteness is not enforced. ``residual`` is native ``solve_residual``.
+     Q, the native memory and W stay reserved for the whole sweep; native
+     scratch is capped by ``disk_bytes`` and lives in the private directory. The
+     cumulative native I/O and arithmetic charged to the budget are
+     source-derived estimates of the modeled tensor payload and dense/streamed
+     operations, charged at admission (native has no counters). They are not
+     measured, and not proven bounds. Libint integral generation has no
+     arithmetic estimate.
+   * Before any response, an instance whose ``metric_lu_rcond`` is below
+     ``FDDS_METRIC_RCOND_CUTOFF`` (1e-14) is refused, and the value and cutoff are
+     reported. This heuristic separated the sampled epsilon-level metrics
+     (<= 1.13e-15, 10-100% wrong) from the declared recipes (>= 5.77e-14). It is
+     not an accuracy or forward-error bound. The native dual Dyson admission
+     (> 2e-13) is unchanged, and its refusals propagate.
+   * There is no molecular accuracy proof for the FDDS route. The toy recipes
+     (PBE0/sto-3g, Cartesian aug-cc-pVTZ-RI) are admitted at every node. The
+     declared molecular water recipe (PBE0/aug-cc-pVTZ) passes the metric guard,
+     but every node is refused by the dual Dyson admission on the MKL paths
+     tested.
    * For the downstream LW stage the runner exposes ``lw_residual_policy``:
-     ``reported_input_sum_rule``. The LW orientation dependence above applies.
+     ``reported_input_sum_rule`` for both responses.
+     With FDDS, ``local_charge`` is report-only and the rank-0 remainder does not
+     enter local tensors, PFIT or C6. The LW orientation dependence above
+     applies to both.
    * ``IsaAuxCoulomb.native_auxiliary()`` returns fresh copies of the raw
      Cartesian twin and the declared map T (J_d = T J_raw T^T). The returned basis
-     is a read-only integral input (e.g. ``IntegralFactory``),
+     is a read-only integral input (e.g. ``FDDS_Monomer`` or ``IntegralFactory``),
      not a general ``BasisSet``: ``MintsHelper(basis)`` empties its ghost-centre
      molecule and then fails. Only that caller-owned copy is affected. Each call
      builds a new twin, and the runner uses its own private copy.

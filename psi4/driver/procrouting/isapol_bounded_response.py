@@ -22,7 +22,7 @@ from .isapol_distribution import DistributedMoments, analytic_df_moments
 from .isapol_logging import StageLog
 from .isapol_native import Quadrature, _context
 from .isapol_native_correction import validate_correction, require_scf_seal
-from .isapol_native_factors import native_plain_df_operators, native_constrained_ov
+from .isapol_native_factors import native_plain_df_operators, native_constrained_ov, native_plain_density
 from .isapol_basis import BasisRecipe, adapt_main
 from .isapol_native_propagator import KernelSmoothing
 from .isapol_native_response import native_restricted_state_from_wavefunction
@@ -75,8 +75,8 @@ class BoundedResources:
         return text+')'
 
 
-#: Canonical response selector spellings.
-RESPONSE_MODELS = ('reference_h2h1',)
+#: Canonical response selector spellings; the reference is the default.
+RESPONSE_MODELS = ('reference_h2h1', 'native_fdds')
 
 
 def retained_frequency_bytes(sites, frequencies, *, parameters=64):
@@ -86,6 +86,75 @@ def retained_frequency_bytes(sites, frequencies, *, parameters=64):
         if type(value) is not int or value < 1 or (ceiling is not None and value > ceiling):
             raise ValueError(f'invalid retained-output {name}')
     return frequencies*(sites*25*25*8*4+4*parameters*parameters*8)
+
+#: Adapter-only refusal of an explicit native FDDS instance whose declared
+#: metric LU 1-norm reciprocal condition estimate is below this value. A
+#: heuristic separator of the sampled epsilon-level metrics (<= 1.13e-15) from
+#: the declared recipes (>= 5.77e-14); not an accuracy or forward-error bound.
+FDDS_METRIC_RCOND_CUTOFF = 1e-14
+
+
+@dataclass(frozen=True)
+class NativeFDDSOptions:
+    """Explicit native FDDS resources: OpenMP threads and peak scratch bytes.
+
+    ``nthread`` sets the threads of native metric and raw-DFHelper integral
+    generation and sizes the declared blocking buffers, whose loops are
+    otherwise serial apart from BLAS; the per-frequency amplitude/aux-matrix
+    loops and BLAS use the process thread counts.
+
+    ``disk_bytes`` is the native instance's peak private scratch size, enforced
+    by native. ``max_io_bytes`` is charged a source-derived estimate of the
+    native tensor-file traffic at admission (see ``_native_fdds_estimates``),
+    not a measured count.
+    """
+    nthread: int
+    disk_bytes: int
+    subalgo: str = 'OUT_OF_CORE'
+
+    def __post_init__(self):
+        for name in ('nthread', 'disk_bytes'):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f'{name} must be a positive integer')
+        if self.subalgo not in ('OUT_OF_CORE', 'INCORE'):
+            raise ValueError('subalgo must be OUT_OF_CORE or INCORE')
+
+
+def _native_fdds_estimates(nbf, no, nv, pr, pd, requirement):
+    """Source-derived hybrid native FDDS estimates: (bytes I/O, flops) per phase.
+
+    Read from ``fdds_disp.cc`` (declared hybrid path): every native file is
+    counted as written once and read once per pass, with the worst-case outer
+    blocking of one occupied index per block for the exchange_X/exchange_Y
+    re-reads. They are estimates, not proofs or bounds: native exposes no I/O
+    or arithmetic counter. DFHelper raw-file traffic is estimated as one write
+    and one read of ``disk:raw_peak`` (its per-file traffic is not modeled),
+    and only tensor payload is counted, not file headers, logging, or
+    stdio buffering (DFHelper flushes the tail of a file it wrote at its next
+    file access, which can be in a later stage). Arithmetic covers the modeled
+    dense and streamed operations only; AO integral generation (Libint2) has
+    no arithmetic estimate at all.
+    """
+    n = no*nv
+    npd, npr = n*pd, n*pr
+    raw = requirement['disk:raw_peak']//8
+    declared = 2*npd+(7*npd+no*no*pd+nv*nv*pd)
+    qr = 3*npd
+    exchange_x = 2*(3*npd+3*no*npd)
+    exchange_y = 2*(no*no*pd+no*(nv*nv*pd+2*npd)+2*npd)
+    construction_io = 8*(2*raw+(2*npr+no*no*pr+nv*nv*pr)+declared+qr+exchange_x+exchange_y)
+    node_io = 8*(5*npd+8*npd)  # form_aux_matrices streams, then the eight S2 streams
+    rows = 2*n+no*no+nv*nv
+    construction_work = (2*pd*pr*(pr+pd)+40*pd**3                      # T J T^T, eigen/power/LU
+                         + 4*pr*nbf*nbf*(no+nv)+2*pr*nbf*(no+nv)**2      # DFHelper transforms
+                         + 2*rows*pd*(pr+3*pd)                           # declared pass
+                         + 4*n*pd*pd+24*pd**3                            # QR, pinv(R)
+                         + 24*no*no*nv*nv*pd)                            # two exchange_X, two exchange_Y
+    node_work = 12*n*pd*pd+14*n*pd*pd+80*pd**3  # aux matrices, S2 streams, products/SVDs/LU
+    return dict(construction_io_bytes=construction_io, node_io_bytes=node_io,
+                construction_work=construction_work, node_work=node_work)
+
 
 class _Ledger:
     def __init__(self, resources, reserved=0):
@@ -602,17 +671,28 @@ def _partition_record(moments):
                 diagnostics=dict(moments.diagnostics))
 
 
+def _sha256(array):
+    return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+
+
 @dataclass(frozen=True)
 class FrequencyResponse:
     """One declared quadrature node of the selected response (atomic units).
 
-    ``target_response`` is the p x p response of the eta=0 target legs in the
-    fitted response-AUX coefficient space; PFIT turns it into point responses.
-    ``nonlocal_response`` is the (25*nsite)^2 site-major real-Racah rank-4
-    nonlocal polarizability ``-anchor.T @ X_anchor`` of the declared distributed
-    moments. ``residual`` is the relative H2H1 residual.
+    Reference H2H1: ``target_response`` is the p x p response of the eta=0
+    target legs in the fitted response-AUX coefficient space; PFIT turns it into
+    point responses. ``nonlocal_response`` is the (25*nsite)^2 site-major
+    real-Racah rank-4 nonlocal polarizability ``-anchor.T @ X_anchor`` of the
+    declared distributed moments. ``residual`` is the relative H2H1 residual.
 
-    Arrays are fresh, owned, and never views of private checkpoints.
+    Native FDDS: ``target_response`` is the native declared coefficient
+    response chi (p x p) and ``nonlocal_response`` is ``-Q chi Q.T`` with the
+    same Q and order; both are symmetrized, and negative/positive
+    semidefiniteness is NOT enforced. ``residual`` is native ``solve_residual``
+    (the RMS residual of (I - A) chi = chi0 relative to chi0), not an accuracy
+    certificate. ``diagnostics`` holds owned (name, value) scalar pairs.
+
+    Arrays are fresh, owned, and never views of private checkpoints or native state.
     """
     frequency: float
     target_response: np.ndarray
@@ -623,7 +703,7 @@ class FrequencyResponse:
 
 
 class BoundedResponse:
-    """Plain-DF PBE0 response of one live wavefunction (reference H2H1).
+    """Plain-DF PBE0 response of one live wavefunction: reference H2H1 or explicit native FDDS.
 
     The call order is the resource-admission order of the complete chain::
 
@@ -644,16 +724,32 @@ class BoundedResponse:
     The local kernel K is Slater plus PW92 and enters scaled by 0.75. That also
     scales correlation, as CamCASP does; full correlation would move water's static
     polarizability by about 0.3%.
+
+    ``response='reference_h2h1'`` (the default) is the reference model above.
+    ``response='native_fdds'`` (explicit; requires ``fdds=NativeFDDSOptions``)
+    solves each node with the native declared-AUX FDDS instance (fused S2,
+    native T1/T2/QR, full J_d^-1 coefficient conversion) on the Psi4 AO-order
+    canonical orbitals, with W = J_d + 0.75 K from the same fitted-density
+    Slater/PW92 kernel K. Q is retained and charged for every node; the native
+    instance's memory is reserved for its lifetime and its scratch lives in the
+    private directory. An instance whose ``metric_lu_rcond`` is below
+    FDDS_METRIC_RCOND_CUTOFF is refused before any response; native Dyson
+    admission refusals propagate unchanged. Neither admission is an accuracy
+    guarantee, and there is no molecular accuracy proof for this route.
     """
     def __init__(self, wfn, auxiliary_recipe, sites, *, caller_converged, quadrature, response_grid,
                  smoothing, shell_cutoff, charge_penalty, anchor_metric_damping, resources,
                  scf_correction, expected_grac_shift=None, scratch_directory=None, log=None,
-                 label='df_centre_analytic', input_bytes=0, response='reference_h2h1',
+                 label='df_centre_analytic', input_bytes=0, response='reference_h2h1', fdds=None,
                  retained_parameters=64):
         from psi4 import core
         retained_frequency_bytes(1, 1, parameters=retained_parameters)
         if response not in RESPONSE_MODELS:
             raise ValueError(f'response must be one of {RESPONSE_MODELS}')
+        if response == 'reference_h2h1' and fdds is not None:
+            raise ValueError('fdds options apply only to response=native_fdds')
+        if response == 'native_fdds' and not isinstance(fdds, NativeFDDSOptions):
+            raise TypeError('response=native_fdds requires explicit NativeFDDSOptions')
         if log is None:
             log = StageLog(1)
         if not isinstance(log, StageLog):
@@ -693,14 +789,25 @@ class BoundedResponse:
         self.charge_penalty, self.anchor_metric_damping = charge_penalty, anchor_metric_damping
         self.resources, self.scf_correction, self.expected_grac_shift = resources, scf_correction, expected_grac_shift
         self.scratch_directory, self.log, self.label, self.input_bytes = scratch_directory, log, label, input_bytes
-        self.response = response
+        self.response, self.fdds = response, fdds
         self.retained_parameters = retained_parameters
-        self.model = (f'plain DF PBE0; fitted-density ALDA Slater/PW92; lambda={charge_penalty}; '
-                      f'target/kernel eta=0; anchor eta={anchor_metric_damping}; original H2H1; -B.T C0 B')
-        # Downstream (stage07) LW policy: 1e-6 on everything LW owns; the supplied
-        # charge-flow sum-rule defect (Q quadrature) is warned about and published.
-        self.lw_residual_policy, self.lw_disclosure = 'reported_input_sum_rule', None
+        if response == 'reference_h2h1':
+            self.model = (f'plain DF PBE0; fitted-density ALDA Slater/PW92; lambda={charge_penalty}; '
+                          f'target/kernel eta=0; anchor eta={anchor_metric_damping}; original H2H1; -B.T C0 B')
+            # Downstream LW policy: 1e-6 on everything LW owns; the supplied
+            # charge-flow sum-rule defect (Q quadrature) is warned about and published.
+            self.lw_residual_policy, self.lw_disclosure = 'reported_input_sum_rule', None
+        else:
+            self.model = ('native declared-AUX FDDS (fused S2, T1/T2/QR, full J_d^-1 coefficient conversion); '
+                          'PBE0 x_alpha=0.25; W = J_d + 0.75 K, K fitted-density ALDA Slater/PW92 kernel eta=0; '
+                          'charge_penalty and anchor_metric_damping inapplicable; residual = native solve_residual; '
+                          '-Q chi Q.T; symmetrized, NSD not enforced')
+            self.lw_residual_policy = 'reported_input_sum_rule'
+            self.lw_disclosure = ('local_charge is report-only; the rank-0 remainder is not carried into '
+                                  'local tensors, PFIT or C6')
         self.provenance = None
+        self._fdds = self._fdds_kernel = self._moments = self._fdds_inputs = self._fdds_plan = None
+        self._held = {}
         self._temporary = self._operator = self.partition = self.stability = None
         self._prepare_attempted = self._prepared = self._released = False
 
@@ -731,15 +838,18 @@ class BoundedResponse:
         # Frequency outputs (local tensors, PFIT models) are retained across the sweep.
         self._retained = self.response_grid.nbytes+self.input_bytes+retained_frequency_bytes(
             len(self.sites), nf, parameters=self.retained_parameters)
-        # Mirrors the first solve: operator formation, then each node beside the retained operator.
-        retained, construction, node = _H2H1Response.plan_bytes(n, p, q)
-        frequency_plan = retained+max(construction, node)
-        if frequency_plan+self._retained > resources.max_bytes:
-            raise ValueError('complete frequency plan exceeds shared numeric byte resource limit')
-        # H2 H1 is formed once; each node then shifts, factors and solves.
-        frequency_work = 2*n**3+nf*int(2*n**3/3+8*n*n*(p+q))
-        if frequency_work > resources.max_work:
-            raise ValueError('complete quadrature exceeds cumulative work resource limit')
+        if self.response == 'native_fdds':
+            self._fdds_preflight(state, grid, main)
+        else:
+            # Mirrors the first solve: operator formation, then each node beside the retained operator.
+            retained, construction, node = _H2H1Response.plan_bytes(n, p, q)
+            frequency_plan = retained+max(construction, node)
+            if frequency_plan+self._retained > resources.max_bytes:
+                raise ValueError('complete frequency plan exceeds shared numeric byte resource limit')
+            # H2 H1 is formed once; each node then shifts, factors and solves.
+            frequency_work = 2*n**3+nf*int(2*n**3/3+8*n*n*(p+q))
+            if frequency_work > resources.max_work:
+                raise ValueError('complete quadrature exceeds cumulative work resource limit')
         self.state_sha256 = _context(wfn)
         self.auxiliary_sha256 = hashlib.sha256(repr(self.auxiliary_recipe).encode()).hexdigest()
         self.grid_sha256 = hashlib.sha256(grid.tobytes()).hexdigest()
@@ -758,6 +868,8 @@ class BoundedResponse:
             self.release()
         finally:
             self._state = self._main = self._coefficients = self._energies = self._grid = None
+            # The native destructor removes its files before the directory is cleaned.
+            self._fdds = self._fdds_kernel = self._moments = self._fdds_inputs = None
             self._temporary.cleanup()
         return False
 
@@ -765,10 +877,13 @@ class BoundedResponse:
         """Factors, both constrained OV fits, anchor legs, kernel, H1/H2 and gates."""
         if self._temporary is None or self._prepare_attempted or self._released:
             raise RuntimeError('prepare once, inside the BoundedResponse context')
-        # A failed prepare is final: partial checkpoints must never reach solve,
-        # and prepare is not retried.
+        # A failed prepare is final: partial checkpoints or a refused native
+        # instance must never reach solve, and prepare is not retried.
         self._prepare_attempted = True
-        self._prepare_reference(provider)
+        if self.response == 'native_fdds':
+            self._prepare_fdds(provider)
+        else:
+            self._prepare_reference(provider)
         self._prepared = True
         return self
 
@@ -850,6 +965,8 @@ class BoundedResponse:
         q = 25*len(self.sites)
         node = frequencies.index(omega)+1
         tag = f'node {node}/{len(frequencies)}, omega={omega:.12g} au'
+        if self.response == 'native_fdds':
+            return self._solve_fdds(omega, tag)
         if self._operator is None:
             self._operator = _H2H1Response(self.store, self.dimensions, q)
         self.log.stage('Original H2H1 response: ' + tag, (('RHS', p+q),))
@@ -857,14 +974,210 @@ class BoundedResponse:
         self.log.items((('relative response residual', residual),))
         return FrequencyResponse(omega, target, nonlocal_response, residual, self.model)
 
+    def _hold(self, **reservations):
+        """Named live reservations; the ledger's reserved total is always their sum."""
+        self._held.update(reservations)
+        self.ledger.reserved = sum(self._held.values())
+
+    def _fdds_preflight(self, state, grid, main):
+        """Native inputs and the complete explicit-FDDS plan, before any scratch or integral."""
+        from psi4 import core
+        resources, fdds, wfn = self.resources, self.fdds, self.wfn
+        p, no, nv = self.dimensions
+        q, nf = 25*len(self.sites), len(self.quadrature.frequencies)
+        nbf, nmo = state.nbf, state.nmo
+        # Psi4 AO-order canonical orbitals, never the DALTON MAIN transform.
+        orbitals, energies = state.orbitals().to_array(), state.energies().to_array()
+        if not (np.array_equal(orbitals, np.asarray(wfn.Ca()))
+                and np.array_equal(energies, np.asarray(wfn.epsilon_a()))):
+            raise ValueError('native FDDS state must equal the sealed wavefunction Ca/epsilon_a')
+        primary = state.basis_snapshot()
+        raw, transform = core.IsaAuxCoulomb(self.auxiliary).native_auxiliary()
+        if transform.rows() != p or transform.cols() != raw.nbf():
+            raise ValueError('declared AUX map does not match the explicit AUX basis')
+        pr = raw.nbf()
+        descriptors = (16*1024*(primary.nshell()+raw.nshell())
+                       + 4*1024*(primary.molecule().natom()+raw.molecule().natom()))
+        inputs = 8*(p*pr+2*(nbf*nmo+nmo))+descriptors  # T, orbital/energy copies, basis descriptors
+        self._hold(grid=2*grid.nbytes, state=state.planned_bytes+32*nbf**2, input=self.input_bytes,
+                   native_inputs=inputs)
+        self.ledger.admit('native FDDS inputs', 0)
+        arrays = (orbitals[:, :no], orbitals[:, no:], energies[:no], energies[no:])
+        hashes = dict(zip(('Cocc', 'Cvir', 'eps_occ', 'eps_vir'), map(_sha256, arrays)), T=_sha256(transform.np))
+        cocc, cvir = core.Matrix.from_array(arrays[0]), core.Matrix.from_array(arrays[1])
+        eocc, evir = core.Vector.from_array(arrays[2]), core.Vector.from_array(arrays[3])
+        del orbitals, energies, arrays
+        requirement = core.FDDS_Monomer.requirement(primary, raw, no, nv, p, True, fdds.subalgo, fdds.nthread)
+        memory, disk = requirement['memory_bytes'], requirement['disk_bytes']
+        if disk > fdds.disk_bytes:
+            raise ValueError(f'native FDDS peak scratch {disk} bytes exceeds NativeFDDSOptions.disk_bytes '
+                             f'{fdds.disk_bytes}')
+        estimates = _native_fdds_estimates(nbf, no, nv, pr, p, requirement)
+        node_bytes = 8*(2*p*p+p*q+2*q*q)+8*1024**2
+        node_work = estimates['node_work']+2*q*p*p+2*q*q*p
+        persistent = memory+8*q*p+8*p*p
+        caller = self.response_grid.nbytes+self.input_bytes
+        # Native admission, W formation (after construction) and every node, checked before any scratch.
+        if (persistent+inputs+caller > resources.max_bytes
+                or persistent+32*p*p+caller > resources.max_bytes
+                or persistent+node_bytes+self._retained > resources.max_bytes):
+            raise ValueError('complete native FDDS plan exceeds shared numeric byte resource limit')
+        nao = main.basis.nfunction
+        work = (2000*p*q+2*p*nao*nmo*(nao+nmo)+p**3+2*len(grid)*p*p
+                + estimates['construction_work']+nf*node_work)
+        if work > resources.max_work:
+            raise ValueError('complete quadrature exceeds cumulative work resource limit')
+        io = estimates['construction_io_bytes']+nf*estimates['node_io_bytes']
+        if io > resources.max_io_bytes:
+            raise ValueError('native FDDS cumulative I/O exceeds checkpoint I/O resource limit')
+        self._fdds_inputs = (primary, raw, transform, cocc, cvir, eocc, evir)
+        self._fdds_plan = dict(requirement=dict(requirement), estimates=estimates, node_bytes=node_bytes,
+                               node_work=node_work, planned_work=work, planned_io_bytes=io)
+        self.provenance = dict(response=self.response, options=self.fdds, input_sha256=hashes,
+                               ints_tolerance=core.get_global_option('INTS_TOLERANCE'),
+                               screening=core.get_global_option('SCREENING'),
+                               naux_raw=pr, plan=self._fdds_plan,
+                               lw_residual_policy=self.lw_residual_policy, lw_disclosure=self.lw_disclosure)
+
+    def _prepare_fdds(self, provider):
+        """Q, plain density, kernel, native instance and its metric guard, then W."""
+        from psi4 import core
+        ledger, log, resources, fdds = self.ledger, self.log, self.resources, self.fdds
+        auxiliary, recipe, sites = self.auxiliary, self.auxiliary_recipe, self.sites
+        p, no, nv = self.dimensions
+        q = 25*len(sites)
+        moments = None if provider is None else provider(ledger)
+        if provider is not None and not isinstance(moments, DistributedMoments):
+            raise TypeError('provider must return DistributedMoments')
+        if moments is None:
+            # Peak of three live Q arrays: the producer's values, the float copy in _owned and
+            # the immutable bytes backing it builds from that copy.
+            ledger.admit('distributed moments', 24*q*p, 2000*p*q)
+            moments = analytic_df_moments(recipe, sites, 4)
+        moments.validate_for(recipe, sites, 4, self.state_sha256)
+        self.partition = _partition_record(moments)
+        # FDDS contracts Q at every node: an owned copy is retained beside moments.values.
+        ledger.admit('retained distributed moments', 8*q*p+moments.values.nbytes)
+        values = np.array(moments.values, dtype=np.float64, order='C', copy=True)
+        del moments
+        if values.shape != (q, p) or not np.isfinite(values).all():
+            raise ValueError('distributed moments must be finite (25*nsite, naux)')
+        self._moments = values
+        self._hold(moments=values.nbytes)
+        del values
+        log.stage('Native plain density', (('AUX shells', len(recipe.shells)),))
+        main, coefficients = self._main, self._coefficients
+        nao, nmo = main.basis.nfunction, coefficients.shape[1]
+        ledger.admit('native plain density work reservation', 0, 2*p*nao*nmo*(nao+nmo)+p**3)
+        density, planned = native_plain_density(auxiliary, main.basis, coefficients, nocc=no,
+                                                shell_count=len(recipe.shells),
+                                                max_bytes=resources.max_bytes-ledger.reserved)
+        ledger.admit('native plain density', planned)
+        del main, coefficients
+        self._state = self._main = self._coefficients = self._energies = None
+        self._hold(state=0)
+        grid, self._grid = self._grid, None
+        log.stage('Full-grid ALDA kernel', (('smoothing', repr(self.smoothing)), ('shell cutoff', self.shell_cutoff)))
+        kernel = _kernel(auxiliary, density, grid, self.smoothing, self.shell_cutoff, ledger)
+        del grid, density
+        self._hold(grid=self.response_grid.nbytes, kernel=kernel.nbytes)
+
+        plan = self._fdds_plan
+        memory = plan['requirement']['memory_bytes']
+        primary, raw, transform, cocc, cvir, eocc, evir = self._fdds_inputs
+        log.stage('Native FDDS instance', (('memory bytes', memory),
+                                           ('peak scratch bytes', plan['requirement']['disk_bytes']),
+                                           ('scratch allowance', fdds.disk_bytes), ('threads', fdds.nthread),
+                                           ('subalgo', fdds.subalgo)))
+        ledger.admit('native FDDS instance', memory, plan['estimates']['construction_work'])
+        ledger.charge_io(plan['estimates']['construction_io_bytes'])
+        directory = Path(self._temporary.name)/'fdds'
+        directory.mkdir()
+        self._fdds = core.FDDS_Monomer(primary, raw, cocc, cvir, eocc, evir, True, memory_bytes=memory,
+                                       disk_bytes=fdds.disk_bytes, scratch_dir=str(directory),
+                                       nthread=fdds.nthread, subalgo=fdds.subalgo, aux_transform=transform)
+        self._hold(native=memory)
+        self._fdds_inputs = None
+        del primary, raw, transform, cocc, cvir, eocc, evir
+        self._hold(native_inputs=0)
+        model = dict(self._fdds.model())
+        rcond = float(model['metric_lu_rcond'])
+        self.provenance.update(native_model=model, metric_guard=dict(
+            metric_lu_rcond=rcond, cutoff=FDDS_METRIC_RCOND_CUTOFF,
+            meaning='LAPACK 1-norm reciprocal condition estimate of J_d; heuristic separator, not an accuracy bound'))
+        log.items((('metric_lu_rcond', rcond), ('metric guard cutoff', FDDS_METRIC_RCOND_CUTOFF),
+                   ('metric dropped / max dropped / min kept',
+                    (model['metric_dropped'], model['metric_max_dropped'], model['metric_min_kept'])),
+                   ('QR rank', model['qr_rank'])))
+        if not rcond >= FDDS_METRIC_RCOND_CUTOFF:
+            self._fdds = None
+            self._hold(native=0)
+            raise ValueError(f'native FDDS metric resolution guard: metric_lu_rcond = {rcond:.6e} is below '
+                             f'the cutoff {FDDS_METRIC_RCOND_CUTOFF:.0e}; the reference H2H1 response is unaffected')
+
+        log.stage('FDDS kernel W = J_d + 0.75 K')
+        ledger.admit('FDDS kernel W', 8*4*p*p)
+        metric = self._fdds.metric().to_array()
+        reference = np.asarray(core.IsaAuxCoulomb(auxiliary).metric())
+        self.provenance['metric_minus_isa_aux_coulomb_max_abs'] = float(np.max(np.abs(metric-reference)))
+        del reference
+        kernel *= .75
+        kernel += metric
+        del metric
+        if not np.isfinite(kernel).all():
+            raise ValueError('nonfinite FDDS kernel W')
+        self._fdds_kernel = core.Matrix.from_array(kernel)
+        del kernel
+        # The sweep holds the caller allowances, Q, the native instance and W.
+        self._held = dict(retained=self._retained, moments=self._moments.nbytes, native=memory, W=8*p*p)
+        ledger.reserved = sum(self._held.values())
+        log.items((('metric - IsaAuxCoulomb.metric() max abs', self.provenance['metric_minus_isa_aux_coulomb_max_abs']),
+                   ('reserved bytes', ledger.reserved)))
+        return self
+
+    def _solve_fdds(self, omega, tag):
+        p, q = self.dimensions[0], 25*len(self.sites)
+        plan = self._fdds_plan
+        self.log.stage('Native FDDS response: ' + tag, (('x_alpha', .25), ('kernel', 'J_d + 0.75 K')))
+        self.ledger.admit('FDDS frequency response', plan['node_bytes'], plan['node_work'])
+        self.ledger.charge_io(plan['estimates']['node_io_bytes'])
+        result = self._fdds.form_coefficient_response(omega, .25, self._fdds_kernel)
+        chi = result['response'].to_array()
+        diagnostics = (('native_dyson_ratio', float(result['native_dyson_ratio'])),
+                       ('s2_dyson_ratio', float(result['s2_dyson_ratio'])),
+                       ('solve_residual', float(result['solve_residual'])),
+                       ('masked_transitions', int(result['masked_transitions'])),
+                       ('metric_lu_rcond', self.provenance['metric_guard']['metric_lu_rcond']),
+                       ('metric_lu_rcond_cutoff', FDDS_METRIC_RCOND_CUTOFF))
+        del result
+        if chi.shape != (p, p) or not np.isfinite(chi).all() or not all(np.isfinite(v) for _, v in diagnostics):
+            raise ValueError('native FDDS response or diagnostics are not finite')
+        half = self._moments @ chi
+        product = half @ self._moments.T
+        del half
+        nonlocal_response = np.add(product, product.T)
+        del product
+        nonlocal_response *= -.5
+        if not np.isfinite(nonlocal_response).all():
+            raise ValueError('nonfinite FDDS nonlocal response')
+        residual = diagnostics[2][1]
+        self.log.items(diagnostics)
+        return FrequencyResponse(omega, chi, nonlocal_response, residual, self.model, diagnostics)
+
     @property
     def retained_bytes(self):
         """Reservation that outlives the frequency sweep."""
         return self._retained
 
     def release(self):
-        """Return the retained operator allowance; later solves are refused."""
+        """Return the retained operator (or native instance) allowance; later solves are refused."""
         if self._operator is not None:
             self._operator.close()
             self._operator = None
+        if self._fdds is not None:
+            # Return only this runner's holdings; caller reservations made
+            # after prepare (as for the reference operator) stay reserved.
+            self.ledger.reserved -= sum(self._held.values())-self._retained
+            self._fdds = self._fdds_kernel = self._moments = None
+            self._held = dict(retained=self._retained)
         self._released = True
