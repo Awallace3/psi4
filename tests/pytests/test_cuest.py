@@ -859,3 +859,35 @@ def test_cuest_grid_reports_its_size():
     assert npoints == 3 * 75 * 302, (
         f"cuEST grid reported {npoints} points; a GPU-resident grid used to "
         f"report 0 here, which reads like a broken grid.")
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.parametrize("s_tolerance", [1.0e-7, 5.0e-2])
+def test_cuest_device_eigensolver(s_tolerance):
+    """cuSOLVER takes over from LAPACK at 512 orbitals, with and without linearly dependent functions."""
+    water = np.array([[0.0, 0.0, 0.0], [0.0, 0.757, 0.587], [0.0, -0.757, 0.587]])
+    shifts = [(3.1 * i, 3.1 * j, 3.1 * k) for i in range(4) for j in range(3) for k in range(2)]
+    mol = psi4.core.Molecule.from_arrays(geom=np.concatenate([water + shift for shift in shifts]).ravel(),
+                                         elem=["O", "H", "H"] * len(shifts), units="Angstrom", fix_symmetry="c1")
+    psi4.set_options({
+        "basis": "cc-pvdz",
+        "df_basis_scf": "cc-pvdz-jkfit",
+        "scf_type": "df",
+        "reference": "uhf",
+        "s_orthogonalization": "canonical",
+        "s_tolerance": s_tolerance,
+        "use_cuest": True,
+        "e_convergence": 1.0e-8,
+        "d_convergence": 1.0e-8,
+    })
+    _, wfn = psi4.energy("hf", molecule=mol, return_wfn=True)
+    assert wfn.nmo() >= 512
+    assert (wfn.nmo() < wfn.nso()) == (s_tolerance > 1.0e-3)
+
+    overlap = wfn.S().np
+    for orbitals, fock, energies in [(wfn.Ca(), wfn.Fa(), wfn.epsilon_a()), (wfn.Cb(), wfn.Fb(), wfn.epsilon_b())]:
+        c = orbitals.np
+        assert np.abs(c.T @ overlap @ c - np.eye(wfn.nmo())).max() < 1.0e-10
+        assert np.abs(c.T @ fock.np @ c - np.diag(energies.np)).max() < 1.0e-6
+        assert np.all(np.diff(energies.np) >= 0.0)
