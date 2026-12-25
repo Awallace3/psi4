@@ -559,22 +559,29 @@ void VBase::initialize() {
             temporary_workspace.reset();
         }
         cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
-        for (int slot = 0; shards > 1 && slot < shards; ++slot) {
-            const auto& ctx = cuest_common::device_context(slot);
-            cuest_common::ScopedCudaDevice device(ctx.device_id);
-            auto shard = std::make_shared<CuestShard>(ctx.device_id);
+        if (shards == 1) return;
+        for (int slot = 0; slot < shards; ++slot) {
+            auto shard = std::make_shared<CuestShard>(cuest_common::device_context(slot).device_id);
             shard->grid = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, true, slot, shards);
-            auto basis = primary_->cuest_basis(slot);
-            auto grid = shard->grid->cuest_grid();
-            cuestWorkspaceDescriptor_t persistent{}, temporary{};
-            CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(ctx.cuest, basis, grid,
-                CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF, xcint_params, &persistent, &temporary, nullptr));
-            shard->workspace = cuest_common::allocateWorkspaceSafe(persistent);
-            auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
-            CHECK_CUEST(cuestXCIntPlanCreate(ctx.cuest, basis, grid, CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
-                xcint_params, shard->workspace.get(), scratch.get(), &shard->plan));
             cuest_shards_.push_back(std::move(shard));
         }
+        // The dispatch counter reports completed V builds, not initialization.
+        const int dispatched = cuest_common::last_parallel_slots;
+        cuest_common::parallel_slots(shards, [&](int slot) {
+            auto& shard = *cuest_shards_[slot];
+            const auto& ctx = cuest_common::device_context(slot);
+            const auto plan_params = xc_parameters(CUEST_XCINTPLAN_PARAMETERS);
+            auto basis = primary_->cuest_basis(slot);
+            auto grid = shard.grid->cuest_grid();
+            cuestWorkspaceDescriptor_t persistent{}, temporary{};
+            CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(ctx.cuest, basis, grid,
+                CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF, plan_params.get(), &persistent, &temporary, nullptr));
+            shard.workspace = cuest_common::allocateWorkspaceSafe(persistent);
+            auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
+            CHECK_CUEST(cuestXCIntPlanCreate(ctx.cuest, basis, grid, CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HF,
+                plan_params.get(), shard.workspace.get(), scratch.get(), &shard.plan));
+        });
+        cuest_common::last_parallel_slots = dispatched;
         return;
     }
 #endif
