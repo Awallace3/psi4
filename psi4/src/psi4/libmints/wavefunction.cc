@@ -891,9 +891,11 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
     }
     auto C2 = std::make_shared<Matrix>("C " + basis + " " + subset, nsopi_, nmopi);
     for (int h = 0; h < (int)positions.size(); h++) {
-        for (int i = 0; i < (int)positions[h].size(); i++) {
-            C_DCOPY(nsopi_[h], &C->pointer(h)[0][positions[h][i]], nmopi_[h], &C2->pointer(h)[0][i], nmopi[h]);
-        }
+        if (nsopi_[h] == 0 || positions[h].empty()) continue;
+        double **Cp = C->pointer(h), **C2p = C2->pointer(h);
+#pragma omp parallel for
+        for (int mu = 0; mu < nsopi_[h]; mu++)
+            for (int i = 0; i < (int)positions[h].size(); i++) C2p[mu][i] = Cp[mu][positions[h][i]];
     }
 
     if (basis == "AO") {

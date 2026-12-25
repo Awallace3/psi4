@@ -133,8 +133,11 @@ void cuESTJK::compute_df_occupied() {
             // cuEST takes orbitals as rows. Psi4 stores them as columns.
             orbitals = occupied_->orbitals.reserve(nocc * n);
             const double* c = C_left_ao_[i]->get_pointer();
-            for (size_t mu = 0; mu < n; ++mu)
-                for (int o = 0; o < nocc; ++o) orbitals[o * n + mu] = c[mu * nocc + o];
+            constexpr int BLOCK = 16;
+#pragma omp parallel for
+            for (int first = 0; first < nocc; first += BLOCK)
+                for (size_t mu = 0; mu < n; ++mu)
+                    for (int o = first; o < std::min(first + BLOCK, nocc); ++o) orbitals[o * n + mu] = c[mu * nocc + o];
         }
         cuest_common::parallel_slots(count, [&](int slot) {
             auto& s = slots[slot];
