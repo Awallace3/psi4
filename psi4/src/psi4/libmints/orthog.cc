@@ -70,6 +70,7 @@ void BasisSetOrthogonalization::normalize() {
         throw PSIEXCEPTION("BasisSetOrthogonalization::normalize: normalized_overlap_ should be nullptr");
     normalized_overlap_ = std::make_shared<Matrix>(overlap_->rowspi(), overlap_->colspi());
     for (int h = 0; h < overlap_->nirrep(); h++)
+#pragma omp parallel for
         for (int i = 0; i < overlap_->rowdim(h); i++)
             for (int j = 0; j < overlap_->coldim(h); j++)
                 normalized_overlap_->set(
@@ -181,9 +182,11 @@ void BasisSetOrthogonalization::compute_symmetric_orthog() {
     auto Us = std::make_shared<Matrix>("Half-transformed matrix Us", nbf, nbf);
     Us->copy(eigvec_);
     for (int h = 0; h < nirrep; ++h) {
-        for (int i = 0; i < nbf[h]; ++i) {
-            Us->scale_column(h, i, 1.0 / sqrt(eigval_->get(h, i)));
-        }
+        std::vector<double> scale(nbf[h]);
+        for (int i = 0; i < nbf[h]; ++i) scale[i] = 1.0 / sqrt(eigval_->get(h, i));
+#pragma omp parallel for
+        for (int j = 0; j < nbf[h]; ++j)
+            for (int i = 0; i < nbf[h]; ++i) Us->set(h, j, i, Us->get(h, j, i) * scale[i]);
     }
     X_ = std::make_shared<Matrix>("X (Symmetric Orthogonalization)", nbf, nbf);
     // X = U s U^t
@@ -218,12 +221,13 @@ void BasisSetOrthogonalization::compute_canonical_orthog() {
     // Form vectors
     X_ = std::make_shared<Matrix>("X (Canonical Orthogonalization)", nbf, nmo);
     for (int h = 0; h < nirrep; ++h) {
-        for (int mo = 0; mo < nmo[h]; ++mo) {
-            // Columns are in increasing overlap eigenvalue
-            int col = nbf[h] - nmo[h] + mo;
-            double norm = 1.0 / sqrt(eigval_->get(h, col));
-            for (int j = 0; j < nbf[h]; j++) X_->set(h, j, mo, norm * eigvec_->get(h, j, col));
-        }
+        // Columns are in increasing overlap eigenvalue
+        const int skipped = nbf[h] - nmo[h];
+        std::vector<double> norm(nmo[h]);
+        for (int mo = 0; mo < nmo[h]; ++mo) norm[mo] = 1.0 / sqrt(eigval_->get(h, skipped + mo));
+#pragma omp parallel for
+        for (int j = 0; j < nbf[h]; j++)
+            for (int mo = 0; mo < nmo[h]; ++mo) X_->set(h, j, mo, norm[mo] * eigvec_->get(h, j, skipped + mo));
     }
 }
 
@@ -371,12 +375,11 @@ void BasisSetOrthogonalization::compute_orthog_trans() {
 
 void BasisSetOrthogonalization::check_orth() {
     // Check that orbitals are orthonormal
-    const Dimension& nbf(X_->rowspi());
     const Dimension& nmo(X_->colspi());
-    auto SX = std::make_shared<Matrix>("SX", nbf, nmo);
-    SX->gemm(false, false, 1.0, overlap_, X_, 0.0);
+    // The inverse transformation is S * X.
+    if (!Xinv_) compute_inverse();
     auto XtSX = std::make_shared<Matrix>("MO overlap", nmo, nmo);
-    XtSX->gemm(true, false, 1.0, X_, SX, 0.0);
+    XtSX->gemm(true, false, 1.0, X_, Xinv_, 0.0);
 
     if (print_ > 3) XtSX->print();
 
@@ -387,6 +390,7 @@ void BasisSetOrthogonalization::check_orth() {
     // Compute norm
     double norm = 0.0;
     for (int h = 0; h < X_->nirrep(); h++)
+#pragma omp parallel for reduction(+ : norm)
         for (int m = 0; m < nmo[h]; m++)
             for (int n = 0; n < nmo[h]; n++) norm += std::pow(XtSX->get(h, m, n), 2);
 
