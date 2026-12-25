@@ -912,6 +912,11 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
 
             if (!nso) continue;
 
+            if (nirrep_ == 1) {
+                // Without symmetry the AO and SO bases are the same. Only the order can change.
+                C_DCOPY(nao, &C3->pointer(h)[0][i], nmopi[h], &C2->pointer()[0][index], nmopi.sum());
+                continue;
+            }
             C_DGEMV('N', nao, nso, 1.0, AO2SO_->pointer(h)[0], nso, &C3->pointer(h)[0][i], nmopi[h], 0.0,
                     &C2->pointer()[0][index], nmopi.sum());
         }
