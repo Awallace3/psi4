@@ -74,6 +74,126 @@ def test_three_center_shell_blocks_reassemble_full_integrals(representation):
                                    np.concatenate(chunks[1:]))
 
 
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+def test_mo_shell_blocks_match_full_native_integral_transformation(representation):
+    from psi4.driver.procrouting.isapol_factorized_response import mo_three_center_shell
+    centres = [[0., 0., 0.], [.2, -.3, .4]]
+    auxiliary = basis([(0, 0, [.8], [.6]), (1, 4, [.7], [.5]),
+                       (0, 1, [.9], [.4])], centres, representation=representation)
+    main = basis([(0, 0, [1.1], [.7]), (1, 1, [.6], [.3])], centres,
+                 role=core.IsaBasisRole.Orbital,
+                 representation=core.IsaBasisRepresentation.Spherical)
+    provider = core.IsaAuxCoulomb(auxiliary)
+    # Rectangular and noncontiguous; coefficients are explicitly in MAIN order.
+    coefficients = np.array([[1., .2, -.1], [.3, .8, .2],
+                             [0., -.4, .7], [.1, .2, .3]])[:, ::-1]
+    ao = np.asarray(provider.three_center(main)).reshape(-1, 4, 4)
+    expected = np.einsum("mp,Pmn,nq->Ppq", coefficients, ao, coefficients)
+    blocks = [mo_three_center_shell(provider, main, coefficients, i) for i in range(3)]
+    np.testing.assert_allclose(np.concatenate(blocks), expected, atol=2e-13, rtol=2e-13)
+    coefficients[:] = 0.
+    np.testing.assert_allclose(np.concatenate(blocks), expected, atol=2e-13, rtol=2e-13)
+
+
+def _factors(ops):
+    """Owned factor record: gaps, OO/OV and the gathered (naux, columns) dual OV/VV tiles."""
+    return (ops._gaps, ops._oo, ops._ov, np.column_stack(ops._dual_ov), np.column_stack(ops._dual_vv))
+
+
+def _factor_h1_h2(ops, exchange):
+    """Dense H1/H2 contracted directly from the record factors; rows a*nocc+i."""
+    gaps, oo, ov, dual_ov, dual_vv = _factors(ops)
+    na, no, nv = ov.shape
+    dual_ov, dual_vv = dual_ov.reshape(na, no, nv), dual_vv.reshape(na, nv, nv)
+    v = np.einsum("pia,pjb->aibj", ov, dual_ov)
+    x = np.einsum("pij,pab->aibj", oo, dual_vv)
+    y = np.einsum("pib,pja->aibj", ov, dual_ov)
+    shape = (no*nv, no*nv)
+    h1 = np.diag(gaps)+(4*v-exchange*(x+y)).reshape(shape)
+    return h1, np.diag(gaps)-exchange*(x-y).reshape(shape)
+
+
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+@pytest.mark.parametrize("exchange", [0., .25, 1.])
+def test_streamed_plain_df_operators_match_full_native_contractions(representation, exchange):
+    from psi4.driver.procrouting.isapol_native_factors import native_plain_df_operators
+    aux = basis([(0, 0, [.8], [.6]), (0, 2, [.7], [.5])], [[0., 0., 0.]],
+                representation=representation)
+    main = basis([(0, 0, [1.1], [.7]), (0, 2, [.6], [.3])], [[.2, 0., 0.]],
+                 role=core.IsaBasisRole.Orbital,
+                 representation=core.IsaBasisRepresentation.Spherical)
+    coefficients = np.random.default_rng(75).normal(scale=.1, size=(6, 5))[:, ::-1]
+    energies = np.array([-1., -.8, .2, .6, 1.])
+    provider = core.IsaAuxCoulomb(aux)
+    na = aux.nfunction
+    ao = np.asarray(provider.three_center(main)).reshape(na, 6, 6)
+    mo = np.einsum("mp,Pmn,nq->Ppq", coefficients, ao, coefficients)
+    dual = np.linalg.solve(provider.metric().np, mo.reshape(na, -1)).reshape(mo.shape)
+    gaps = (energies[2:, None]-energies[None, :2]).ravel()
+    h1, h2 = np.diag(gaps), np.diag(gaps)
+    for a, i, b, j in itertools.product(range(3), range(2), range(3), range(2)):
+        v = sum(mo[p, i, 2+a]*dual[p, j, 2+b] for p in range(na))
+        x = sum(mo[p, i, j]*dual[p, 2+a, 2+b] for p in range(na))
+        y = sum(mo[p, i, 2+b]*dual[p, j, 2+a] for p in range(na))
+        h1[2*a+i, 2*b+j] += 4*v-exchange*(x+y)
+        h2[2*a+i, 2*b+j] -= exchange*(x-y)
+    # Neither six OV nor nine VV columns is divisible by four.
+    streamed = native_plain_df_operators(
+        aux, main, coefficients, energies, nocc=2, shell_count=2, tile_columns=4)
+    expected_density = 2*sum(dual[:, i, i] for i in range(2))
+    np.testing.assert_allclose(streamed.plain_density_coefficients, expected_density,
+                               atol=2e-12, rtol=2e-12)
+    coefficients[:] = 0.
+    energies[:] = 0.
+    got1, got2 = _factor_h1_h2(streamed, exchange)
+    np.testing.assert_allclose(got1, h1, atol=2e-12, rtol=2e-12)
+    np.testing.assert_allclose(got2, h2, atol=2e-12, rtol=2e-12)
+
+
+@pytest.mark.parametrize("representation", [
+    core.IsaBasisRepresentation.Cartesian, core.IsaBasisRepresentation.Spherical])
+@pytest.mark.parametrize("penalty,damping", [(0., 0.), (1000., 0.), (1000., .0005)])
+def test_tiled_constrained_ov_matches_dense_fit(representation, penalty, damping):
+    from psi4.driver.procrouting.isapol_native_factors import (
+        native_plain_df_operators, native_constrained_ov)
+    centres = [[0., 0., 0.], [.6, -.4, .3]]
+    # Deliberately interleave owning centres; the d-shell width depends on
+    # representation and must not come from a separate caller-provided map.
+    aux = basis([(1, 2, [.7], [.5]), (0, 0, [.8], [.6]), (1, 0, [.9], [.4])],
+                centres, representation=representation)
+    main = basis([(0, 0, [1.1], [.7]), (1, 2, [.6], [.3])], centres,
+                 role=core.IsaBasisRole.Orbital,
+                 representation=core.IsaBasisRepresentation.Spherical)
+    coefficients = np.random.default_rng(38).normal(scale=.1, size=(6, 5))[:, ::-1]
+    ops = native_plain_df_operators(
+        aux, main, coefficients, np.array([-1., -.8, .2, .6, 1.]),
+        nocc=2, shell_count=3, tile_columns=4)
+    # Dense reference: A = (1-eta offsite) J + lambda q q^T, occupied-fast RHS.
+    integrals = core.IsaAuxCoulomb(aux)
+    q = np.asarray(integrals.charges())
+    centre = np.concatenate([[c]*w for _, w, c, _ in aux.shell_layout()])
+    metric = np.where(centre[:, None] == centre[None, :], 1., 1.-damping)*integrals.metric().np
+    metric += penalty*np.outer(q, q)
+    b = integrals.three_center(main).np.reshape(len(q), 6, 6)
+    occ, vir = coefficients[:, :2], coefficients[:, 2:]
+    rhs = np.array([(occ.T @ block @ vir).T.reshape(-1) for block in b]).T
+    expected = np.linalg.solve(metric, rhs.T).T
+    fitted = native_constrained_ov(ops, charge_penalty=penalty,
+                                   offsite_metric_damping=damping, tile_columns=4)
+    np.testing.assert_allclose(fitted.coefficients, expected,
+                               atol=2e-11, rtol=2e-10)
+    assert fitted.relative_backward_residual <= 1.e-10
+    assert fitted.charge_penalty == penalty
+    assert fitted.offsite_metric_damping == damping
+    if penalty == 0.:
+        exact = native_constrained_ov(
+            ops, charge_penalty=penalty, offsite_metric_damping=damping,
+            tile_columns=4, max_bytes=fitted.planned_bytes)
+        np.testing.assert_array_equal(exact.coefficients, fitted.coefficients)
+
+
 def ss(a,b,A,B):
     t=a*b/(a+b)*sum((x-y)**2 for x,y in zip(A,B))
     return 2*pi**2.5/(a*b*sqrt(a+b))*boys0(t)

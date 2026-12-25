@@ -26,6 +26,8 @@
  * @END LICENSE
  */
 
+#include "psi4/libisapol/native_response.h"
+#include "psi4/libmints/wavefunction.h"
 #include "psi4/libmints/vector.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libisapol/casimir_grid.h"
@@ -39,6 +41,7 @@
 #include "psi4/libisapol/multipole_transform.h"
 #include "psi4/libisapol/lw_localization.h"
 #include "psi4/libisapol/aux_coulomb.h"
+#include "psi4/libisapol/parallel_work.h"
 #include "psi4/libmints/matrix.h"
 #include "psi4/libisapol/tables.h"
 #include "psi4/libmints/molecule.h"
@@ -234,6 +237,395 @@ void export_isapol(py::module& m) {
         return 0;  // no supported thread-local override in this build
 #endif
     });
+#ifdef USING_LAPACK_MKL
+    m.attr("_isa_has_mkl") = true;
+    auto inspect_2d = [](const py::array& arr, int& rows, int& cols, int& ld, bool& col_major) -> bool {
+        if (arr.ndim() != 2 || !arr.dtype().is(py::dtype::of<double>())) return false;
+        const py::ssize_t r = arr.shape(0), c = arr.shape(1);
+        const py::ssize_t bs0 = arr.strides(0), bs1 = arr.strides(1);
+        if ((bs0 % static_cast<py::ssize_t>(sizeof(double))) != 0 ||
+            (bs1 % static_cast<py::ssize_t>(sizeof(double))) != 0)
+            return false;
+        const py::ssize_t s0 = bs0 / static_cast<py::ssize_t>(sizeof(double));
+        const py::ssize_t s1 = bs1 / static_cast<py::ssize_t>(sizeof(double));
+        rows = static_cast<int>(r);
+        cols = static_cast<int>(c);
+        if (s1 == 1 && (r <= 1 || s0 >= c)) {
+            col_major = false;
+            ld = (r <= 1) ? std::max(1, cols) : static_cast<int>(s0);
+            return true;
+        }
+        if (s0 == 1 && (c <= 1 || s1 >= r)) {
+            col_major = true;
+            ld = (c <= 1) ? std::max(1, rows) : static_cast<int>(s1);
+            return true;
+        }
+        return false;
+    };
+    m.def("_isa_mkl_dgemm",
+          [inspect_2d](const py::array& a_in, const py::array& b_in, py::object out_obj, double alpha, double beta) {
+              int ma = 0, ka = 0, lda = 0, kb = 0, nb = 0, ldb = 0;
+              bool cola = false, colb = false;
+              py::array a = a_in, b = b_in;
+              if (!inspect_2d(a, ma, ka, lda, cola)) {
+                  a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(a_in);
+                  if (!a || !inspect_2d(a, ma, ka, lda, cola)) throw py::value_error("A must be 2D float64");
+              }
+              if (!inspect_2d(b, kb, nb, ldb, colb)) {
+                  b = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(b_in);
+                  if (!b || !inspect_2d(b, kb, nb, ldb, colb)) throw py::value_error("B must be 2D float64");
+              }
+              if (ka != kb) throw py::value_error("dgemm inner dimension mismatch");
+              py::array out;
+              int mc = 0, nc = 0, ldc = 0;
+              bool colc = false;
+              if (out_obj.is_none()) {
+                  out = py::array_t<double>({ma, nb});
+                  inspect_2d(out, mc, nc, ldc, colc);
+                  beta = 0.0;
+              } else {
+                  if (!py::isinstance<py::array>(out_obj)) throw py::value_error("out must be a float64 ndarray");
+                  out = out_obj.cast<py::array>();
+                  if (!out.writeable() || !inspect_2d(out, mc, nc, ldc, colc) || mc != ma || nc != nb)
+                      throw py::value_error("out must be writeable unit-stride 2D float64 of shape (M, N)");
+              }
+              if (ma == 0 || nb == 0) return out;
+              if (ka == 0) {
+                  double* cp = static_cast<double*>(out.mutable_data());
+                  for (int i = 0; i < ma; ++i)
+                      for (int j = 0; j < nb; ++j) {
+                          double& v = colc ? cp[static_cast<std::size_t>(j) * ldc + i]
+                                           : cp[static_cast<std::size_t>(i) * ldc + j];
+                          v = (beta == 0.0) ? 0.0 : beta * v;
+                      }
+                  return out;
+              }
+              const double* ap = static_cast<const double*>(a.data());
+              const double* bp = static_cast<const double*>(b.data());
+              double* cp = static_cast<double*>(out.mutable_data());
+              if (!colc) {
+                  cblas_dgemm(CblasRowMajor, cola ? CblasTrans : CblasNoTrans, colb ? CblasTrans : CblasNoTrans,
+                              static_cast<MKL_INT>(ma), static_cast<MKL_INT>(nb), static_cast<MKL_INT>(ka),
+                              alpha, ap, static_cast<MKL_INT>(lda), bp, static_cast<MKL_INT>(ldb),
+                              beta, cp, static_cast<MKL_INT>(ldc));
+              } else {
+                  cblas_dgemm(CblasColMajor, cola ? CblasNoTrans : CblasTrans, colb ? CblasNoTrans : CblasTrans,
+                              static_cast<MKL_INT>(ma), static_cast<MKL_INT>(nb), static_cast<MKL_INT>(ka),
+                              alpha, ap, static_cast<MKL_INT>(lda), bp, static_cast<MKL_INT>(ldb),
+                              beta, cp, static_cast<MKL_INT>(ldc));
+              }
+              return out;
+          },
+          "a"_a, "b"_a, "out"_a = py::none(), "alpha"_a = 1.0, "beta"_a = 0.0);
+    m.def("_isa_mkl_lu_factor",
+          [](const py::array& a_in, bool overwrite_a, bool serial) {
+              if (a_in.ndim() != 2 || !a_in.dtype().is(py::dtype::of<double>()) || a_in.shape(0) != a_in.shape(1))
+                  throw py::value_error("lu_factor requires square 2D float64 array");
+              const lapack_int n = static_cast<lapack_int>(a_in.shape(0));
+              py::array_t<double, py::array::f_style> lu;
+              if (overwrite_a && a_in.writeable() && (a_in.flags() & py::array::f_style)) {
+                  lu = py::reinterpret_borrow<py::array_t<double, py::array::f_style>>(a_in);
+              } else {
+                  lu = py::array_t<double, py::array::f_style>({n, n});
+                  if (n > 0) {
+                      if (a_in.flags() & py::array::f_style) {
+                          std::memcpy(lu.mutable_data(), a_in.data(), static_cast<std::size_t>(n) * n * sizeof(double));
+                      } else {
+                          auto a_c = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(a_in);
+                          mkl_domatcopy('R', 'T', n, n, 1.0, a_c.data(), n, lu.mutable_data(), n);
+                      }
+                  }
+              }
+              py::array_t<MKL_INT> ipiv(n);
+              MKL_INT mn = static_cast<MKL_INT>(n), info = 0;
+              if (n > 0) {
+                  int prev = 0;
+                  if (serial) prev = mkl_set_num_threads_local(1);
+                  dgetrf_(&mn, &mn, lu.mutable_data(), &mn, ipiv.mutable_data(), &info);
+                  if (serial) mkl_set_num_threads_local(prev);
+              }
+              return py::make_tuple(lu, ipiv, static_cast<int>(info));
+          },
+          "a"_a, "overwrite_a"_a = false, "serial"_a = false);
+    m.def("_isa_mkl_lu_solve",
+          [](const py::array_t<double, py::array::f_style>& lu, const py::array_t<lapack_int>& ipiv,
+             const py::array& b_in, bool overwrite_b, bool serial) {
+              if (lu.ndim() != 2 || lu.shape(0) != lu.shape(1) || ipiv.ndim() != 1 || ipiv.shape(0) != lu.shape(0))
+                  throw py::value_error("invalid LU factors");
+              const lapack_int n = static_cast<lapack_int>(lu.shape(0));
+              if (!b_in.dtype().is(py::dtype::of<double>()) || (b_in.ndim() != 1 && b_in.ndim() != 2) ||
+                  b_in.shape(0) != n)
+                  throw py::value_error("RHS dimension mismatch");
+              const bool is_1d = (b_in.ndim() == 1);
+              const lapack_int nrhs = is_1d ? 1 : static_cast<lapack_int>(b_in.shape(1));
+              py::array_t<double, py::array::f_style> x;
+              if (overwrite_b && b_in.writeable() &&
+                  (is_1d ? (b_in.flags() & py::array::c_style) : (b_in.flags() & py::array::f_style))) {
+                  x = py::reinterpret_borrow<py::array_t<double, py::array::f_style>>(b_in);
+              } else {
+                  x = is_1d ? py::array_t<double, py::array::f_style>({n})
+                            : py::array_t<double, py::array::f_style>({n, nrhs});
+                  if (n > 0 && nrhs > 0) {
+                      if (is_1d || (b_in.flags() & py::array::f_style)) {
+                          auto b_f = py::array_t<double, py::array::f_style | py::array::forcecast>::ensure(b_in);
+                          std::memcpy(x.mutable_data(), b_f.data(),
+                                      static_cast<std::size_t>(n) * nrhs * sizeof(double));
+                      } else {
+                          auto b_c = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(b_in);
+                          mkl_domatcopy('R', 'T', n, nrhs, 1.0, b_c.data(), nrhs, x.mutable_data(), n);
+                      }
+                  }
+              }
+              if (n > 0 && nrhs > 0) {
+                  int prev = 0;
+                  if (serial) prev = mkl_set_num_threads_local(1);
+                  const char trans = 'N';
+                  MKL_INT mn = static_cast<MKL_INT>(n), mnrhs = static_cast<MKL_INT>(nrhs), info = 0;
+                  dgetrs_(&trans, &mn, &mnrhs, const_cast<double*>(lu.data()), &mn,
+                          const_cast<MKL_INT*>(reinterpret_cast<const MKL_INT*>(ipiv.data())),
+                          x.mutable_data(), &mn, &info);
+                  if (serial) mkl_set_num_threads_local(prev);
+                  if (info != 0) throw std::runtime_error("MKL dgetrs failed");
+              }
+              return x;
+          },
+          "lu"_a, "ipiv"_a, "b"_a, "overwrite_b"_a = false, "serial"_a = false);
+    m.def("_isa_mkl_cho_factor",
+          [](const py::array& a_in, bool overwrite_a) {
+              if (a_in.ndim() != 2 || !a_in.dtype().is(py::dtype::of<double>()) || a_in.shape(0) != a_in.shape(1))
+                  throw py::value_error("cho_factor requires square 2D float64 array");
+              const lapack_int n = static_cast<lapack_int>(a_in.shape(0));
+              py::array_t<double, py::array::f_style> c;
+              if (overwrite_a && a_in.writeable() && (a_in.flags() & py::array::f_style)) {
+                  c = py::reinterpret_borrow<py::array_t<double, py::array::f_style>>(a_in);
+              } else {
+                  c = py::array_t<double, py::array::f_style>({n, n});
+                  if (n > 0) {
+                      if (a_in.flags() & py::array::f_style) {
+                          std::memcpy(c.mutable_data(), a_in.data(), static_cast<std::size_t>(n) * n * sizeof(double));
+                      } else {
+                          auto a_c = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(a_in);
+                          mkl_domatcopy('R', 'T', n, n, 1.0, a_c.data(), n, c.mutable_data(), n);
+                      }
+                  }
+              }
+              MKL_INT mn = static_cast<MKL_INT>(n), info = 0;
+              const char uplo = 'L';
+              if (n > 0) dpotrf_(&uplo, &mn, c.mutable_data(), &mn, &info);
+              return py::make_tuple(c, static_cast<int>(info));
+          },
+          "a"_a, "overwrite_a"_a = false);
+    m.def("_isa_mkl_cho_solve",
+          [](const py::array_t<double, py::array::f_style>& c, const py::array& b_in, bool overwrite_b) -> py::array {
+              if (c.ndim() != 2 || c.shape(0) != c.shape(1)) throw py::value_error("invalid Cholesky factor");
+              const lapack_int n = static_cast<lapack_int>(c.shape(0));
+              if (!b_in.dtype().is(py::dtype::of<double>()) || (b_in.ndim() != 1 && b_in.ndim() != 2) ||
+                  b_in.shape(0) != n)
+                  throw py::value_error("RHS dimension mismatch");
+              if (b_in.ndim() == 1) {
+                  py::array_t<double> x;
+                  if (overwrite_b && b_in.writeable() && (b_in.flags() & py::array::c_style)) {
+                      x = py::reinterpret_borrow<py::array_t<double>>(b_in);
+                  } else {
+                      auto b_c = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(b_in);
+                      x = py::array_t<double>({n});
+                      if (n > 0) std::memcpy(x.mutable_data(), b_c.data(), static_cast<std::size_t>(n) * sizeof(double));
+                  }
+                  if (n > 0) {
+                      cblas_dtrsv(CblasColMajor, CblasLower, CblasNoTrans, CblasNonUnit, n, c.data(), n,
+                                  x.mutable_data(), 1);
+                      cblas_dtrsv(CblasColMajor, CblasLower, CblasTrans, CblasNonUnit, n, c.data(), n,
+                                  x.mutable_data(), 1);
+                  }
+                  return x;
+              }
+              const lapack_int nrhs = static_cast<lapack_int>(b_in.shape(1));
+              py::array_t<double, py::array::f_style> x;
+              if (overwrite_b && b_in.writeable() && (b_in.flags() & py::array::f_style)) {
+                  x = py::reinterpret_borrow<py::array_t<double, py::array::f_style>>(b_in);
+              } else {
+                  x = py::array_t<double, py::array::f_style>({n, nrhs});
+                  if (n > 0 && nrhs > 0) {
+                      if (b_in.flags() & py::array::f_style) {
+                          std::memcpy(x.mutable_data(), b_in.data(),
+                                      static_cast<std::size_t>(n) * nrhs * sizeof(double));
+                      } else {
+                          auto b_c = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(b_in);
+                          mkl_domatcopy('R', 'T', n, nrhs, 1.0, b_c.data(), nrhs, x.mutable_data(), n);
+                      }
+                  }
+              }
+              if (n > 0 && nrhs > 0) {
+                  const char uplo = 'L';
+                  MKL_INT mn = static_cast<MKL_INT>(n), mnrhs = static_cast<MKL_INT>(nrhs), info = 0;
+                  dpotrs_(&uplo, &mn, &mnrhs, const_cast<double*>(c.data()), &mn, x.mutable_data(), &mn, &info);
+                  if (info != 0) throw std::runtime_error("MKL dpotrs failed");
+              }
+              return x;
+          },
+          "c"_a, "b"_a, "overwrite_b"_a = false);
+    m.def("_isa_mkl_dtrmm",
+          [](bool side_right, bool trans_a, double alpha, const py::array_t<double, py::array::f_style>& a,
+             py::array_t<double, py::array::f_style>& b) {
+              if (a.ndim() != 2 || a.shape(0) != a.shape(1) || b.ndim() != 2 || !b.writeable())
+                  throw py::value_error("invalid dtrmm operands");
+              const MKL_INT m = static_cast<MKL_INT>(b.shape(0)), n = static_cast<MKL_INT>(b.shape(1));
+              const MKL_INT k = side_right ? n : m;
+              if (a.shape(0) != k) throw py::value_error("dtrmm dimension mismatch");
+              if (m > 0 && n > 0) {
+                  cblas_dtrmm(CblasColMajor, side_right ? CblasRight : CblasLeft, CblasLower,
+                              trans_a ? CblasTrans : CblasNoTrans, CblasNonUnit, m, n, alpha,
+                              a.data(), k, b.mutable_data(), m);
+              }
+              return b;
+          },
+          "side_right"_a, "trans_a"_a, "alpha"_a, "a"_a, py::arg("b").noconvert());
+    m.def("_isa_mkl_copy_shift_diag",
+          [](const py::array_t<double, py::array::f_style>& a, double shift, bool lower_only) {
+              if (a.ndim() != 2 || a.shape(0) != a.shape(1))
+                  throw py::value_error("copy_shift_diag requires square F-contiguous float64 array");
+              const size_t n = static_cast<size_t>(a.shape(0));
+              py::array_t<double, py::array::f_style> out({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(n)});
+              if (n == 0) return out;
+              const double* src = a.data();
+              double* dst = out.mutable_data();
+              constexpr size_t kStripe = 64;
+              const size_t nstripes = (n + kStripe - 1) / kStripe;
+              psi::isapol::detail::parallel_work(nstripes, 2, [&](size_t s) {
+                  const size_t j0 = s * kStripe, j1 = std::min(n, j0 + kStripe);
+                  if (lower_only) {
+                      for (size_t j = j0; j < j1; ++j) {
+                          const size_t len = n - j;
+                          std::memcpy(dst + j * n + j, src + j * n + j, len * sizeof(double));
+                          dst[j * n + j] += shift;
+                      }
+                  } else {
+                      std::memcpy(dst + j0 * n, src + j0 * n, (j1 - j0) * n * sizeof(double));
+                      for (size_t j = j0; j < j1; ++j) dst[j * n + j] += shift;
+                  }
+              });
+              return out;
+          },
+          "a"_a, "shift"_a, "lower_only"_a = false);
+    m.def("_isa_mkl_check_symmetrize",
+          [](py::array& a_in, bool symmetrize) -> py::tuple {
+              if (a_in.ndim() != 2 || !a_in.dtype().is(py::dtype::of<double>()) || a_in.shape(0) != a_in.shape(1))
+                  throw py::value_error("check_symmetrize requires square 2D float64 array");
+              const bool c_ord = (a_in.flags() & py::array::c_style) != 0;
+              const bool f_ord = (a_in.flags() & py::array::f_style) != 0;
+              if ((!c_ord && !f_ord) || (symmetrize && !a_in.writeable()))
+                  throw py::value_error("check_symmetrize requires contiguous (and writeable if symmetrize) float64 array");
+              const size_t n = static_cast<size_t>(a_in.shape(0));
+              if (n == 0) return py::make_tuple(true, 0.0, 0.0);
+              double* data = static_cast<double*>(a_in.mutable_data());
+              constexpr size_t kBlk = 64;
+              const size_t nb = (n + kBlk - 1) / kBlk;
+              // Upper-triangle pairs of tile indices (bi <= bj) cover the full matrix disjointly.
+              std::vector<std::pair<size_t, size_t>> tiles;
+              tiles.reserve(nb * (nb + 1) / 2);
+              for (size_t bi = 0; bi < nb; ++bi)
+                  for (size_t bj = bi; bj < nb; ++bj) tiles.emplace_back(bi, bj);
+              const size_t nt = tiles.size();
+              std::vector<unsigned char> ok(nt, 1);
+              std::vector<double> asym(nt, 0.0), scale(nt, 0.0);
+              const double dmax = std::numeric_limits<double>::max();
+              psi::isapol::detail::parallel_work(nt, 4, [&](size_t t) {
+                  const size_t i0 = tiles[t].first * kBlk, i1 = std::min(n, i0 + kBlk);
+                  const size_t j0 = tiles[t].second * kBlk, j1 = std::min(n, j0 + kBlk);
+                  unsigned bad = 0;
+                  double la = 0.0, ls = 0.0;
+                  if (i0 == j0) {
+                      for (size_t i = i0; i < i1; ++i) {
+                          const double d = data[i * n + i];
+                          const double ad = std::abs(d);
+                          bad |= !(ad <= dmax);
+                          if (ad > ls) ls = ad;
+                          for (size_t j = i + 1; j < j1; ++j) {
+                              double& u = data[i * n + j];
+                              double& v = data[j * n + i];
+                              const double au = std::abs(u), av = std::abs(v);
+                              bad |= !(au <= dmax) | !(av <= dmax);
+                              if (au > ls) ls = au;
+                              if (av > ls) ls = av;
+                              const double diff = std::abs(u - v);
+                              if (diff > la) la = diff;
+                              if (symmetrize) {
+                                  const double avg = 0.5 * (u + v);
+                                  u = avg;
+                                  v = avg;
+                              }
+                          }
+                      }
+                  } else {
+                      const size_t ni = i1 - i0, nj = j1 - j0;
+                      double tbuf[kBlk][kBlk];
+                      // Contiguous read of lower tile (j0..j1, i0..i1) into L1 buffer.
+                      for (size_t jj = 0; jj < nj; ++jj) {
+                          const double* row_j = data + (j0 + jj) * n + i0;
+                          for (size_t ii = 0; ii < ni; ++ii) tbuf[ii][jj] = row_j[ii];
+                      }
+                      // Contiguous scan & update of upper tile (i0..i1, j0..j1).
+                      for (size_t ii = 0; ii < ni; ++ii) {
+                          double* row_i = data + (i0 + ii) * n + j0;
+                          double* tb = tbuf[ii];
+                          for (size_t jj = 0; jj < nj; ++jj) {
+                              const double u = row_i[jj], v = tb[jj];
+                              const double au = std::abs(u), av = std::abs(v);
+                              bad |= !(au <= dmax) | !(av <= dmax);
+                              if (au > ls) ls = au;
+                              if (av > ls) ls = av;
+                              const double diff = std::abs(u - v);
+                              if (diff > la) la = diff;
+                              if (symmetrize) {
+                                  const double avg = 0.5 * (u + v);
+                                  row_i[jj] = avg;
+                                  tb[jj] = avg;
+                              }
+                          }
+                      }
+                      // Contiguous write back to lower tile (j0..j1, i0..i1).
+                      if (symmetrize) {
+                          for (size_t jj = 0; jj < nj; ++jj) {
+                              double* row_j = data + (j0 + jj) * n + i0;
+                              for (size_t ii = 0; ii < ni; ++ii) row_j[ii] = tbuf[ii][jj];
+                          }
+                      }
+                  }
+                  ok[t] = (bad == 0);
+                  asym[t] = la;
+                  scale[t] = ls;
+              });
+              bool all_ok = true;
+              double max_asym = 0.0, max_scale = 0.0;
+              for (size_t t = 0; t < nt; ++t) {
+                  if (!ok[t]) all_ok = false;
+                  if (asym[t] > max_asym) max_asym = asym[t];
+                  if (scale[t] > max_scale) max_scale = scale[t];
+              }
+              return py::make_tuple(all_ok, max_asym, max_scale);
+          },
+          "a"_a, "symmetrize"_a = false);
+#else
+    m.attr("_isa_has_mkl") = false;
+#endif
+    py::class_<NativeRestrictedState, std::shared_ptr<NativeRestrictedState>>(m, "NativeRestrictedState")
+        .def(py::init<std::shared_ptr<Wavefunction>, bool, std::size_t>(),
+             "wavefunction"_a, "caller_converged"_a, "max_bytes"_a)
+        .def("orbitals", &NativeRestrictedState::orbitals)
+        .def("energies", &NativeRestrictedState::energies)
+        .def("basis_snapshot", &NativeRestrictedState::basis_snapshot)
+        .def_property_readonly("nbf", &NativeRestrictedState::nbf)
+        .def_property_readonly("nmo", &NativeRestrictedState::nmo)
+        .def_property_readonly("nocc", &NativeRestrictedState::nocc)
+        .def_property_readonly("nvir", &NativeRestrictedState::nvir)
+        .def_property_readonly("nov", &NativeRestrictedState::nov)
+        .def_property_readonly("planned_bytes", &NativeRestrictedState::planned_bytes)
+        .def_property_readonly("ov_order", [](const NativeRestrictedState&) { return "occupied_fast: t=a*nocc+i"; })
+        .def_property_readonly("caller_converged", [](const NativeRestrictedState&) { return true; })
+        .def_property_readonly("convergence_evidence", [](const NativeRestrictedState&) {
+            return "caller declaration only; restricted metadata, density and orthonormality checked";
+        });
+
     py::class_<IsaBondTransfer>(m, "IsaBondTransfer")
         .def_readonly("first", &IsaBondTransfer::first)
         .def_readonly("second", &IsaBondTransfer::second)

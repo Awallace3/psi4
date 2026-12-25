@@ -1,4 +1,5 @@
 list(APPEND sources
+  native_response.cc
   casimir_grid.cc
   explicit_basis.cc
   partitioned_response.cc
@@ -17,6 +18,7 @@ list(APPEND sources
 
 # Keep the heavy Libint2 engine implementation out of the Gaussian-kernel unity TU.
 set_source_files_properties(aux_coulomb.cc orbital_coulomb.cc harmonic_transform.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+set_source_files_properties(native_response.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 psi4_add_module(lib isapol sources)
 
 target_link_libraries(isapol
