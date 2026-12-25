@@ -30,13 +30,12 @@ from .isapol_native_response import native_restricted_state_from_wavefunction
 
 #: Closed finite tiers. Neither larger tier is selected automatically, and
 #: both require ``max_bytes`` no greater than the Psi4 memory setting.
-#: 'extended' accommodates the full independent-site CHNO dimension envelope
-#: (source-policy forecast up to105.125T work); charges are not discounted.
+#: 'extended' covers native monomers of up to 24 atoms; charges are not discounted.
 #: These ceilings are not runtime estimates or permission for a paid QoS.
 RESOURCE_CAPACITIES = {
     'standard': (6_000_000_000_000, 64*1024**3),
     'large': (100_000_000_000_000, 64*1024**3),
-    'extended': (128_000_000_000_000, 64*1024**3),
+    'extended': (1_000_000_000_000_000, 256*1024**3),
 }
 
 

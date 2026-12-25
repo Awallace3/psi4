@@ -193,3 +193,30 @@ def test_tail_fit_policy_reaches_the_controller_and_provenance(helium):
     assert result.trajectory.history[0].tail_fits[0].status == 'skipped_tail_fix_off'
     assert 'tail fit policy always' in native.native_partition(
         helium, r, caller_converged=True, build_multipoles=False).provenance
+
+
+@pytest.mark.long
+@pytest.mark.parametrize('geometry, expected', [
+    pytest.param('''0 1
+C 0.01118463 -0.00660748 3.50332357
+F -2.21578487 1.27522039 3.05112816
+H 1.56981409 1.03188172 2.66066407
+H -0.10593434 -1.87791122 2.66518541
+H 0.29494474 -0.16691713 5.53135886''', [.009, -.229, .073, .073, .074], id='fluoromethane'),
+    pytest.param('''-1 1
+O 2.04389862 1.01199058 2.20065053
+O 1.38215572 2.11136944 -1.94455124
+C 1.04494814 0.78578994 0.03652054
+H -0.34494195 -0.82398512 -0.17958226''', [-.799, -.805, .754, -.158], id='formate'),
+])
+def test_monomer_recipe_charges_match_camcasp(geometry, expected):
+    """Site charges printed by CamCASP 6.3 (ISA set2 shapes, tight convergence)."""
+    from psi4.driver.procrouting.isapol_recipes import native_monomer_recipe
+    mol = psi4.geometry(geometry+'\nunits bohr\nsymmetry c1\nno_com\nno_reorient')
+    psi4.set_options({'basis': 'aug-cc-pvtz', 'reference': 'rks', 'scf_type': 'df',
+                      'e_convergence': 1e-10, 'd_convergence': 1e-10})
+    _, wfn = psi4.energy('pbe0', molecule=mol, return_wfn=True)
+    r = native.native_partition(wfn, native_monomer_recipe(mol, profile='s66-chno-isa-a-v2'),
+                                caller_converged=True, build_multipoles=False)
+    charges = [mol.Z(i) for i in range(mol.natom())]-np.asarray(r.trajectory.history[-1].shape_charges)
+    np.testing.assert_allclose(charges, expected, atol=6e-4)

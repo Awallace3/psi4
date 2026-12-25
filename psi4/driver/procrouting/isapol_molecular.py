@@ -1,5 +1,5 @@
 # Psi4 Developers; SPDX-License-Identifier: LGPL-3.0-only
-"""Explicit experimental CHNO monomer declarations and native execution.
+"""Explicit experimental monomer declarations and native execution.
 
 No SCF is hidden here: the caller supplies a genuinely converged live PBE0
 wavefunction. A separate versioned declaration owns frames and bonds; no
@@ -21,7 +21,8 @@ from .isapol_native import Quadrature
 from .isapol_native_correction import require_scf_seal, validate_correction
 from .isapol_native_propagator import KernelSmoothing
 from .isapol_pfit_stream import packed_design_plan
-from .isapol_recipes import native_monomer_recipe
+from .isapol_recipes import (MONOMER_ATOMS, element_symbol, native_monomer_recipe,
+                             supported_monomer)
 from .isapol_refine import COMPONENT_NAMES, RefinementSite
 
 # v1 stops the published recurrence on the overlap angle; v2 is the same model
@@ -41,8 +42,8 @@ class MolecularDeclaration:
     def __post_init__(self):
         if self.profile not in PROFILES:
             raise ValueError('explicit supported monomer profile required')
-        if not 3 <= len(self.frames) <= 17:
-            raise ValueError('molecular declaration requires3..17 frames')
+        if not MONOMER_ATOMS[0] <= len(self.frames) <= MONOMER_ATOMS[1]:
+            raise ValueError('molecular declaration requires 1 to 24 frames')
         # Use the same proper local-to-global frame validation as the engine.
         frames = tuple(RefinementSite('validation', 'validation', (0., 0., 0.), frame, 2).frame
                        for frame in self.frames)
@@ -76,12 +77,13 @@ def independent_sites(molecule, declaration):
         raise TypeError('explicit MolecularDeclaration required')
     if molecule.natom() != len(declaration.frames):
         raise ValueError('frames and every molecular atom must match')
+    if (not supported_monomer([element_symbol(molecule, i) for i in range(molecule.natom())])
+            or any(molecule.Z(i) <= 0 for i in range(molecule.natom()))):
+        raise ValueError('profile does not cover these atoms')
     counts, sites = {}, []
     xyz = molecule.geometry().np
     for index in range(molecule.natom()):
-        symbol = molecule.symbol(index)
-        if symbol not in ('C', 'H', 'N', 'O') or molecule.Z(index) <= 0:
-            raise ValueError('profile permits real CHNO atoms only')
+        symbol = element_symbol(molecule, index)
         counts[symbol] = counts.get(symbol, 0)+1
         label = f'{symbol}{counts[symbol]}'
         sites.append(RefinementSite(label, label, xyz[index], declaration.frames[index], 2))
