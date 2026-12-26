@@ -63,9 +63,30 @@
 #include <regex>
 #include <tuple>
 #include <memory>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // In molecule.cc
 namespace psi {
+
+namespace {
+/// Calls work(first, count) for consecutive pieces of a long array, on all threads. Short arrays stay serial.
+template <typename Work>
+void for_chunks(size_t size, Work work) {
+    constexpr size_t CHUNK = 65536;
+    bool parallel = size > 4 * CHUNK;
+#ifdef _OPENMP
+    parallel = parallel && !omp_in_parallel();
+#endif
+    if (!parallel) {
+        work(0, size);
+        return;
+    }
+#pragma omp parallel for schedule(static)
+    for (size_t first = 0; first < size; first += CHUNK) work(first, std::min(CHUNK, size - first));
+}
+}  // namespace
 extern int str_to_int(const std::string &s);
 
 extern double str_to_double(const std::string &s);
@@ -335,12 +356,14 @@ void Matrix::copy(const Matrix *cp) {
         alloc();
     }
 
-// When here we are the same size
-#pragma omp parallel for
+    // When here we are the same size
+    if (this == cp) return;
     for (int h = 0; h < nirrep_; ++h) {
-        if (rowspi_[h] != 0 && colspi_[h ^ symmetry_] != 0)
-            memmove(&(matrix_[h][0][0]), &(cp->matrix_[h][0][0]),
-                    rowspi_[h] * (size_t)colspi_[h ^ symmetry_] * sizeof(double));
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        double *out = matrix_[h][0];
+        const double *in = cp->matrix_[h][0];
+        for_chunks(size, [=](size_t first, size_t count) { std::copy_n(in + first, count, out + first); });
     }
 }
 
@@ -1031,14 +1054,11 @@ void Matrix::identity() {
 }
 
 void Matrix::zero() {
-    size_t size;
-
     for (int h = 0; h < nirrep_; ++h) {
-        size = rowspi_[h] * ((size_t)colspi_[h ^ symmetry_]) * sizeof(double);
-
-        if (size) {
-            memset(&(matrix_[h][0][0]), 0, size);
-        }
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        double *out = matrix_[h][0];
+        for_chunks(size, [=](size_t first, size_t count) { std::fill_n(out + first, count, 0.0); });
     }
 }
 
@@ -3548,9 +3568,10 @@ namespace detail {
 /// allocate a block matrix -- analogous to libciomr's block_matrix
 double **matrix(int nrow, int ncol) {
     double **mat = (double **)malloc(sizeof(double *) * nrow);
-    const size_t size = sizeof(double) * nrow * (size_t)ncol;
-    mat[0] = (double *)malloc(size);
-    ::memset((void *)mat[0], 0, size);
+    const size_t size = nrow * (size_t)ncol;
+    mat[0] = (double *)malloc(size * sizeof(double));
+    double *data = mat[0];
+    for_chunks(size, [=](size_t first, size_t count) { std::fill_n(data + first, count, 0.0); });
     for (int r = 1; r < nrow; ++r) mat[r] = mat[r - 1] + ncol;
     return mat;
 }
