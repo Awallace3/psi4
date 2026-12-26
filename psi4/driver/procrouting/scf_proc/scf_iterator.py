@@ -237,8 +237,6 @@ def scf_initialize(self):
 
     # Initialize all integrals and perform the first guess
     if self.attempt_number_ == 1:
-        mints = core.MintsHelper(self.basisset())
-
         _t0 = time.perf_counter()
         if initialize_jk_obj:
             self.initialize_jk(self.memory_jk_, jk=jk)
@@ -254,6 +252,7 @@ def scf_initialize(self):
             # EFP: Add in permanent moment contribution and cache
             core.timer_on("HF: Form Vefp")
             verbose = core.get_option('SCF', "PRINT")
+            mints = core.MintsHelper(self.basisset())
             Vefp = modify_Fock_permanent(self.molecule(), mints, verbose=verbose - 1)
             Vefp = core.Matrix.from_array(Vefp)
             self.H().add(Vefp)

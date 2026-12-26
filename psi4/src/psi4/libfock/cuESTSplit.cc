@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace psi::cuest_split {
@@ -68,7 +69,25 @@ Pairs::~Pairs() {
 }
 
 std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot) {
+    // The cache never extends the lifetime of a pair list.
+    static std::mutex cache_mutex;
+    static std::vector<std::weak_ptr<Pairs>> cache;
+    const auto coordinates = primary->molecule()->geometry();
+    const std::vector<double> geometry(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache.erase(std::remove_if(cache.begin(), cache.end(), [](const auto& entry) { return entry.expired(); }),
+                    cache.end());
+        for (const auto& entry : cache) {
+            const auto pairs = entry.lock();
+            if (pairs && pairs->primary == primary && pairs->slot == slot && pairs->threshold == threshold &&
+                pairs->geometry == geometry)
+                return pairs;
+        }
+    }
     auto pairs = std::make_shared<Pairs>();
+    pairs->threshold = threshold;
+    pairs->geometry = geometry;
     if (slot == 0) cuest_common::ensure_cuest_initialized();
     const auto& ctx = cuest_common::device_context(slot);
     pairs->slot = slot;
@@ -78,25 +97,26 @@ std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double thre
     pairs->primary = primary;
     auto basis = primary->cuest_basis(pairs->slot);
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
-    auto mol = primary->molecule();
-    size_t natom = mol->natom();
+    const uint64_t natom = geometry.size() / 3;
     cuestAOPairListParameters_t pair_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOPAIRLIST_PARAMETERS, reinterpret_cast<void**>(&pair_params)));
 
-    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(pairs->handle, basis, static_cast<uint64_t>(natom),
-                                                    mol->geometry().pointer()[0], threshold, pair_params, &persistent,
+    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(pairs->handle, basis, natom,
+                                                    geometry.data(), threshold, pair_params, &persistent,
                                                     &temporary, nullptr));
 
     pairs->workspace = cuest_common::allocateWorkspace(&persistent);
     cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(&temporary);
 
-    CHECK_CUEST(cuestAOPairListCreate(pairs->handle, basis, static_cast<uint64_t>(natom), mol->geometry().pointer()[0],
+    CHECK_CUEST(cuestAOPairListCreate(pairs->handle, basis, natom, geometry.data(),
                                       threshold, pair_params, pairs->workspace, temporaryPairListWorkspace,
                                       &pairs->list));
 
     cuest_common::freeWorkspace(temporaryPairListWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
 
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache.push_back(pairs);
     return pairs;
 }
 

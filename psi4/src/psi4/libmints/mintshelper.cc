@@ -103,6 +103,7 @@ extern brianInt brianRestrictionType;
 #include <cuest.h>
 #include <cuda_runtime.h>
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTSplit.h"
 extern cuestHandle_t cuest_handle;
 #endif
 
@@ -169,11 +170,6 @@ MintsHelper::MintsHelper(std::shared_ptr<Wavefunction> wavefunction)
 }
 
 MintsHelper::~MintsHelper() {
-#ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
-        cuest_finalize();
-    }
-#endif
 }
 
 void MintsHelper::init_helper(std::shared_ptr<Wavefunction> wavefunction) {
@@ -207,13 +203,6 @@ void MintsHelper::init_helper(std::shared_ptr<BasisSet> basis,
 }
 
 void MintsHelper::common_init() {
-#ifdef USING_cuEST
-    cuest_pair_list_ = nullptr;
-    cuest_pair_list_ws_ptr_ = nullptr;
-    cuest_oeint_plan_ = nullptr;
-    cuest_oeint_plan_ws_ptr_ = nullptr;
-#endif
-
     // Print the molecule.
     if (print_) molecule_->print();
 
@@ -241,12 +230,6 @@ void MintsHelper::common_init() {
 
     // Integral cutoff
     cutoff_ = Process::environment.options.get_double("INTS_TOLERANCE");
-
-#ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
-        cuest_initialize();
-    }
-#endif
 }
 
 std::shared_ptr<PetiteList> MintsHelper::petite_list() const {
@@ -4437,74 +4420,43 @@ std::vector<SharedMatrix> MintsHelper::mo_tei_deriv2(int atom1, int atom2, Share
 }
 
 #ifdef USING_cuEST
-void MintsHelper::cuest_initialize()
-{
-    cuest_common::ensure_cuest_initialized();
+/// One-electron plan and the pair list it was built from
+struct MintsHelper::CuestPlan {
+    std::shared_ptr<cuest_split::Pairs> pairs;
+    cuest_common::WorkspacePtr workspace;
+    cuestOEIntPlan_t plan = nullptr;
+    ~CuestPlan() {
+        cuest_common::ScopedCudaDevice device(pairs ? pairs->device_id : -1, std::nothrow);
+        if (plan) cuestOEIntPlanDestroy(plan);
+    }
+};
 
-    auto mol = basisset_->molecule();
-    size_t natom = mol->natom();
+const MintsHelper::CuestPlan& MintsHelper::cuest_plan() {
+    if (!options_.get_bool("USE_CUEST")) throw PSIEXCEPTION("MintsHelper: the one-electron plan needs USE_CUEST.");
+    // Many helpers never compute one-electron integrals, so only build the plan when it is needed.
+    if (cuest_plan_) return *cuest_plan_;
 
-    cuestWorkspaceDescriptor_t* persistentWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    cuestWorkspaceDescriptor_t* temporaryWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-
-    // AO Pair List
-    cuestAOPairListParameters_t pair_params;
-    CHECK_CUEST(cuestParametersCreate(CUEST_AOPAIRLIST_PARAMETERS, reinterpret_cast<void**>(&pair_params)));
-
-    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(cuest_handle, basisset_->cuest_basis(),
-        static_cast<uint64_t>(natom), mol->geometry().pointer()[0], cutoff_, pair_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
-
-    cuest_pair_list_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
-    cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-    CHECK_CUEST(cuestAOPairListCreate(cuest_handle, basisset_->cuest_basis(),
-        static_cast<uint64_t>(natom), mol->geometry().pointer()[0], cutoff_, pair_params, cuest_pair_list_ws_ptr_, temporaryPairListWorkspace, &cuest_pair_list_));
-
-    cuest_common::freeWorkspace(temporaryPairListWorkspace);
-    cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params);
-
-    // OEInt Plan
-
-    cuestOEIntPlanParameters_t plan_params;
-    CHECK_CUEST(cuestParametersCreate(CUEST_OEINTPLAN_PARAMETERS, reinterpret_cast<void**>(&plan_params)));
-
-    CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, basisset_->cuest_basis(),
-        cuest_pair_list_, plan_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
-
-    cuest_oeint_plan_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
-    cuestWorkspace_t* temporaryPlanWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-    CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, basisset_->cuest_basis(),
-        cuest_pair_list_, plan_params, cuest_oeint_plan_ws_ptr_, temporaryPlanWorkspace, &cuest_oeint_plan_));
-
-    cuest_common::freeWorkspace(temporaryPlanWorkspace);
-    cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, plan_params);
-
-    free(persistentWorkspaceDescriptor);
-    free(temporaryWorkspaceDescriptor);
+    auto built = std::make_shared<CuestPlan>();
+    built->pairs = cuest_split::make_pairs(basisset_, cutoff_);
+    cuestOEIntPlanParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_OEINTPLAN_PARAMETERS, reinterpret_cast<void**>(&params)));
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, basisset_->cuest_basis(), built->pairs->list, params,
+                                                   &persistent, &temporary, nullptr));
+    built->workspace = cuest_common::allocateWorkspaceSafe(persistent);
+    const auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
+    CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, basisset_->cuest_basis(), built->pairs->list, params,
+                                     built->workspace.get(), scratch.get(), &built->plan));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, params));
+    cuest_plan_ = built;
+    return *cuest_plan_;
 }
 
-void MintsHelper::cuest_finalize()
-{
-    if (cuest_pair_list_ != nullptr) {
-        cuestAOPairListDestroy(cuest_pair_list_);
-        cuest_pair_list_ = nullptr;
-    }
-    if (cuest_oeint_plan_ != nullptr) {
-        cuestOEIntPlanDestroy(cuest_oeint_plan_);
-        cuest_oeint_plan_ = nullptr;
-    }
-    if (cuest_pair_list_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_pair_list_ws_ptr_);
-        cuest_pair_list_ws_ptr_ = nullptr;
-    }
-    if (cuest_oeint_plan_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_oeint_plan_ws_ptr_);
-        cuest_oeint_plan_ws_ptr_ = nullptr;
-    }
-}
+cuestAOPairList_t MintsHelper::cuest_pair_list() { return cuest_plan().pairs->list; }
+cuestOEIntPlan_t MintsHelper::cuest_oeint_plan() { return cuest_plan().plan; }
 
 void MintsHelper::form_S_cuest(SharedMatrix hostS) {
+    const auto plan = cuest_oeint_plan();
     double* d_overlap_matrix = NULL;
     cudaMalloc((void**) &d_overlap_matrix, basisset_->nbf() * basisset_->nbf() * sizeof(double));
 
@@ -4516,7 +4468,7 @@ void MintsHelper::form_S_cuest(SharedMatrix hostS) {
     cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
     CHECK_CUEST(cuestOverlapComputeWorkspaceQuery(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         overlap_compute_parameters,
         &temporary_workspace_descriptor, 
         d_overlap_matrix));
@@ -4525,7 +4477,7 @@ void MintsHelper::form_S_cuest(SharedMatrix hostS) {
 
     CHECK_CUEST(cuestOverlapCompute(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         overlap_compute_parameters,
         temporary_workspace, 
         d_overlap_matrix));
@@ -4541,6 +4493,7 @@ void MintsHelper::form_S_cuest(SharedMatrix hostS) {
 }
 
 void MintsHelper::form_T_cuest(SharedMatrix hostT) {
+    const auto plan = cuest_oeint_plan();
     double* d_kinetic_matrix = NULL;
     cudaMalloc((void**) &d_kinetic_matrix, basisset_->nbf() * basisset_->nbf() * sizeof(double));
 
@@ -4552,7 +4505,7 @@ void MintsHelper::form_T_cuest(SharedMatrix hostT) {
     cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
     CHECK_CUEST(cuestKineticComputeWorkspaceQuery(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         kinetic_compute_parameters,
         &temporary_workspace_descriptor, 
         d_kinetic_matrix));
@@ -4561,7 +4514,7 @@ void MintsHelper::form_T_cuest(SharedMatrix hostT) {
 
     CHECK_CUEST(cuestKineticCompute(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         kinetic_compute_parameters,
         temporary_workspace, 
         d_kinetic_matrix));
@@ -4587,12 +4540,12 @@ void MintsHelper::form_V_cuest(SharedMatrix hostV) {
 
 void MintsHelper::form_V_cuest_charges(SharedMatrix hostV,
                                        const std::vector<std::tuple<double, double, double, double>>& charges) {
-    if (cuest_oeint_plan_ == nullptr) throw PSIEXCEPTION("MintsHelper::form_V_cuest_charges: USE_CUEST is off");
     size_t natom = charges.size();
     if (natom == 0) {
         hostV->zero();
         return;
     }
+    const auto plan = cuest_oeint_plan();
     std::vector<double> Zs(natom), xyz(3 * natom);
     for (size_t i = 0; i < natom; i++) {
         const auto& [Q, x, y, z] = charges[i];
@@ -4621,7 +4574,7 @@ void MintsHelper::form_V_cuest_charges(SharedMatrix hostV,
     cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
     CHECK_CUEST(cuestPotentialComputeWorkspaceQuery(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         potential_compute_parameters,
         &temporary_workspace_descriptor, 
         natom,
@@ -4633,7 +4586,7 @@ void MintsHelper::form_V_cuest_charges(SharedMatrix hostV,
 
     CHECK_CUEST(cuestPotentialCompute(
         cuest_handle, 
-        cuest_oeint_plan_, 
+        plan, 
         potential_compute_parameters,
         temporary_workspace, 
         natom,

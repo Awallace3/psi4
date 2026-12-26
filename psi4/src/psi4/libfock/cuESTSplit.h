@@ -12,15 +12,18 @@ struct Exchange {
     double alpha, beta, omega;
 };
 
-// Shared by all integral plans of one JK initialization, never process-global.
+// Shared by all integral plans over the same basis, geometry, threshold and device.
 struct Pairs {
     int slot = 0, device_id = -1;
     cuestHandle_t handle = nullptr;
     std::shared_ptr<BasisSet> primary;
+    double threshold = 0.0;
+    std::vector<double> geometry;
     cuestAOPairList_t list = nullptr;
     cuestWorkspace_t* workspace = nullptr;
     ~Pairs();
 };
+// Returns the existing pair list if any integral plan still uses it.
 std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot = 0);
 
 // Both operands and the caller-provided scratch live on the device.
