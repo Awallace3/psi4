@@ -97,7 +97,7 @@ def main():
     src = Path(base)
     frame, env, backend = src.name, "mm", "gpu"
     if case == "cluster":
-        assert method == "hf" and not (src/"field.json").exists()
+        assert method == "pbe0" and not (src/"field.json").exists()
         env = "iso"
     out = Path(dest)
     out.mkdir()

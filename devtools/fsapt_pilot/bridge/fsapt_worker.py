@@ -16,7 +16,7 @@ from qcengine.programs.model import ProgramHarness
 from water import PROGRAM, METHOD, BASIS, settings
 
 DRIVER = Path(__file__).resolve().parents[1] / "run.py"
-CLUSTER_TAG = "amw_j8_qm_cluster_d2b_v1"
+CLUSTER_TAG = "amw_j8_qm_cluster_pbe0_d2b_v1"
 
 
 def unpack(inp, src):
@@ -30,7 +30,7 @@ def unpack(inp, src):
     # are metadata, not routing constraints for this QCEngine program.
     # Keep the archived specification unchanged. Only the entry-level B
     # potential is omitted. A separate compute tag selects the isolated path.
-    expected = settings("hf" if isolated else fn)
+    expected = settings("pbe0" if isolated else fn)
     if not (fn in ("hf","pbe0") and kw == expected and inp.model.method == METHOD
             and inp.model.basis == BASIS and inp.driver.value == "energy"):
         raise InputError("The task does not match the pinned cached DF specification")

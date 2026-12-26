@@ -30,7 +30,7 @@ if [[ $role != manager ]]; then
     scontrol show job "$SLURM_JOB_ID" -o > "$FSAPT_LOG_DIR/job.txt"
     if [[ $role == cluster ]]; then
         grep -q 'QOS=inferno ' "$FSAPT_LOG_DIR/job.txt"
-        export FSAPT_GATE=amw_j8_qm_cluster_d2b_v1
+        export FSAPT_GATE=amw_j8_qm_cluster_pbe0_d2b_v1
     else
         grep -q 'QOS=embers ' "$FSAPT_LOG_DIR/job.txt"
     fi

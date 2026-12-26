@@ -43,11 +43,12 @@ def test_transport(tmp_path, monkeypatch):
         worker.unpack(inp.copy(update={"keywords":dict(inp.keywords,cuest_df_integral_direct=True)}),tmp_path/"bad")
     with monkeypatch.context() as ctx:
         ctx.setenv("FSAPT_GATE",worker.CLUSTER_TAG)
-        kw = dict(water.settings("hf"),groups=water.GROUPS,basis_assignment=water.ASSIGNMENT)
-        assert worker.unpack(inp.copy(update={"keywords":kw}),tmp_path/"iso")=="hf"
+        kw = dict(water.settings("pbe0"),groups=water.GROUPS,basis_assignment=water.ASSIGNMENT)
+        assert worker.unpack(inp.copy(update={"keywords":kw}),tmp_path/"iso")=="pbe0"
         assert not (tmp_path/"iso/field.json").exists()
         for extra in (inp.keywords, dict(kw, function_kwargs=inp.keywords["function_kwargs"]),
-                      dict(kw, cuest_df_integral_direct=True), dict(kw,sapt_dft_functional="pbe0")):
+                      dict(kw, cuest_df_integral_direct=True), dict(kw,sapt_dft_functional="hf"),
+                      dict(kw, sapt_dft_grac_compute="none")):
             with pytest.raises(worker.InputError):
                 worker.unpack(inp.copy(update={"keywords":extra}),tmp_path/"unexpected")
     with monkeypatch.context() as ctx:

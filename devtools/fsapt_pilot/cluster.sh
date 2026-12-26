@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=j8-iso
+#SBATCH --job-name=j8-iso-pbe0
 #SBATCH --partition=gpu-h200
 #SBATCH --qos=inferno
 #SBATCH --nodes=1
