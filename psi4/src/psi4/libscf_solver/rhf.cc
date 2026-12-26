@@ -121,6 +121,7 @@ void RHF::common_init() {
     same_a_b_orbs_ = true;
 
     subclass_init();
+    prepare_cuest();
 }
 
 void RHF::finalize() {

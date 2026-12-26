@@ -130,6 +130,7 @@ void UHF::common_init() {
     same_a_b_orbs_ = false;
 
     subclass_init();
+    prepare_cuest();
 }
 
 void UHF::finalize() {

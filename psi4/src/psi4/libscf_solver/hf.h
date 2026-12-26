@@ -70,6 +70,8 @@ class HF : public Wavefunction {
     /// Device copy of X
     std::vector<double *> d_X_;
 #endif
+    /// Pair lists made for the J/K builder while the driver sets up the other basis sets
+    std::shared_ptr<void> cuest_pairs_;
 
     /// List of external potentials to add to Fock matrix and updated at every iteration
     /// e.g. PCM potential
@@ -227,6 +229,9 @@ class HF : public Wavefunction {
 
     /** Transformation, diagonalization, and backtransform of Fock matrix */
     virtual void diagonalize_F(const SharedMatrix& F, SharedMatrix& C, std::shared_ptr<Vector>& eps);
+
+    /// Start building the cuEST pair lists of a large basis set in the background
+    void prepare_cuest();
 
     /// D = C_occ C_occ^T for one spin, on the GPU if cuEST is active and the basis is large
     void form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D);

@@ -50,6 +50,8 @@
 #include <algorithm>
 #include <mutex>
 #include <deque>
+#include <functional>
+#include <future>
 #include <charconv>
 #include <cstring>
 #include "psi4/liboptions/liboptions.h"
@@ -115,6 +117,17 @@ struct Staging {
 namespace {
 
 std::mutex g_cuest_runtime_mutex;
+std::mutex ahead_mutex;
+std::vector<std::shared_future<void>> ahead;
+thread_local bool is_ahead = false;
+
+void wait_ahead() {
+    if (is_ahead) return;
+    std::lock_guard<std::mutex> lock(ahead_mutex);
+    // A failed task only means that its result has to be made again.
+    for (const auto& task : ahead) task.wait();
+    ahead.clear();
+}
 
 /// Host copy with all threads
 void parallel_copy(const double* from, size_t elements, double* to) {
@@ -312,6 +325,7 @@ void initialize_context(DeviceContext& ctx) {
 
 namespace psi::cuest_common {
 int ensure_cuest_multigpu_initialized(int requested) {
+    wait_ahead();
     if (requested < 0) throw PSIEXCEPTION("CUEST_NUM_GPUS must be nonnegative");
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     if (devices.empty()) discover_devices();
@@ -411,7 +425,17 @@ int num_devices() {
     return contexts.size();
 }
 
+void run_ahead(int count, std::function<void(int slot)> task) {
+    wait_ahead();
+    std::lock_guard<std::mutex> lock(ahead_mutex);
+    for (int slot = 0; slot < count; ++slot)
+        ahead.push_back(std::async(std::launch::async, [slot, task] {
+            is_ahead = true;
+            task(slot);
+        }).share());
+}
 const DeviceContext& device_context(int slot) {
+    wait_ahead();
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     return contexts.at(slot);
 }
@@ -428,6 +452,7 @@ void configure_math_mode(bool mixed_precision) {
 
 namespace psi::cuest_runtime {
 void shutdown() {
+    wait_ahead();
     std::lock_guard<std::mutex> lock(g_cuest_runtime_mutex);
     for (auto& ctx : contexts) {
         cuest_common::ScopedCudaDevice device(ctx.device_id, std::nothrow);

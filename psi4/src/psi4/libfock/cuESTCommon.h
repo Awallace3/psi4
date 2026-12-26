@@ -45,6 +45,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <functional>
 #include <future>
 #include <sstream>
 #include <vector>
@@ -73,6 +74,8 @@ int ensure_cuest_multigpu_initialized(int requested_gpus);
 int num_devices();
 int slots_on_device(int active);
 const DeviceContext& device_context(int slot);
+/// Start a task for each device on threads of its own. Any other thread that asks for a device waits for them.
+void run_ahead(int count, std::function<void(int slot)> task);
 int active_device_count(const Options& options);
 void configure_math_mode(bool mixed_precision);
 

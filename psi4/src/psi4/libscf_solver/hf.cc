@@ -77,6 +77,7 @@
 #ifdef USING_cuEST
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libfock/cuESTDFBuffers.h"
+#include "psi4/libfock/cuESTSplit.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cusolverDn.h>
@@ -424,6 +425,7 @@ void HF::finalize() {
 
     // Sphalf_.reset();
     X_.reset();
+    cuest_pairs_.reset();
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         for (auto d_X : d_X_) {
@@ -1494,6 +1496,21 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
 
     // Form C = XC'
     Cm->gemm(false, false, 1.0, X_, diag_C_temp, 0.0);
+}
+
+void HF::prepare_cuest() {
+#ifdef USING_cuEST
+    constexpr int MIN_FUNCTIONS = 512;
+    const auto type = options_.get_str("SCF_TYPE");
+    if (!options_.get_bool("USE_CUEST") || basisset_->nbf() < MIN_FUNCTIONS ||
+        (type.find("DF") == std::string::npos && type.find("GRIDK") == std::string::npos))
+        return;
+    const int count = cuest_common::active_device_count(options_);
+    auto pairs = std::make_shared<std::vector<std::shared_ptr<cuest_split::Pairs>>>(count);
+    cuest_pairs_ = pairs;
+    cuest_common::run_ahead(count, [pairs, basis = basisset_, threshold = options_.get_double("INTS_TOLERANCE")](
+                                       int slot) { (*pairs)[slot] = cuest_split::make_pairs(basis, threshold, slot); });
+#endif
 }
 
 void HF::form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D) {
