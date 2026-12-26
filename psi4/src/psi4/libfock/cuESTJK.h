@@ -72,6 +72,8 @@ class PSI_API cuESTJK : public JK {
     void initialize_df_occupied(int count);
     std::shared_ptr<cuest_split::DFPlan> make_df_plan(std::shared_ptr<cuest_split::Pairs> pairs) const;
     void compute_df_occupied();
+    /// J and K from one full DF plan on one device
+    void compute_df_one_device();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
     cuestDFNonsymmetricExchangeComputeParameters_t cuest_nonsymmetric_exchange_compute_params_ = nullptr;
     bool gridk_ = false, directj_ = false;

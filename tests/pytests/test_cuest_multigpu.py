@@ -276,6 +276,30 @@ def test_fixed_xc(slots, method, unrestricted):
             check(label, got, want, 1.e-11)
 
 
+@pytest.mark.parametrize("method", ["svwn", "pbe", "b3lyp", "r2scan"])
+def test_restricted_xc_matches_unrestricted(slots, method):
+    """The restricted potential has its own code on one device too. The unrestricted code is independent of it."""
+    basis, _ = bases(psi4.geometry(WATER))
+    c = np.random.default_rng(29).normal(size=(basis.nbf(), 5)) / np.sqrt(basis.nbf())
+    select(1, 1)
+    out = {}
+    for kind, spins in (("RV", 1), ("UV", 2)):
+        func, _ = psi4.driver.dft.build_superfunctional(method, spins == 1)
+        v = core.VBase.build(basis, func, kind)
+        v.initialize()
+        try:
+            potentials = [core.Matrix(basis.nbf(), basis.nbf()) for _ in range(spins)]
+            v.set_D([core.Matrix.from_array(c @ c.T)] * spins)
+            v.set_Cocc([core.Matrix.from_array(c)] * spins)
+            v.compute_V(potentials)
+            out[kind] = v.quadrature_values()["FUNCTIONAL"], potentials[0].np.copy()
+        finally:
+            v.finalize()
+    assert abs(out["RV"][0]) > 0.1
+    check("FUNCTIONAL", out["RV"][0], out["UV"][0], 1.e-10)
+    check("Va", out["RV"][1], out["UV"][1], 1.e-10)
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_fixed_mo(slots, direct):
     basis, aux = bases(psi4.geometry(WATER))

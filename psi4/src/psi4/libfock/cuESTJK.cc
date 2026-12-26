@@ -49,6 +49,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -324,6 +325,21 @@ void cuESTJK::compute_JK() {
         compute_df_occupied();
         return;
     }
+    if (!host_task_) {
+        compute_df_one_device();
+        return;
+    }
+    // The host evaluates the functional on this thread, which keeps a single OpenMP team, while a worker
+    // drives the device.
+    auto device_work = std::async(std::launch::async, [this] {
+        cuest_common::ScopedCudaDevice device(cuest_common::device_context(0).device_id);
+        compute_df_one_device();
+    });
+    run_host_task();
+    device_work.get();
+}
+
+void cuESTJK::compute_df_one_device() {
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  

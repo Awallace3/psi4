@@ -286,6 +286,7 @@ struct VBase::CuestShard {
     int device;
     std::shared_ptr<DFTGrid> grid;
     cuest_common::WorkspacePtr workspace, coefficients;
+    // A shard without a workspace borrows the full-grid plan of its VBase.
     cuestXCIntPlan_t plan{};
     // The integration grid is immutable for the lifetime of this plan.
     // Density and weighted potential use the same storage in successive phases.
@@ -339,7 +340,7 @@ struct VBase::CuestShard {
     ~CuestShard() {
         cuest_common::ScopedCudaDevice guard(device, std::nothrow);
         rks.reset();
-        if (plan) cuestXCIntPlanDestroy(plan);
+        if (plan && workspace) cuestXCIntPlanDestroy(plan);
         workspace.reset();
         coefficients.reset();
     }
@@ -347,7 +348,7 @@ struct VBase::CuestShard {
 
 template<class Evaluate>
 void VBase::compute_cuest_tiles(CuestMatrices& ret, Evaluate evaluate) {
-    if (cuest_shards_.empty()) {
+    if (cuest_shards_.size() < 2) {
         evaluate(CuestTile{0, num_threads_, cuest_handle, grid_->cuest_grid(), cuest_xcint_plan_, d_Coccs_AO_},
                  ret, quad_values_);
         return;
@@ -559,7 +560,14 @@ void VBase::initialize() {
             temporary_workspace.reset();
         }
         cuest_common::configure_math_mode(options_.get_bool("CUEST_MIXED_PRECISION"));
-        if (shards == 1) return;
+        if (shards == 1) {
+            // One device holds the whole grid and shares the plan that gradients use.
+            auto shard = std::make_shared<CuestShard>(cuest_common::device_context(0).device_id);
+            shard->grid = grid_;
+            shard->plan = cuest_xcint_plan_;
+            cuest_shards_.push_back(std::move(shard));
+            return;
+        }
         for (int slot = 0; slot < shards; ++slot) {
             auto shard = std::make_shared<CuestShard>(cuest_common::device_context(slot).device_id);
             shard->grid = std::make_shared<DFTGrid>(primary_->molecule(), primary_, options_, true, slot, shards);
@@ -1842,7 +1850,7 @@ void RV::cuest_rks_potential(SharedMatrix& out) {
         dst[i] = sum;
     }
     if (AO2USO_) out->apply_symmetry(ao, AO2USO_);
-    cuest_common::last_parallel_slots = count;
+    if (count > 1) cuest_common::last_parallel_slots = count;
 }
 
 bool RV::start_V() {

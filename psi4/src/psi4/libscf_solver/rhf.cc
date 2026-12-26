@@ -177,7 +177,7 @@ void RHF::form_V() {
     Vb_ = Va_;
 }
 void RHF::form_G() {
-    // With several GPUs, the host evaluates the functional while the GPUs build J and K.
+    // With cuEST, the host evaluates the functional while the GPUs build J and K.
     bool split_V = false;
     if (functional_->needs_xc()) {
         potential_->set_D({Da_});
