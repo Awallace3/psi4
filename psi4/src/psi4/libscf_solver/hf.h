@@ -228,6 +228,9 @@ class HF : public Wavefunction {
     /** Transformation, diagonalization, and backtransform of Fock matrix */
     virtual void diagonalize_F(const SharedMatrix& F, SharedMatrix& C, std::shared_ptr<Vector>& eps);
 
+    /// D = C_occ C_occ^T for one spin, on the GPU if cuEST is active and the basis is large
+    void form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D);
+
     /** Form Fia (for DIIS) **/
     virtual SharedMatrix form_Fia(SharedMatrix Fso, SharedMatrix Cso, const Dimension& noccpi);
 

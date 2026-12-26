@@ -176,11 +176,14 @@ void RHF::form_V() {
     Vb_ = Va_;
 }
 void RHF::form_G() {
+    // With several GPUs, the host evaluates the functional while the GPUs build J and K.
+    bool split_V = false;
     if (functional_->needs_xc()) {
-        form_V();
-        G_->copy(Va_);
-    } else {
-        G_->zero();
+        potential_->set_D({Da_});
+        potential_->set_Cocc({Ca_subset("AO", "OCC")});
+        split_V = potential_->start_V();
+        if (!split_V) potential_->compute_V({Va_});
+        Vb_ = Va_;
     }
     /// Push the C matrix on
     std::vector<SharedMatrix>& C = jk_->C_left();
@@ -189,6 +192,13 @@ void RHF::form_G() {
 
     // Run the JK object
     jk_->compute();
+
+    if (functional_->needs_xc()) {
+        if (split_V) potential_->finish_V({Va_});
+        G_->copy(Va_);
+    } else {
+        G_->zero();
+    }
 
     // Pull the J and K matrices off
     const std::vector<SharedMatrix>& J = jk_->J();
@@ -275,20 +285,7 @@ void RHF::diagonalize_orbitals(double shift) {
 }
 
 void RHF::form_D() {
-    Da_->zero();
-
-    for (int h = 0; h < nirrep_; ++h) {
-        int nso = nsopi_[h];
-        int nmo = nmopi_[h];
-        int na = nalphapi_[h];
-
-        if (nso == 0 || nmo == 0) continue;
-
-        auto Ca = Ca_->pointer(h);
-        auto D = Da_->pointer(h);
-
-        C_DGEMM('N', 'T', nso, nso, na, 1.0, Ca[0], nmo, Ca[0], nmo, 0.0, D[0], nso);
-    }
+    form_density(Ca_, nalphapi_, Da_);
 
     if (debug_) {
         outfile->Printf("in RHF::form_D:\n");
@@ -307,9 +304,10 @@ double RHF::compute_initial_E() {
 }
 
 double RHF::compute_E() {
-    double one_electron_E = 2.0 * Da_->vector_dot(H_);
-    double kinetic_E = 2.0 * Da_->vector_dot(T_);
-    double coulomb_E = 2.0 * Da_->vector_dot(J_);
+    const auto dots = Da_->vector_dots({H_, T_, J_, K_});
+    double one_electron_E = 2.0 * dots[0];
+    double kinetic_E = 2.0 * dots[1];
+    double coulomb_E = 2.0 * dots[2];
 
     double XC_E = 0.0;
     double VV10_E = 0.0;
@@ -346,7 +344,7 @@ double RHF::compute_E() {
     }
 
     if (functional_->is_x_hybrid() || (prescaled_K && functional_->is_x_lrc())) {
-        exchange_E -= alpha * Da_->vector_dot(K_);
+        exchange_E -= alpha * dots[3];
     }
     if (functional_->is_x_lrc() && !prescaled_K) {
         if (jk_->get_do_wK() && jk_->get_wcombine()) {
@@ -355,8 +353,6 @@ double RHF::compute_E() {
             exchange_E -= beta * Da_->vector_dot(wK_);
         }
     }
-
-    double two_electron_E = Da_->vector_dot(Fa_) - 0.5 * one_electron_E;
 
     energies_["Nuclear"] = nuclearrep_;
     energies_["Kinetic"] = kinetic_E;

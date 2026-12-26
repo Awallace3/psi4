@@ -320,25 +320,8 @@ void UHF::diagonalize_orbitals(double shift) {
 }
 
 void UHF::form_D() {
-    Da_->zero();
-    Db_->zero();
-
-    for (int h = 0; h < nirrep_; ++h) {
-        int nso = nsopi_[h];
-        int nmo = nmopi_[h];
-        int na = nalphapi_[h];
-        int nb = nbetapi_[h];
-
-        if (nso == 0 || nmo == 0) continue;
-
-        double** Ca = Ca_->pointer(h);
-        double** Cb = Cb_->pointer(h);
-        double** Da = Da_->pointer(h);
-        double** Db = Db_->pointer(h);
-
-        C_DGEMM('N', 'T', nso, nso, na, 1.0, Ca[0], nmo, Ca[0], nmo, 0.0, Da[0], nso);
-        C_DGEMM('N', 'T', nso, nso, nb, 1.0, Cb[0], nmo, Cb[0], nmo, 0.0, Db[0], nso);
-    }
+    form_density(Ca_, nalphapi_, Da_);
+    form_density(Cb_, nbetapi_, Db_);
 
     if (debug_) {
         outfile->Printf("in UHF::form_D:\n");
@@ -361,12 +344,11 @@ double UHF::compute_initial_E() {
 
 double UHF::compute_E() {
     // E_DFT = 2.0 D*H + D*J - \alpha D*K + E_xc
-    double kinetic_E = Da_->vector_dot(T_);
-    kinetic_E += Db_->vector_dot(T_);
-    double one_electron_E = Da_->vector_dot(H_);
-    one_electron_E += Db_->vector_dot(H_);
-    double coulomb_E = Da_->vector_dot(J_);
-    coulomb_E += Db_->vector_dot(J_);
+    const auto dots_a = Da_->vector_dots({T_, H_, J_, Ka_});
+    const auto dots_b = Db_->vector_dots({T_, H_, J_, Kb_});
+    double kinetic_E = dots_a[0] + dots_b[0];
+    double one_electron_E = dots_a[1] + dots_b[1];
+    double coulomb_E = dots_a[2] + dots_b[2];
 
     double XC_E = 0.0;
     double VV10_E = 0.0;
@@ -402,8 +384,7 @@ double UHF::compute_E() {
 
     double exchange_E = 0.0;
     if (functional_->is_x_hybrid() || (prescaled_K && functional_->is_x_lrc())) {
-        exchange_E -= alpha * Da_->vector_dot(Ka_);
-        exchange_E -= alpha * Db_->vector_dot(Kb_);
+        exchange_E -= alpha * (dots_a[3] + dots_b[3]);
     }
     if (functional_->is_x_lrc() && !prescaled_K) {
         if (jk_->get_do_wK() && jk_->get_wcombine()) {

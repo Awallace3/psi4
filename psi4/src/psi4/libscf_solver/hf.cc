@@ -1438,8 +1438,7 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
             const double* x = d_X_[h];
 
             // F' = X' F X
-            CHECK_CUDA(cudaMemcpyAsync(fock.data(), Fm->get_pointer(h), size_t(nso) * nso * sizeof(double),
-                                       cudaMemcpyHostToDevice, ctx.stream));
+            cuest_common::upload(ctx, fock.data(), Fm->get_pointer(h), size_t(nso) * nso);
             CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, nso, nmo, nso, &one, fock.data(), nso, x,
                                      nmo, &zero, half.data(), nso));
             CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_N, nmo, nmo, nso, &one, x, nmo, half.data(),
@@ -1479,9 +1478,7 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
             // C = X C'
             CHECK_CUBLAS(cublasDgemm(ctx.cublas, vectors, CUBLAS_OP_N, nmo, nso, nmo, &one, fock.data(), nmo, x, nmo,
                                      &zero, half.data(), nmo));
-            CHECK_CUDA(cudaMemcpyAsync(Cm->get_pointer(h), half.data(), size_t(nso) * nmo * sizeof(double),
-                                       cudaMemcpyDeviceToHost, ctx.stream));
-            CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+            cuest_common::download(ctx, Cm->get_pointer(h), half.data(), size_t(nso) * nmo);
         }
 
         return;
@@ -1497,6 +1494,35 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
 
     // Form C = XC'
     Cm->gemm(false, false, 1.0, X_, diag_C_temp, 0.0);
+}
+
+void HF::form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D) {
+#ifdef USING_cuEST
+    // Moving small matrices takes longer than multiplying them on the host.
+    constexpr int DEVICE_MIN = 512;
+    if (options_.get_bool("USE_CUEST") && nirrep_ == 1 && nsopi_[0] >= DEVICE_MIN && nocc[0] > 0) {
+        cuest_common::ensure_cuest_initialized();
+        const auto& ctx = cuest_common::device_context(0);
+        const int nso = nsopi_[0], nmo = nmopi_[0];
+        const double one = 1.0, zero = 0.0;
+        cuest_split::DeviceBuffer c, d;
+        c.reserve(size_t(nso) * nmo, ctx.device_id);
+        d.reserve(size_t(nso) * nso, ctx.device_id);
+        cuest_common::upload(ctx, c.data(), C->get_pointer(), size_t(nso) * nmo);
+        // The rows of C are the columns that cuBLAS sees, so the occupied orbitals are its first rows.
+        CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, nso, nso, nocc[0], &one, c.data(), nmo, c.data(),
+                                 nmo, &zero, d.data(), nso));
+        cuest_common::download(ctx, D->get_pointer(), d.data(), size_t(nso) * nso);
+        return;
+    }
+#endif
+    D->zero();
+    for (int h = 0; h < nirrep_; ++h) {
+        const int nso = nsopi_[h], nmo = nmopi_[h];
+        if (nso == 0 || nmo == 0) continue;
+        double** Cp = C->pointer(h);
+        C_DGEMM('N', 'T', nso, nso, nocc[h], 1.0, Cp[0], nmo, Cp[0], nmo, 0.0, D->pointer(h)[0], nso);
+    }
 }
 
 void HF::reset_occupation() {

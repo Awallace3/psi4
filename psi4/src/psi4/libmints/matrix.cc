@@ -1749,6 +1749,36 @@ double Matrix::vector_dot(const Matrix *const rhs) {
 
 double Matrix::vector_dot(const SharedMatrix &rhs) { return vector_dot(rhs.get()); }
 
+std::vector<double> Matrix::vector_dots(const std::vector<SharedMatrix> &rhs) const {
+    // Partial sums are added in a fixed order, so the result does not depend on the thread schedule.
+    constexpr size_t CHUNK = 4096;
+    std::vector<double> sums(rhs.size(), 0.0);
+    for (const auto &other : rhs)
+        if (other->rowspi() != rowspi_ || other->colspi() != colspi_ || other->symmetry() != symmetry_)
+            throw PSIEXCEPTION("Matrix::vector_dots: Dimensions do not match!");
+    for (int h = 0; h < nirrep_; ++h) {
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        const size_t chunks = (size + CHUNK - 1) / CHUNK;
+        std::vector<double> partial(chunks * rhs.size());
+        const double *left = matrix_[h][0];
+#pragma omp parallel for schedule(static) if (chunks > 16)
+        for (size_t c = 0; c < chunks; ++c) {
+            const size_t first = c * CHUNK, last = std::min(size, first + CHUNK);
+            for (size_t m = 0; m < rhs.size(); ++m) {
+                const double *right = rhs[m]->matrix_[h][0];
+                double sum = 0.0;
+#pragma omp simd reduction(+ : sum)
+                for (size_t i = first; i < last; ++i) sum += left[i] * right[i];
+                partial[c * rhs.size() + m] = sum;
+            }
+        }
+        for (size_t c = 0; c < chunks; ++c)
+            for (size_t m = 0; m < rhs.size(); ++m) sums[m] += partial[c * rhs.size() + m];
+    }
+    return sums;
+}
+
 void Matrix::diagonalize(Matrix &eigvectors, Vector &eigvalues, diagonalize_order nMatz /* = ascending*/) {
     if (symmetry_) {
         throw PSIEXCEPTION("Matrix::diagonalize: Matrix is non-totally symmetric.");
