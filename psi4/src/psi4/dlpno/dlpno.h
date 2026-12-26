@@ -487,6 +487,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     void estimate_memory();
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)
     double lccsd_t_iterations();
+    double lccsd_t_iterations_race();  // BENCH ONLY
 
     void print_header();
 
