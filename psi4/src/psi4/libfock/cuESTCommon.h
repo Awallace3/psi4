@@ -55,6 +55,9 @@ namespace psi {
 class Options;
 namespace cuest_common {
 
+/// Page-locked buffers of one device, defined in cuest_runtime.cc
+struct Staging;
+
 struct DeviceContext {
     int device_id;
     int slot_index;
@@ -62,6 +65,7 @@ struct DeviceContext {
     cublasHandle_t cublas{};
     cusolverDnHandle_t cusolver{};
     cuestHandle_t cuest{};
+    std::shared_ptr<Staging> staging{};
 };
 
 void ensure_cuest_initialized();
@@ -71,6 +75,12 @@ int slots_on_device(int active);
 const DeviceContext& device_context(int slot);
 int active_device_count(const Options& options);
 void configure_math_mode(bool mixed_precision);
+
+/// Copy between ordinary host memory and a device, in the order of the context's stream. Large arrays go through
+/// page-locked buffers with all threads, which is several times faster than the driver's copy of pageable memory.
+/// upload returns once the host array may change. download returns once the host array is complete.
+void upload(const DeviceContext& ctx, double* device, const double* host, size_t elements);
+void download(const DeviceContext& ctx, double* host, const double* device, size_t elements);
 
 inline void check_cuda(cudaError_t status, const char* func) {
     if (status != cudaSuccess) {
@@ -138,11 +148,13 @@ class ScopedCudaDevice {
 inline thread_local int last_parallel_slots = 0;
 
 // Every future joins on destruction, including when another worker throws.
-template <typename Work>
-void parallel_slots(int count, Work work) {
+// The calling thread runs host_work while the devices are busy.
+template <typename Work, typename HostWork>
+void parallel_slots(int count, Work work, HostWork host_work) {
     if (count == 1) {
         ScopedCudaDevice device(device_context(0).device_id);
         work(0);
+        host_work();
         return;
     }
     std::vector<std::future<void>> workers;
@@ -152,8 +164,13 @@ void parallel_slots(int count, Work work) {
             work(slot);
         }));
     }
+    host_work();
     for (auto& worker : workers) worker.get();
     last_parallel_slots = count;
+}
+template <typename Work>
+void parallel_slots(int count, Work work) {
+    parallel_slots(count, work, [] {});
 }
 
 inline bool device_memory(size_t* free_bytes, size_t* total_bytes, int device_id = -1) {

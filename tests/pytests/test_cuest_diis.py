@@ -132,6 +132,22 @@ def test_cuest_diis_singular_errors(zero):
     assert np.all(np.isfinite(output[0].np))
 
 
+@pytest.mark.parametrize("n", [500, 1100, 2300])
+def test_cuest_diis_large_transfer(n):
+    """Large matrices move through page-locked buffers, in more pieces than there are buffers for the largest."""
+    gpu = psi4.core.CuestDIIS(2, 4000, True, False, False)
+    rng = np.random.default_rng(n)
+    targets = [rng.normal(size=(n, n)) for _ in range(2)]
+    for target in targets:
+        entry = matrices([target])
+        gpu.add_entry(matrices([np.eye(3)]), entry, [])
+        entry[0].np[:] = 0.
+    output = matrices([np.zeros((n, n))])
+    for weights in ([1., 0.], [0., 1.]):
+        gpu.extrapolate(weights, output)
+        np.testing.assert_array_equal(output[0].np, targets[weights.index(1.)])
+
+
 def test_cuest_diis_memory_and_cleanup():
     psi4.set_options({"cuest_diis_max_memory_mb": 1})
     gpu = CuestDIIS(10, "bounded history", engines={"diis", "adiis"}, closed_shell=False)

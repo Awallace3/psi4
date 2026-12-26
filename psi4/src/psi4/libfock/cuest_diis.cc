@@ -199,7 +199,7 @@ struct CuestDIIS::Impl {
     }
     void upload(const SharedMatrix& matrix, double* out) {
         const auto bytes = multiply(matrix->size(), sizeof(double));
-        cuda_check(cudaMemcpyAsync(out, matrix->pointer()[0], bytes, cudaMemcpyHostToDevice, stream_handle));
+        cuest_common::upload(cuest_common::device_context(0), out, matrix->pointer()[0], matrix->size());
         counters["matrix_host_to_device_bytes"] += bytes;
     }
     void upload_spins(const std::vector<SharedMatrix>& matrices, DeviceArray& out, int dim) {
@@ -383,9 +383,8 @@ void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::
         p.ptr(p.history_f), p.ao_stride, p.ptr(p.coeff), 1, &zero, p.ptr(p.f), 1));
     const auto bytes = std::size_t(p.nbf)*p.nbf*sizeof(double);
     for (int spin = 0; spin < p.nspin; ++spin)
-        cuda_check(cudaMemcpyAsync(targets[spin]->pointer()[0],
-            p.ptr(p.f)+std::size_t(spin)*p.nbf*p.nbf, bytes, cudaMemcpyDeviceToHost, stream_handle));
-    cuda_check(cudaStreamSynchronize(stream_handle));
+        cuest_common::download(cuest_common::device_context(0), targets[spin]->pointer()[0],
+                               p.ptr(p.f)+std::size_t(spin)*p.nbf*p.nbf, std::size_t(p.nbf)*p.nbf);
     p.counters["matrix_device_to_host_bytes"] += bytes*p.nspin;
     p.counters["extrapolations"] += 1.;
     pending.done = true;

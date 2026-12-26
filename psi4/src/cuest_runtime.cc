@@ -47,6 +47,7 @@
 
 #ifdef USING_cuEST
 
+#include <algorithm>
 #include <mutex>
 #include <deque>
 #include <charconv>
@@ -64,6 +65,7 @@
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libpsi4util/PsiOutStream.h"
 #include "psi4/libpsi4util/exception.h"
+#include "psi4/libpsi4util/process.h"
 
 #include "cuest_runtime.h"
 
@@ -84,9 +86,43 @@ cublasHandle_t cublas_handle = 0;
 cuestHandle_t cuest_handle = 0;
 cudaStream_t stream_handle = 0;
 
+namespace psi::cuest_common {
+struct Staging {
+    static constexpr size_t BLOCK = size_t(1) << 20;  // doubles, 8 MiB
+    static constexpr int COUNT = 4;
+    std::mutex mutex;
+    double* host = nullptr;
+    // Each event marks the last copy that used the buffer of the same index.
+    cudaEvent_t events[COUNT]{};
+
+    void allocate() {
+        if (host) return;
+        for (auto& event : events)
+            if (!event) CHECK_CUDA(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        CHECK_CUDA(cudaHostAlloc(&host, COUNT * BLOCK * sizeof(double), cudaHostAllocDefault));
+    }
+    ~Staging() {
+        for (auto event : events)
+            if (event) {
+                cudaEventSynchronize(event);
+                cudaEventDestroy(event);
+            }
+        if (host) cudaFreeHost(host);
+    }
+};
+}  // namespace psi::cuest_common
+
 namespace {
 
 std::mutex g_cuest_runtime_mutex;
+
+/// Host copy with all threads
+void parallel_copy(const double* from, size_t elements, double* to) {
+    constexpr size_t PIECE = 16384;
+#pragma omp parallel for schedule(static) num_threads(Process::environment.get_n_threads())
+    for (size_t first = 0; first < elements; first += PIECE)
+        std::copy_n(from + first, std::min(PIECE, elements - first), to + first);
+}
 
 // Tear down whatever is up, in reverse order of creation, swallowing errors.
 // Used both for the ordinary shutdown path and to unwind a partially completed
@@ -97,6 +133,7 @@ std::vector<int> devices;
 bool simulated = false;
 
 void release_context(DeviceContext& ctx) {
+    ctx.staging.reset();
     if (ctx.cuest) cuestDestroy(ctx.cuest);
     if (ctx.cusolver) cusolverDnDestroy(ctx.cusolver);
     if (ctx.cublas) cublasDestroy(ctx.cublas);
@@ -285,6 +322,7 @@ int ensure_cuest_multigpu_initialized(int requested) {
         ScopedCudaDevice device(devices[slot]);
         contexts.push_back({devices[slot], slot});
         auto& ctx = contexts.back();
+        ctx.staging = std::make_shared<Staging>();
         try {
             initialize_context(ctx);
         } catch (...) {
@@ -313,6 +351,54 @@ void ensure_cuest_initialized() {
 
 int active_device_count(const Options& options) {
     return ensure_cuest_multigpu_initialized(options.get_int("CUEST_NUM_GPUS"));
+}
+
+void upload(const DeviceContext& ctx, double* device, const double* host, size_t elements) {
+    ScopedCudaDevice guard(ctx.device_id);
+    if (elements < Staging::BLOCK / 4) {
+        CHECK_CUDA(cudaMemcpyAsync(device, host, elements * sizeof(double), cudaMemcpyHostToDevice, ctx.stream));
+        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+        return;
+    }
+    auto& staging = *ctx.staging;
+    std::lock_guard<std::mutex> lock(staging.mutex);
+    staging.allocate();
+    for (size_t first = 0, i = 0; first < elements; first += Staging::BLOCK, i = (i + 1) % Staging::COUNT) {
+        const size_t size = std::min(Staging::BLOCK, elements - first);
+        double* buffer = staging.host + i * Staging::BLOCK;
+        CHECK_CUDA(cudaEventSynchronize(staging.events[i]));
+        parallel_copy(host + first, size, buffer);
+        CHECK_CUDA(cudaMemcpyAsync(device + first, buffer, size * sizeof(double), cudaMemcpyHostToDevice, ctx.stream));
+        CHECK_CUDA(cudaEventRecord(staging.events[i], ctx.stream));
+    }
+}
+
+void download(const DeviceContext& ctx, double* host, const double* device, size_t elements) {
+    ScopedCudaDevice guard(ctx.device_id);
+    if (elements < Staging::BLOCK / 4) {
+        CHECK_CUDA(cudaMemcpyAsync(host, device, elements * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream));
+        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+        return;
+    }
+    auto& staging = *ctx.staging;
+    std::lock_guard<std::mutex> lock(staging.mutex);
+    staging.allocate();
+    const size_t blocks = (elements + Staging::BLOCK - 1) / Staging::BLOCK;
+    const auto size = [&](size_t block) { return std::min(Staging::BLOCK, elements - block * Staging::BLOCK); };
+    const auto start = [&](size_t block) {
+        const size_t i = block % Staging::COUNT;
+        CHECK_CUDA(cudaMemcpyAsync(staging.host + i * Staging::BLOCK, device + block * Staging::BLOCK,
+                                   size(block) * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream));
+        CHECK_CUDA(cudaEventRecord(staging.events[i], ctx.stream));
+    };
+    // An earlier upload may still read the buffers, but the stream runs its copies before these.
+    for (size_t block = 0; block < std::min<size_t>(blocks, Staging::COUNT); ++block) start(block);
+    for (size_t block = 0; block < blocks; ++block) {
+        const size_t i = block % Staging::COUNT;
+        CHECK_CUDA(cudaEventSynchronize(staging.events[i]));
+        parallel_copy(staging.host + i * Staging::BLOCK, size(block), host + block * Staging::BLOCK);
+        if (block + Staging::COUNT < blocks) start(block + Staging::COUNT);
+    }
 }
 
 int slots_on_device(int active) {
