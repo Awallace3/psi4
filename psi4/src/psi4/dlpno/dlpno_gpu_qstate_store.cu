@@ -32,6 +32,7 @@
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/psi4-dec.h"
 #include "psi4/libpsi4util/exception.h"
+#include "psi4/libpsi4util/process.h"
 
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -42,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -80,8 +82,72 @@ inline size_t align_up(size_t val, size_t alignment) noexcept {
     return (val + alignment - 1ULL) & ~(alignment - 1ULL);
 }
 
+inline size_t qstore_host_threads() noexcept {
+    int n = Process::environment.get_n_threads();
+    if (n <= 0) {
+        if (const char* env = std::getenv("OMP_NUM_THREADS")) {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && parsed > 0) n = static_cast<int>(parsed);
+        }
+    }
+    if (n <= 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n = (hw > 0) ? static_cast<int>(hw) : 1;
+    }
+    return static_cast<size_t>(std::max(1, std::min(n, 64)));
+}
+
+// Parallel chunk loop safe under nvcc (Psi4 CMake enables OpenMP only on CXX, not CUDA,
+// so _OPENMP is undefined in .cu translation units and #pragma omp is silently ignored).
+// Executes pure CPU work with zero CUDA calls inside worker threads.
+template <typename Fn>
+inline void qstore_parallel_for(size_t n_chunks, size_t max_threads, Fn&& fn) {
+    if (n_chunks == 0) return;
+    const size_t n_threads = std::min({n_chunks, max_threads, qstore_host_threads()});
+    if (n_threads <= 1) {
+        for (size_t c = 0; c < n_chunks; ++c) fn(c);
+        return;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(n_threads))
+    for (size_t c = 0; c < n_chunks; ++c) {
+        fn(c);
+    }
+#else
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
+    auto join_all = [&]() noexcept {
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    };
+    try {
+        for (size_t t = 1; t < n_threads; ++t) {
+            const size_t c_beg = (t * n_chunks) / n_threads;
+            const size_t c_end = ((t + 1) * n_chunks) / n_threads;
+            workers.emplace_back([&fn, c_beg, c_end]() {
+                for (size_t c = c_beg; c < c_end; ++c) fn(c);
+            });
+        }
+    } catch (...) {
+        join_all();
+        throw;
+    }
+    const size_t main_end = n_chunks / n_threads;
+    for (size_t c = 0; c < main_end; ++c) fn(c);
+    join_all();
+#endif
+}
+
 inline void parallel_memcpy_bytes(void* dst, const void* src, size_t nbytes) {
+#ifdef _OPENMP
     constexpr size_t kMinParBytes = 4ULL << 20;
+    constexpr size_t kMaxCopyThreads = 16;
+#else
+    constexpr size_t kMinParBytes = 16ULL << 20;
+    constexpr size_t kMaxCopyThreads = 8;
+#endif
     if (nbytes < kMinParBytes) {
         std::memcpy(dst, src, nbytes);
         return;
@@ -90,12 +156,11 @@ inline void parallel_memcpy_bytes(void* dst, const void* src, size_t nbytes) {
     const size_t n_chunks = (nbytes + kChunk - 1ULL) / kChunk;
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-#pragma omp parallel for schedule(static)
-    for (size_t c = 0; c < n_chunks; ++c) {
+    qstore_parallel_for(n_chunks, kMaxCopyThreads, [&](size_t c) {
         const size_t off = c * kChunk;
         const size_t cnt = std::min(kChunk, nbytes - off);
         std::memcpy(d + off, s + off, cnt);
-    }
+    });
 }
 
 inline void pwrite_all(int fd, const void* buf, size_t nbytes, off_t offset) {
@@ -820,16 +885,26 @@ void DlpnoQStateStore::init(const std::vector<PairDesc>& strong_pairs,
 #endif
             // Parallel first-touch of every 4 KiB page up front so D2H writes never hit synchronous
             // single-threaded page-fault storms (promotes transparently to 2 MiB THP when enabled).
+            // Uses qstore_parallel_for so it runs genuinely multi-threaded even when nvcc compiles
+            // without -fopenmp (Psi4 CMake enables OpenMP only on CXX).
             auto* base = static_cast<volatile uint8_t*>(ptr);
             constexpr size_t kTouchChunk = 2ULL << 20;
             const size_t n_chunks = (len + kTouchChunk - 1ULL) / kTouchChunk;
-#pragma omp parallel for schedule(static)
-            for (size_t c = 0; c < n_chunks; ++c) {
+            const size_t n_touch_threads = std::min(n_chunks, qstore_host_threads());
+            const auto t_touch0 = std::chrono::steady_clock::now();
+            qstore_parallel_for(n_chunks, n_touch_threads, [&](size_t c) {
                 const size_t start = c * kTouchChunk;
                 const size_t end = std::min(len, start + kTouchChunk);
                 for (size_t off = start; off < end; off += kAlign4K) {
                     base[off] = 0;
                 }
+            });
+            if (len >= (1ULL << 30) && outfile) {
+                const double touch_s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_touch0).count();
+                outfile->Printf(
+                    "    DLPNO QStateStore HostFlatPacked: pre-touched %.2f GiB across %zu threads in %.2fs\n",
+                    static_cast<double>(len) / (1024.0 * 1024.0 * 1024.0), n_touch_threads, touch_s);
             }
             impl_->start_writer_thread();
         }
