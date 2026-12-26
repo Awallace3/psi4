@@ -53,6 +53,7 @@ __all__ = [
 import math
 import os
 import pathlib
+import pickle
 import re
 import uuid
 import warnings
@@ -342,7 +343,21 @@ def _core_wavefunction_from_file(wfn_data: Union[str, Dict, "pathlib.Path"]) -> 
 core.Wavefunction.from_file = _core_wavefunction_from_file
 
 
-def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> Dict[str, Dict[str, Any]]:
+def _save_object(filename: str, data: Dict) -> None:
+    """Write `data` as :func:`numpy.save` does, readable by :func:`numpy.load`, but without copying its arrays.
+
+    NumPy pickles objects with protocol 4, which copies each array before it is written. Protocol 5 does not.
+
+    """
+    header = b"{'descr': '|O', 'fortran_order': False, 'shape': (), }"
+    # Version 1.0 of the format: magic, version, header length, and a header padded to a multiple of 64 bytes
+    header += b" " * (63 - (10 + len(header)) % 64) + b"\n"
+    with open(filename, "wb") as handle:
+        handle.write(b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header)
+        pickle.dump(np.asanyarray(data), handle, protocol=5)
+
+
+def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None, copy: bool = True) -> Dict[str, Dict[str, Any]]:
     """Serialize a Wavefunction object. Opposite of
     :meth:`~psi4.core.Wavefunction.from_file`.
 
@@ -352,6 +367,9 @@ def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> 
         Wavefunction or inherited class instance.
     filename
         An optional filename to which to write the data.
+    copy
+        Whether the returned arrays are copies. If False, they share memory with the wavefunction where possible,
+        which is faster when only the file is needed.
 
     Returns
     -------
@@ -368,23 +386,23 @@ def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> 
     wfn_data = {
         'molecule': wfn.molecule().to_dict(quiet=True),
         'matrix': {
-            'Ca':       wfn.Ca().to_array()       if wfn.Ca()       else None,
-            'Cb':       wfn.Cb().to_array()       if wfn.Cb()       else None,
-            'Da':       wfn.Da().to_array()       if wfn.Da()       else None,
-            'Db':       wfn.Db().to_array()       if wfn.Db()       else None,
-            'Fa':       wfn.Fa().to_array()       if wfn.Fa()       else None,
-            'Fb':       wfn.Fb().to_array()       if wfn.Fb()       else None,
-            'H':        wfn.H().to_array()        if wfn.H()        else None,
-            'S':        wfn.S().to_array()        if wfn.S()        else None,
-            'X':        wfn.lagrangian().to_array() if wfn.lagrangian() else None,
-            'aotoso':   wfn.aotoso().to_array()   if wfn.aotoso()   else None,
-            'gradient': wfn.gradient().to_array() if wfn.gradient() else None,
-            'hessian':  wfn.hessian().to_array()  if wfn.hessian()  else None
+            'Ca':       wfn.Ca().to_array(copy=copy)       if wfn.Ca()       else None,
+            'Cb':       wfn.Cb().to_array(copy=copy)       if wfn.Cb()       else None,
+            'Da':       wfn.Da().to_array(copy=copy)       if wfn.Da()       else None,
+            'Db':       wfn.Db().to_array(copy=copy)       if wfn.Db()       else None,
+            'Fa':       wfn.Fa().to_array(copy=copy)       if wfn.Fa()       else None,
+            'Fb':       wfn.Fb().to_array(copy=copy)       if wfn.Fb()       else None,
+            'H':        wfn.H().to_array(copy=copy)        if wfn.H()        else None,
+            'S':        wfn.S().to_array(copy=copy)        if wfn.S()        else None,
+            'X':        wfn.lagrangian().to_array(copy=copy) if wfn.lagrangian() else None,
+            'aotoso':   wfn.aotoso().to_array(copy=copy)   if wfn.aotoso()   else None,
+            'gradient': wfn.gradient().to_array(copy=copy) if wfn.gradient() else None,
+            'hessian':  wfn.hessian().to_array(copy=copy)  if wfn.hessian()  else None
         },
         'vector': {
-            'epsilon_a': wfn.epsilon_a().to_array() if wfn.epsilon_a() else None,
-            'epsilon_b': wfn.epsilon_b().to_array() if wfn.epsilon_b() else None,
-            'frequencies': wfn.frequencies().to_array() if wfn.frequencies() else None
+            'epsilon_a': wfn.epsilon_a().to_array(copy=copy) if wfn.epsilon_a() else None,
+            'epsilon_b': wfn.epsilon_b().to_array(copy=copy) if wfn.epsilon_b() else None,
+            'frequencies': wfn.frequencies().to_array(copy=copy) if wfn.frequencies() else None
         },
         'dimension': {
             'doccpi':   wfn.doccpi().to_tuple(),
@@ -427,7 +445,7 @@ def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> 
             'dipole_field_z': wfn.get_dipole_field_strength()[2]
         },
         'floatvar': wfn.scalar_variables(),
-        'matrixarr': {k: v.to_array() for k, v in wfn.array_variables().items()}
+        'matrixarr': {k: v.to_array(copy=copy) for k, v in wfn.array_variables().items()}
     }  # yapf: disable
 
     if filename is not None:
@@ -438,7 +456,7 @@ def _core_wavefunction_to_file(wfn: core.Wavefunction, filename: str = None) -> 
         for alpha, beta in [('Ca', 'Cb'), ('Da', 'Db'), ('Fa', 'Fb')]:
             if getattr(wfn, alpha)() is getattr(wfn, beta)():
                 stored['matrix'][beta] = stored['matrix'][alpha]
-        np.save(filename, stored, allow_pickle=True)
+        _save_object(filename, stored)
 
     return wfn_data
 
