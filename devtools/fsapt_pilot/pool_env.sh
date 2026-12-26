@@ -15,7 +15,7 @@ git -C "$tree" diff --exit-code 69ecaace7e08aea7309bc41b9ccd0d240b44ae09 "$pin" 
     devtools/fsapt_pilot/{run.py,bridge/water.py,bridge/df_workspace.py}
 [[ $binary_pin == 3a7c83f0d050863f8b498609d0aa017998b26cd3 ]]
 build=$p/runs/xgl-hfd4-3a7c83f0d0-v1/build/17104289
-export PSIPATH="$root/basis" STAGE="$build/obj/stage" FSAPT_GATE=amw_j8_pool_d2b_v1
+export PSIPATH="$root/basis" STAGE="$build/obj/stage" FSAPT_GATE=amw_j8_wave3_inferno_d2b_v1
 [[ -f $build/BUILD_COMPILED_OK && $(<"$build/BUILT_FROM") == "$binary_pin" && -x $STAGE/bin/psi4 ]]
 [[ $(git -C "$src" rev-parse HEAD) == "$binary_pin" && -z $(git -C "$src" status --porcelain) ]]
 [[ $(sha256sum "$PSIPATH/anionaug.gbs" | cut -d' ' -f1) == beea77c838008369b21ef544fcc9bc62102604eaf205950badfc73c4890ad727 ]]
@@ -25,7 +25,8 @@ if [[ $role == worker ]]; then
     export FSAPT_LOG_DIR="$root/results/${SLURM_JOB_ID:?}"
     mkdir "$FSAPT_LOG_DIR"
     scontrol show job "$SLURM_JOB_ID" -o > "$FSAPT_LOG_DIR/job.txt"
-    grep -q 'QOS=embers ' "$FSAPT_LOG_DIR/job.txt"
+    grep -q 'QOS=inferno ' "$FSAPT_LOG_DIR/job.txt"
+    grep -q 'Account=gts-cs207-chemx ' "$FSAPT_LOG_DIR/job.txt"
     grep -q 'gres/gpu:h200=1' "$FSAPT_LOG_DIR/job.txt"
     gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader)
     ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')

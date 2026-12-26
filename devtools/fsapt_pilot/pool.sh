@@ -12,8 +12,8 @@ if [[ $mode == check ]]; then
     "$envp/bin/python" -P "$driver/pool.py" "$root"
 elif [[ $mode == start ]]; then
     [[ $(<metadata/preflight.ok) == "$pin" && $(stat -c %a manager.yml) == 600 ]]
-    used=$(squeue -u "$USER" -r -h -q embers | wc -l)
-    (( used <= 41 ))
+    used=$(squeue -u "$USER" -r -h -n j8-pool,j8-w3-paid | wc -l)
+    (( used == 0 ))
     mkdir metadata/launched
     setsid nohup "$envp/bin/qcfractal-compute-manager" --config="$root/manager.yml" \
         > "$root/logs/launch.log" 2>&1 < /dev/null &
