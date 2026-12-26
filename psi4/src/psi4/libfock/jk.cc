@@ -342,6 +342,10 @@ size_t JK::memory_overhead() const {
     return mem;
 }
 void JK::compute_D() {
+    allocate_D();
+    form_D();
+}
+void JK::allocate_D() {
     /// Make sure the memory is there
     bool same = true;
     if (C_left_.size() != D_.size()) {
@@ -363,6 +367,8 @@ void JK::compute_D() {
         }
     }
 
+}
+void JK::form_D() {
     // Form the density, differs from dou
     for (size_t N = 0; N < D_.size(); ++N) {
         int symm = D_[N]->symmetry();

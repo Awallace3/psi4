@@ -315,7 +315,11 @@ class PSI_API JK {
     // => Per-Iteration Setup/Finalize Routines <= //
 
     /// Build the pseudo-density D_, before compute_JK()
-    void compute_D();
+    virtual void compute_D();
+    /// Give D_ the shapes that belong to the current orbitals
+    void allocate_D();
+    /// Fill D_ from the current orbitals
+    void form_D();
     /// Transform current C_left_/C_right_/D_ to C_left_ao_/C_right_ao_/D_ao_, before compute_JK()
     void USO2AO();
     /// Transform finished J_ao_/K_ao_ to J_/K_, after compute_JK()

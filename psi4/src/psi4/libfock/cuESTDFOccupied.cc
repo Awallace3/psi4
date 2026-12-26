@@ -29,7 +29,7 @@ static double seconds_since(clock_type::time_point start) {
 struct cuESTJK::DFOccupied {
     struct Slot {
         cuest_split::DeviceBuffer density, j, orbitals, k;
-        cuest_split::PinnedBuffer host_k;
+        cuest_split::PinnedBuffer host_j, host_k;
         cuest_common::WorkspacePtr scratch;
         cuestWorkspaceDescriptor_t variable{};
         double j_seconds = 0.0, k_seconds = 0.0;
@@ -121,7 +121,17 @@ void cuESTJK::initialize_df_occupied(int count) {
     if (print_) outfile->Printf("    cuEST DF exchange splits the occupied orbitals over %d devices\n", count);
 }
 
+void cuESTJK::compute_D() {
+    if (occupied_ && lr_symmetric_ && AO2USO_->nirrep() == 1 && do_K_) {
+        allocate_D();
+    } else {
+        JK::compute_D();
+    }
+}
+
 void cuESTJK::compute_df_occupied() {
+    // The first device makes its own density from the orbitals, so the host can form D while the devices work.
+    const bool form_host_density = AO2USO_->nirrep() == 1;
     auto& slots = occupied_->slots;
     const int count = slots.size();
     const size_t n = primary_->nbf(), nn = n * n;
@@ -139,7 +149,7 @@ void cuESTJK::compute_df_occupied() {
                 for (size_t mu = 0; mu < n; ++mu)
                     for (int o = first; o < std::min(first + BLOCK, nocc); ++o) orbitals[o * n + mu] = c[mu * nocc + o];
         }
-        cuest_common::parallel_slots(count, [&](int slot) {
+        const auto work = [&](int slot) {
             auto& s = slots[slot];
             const auto& ctx = cuest_common::device_context(slot);
             const int device = ctx.device_id;
@@ -147,12 +157,22 @@ void cuESTJK::compute_df_occupied() {
             if (do_J_ && slot == 0) {
                 double* d = s.density.reserve(nn, device);
                 double* j = s.j.reserve(nn, device);
-                CHECK_CUDA(cudaMemcpy(d, D_ao_[i]->get_pointer(), nn * sizeof(double), cudaMemcpyHostToDevice));
+                if (nocc) {
+                    const double one = 1.0, zero = 0.0;
+                    double* c = s.orbitals.reserve(nocc * n, device);
+                    CHECK_CUDA(cudaMemcpyAsync(c, orbitals, nocc * n * sizeof(double), cudaMemcpyHostToDevice,
+                                               ctx.stream));
+                    CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, n, n, nocc, &one, c, n, c, n, &zero,
+                                             d, n));
+                } else {
+                    CHECK_CUDA(cudaMemsetAsync(d, 0, nn * sizeof(double), ctx.stream));
+                }
                 cuestWorkspaceDescriptor_t need{};
                 df_[slot]->query(true, &need, d, j);
                 df_[slot]->compute(true, s.reserve_scratch(need, device), d, j);
+                CHECK_CUDA(cudaMemcpyAsync(s.host_j.reserve(nn), j, nn * sizeof(double), cudaMemcpyDeviceToHost,
+                                           ctx.stream));
                 CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-                CHECK_CUDA(cudaMemcpy(J_ao_[i]->get_pointer(), j, nn * sizeof(double), cudaMemcpyDeviceToHost));
             }
             s.j_seconds = seconds_since(begin);
             begin = clock_type::now();
@@ -181,7 +201,16 @@ void cuESTJK::compute_df_occupied() {
                 if (s.scratch->deviceBufferSizeInBytes > total / 8) s.scratch.reset();
             }
             s.k_seconds = seconds_since(begin);
+        };
+        cuest_common::parallel_slots(count, work, [&] {
+            if (i == 0 && form_host_density) form_D();
         });
+        if (do_J_) {
+            const double* from = slots[0].host_j.ptr.get();
+            double* j = J_ao_[i]->get_pointer();
+#pragma omp parallel for schedule(static)
+            for (size_t mn = 0; mn < nn; ++mn) j[mn] = from[mn];
+        }
         if (do_K_) {
             double* k = K_ao_[i]->get_pointer();
             std::vector<const double*> parts;

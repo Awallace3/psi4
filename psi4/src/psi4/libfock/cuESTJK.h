@@ -79,6 +79,8 @@ class PSI_API cuESTJK : public JK {
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
     bool C1() const override { return true; }
+    /// Leaves D_ to compute_df_occupied when that function builds J and K
+    void compute_D() override;
     void preiterations() override;
     void compute_JK() override;
     void postiterations() override;
