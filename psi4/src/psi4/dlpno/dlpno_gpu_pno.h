@@ -158,6 +158,22 @@ void gather_qab_tile_from_device(
     const size_t* d_q_out_off,
     double* d_compact_out);
 
+// Gather selected rows of row-major [*, ncols] d_src -> row-major [n_rows, ncols] d_dst on stream_handle.
+void gather_rows_from_device(
+    int n_rows,
+    int ncols,
+    const int* d_row_indices,
+    const double* d_src,
+    double* d_dst);
+
+// Gather selected columns of symmetric col-major [naux, naux] d_Jhalf -> col-major [naux, n_q] d_Jhalf_sub on stream_handle.
+void gather_jhalf_cols_from_device(
+    int n_q,
+    int naux,
+    const int* d_q_indices,
+    const double* d_Jhalf,
+    double* d_Jhalf_sub);
+
 }  // namespace dlpno
 }  // namespace psi
 

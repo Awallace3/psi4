@@ -282,6 +282,42 @@ __global__ void gather_qab_tile_kernel(
     }
 }
 
+// Gather selected rows of row-major [*, ncols] d_src -> row-major [n_rows, ncols] d_dst.
+// Grid: (n_rows), Block: 256.
+__global__ void gather_rows_kernel(
+    int n_rows,
+    int ncols,
+    const int* __restrict__ d_row_indices,
+    const double* __restrict__ d_src,
+    double* __restrict__ d_dst) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= n_rows) return;
+    const int src_row = d_row_indices[r];
+    const double* src = d_src + static_cast<size_t>(src_row) * static_cast<size_t>(ncols);
+    double* dst = d_dst + static_cast<size_t>(r) * static_cast<size_t>(ncols);
+    for (int c = static_cast<int>(threadIdx.x); c < ncols; c += static_cast<int>(blockDim.x)) {
+        dst[c] = src[c];
+    }
+}
+
+// Gather selected columns of symmetric col-major [naux, naux] d_Jhalf -> col-major [naux, n_q] d_Jhalf_sub.
+// Grid: (n_q), Block: 256.
+__global__ void gather_jhalf_cols_kernel(
+    int n_q,
+    int naux,
+    const int* __restrict__ d_q_indices,
+    const double* __restrict__ d_Jhalf,
+    double* __restrict__ d_Jhalf_sub) {
+    const int ql = static_cast<int>(blockIdx.x);
+    if (ql >= n_q) return;
+    const int q = d_q_indices[ql];
+    const double* src = d_Jhalf + static_cast<size_t>(q) * static_cast<size_t>(naux);
+    double* dst = d_Jhalf_sub + static_cast<size_t>(ql) * static_cast<size_t>(naux);
+    for (int p = static_cast<int>(threadIdx.x); p < naux; p += static_cast<int>(blockDim.x)) {
+        dst[p] = src[p];
+    }
+}
+
 struct ChunkPairMeta {
     int i;
     int j;
@@ -1483,6 +1519,30 @@ void gather_qab_tile_from_device(
     gather_qab_tile_kernel<<<static_cast<unsigned int>(naux), 256, 0, stream_handle>>>(
         naux, n_u, nbf, d_R_tile, d_q_to_center, d_center_pair_off, d_center_pair_cnt,
         d_pair_u_local, d_pair_v, d_q_out_off, d_compact_out);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void gather_rows_from_device(
+    int n_rows,
+    int ncols,
+    const int* d_row_indices,
+    const double* d_src,
+    double* d_dst) {
+    if (n_rows <= 0 || ncols <= 0) return;
+    gather_rows_kernel<<<static_cast<unsigned int>(n_rows), 256, 0, stream_handle>>>(
+        n_rows, ncols, d_row_indices, d_src, d_dst);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void gather_jhalf_cols_from_device(
+    int n_q,
+    int naux,
+    const int* d_q_indices,
+    const double* d_Jhalf,
+    double* d_Jhalf_sub) {
+    if (n_q <= 0 || naux <= 0) return;
+    gather_jhalf_cols_kernel<<<static_cast<unsigned int>(n_q), 256, 0, stream_handle>>>(
+        n_q, naux, d_q_indices, d_Jhalf, d_Jhalf_sub);
     CHECK_CUDA(cudaGetLastError());
 }
 

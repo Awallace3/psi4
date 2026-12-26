@@ -50,9 +50,12 @@
 #include <chrono>
 #include <cmath>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <unistd.h>
 
@@ -1918,12 +1921,12 @@ void DLPNO::compute_qia_cuest() {
     const size_t fixed_bytes = plan_persistent + jhalf_bytes + cleft_bytes + cright_bytes;
     const size_t per_lmo_bytes = naux * nbf * sizeof(double);  // single-buffer (d_B or d_R_slab) per LMO
 
-    if (fixed_bytes + 2 * per_lmo_bytes > eff_budget) {
+    if (fixed_bytes >= eff_budget) {
         std::ostringstream msg;
-        msg << "DLPNO cuEST DF Ints: minimum single-LMO footprint (" << (fixed_bytes + 2 * per_lmo_bytes)
+        msg << "DLPNO cuEST DF Ints: fixed GPU footprint (" << fixed_bytes
             << " B = plan " << plan_persistent << " B + J^1/2 " << jhalf_bytes << " B + coeffs "
-            << (cleft_bytes + cright_bytes) << " B + 1-LMO B+R " << (2 * per_lmo_bytes)
-            << " B) exceeds GPU budget " << eff_budget << " B (free=" << free_bytes << " B).";
+            << (cleft_bytes + cright_bytes) << " B) exceeds GPU budget " << eff_budget
+            << " B (free=" << free_bytes << " B).";
         throw PSIEXCEPTION(msg.str());
     }
 
@@ -1934,10 +1937,27 @@ void DLPNO::compute_qia_cuest() {
     CHECK_CUDA(cudaMemcpyAsync(d_Cright.get(), C_paoT->pointer()[0], cright_bytes,
                                cudaMemcpyHostToDevice, stream_handle));
 
-    // 4. Size LMO tile count under GPU budget using binary search + bounded d_R_slab + 256 MiB double-buffered D2H
-    //    (removing the old 1 GiB host-staging ceiling on tile_lmo and halving per-LMO VRAM cost via slabbed unfit).
+    // Optional env override for Stage-4 Morton LMO-tile V_active/Q_active pruning:
+    //   PSI4_DLPNO_QIA_PRUNED=0 -> force legacy unpruned full-nbf/full-naux path
+    //   PSI4_DLPNO_QIA_PRUNED=1 -> force Stage-4 pruned host-sparse path (disables GPU-resident qia_)
+    //   unset / AUTO            -> GPU-resident qia_ when it fits; otherwise auto-prune whenever
+    //                              domain sparsity reduces V/Q (<85%) or dense 1-LMO doesn't fit.
+    int qia_pruned_env = -1;  // -1 = AUTO, 0 = FORCE_OFF, 1 = FORCE_ON
+    if (const char* env_p = std::getenv("PSI4_DLPNO_QIA_PRUNED"); env_p && env_p[0] != '\0') {
+        if (std::strcmp(env_p, "0") == 0 || std::strcmp(env_p, "false") == 0 ||
+            std::strcmp(env_p, "FALSE") == 0 || std::strcmp(env_p, "off") == 0 ||
+            std::strcmp(env_p, "OFF") == 0) {
+            qia_pruned_env = 0;
+        } else if (std::strcmp(env_p, "1") == 0 || std::strcmp(env_p, "true") == 0 ||
+                   std::strcmp(env_p, "TRUE") == 0 || std::strcmp(env_p, "on") == 0 ||
+                   std::strcmp(env_p, "ON") == 0) {
+            qia_pruned_env = 1;
+        }
+    }
+
+    // 4. Size LMO tile count under GPU budget (GPU-resident dense path vs host-sparse Stage-4 pruned / legacy).
     const size_t full_rem_budget = eff_budget - fixed_bytes;
-    const bool want_gpu_qia = options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM");
+    const bool want_gpu_qia = options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM") && (qia_pruned_env != 1);
     const size_t gpu_qia_bytes = naocc * naux * nbf * sizeof(double);
     const size_t max_tile_by_int =
         std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, nbf));
@@ -2046,48 +2066,8 @@ void DLPNO::compute_qia_cuest() {
             rem_budget = qia_rem;
         }
     }
-    if (!use_gpu_qia) {
-        plan_tiles(full_rem_budget, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp,
-                   last_fail_status, max_var_tried);
-        rem_budget = full_rem_budget;
-    }
 
-    if (tile_lmo == 0) {
-        std::ostringstream msg;
-        msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << budget
-            << " B (fixed=" << fixed_bytes << " B, 1-LMO B+R=" << (2 * per_lmo_bytes) << " B";
-        if (min_queried_temp != std::numeric_limits<size_t>::max()) {
-            msg << ", min DFMO scratch=" << min_queried_temp << " B";
-        }
-        if (max_var_tried > 0) {
-            msg << ", max_var_tried=" << max_var_tried << " B";
-        }
-        if (last_fail_status != CUEST_STATUS_SUCCESS) {
-            msg << ", last_cuest_status=" << cuest_common::status_name(last_fail_status)
-                << "(" << static_cast<int>(last_fail_status) << ")";
-        }
-        msg << ", free=" << free_bytes
-            << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
-        throw PSIEXCEPTION(msg.str());
-    }
-
-    const size_t b_tile_elems = naux * tile_lmo * nbf;
-    const size_t r_slab_elems = naux * slab_lmo * nbf;
-    if (use_gpu_qia) {
-        clear_qia_host_superset();
-        cuest_common::print_memory_row("GPU-resident (Q|iu)", gpu_qia_bytes, 0);
-        gpu_qia_ = std::make_unique<DlpnoGpuQia>(naocc, naux, nbf);
-    }
-    cuest_common::print_memory_row("DFMO tile (B+R_slab)", (b_tile_elems + r_slab_elems) * sizeof(double),
-                                   queried_temp_bytes);
-
-    DlpnoCuestDeviceBuf<double> d_B(b_tile_elems, "DLPNO fitted tile d_B");
-    DlpnoCuestDeviceBuf<double> d_R_slab(r_slab_elems, "DLPNO unfitted slab d_R");
-    constexpr size_t QIA_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot (512 MiB double-buffered)
-    DlpnoCuestPinnedBuf<double> h_R[2];
-    DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0, ev_u1;
-
-    // Pre-allocate sparse host containers only when not using direct GPU handoff.
+    // Resolve host-sparse target containers whenever not using GPU-resident qia_.
     // When qia_host_superset_ is armed (Crude Prescreening in DLPNOCCSD), populate the superset once
     // and slice both Crude and Refined qia_ from host RAM to avoid running compute_qia_cuest() twice.
     const bool use_host_superset = (!use_gpu_qia && qia_host_superset_ != nullptr);
@@ -2112,6 +2092,9 @@ void DLPNO::compute_qia_cuest() {
             target_lmos_dense = &riatom_to_lmos_ext_dense_;
             target_paos_ext = &riatom_to_paos_ext_;
         }
+    }
+
+    auto allocate_target_qia = [&]() {
         target_qia->clear();
         target_qia->resize(naux);
         size_t alloc_doubles = 0;
@@ -2126,80 +2109,477 @@ void DLPNO::compute_qia_cuest() {
         if (!use_host_superset) {
             qia_memory_ = alloc_doubles;
         }
+    };
+
+    // Stage-4 Morton LMO-tile x V_active(t) + Q_active(t) pruning check for host-sparse qia_.
+    struct QiaMortonTile {
+        std::vector<int> lmos;      // global LMO indices in [0, naocc)
+        std::vector<int> q_active;  // sorted unique aux bf indices in [0, naux)
+        std::vector<int> v_active;  // sorted unique PAO indices in [0, nbf)
+    };
+    bool use_pruned_qia = false;
+    std::deque<QiaMortonTile> pruned_tile_queue;
+    std::vector<std::vector<int>> lmo_to_target_riatoms;
+    const int natom = molecule_->natom();
+
+    auto build_qia_tile = [&](const std::vector<int>& lmos_in) -> QiaMortonTile {
+        QiaMortonTile tile;
+        tile.lmos = lmos_in;
+        std::vector<uint8_t> atom_mark(natom, 0);
+        std::vector<int> q_atoms;
+        for (int i : tile.lmos) {
+            for (int a : lmo_to_target_riatoms[i]) {
+                if (!atom_mark[a]) {
+                    atom_mark[a] = 1;
+                    q_atoms.push_back(a);
+                }
+            }
+        }
+        if (q_atoms.empty()) return tile;
+        std::sort(q_atoms.begin(), q_atoms.end());
+
+        std::vector<uint8_t> pao_mark(nbf, 0);
+        size_t q_est = 0;
+        for (int a : q_atoms) q_est += atom_to_ribf_[a].size();
+        tile.q_active.reserve(q_est);
+        for (int a : q_atoms) {
+            const auto& ribfs = atom_to_ribf_[a];
+            tile.q_active.insert(tile.q_active.end(), ribfs.begin(), ribfs.end());
+            for (int u : (*target_paos_ext)[a]) {
+                pao_mark[u] = 1;
+            }
+        }
+        std::sort(tile.q_active.begin(), tile.q_active.end());
+        tile.v_active.reserve(nbf / 4 + 16);
+        for (size_t u = 0; u < nbf; ++u) {
+            if (pao_mark[u]) tile.v_active.push_back(static_cast<int>(u));
+        }
+        return tile;
+    };
+
+    if (!use_gpu_qia && qia_pruned_env != 0) {
+        // Invert target_lmos_ext -> per-LMO active RI atoms (only atoms with non-empty target_paos_ext).
+        lmo_to_target_riatoms.assign(naocc, {});
+        for (int a = 0; a < natom; ++a) {
+            if ((*target_paos_ext)[a].empty() || atom_to_ribf_[a].empty()) continue;
+            for (int i : (*target_lmos_ext)[a]) {
+                lmo_to_target_riatoms[i].push_back(a);
+            }
+        }
+
+        // Order active LMOs 0..naocc-1 in 3D Morton Z-order using C_lmo^2 atomic centroids.
+        std::vector<int> bf_to_atom(nbf);
+        for (size_t mu = 0; mu < nbf; ++mu) {
+            bf_to_atom[mu] = basisset_->function_to_center(static_cast<int>(mu));
+        }
+        std::vector<double> ax(natom), ay(natom), az(natom);
+        for (int a = 0; a < natom; ++a) {
+            const Vector3 xyz = molecule_->xyz(a);
+            ax[a] = xyz[0];
+            ay[a] = xyz[1];
+            az[a] = xyz[2];
+        }
+        std::vector<double> lx(naocc, 0.0), ly(naocc, 0.0), lz(naocc, 0.0);
+        const double* const* clmo_p = C_lmo_->pointer();
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < naocc; ++i) {
+            double wsum = 0.0, cx = 0.0, cy = 0.0, cz = 0.0;
+            for (size_t mu = 0; mu < nbf; ++mu) {
+                const double c = clmo_p[mu][i];
+                const double w = c * c;
+                const int a = bf_to_atom[mu];
+                wsum += w;
+                cx += w * ax[a];
+                cy += w * ay[a];
+                cz += w * az[a];
+            }
+            if (wsum > 0.0) {
+                const double inv = 1.0 / wsum;
+                lx[i] = cx * inv;
+                ly[i] = cy * inv;
+                lz[i] = cz * inv;
+            }
+        }
+        double xmin = 1e300, xmax = -1e300, ymin = 1e300, ymax = -1e300, zmin = 1e300, zmax = -1e300;
+        for (size_t i = 0; i < naocc; ++i) {
+            xmin = std::min(xmin, lx[i]);
+            xmax = std::max(xmax, lx[i]);
+            ymin = std::min(ymin, ly[i]);
+            ymax = std::max(ymax, ly[i]);
+            zmin = std::min(zmin, lz[i]);
+            zmax = std::max(zmax, lz[i]);
+        }
+        const double span = std::max({xmax - xmin, ymax - ymin, zmax - zmin, 1e-12});
+        auto expand10 = [](uint32_t v) noexcept -> uint32_t {
+            v &= 0x3FFu;
+            v = (v | (v << 16)) & 0x030000FFu;
+            v = (v | (v << 8)) & 0x0300F00Fu;
+            v = (v | (v << 4)) & 0x030C30C3u;
+            v = (v | (v << 2)) & 0x09249249u;
+            return v;
+        };
+        std::vector<uint32_t> lmo_morton(naocc, 0);
+        for (size_t i = 0; i < naocc; ++i) {
+            const auto norm10 = [&](double val, double vmin) -> uint32_t {
+                const double t = std::max(0.0, std::min(1.0, (val - vmin) / span));
+                return static_cast<uint32_t>(std::min(1023.0, std::floor(t * 1023.0 + 1e-9)));
+            };
+            lmo_morton[i] = expand10(norm10(lx[i], xmin)) |
+                            (expand10(norm10(ly[i], ymin)) << 1) |
+                            (expand10(norm10(lz[i], zmin)) << 2);
+        }
+        std::vector<int> morton_lmos(naocc);
+        std::iota(morton_lmos.begin(), morton_lmos.end(), 0);
+        std::stable_sort(morton_lmos.begin(), morton_lmos.end(), [&](int a, int b) {
+            if (lmo_morton[a] != lmo_morton[b]) return lmo_morton[a] < lmo_morton[b];
+            return a < b;
+        });
+
+        size_t target_tile_i = 16;
+        if (const char* env_ti = std::getenv("PSI4_DLPNO_QIA_TILE_LMO"); env_ti && env_ti[0] != '\0') {
+            const long parsed = std::strtol(env_ti, nullptr, 10);
+            if (parsed > 0) target_tile_i = static_cast<size_t>(parsed);
+        }
+        target_tile_i = std::max<size_t>(1, std::min(naocc, target_tile_i));
+
+        size_t sum_lmo_v_est = 0;
+        size_t sum_lmo_q_est = 0;
+        for (size_t pos = 0; pos < naocc; pos += target_tile_i) {
+            const size_t cnt = std::min(target_tile_i, naocc - pos);
+            std::vector<int> slice(morton_lmos.begin() + static_cast<ptrdiff_t>(pos),
+                                   morton_lmos.begin() + static_cast<ptrdiff_t>(pos + cnt));
+            QiaMortonTile tile = build_qia_tile(slice);
+            sum_lmo_v_est += tile.lmos.size() * tile.v_active.size();
+            sum_lmo_q_est += tile.lmos.size() * tile.q_active.size();
+            pruned_tile_queue.push_back(std::move(tile));
+        }
+
+        const double avg_v_est = static_cast<double>(sum_lmo_v_est) / static_cast<double>(naocc);
+        const double avg_q_est = static_cast<double>(sum_lmo_q_est) / static_cast<double>(naocc);
+        const bool dense_1lmo_fits = (full_rem_budget >= 2 * per_lmo_bytes);
+        use_pruned_qia = (qia_pruned_env == 1) || !dense_1lmo_fits ||
+                         (avg_v_est < 0.85 * static_cast<double>(nbf)) ||
+                         (avg_q_est < 0.85 * static_cast<double>(naux));
     }
 
-    // 5. Execute LMO tiles: cuEST DFMO -> slabbed J^{+1/2} unfit GEMM -> GPU scatter (or double-buffered D2H + scatter).
+    constexpr size_t QIA_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot (512 MiB double-buffered)
+    const double one = 1.0, zero = 0.0;
     double t_transform_s = 0.0;
     double t_unfit_s = 0.0;
     double t_scatter_s = 0.0;
     size_t n_tiles = 0;
-    const double one = 1.0, zero = 0.0;
-    const size_t max_temp_cap = rem_budget - (tile_lmo + slab_lmo) * per_lmo_bytes;
+    size_t pruned_batches = 0;
+    size_t pruned_q_slabs_total = 0;
+    size_t pruned_sum_lmo_v = 0;
+    size_t pruned_sum_lmo_q = 0;
 
-    for (size_t i_start = 0; i_start < naocc; i_start += tile_lmo) {
-        const size_t n_i = std::min(tile_lmo, naocc - i_start);
-        const size_t M_full = n_i * nbf;
-        ++n_tiles;
+    if (use_pruned_qia) {
+        // 5a. Stage-4 Morton LMO-tile x V_active(t) + Q_active(t) pruned streaming path.
+        //     Exact entry-for-entry parity with legacy host-sparse qia_:
+        //     for every (q, i, u) written to (*target_qia)[q], q in Q_active(t) and u in V_active(t)
+        //     for the unique Morton tile t containing i.
+        const size_t unfit_cap_bytes = std::min<size_t>(512ULL << 20, full_rem_budget / 6);
+        DlpnoCuestDeviceBuf<int> d_row_idx;
+        DlpnoCuestDeviceBuf<double> d_Cleft_batch;
+        DlpnoCuestDeviceBuf<double> d_Cright_batch;
+        DlpnoCuestDeviceBuf<double> d_B_batch;
+        DlpnoCuestDeviceBuf<double> d_unfit_arena;
+        DlpnoCuestDeviceBuf<int> d_q_idx;
+        DlpnoCuestPinnedBuf<double> h_R[2];
+        DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0[2], ev_u1[2];
 
-        auto t_tile0 = clock::now();
-        double tile_unfit_s = 0.0;
-        timer_on("cuEST DF Ints: DFMO Transform");
-        ev_t0.record(stream_handle);
-        mo_ints.compute_3c_ints({n_i}, {nbf}, d_Cleft.get() + i_start * nbf, d_Cright.get(),
-                                d_B.get(), chosen_var_bytes, max_temp_cap);
-        ev_t1.record(stream_handle);
-        timer_off("cuEST DF Ints: DFMO Transform");
+        bool qia_allocated = false;
+        size_t max_batch_b_bytes = 0;
+        size_t max_batch_temp_bytes = 0;
+        std::vector<int> pao_to_v(nbf, -1);
 
-        for (size_t i_off = 0; i_off < n_i; i_off += slab_lmo) {
-            const size_t cur_i = std::min(slab_lmo, n_i - i_off);
-            const size_t M_sub = cur_i * nbf;
+        constexpr size_t kMaxBatchTiles = 16;
+        while (!pruned_tile_queue.empty()) {
+            while (!pruned_tile_queue.empty() &&
+                   (pruned_tile_queue.front().q_active.empty() || pruned_tile_queue.front().v_active.empty())) {
+                pruned_tile_queue.pop_front();
+            }
+            if (pruned_tile_queue.empty()) break;
 
-            timer_on("cuEST DF Ints: Metric Unfit");
-            ev_u0.record(stream_handle);
-            // Row-major R_slab[naux, cur_i, nbf] = Jhalf[naux, naux] * B_slab[naux, cur_i, nbf]
-            // <=> Column-major R_sub[M_sub, naux] = B_sub[M_sub, naux] (lda=M_full) * Jhalf[naux, naux].
-            CHECK_CUBLAS(cublasDgemm(
-                cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                static_cast<int>(M_sub), static_cast<int>(naux), static_cast<int>(naux),
-                &one, d_B.get() + i_off * nbf, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
-                &zero, d_R_slab.get(), static_cast<int>(M_sub)));
-            ev_u1.record(stream_handle);
-            timer_off("cuEST DF Ints: Metric Unfit");
+            size_t batch_count = 0;
+            std::vector<uint64_t> nleft_vec, nright_vec;
+            size_t batch_b_elems = 0;
+            size_t batch_tot_left = 0;
+            size_t batch_tot_right = 0;
+            size_t batch_max_m = 0;
+            size_t batch_max_nq = 0;
+            size_t batch_chosen_var = 0;
+            size_t batch_chosen_temp = 0;
+            size_t batch_min_temp = std::numeric_limits<size_t>::max();
+            size_t batch_max_var = 0;
+            cuestStatus_t batch_last_fail = CUEST_STATUS_SUCCESS;
 
-            timer_on("cuEST DF Ints: D2H + Scatter");
-            if (use_gpu_qia) {
-                gpu_qia_->scatter_tile_from_device(d_R_slab.get(), i_start + i_off, cur_i);
+            auto try_pack_from_front = [&]() {
+                batch_count = 0;
+                nleft_vec.clear();
+                nright_vec.clear();
+                batch_b_elems = 0;
+                batch_tot_left = 0;
+                batch_tot_right = 0;
+                batch_max_m = 0;
+                batch_max_nq = 0;
+                batch_chosen_var = 0;
+                batch_chosen_temp = 0;
+
+                const size_t lim = std::min(kMaxBatchTiles, pruned_tile_queue.size());
+                for (size_t k = 0; k < lim; ++k) {
+                    const auto& tile = pruned_tile_queue[k];
+                    if (tile.q_active.empty() || tile.v_active.empty()) break;
+                    const size_t ni = tile.lmos.size();
+                    const size_t nv = tile.v_active.size();
+                    const size_t nq = tile.q_active.size();
+                    const size_t m_t = ni * nv;
+                    if (m_t == 0 || m_t > static_cast<size_t>(INT_MAX)) break;
+
+                    const size_t cand_b_el = batch_b_elems + naux * m_t;
+                    const size_t cand_left = batch_tot_left + ni;
+                    const size_t cand_right = batch_tot_right + nv;
+                    const size_t cand_max_m = std::max(batch_max_m, m_t);
+                    const size_t cand_max_nq = std::max(batch_max_nq, nq);
+
+                    const size_t cand_b_bytes = cand_b_el * sizeof(double);
+                    if (batch_count > 0 && cand_b_bytes > (full_rem_budget * 6) / 10) break;
+
+                    const size_t eff_b_bytes = std::max(cand_b_bytes, d_B_batch.bytes());
+                    const size_t eff_c_bytes =
+                        std::max(cand_left * nbf * sizeof(double), d_Cleft_batch.bytes()) +
+                        std::max(cand_right * nbf * sizeof(double), d_Cright_batch.bytes()) +
+                        std::max(std::max(cand_left, cand_right) * sizeof(int), d_row_idx.bytes());
+                    const size_t min_1q_elems = ((cand_max_m + 31ULL) / 32ULL) * 32ULL + naux;
+                    const size_t eff_unfit_bytes =
+                        std::max({unfit_cap_bytes, min_1q_elems * sizeof(double), d_unfit_arena.bytes()}) +
+                        std::max(cand_max_nq * sizeof(int), d_q_idx.bytes());
+
+                    const size_t fixed_batch_bytes = eff_b_bytes + eff_c_bytes + eff_unfit_bytes;
+                    if (fixed_batch_bytes >= full_rem_budget) break;
+                    const size_t rem_for_ws = full_rem_budget - fixed_batch_bytes;
+
+                    std::vector<uint64_t> nl_try = nleft_vec;
+                    std::vector<uint64_t> nr_try = nright_vec;
+                    nl_try.push_back(static_cast<uint64_t>(ni));
+                    nr_try.push_back(static_cast<uint64_t>(nv));
+
+                    bool ok_var = false;
+                    size_t var_ok = 0, temp_ok = 0;
+                    for (size_t var_try : dlpno_build_cuest_var_candidates(rem_for_ws)) {
+                        batch_max_var = std::max(batch_max_var, var_try);
+                        cuestWorkspaceDescriptor_t desc{};
+                        cuestStatus_t st = CUEST_STATUS_SUCCESS;
+                        if (mo_ints.try_query_3c_ints_workspace(nl_try, nr_try, var_try, &desc, &st)) {
+                            batch_min_temp = std::min(batch_min_temp, desc.deviceBufferSizeInBytes);
+                            if (desc.deviceBufferSizeInBytes <= rem_for_ws) {
+                                var_ok = var_try;
+                                temp_ok = desc.deviceBufferSizeInBytes;
+                                ok_var = true;
+                                break;
+                            }
+                        } else {
+                            batch_last_fail = st;
+                        }
+                    }
+                    if (!ok_var) break;
+
+                    batch_count = k + 1;
+                    nleft_vec = std::move(nl_try);
+                    nright_vec = std::move(nr_try);
+                    batch_b_elems = cand_b_el;
+                    batch_tot_left = cand_left;
+                    batch_tot_right = cand_right;
+                    batch_max_m = cand_max_m;
+                    batch_max_nq = cand_max_nq;
+                    batch_chosen_var = var_ok;
+                    batch_chosen_temp = temp_ok;
+                }
+            };
+
+            try_pack_from_front();
+            if (batch_count == 0 &&
+                (d_B_batch.bytes() > 0 || d_Cleft_batch.bytes() > 0 || d_Cright_batch.bytes() > 0 ||
+                 d_row_idx.bytes() > 0 || d_unfit_arena.bytes() > 0 || d_q_idx.bytes() > 0)) {
+                // Release cached high-water-mark streaming buffers before deciding to bisect.
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-            } else {
-                const size_t q_chunk = std::max<size_t>(1, QIA_STAGE_ELEMS / std::max<size_t>(1, M_sub));
-                const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
-                const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
-                h_R[0].ensure(max_slice_el, "DLPNO qia pinned h_R0");
-                if (n_slices > 1) h_R[1].ensure(max_slice_el, "DLPNO qia pinned h_R1");
+                d_B_batch.reset();
+                d_Cleft_batch.reset();
+                d_Cright_batch.reset();
+                d_row_idx.reset();
+                d_unfit_arena.reset();
+                d_q_idx.reset();
+                try_pack_from_front();
+            }
 
-                auto launch_slice = [&](size_t si, int slot) {
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_cnt = std::min(q_chunk, naux - q_beg);
+            if (batch_count == 0) {
+                if (pruned_tile_queue.front().lmos.size() > 1) {
+                    QiaMortonTile big = std::move(pruned_tile_queue.front());
+                    pruned_tile_queue.pop_front();
+                    const size_t mid = big.lmos.size() / 2;
+                    std::vector<int> left_lmos(big.lmos.begin(), big.lmos.begin() + static_cast<ptrdiff_t>(mid));
+                    std::vector<int> right_lmos(big.lmos.begin() + static_cast<ptrdiff_t>(mid), big.lmos.end());
+                    pruned_tile_queue.push_front(build_qia_tile(right_lmos));
+                    pruned_tile_queue.push_front(build_qia_tile(left_lmos));
+                    continue;
+                }
+                const auto& t0 = pruned_tile_queue.front();
+                std::ostringstream msg;
+                msg << "DLPNO cuEST DF Ints (pruned): even a 1-LMO pruned tile (n_v=" << t0.v_active.size()
+                    << "/" << nbf << ", n_q=" << t0.q_active.size() << "/" << naux
+                    << ", B_bytes=" << (naux * t0.lmos.size() * t0.v_active.size() * sizeof(double))
+                    << " B) does not fit inside GPU budget " << budget << " B (fixed=" << fixed_bytes
+                    << " B, rem=" << full_rem_budget << " B";
+                if (batch_min_temp != std::numeric_limits<size_t>::max()) {
+                    msg << ", min DFMO scratch=" << batch_min_temp << " B";
+                }
+                if (batch_max_var > 0) {
+                    msg << ", max_var_tried=" << batch_max_var << " B";
+                }
+                if (batch_last_fail != CUEST_STATUS_SUCCESS) {
+                    msg << ", last_cuest_status=" << cuest_common::status_name(batch_last_fail)
+                        << "(" << static_cast<int>(batch_last_fail) << ")";
+                }
+                msg << ", free=" << free_bytes
+                    << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
+                throw PSIEXCEPTION(msg.str());
+            }
+
+            if (!qia_allocated) {
+                allocate_target_qia();
+                qia_allocated = true;
+            }
+
+            std::vector<QiaMortonTile> batch_tiles;
+            batch_tiles.reserve(batch_count);
+            for (size_t k = 0; k < batch_count; ++k) {
+                batch_tiles.push_back(std::move(pruned_tile_queue.front()));
+                pruned_tile_queue.pop_front();
+            }
+
+            ++pruned_batches;
+            max_batch_b_bytes = std::max(max_batch_b_bytes, batch_b_elems * sizeof(double));
+            max_batch_temp_bytes = std::max(max_batch_temp_bytes, batch_chosen_temp);
+
+            std::vector<int> h_left_rows, h_right_rows;
+            h_left_rows.reserve(batch_tot_left);
+            h_right_rows.reserve(batch_tot_right);
+            std::vector<size_t> tile_b_off(batch_count, 0);
+            size_t cur_b_off = 0;
+            for (size_t k = 0; k < batch_count; ++k) {
+                const auto& tile = batch_tiles[k];
+                tile_b_off[k] = cur_b_off;
+                cur_b_off += naux * tile.lmos.size() * tile.v_active.size();
+                h_left_rows.insert(h_left_rows.end(), tile.lmos.begin(), tile.lmos.end());
+                h_right_rows.insert(h_right_rows.end(), tile.v_active.begin(), tile.v_active.end());
+            }
+
+            d_Cleft_batch.ensure(batch_tot_left * nbf, "DLPNO pruned qia d_Cleft_batch");
+            d_Cright_batch.ensure(batch_tot_right * nbf, "DLPNO pruned qia d_Cright_batch");
+            d_row_idx.ensure(std::max(batch_tot_left, batch_tot_right), "DLPNO pruned qia d_row_idx");
+            d_B_batch.ensure(batch_b_elems, "DLPNO pruned qia d_B_batch");
+
+            auto t_batch0 = clock::now();
+            timer_on("cuEST DF Ints: DFMO Transform");
+            CHECK_CUDA(cudaMemcpyAsync(d_row_idx.get(), h_left_rows.data(), batch_tot_left * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            gather_rows_from_device(static_cast<int>(batch_tot_left), static_cast<int>(nbf),
+                                    d_row_idx.get(), d_Cleft.get(), d_Cleft_batch.get());
+            CHECK_CUDA(cudaMemcpyAsync(d_row_idx.get(), h_right_rows.data(), batch_tot_right * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            gather_rows_from_device(static_cast<int>(batch_tot_right), static_cast<int>(nbf),
+                                    d_row_idx.get(), d_Cright.get(), d_Cright_batch.get());
+
+            const size_t held_now = d_B_batch.bytes() + d_Cleft_batch.bytes() + d_Cright_batch.bytes() +
+                                    d_row_idx.bytes() + d_unfit_arena.bytes() + d_q_idx.bytes();
+            const size_t max_temp_cap = (full_rem_budget > held_now) ? (full_rem_budget - held_now) : 0;
+
+            ev_t0.record(stream_handle);
+            mo_ints.compute_3c_ints(nleft_vec, nright_vec, d_Cleft_batch.get(), d_Cright_batch.get(),
+                                    d_B_batch.get(), batch_chosen_var, max_temp_cap);
+            ev_t1.record(stream_handle);
+            timer_off("cuEST DF Ints: DFMO Transform");
+
+            double batch_unfit_s = 0.0;
+            for (size_t k = 0; k < batch_count; ++k) {
+                const auto& tile = batch_tiles[k];
+                const size_t n_i = tile.lmos.size();
+                const size_t n_v = tile.v_active.size();
+                const size_t n_q = tile.q_active.size();
+                const size_t M_t = n_i * n_v;
+                const double* d_B_t = d_B_batch.get() + tile_b_off[k];
+                ++n_tiles;
+                pruned_sum_lmo_v += n_i * n_v;
+                pruned_sum_lmo_q += n_i * n_q;
+
+                for (size_t vv = 0; vv < n_v; ++vv) {
+                    pao_to_v[tile.v_active[vv]] = static_cast<int>(vv);
+                }
+
+                d_q_idx.ensure(n_q, "DLPNO pruned qia d_q_idx");
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx.get(), tile.q_active.data(), n_q * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream_handle));
+
+                const size_t min_1q_elems = ((M_t + 31ULL) / 32ULL) * 32ULL + naux;
+                const size_t arena_avail_bytes = std::max(unfit_cap_bytes, min_1q_elems * sizeof(double));
+                const size_t arena_avail_elems = arena_avail_bytes / sizeof(double);
+                const size_t per_q_elems = M_t + naux;
+                const size_t q_slab_by_dev =
+                    (arena_avail_elems > 32) ? std::max<size_t>(1, (arena_avail_elems - 32) / per_q_elems) : 1;
+                const size_t q_slab_by_host = std::max<size_t>(1, QIA_STAGE_ELEMS / std::max<size_t>(1, M_t));
+                const size_t q_slab = std::max<size_t>(1, std::min({n_q, q_slab_by_dev, q_slab_by_host}));
+                const size_t n_q_slabs = (n_q + q_slab - 1) / q_slab;
+                pruned_q_slabs_total += n_q_slabs;
+
+                const size_t r_elems_aligned = ((q_slab * M_t + 31ULL) / 32ULL) * 32ULL;
+                d_unfit_arena.ensure(r_elems_aligned + q_slab * naux, "DLPNO pruned qia d_unfit_arena");
+                double* d_R_slab = d_unfit_arena.get();
+                double* d_Jhalf_sub = d_unfit_arena.get() + r_elems_aligned;
+
+                const size_t max_slice_el = std::min(n_q, q_slab) * M_t;
+                h_R[0].ensure(max_slice_el, "DLPNO pruned qia pinned h_R0");
+                if (n_q_slabs > 1) h_R[1].ensure(max_slice_el, "DLPNO pruned qia pinned h_R1");
+
+                auto enqueue_q_slab = [&](size_t si, int slot) {
+                    const size_t q_beg = si * q_slab;
+                    const size_t q_cnt = std::min(q_slab, n_q - q_beg);
+                    timer_on("cuEST DF Ints: Metric Unfit");
+                    ev_u0[slot].record(stream_handle);
+                    gather_jhalf_cols_from_device(static_cast<int>(q_cnt), static_cast<int>(naux),
+                                                  d_q_idx.get() + q_beg, jhalf_ptr, d_Jhalf_sub);
+                    // Row-major R_slab[q_cnt, n_i, n_v] = Jhalf[Q_slab, naux] * B_t[naux, n_i, n_v]
+                    // <=> Col-major R_cm[M_t, q_cnt] = B_cm[M_t, naux] * Jhalf_sub[naux, q_cnt].
+                    CHECK_CUBLAS(cublasDgemm(
+                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        static_cast<int>(M_t), static_cast<int>(q_cnt), static_cast<int>(naux),
+                        &one, d_B_t, static_cast<int>(M_t), d_Jhalf_sub, static_cast<int>(naux),
+                        &zero, d_R_slab, static_cast<int>(M_t)));
+                    ev_u1[slot].record(stream_handle);
+                    timer_off("cuEST DF Ints: Metric Unfit");
+
                     CHECK_CUDA(cudaMemcpyAsync(
-                        h_R[slot].get(), d_R_slab.get() + q_beg * M_sub,
-                        q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        h_R[slot].get(), d_R_slab, q_cnt * M_t * sizeof(double),
+                        cudaMemcpyDeviceToHost, stream_handle));
                     ev_d2h[slot].record(stream_handle);
                 };
 
-                launch_slice(0, 0);
-                for (size_t si = 0; si < n_slices; ++si) {
+                enqueue_q_slab(0, 0);
+                for (size_t si = 0; si < n_q_slabs; ++si) {
                     const int cur_s = static_cast<int>(si & 1);
                     const int nxt_s = cur_s ^ 1;
-                    if (si + 1 < n_slices) {
-                        launch_slice(si + 1, nxt_s);
+                    if (si + 1 < n_q_slabs) {
+                        enqueue_q_slab(si + 1, nxt_s);
                     }
+                    timer_on("cuEST DF Ints: D2H + Scatter");
                     CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
+                    batch_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0[cur_s], ev_u1[cur_s]);
 
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_end = std::min(naux, q_beg + q_chunk);
+                    const size_t q_beg = si * q_slab;
+                    const size_t q_cnt = std::min(q_slab, n_q - q_beg);
                     const double* h_R_ptr = h_R[cur_s].get();
 #pragma omp parallel for schedule(static)
-                    for (size_t q = q_beg; q < q_end; ++q) {
+                    for (size_t ql = 0; ql < q_cnt; ++ql) {
+                        const int q = tile.q_active[q_beg + ql];
                         const int centerQ = q_to_center[q];
                         const auto& lmo_dense = (*target_lmos_dense)[centerQ];
                         const auto& pao_list = (*target_paos_ext)[centerQ];
@@ -2207,26 +2587,181 @@ void DLPNO::compute_qia_cuest() {
                         if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
 
                         double** qia_q = (*target_qia)[q]->pointer();
-                        const double* q_base = h_R_ptr + (q - q_beg) * M_sub;
-                        for (size_t ii = 0; ii < cur_i; ++ii) {
-                            const int i_local = lmo_dense[i_start + i_off + ii];
+                        const double* q_base = h_R_ptr + ql * M_t;
+                        for (size_t ii = 0; ii < n_i; ++ii) {
+                            const int i_local = lmo_dense[tile.lmos[ii]];
                             if (i_local == -1) continue;
                             double* dst = qia_q[i_local];
-                            const double* src = q_base + ii * nbf;
+                            const double* src = q_base + ii * n_v;
                             for (size_t u_local = 0; u_local < npao_q; ++u_local) {
-                                dst[u_local] = src[pao_list[u_local]];
+                                dst[u_local] = src[pao_to_v[pao_list[u_local]]];
+                            }
+                        }
+                    }
+                    timer_off("cuEST DF Ints: D2H + Scatter");
+                }
+
+                for (int u : tile.v_active) {
+                    pao_to_v[u] = -1;
+                }
+            }
+
+            const double batch_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
+            t_transform_s += batch_tr_s;
+            t_unfit_s += batch_unfit_s;
+            t_scatter_s += std::max(0.0, ms_since(t_batch0) - batch_tr_s - batch_unfit_s);
+        }
+
+        if (!qia_allocated) {
+            allocate_target_qia();
+        }
+        cuest_common::print_memory_row("DFMO pruned (B_batch+unfit)",
+                                       max_batch_b_bytes + d_unfit_arena.bytes(), max_batch_temp_bytes);
+    } else {
+        // 5b. Legacy dense-nbf path (GPU-resident qia_ or unpruned host-sparse fallback).
+        if (!use_gpu_qia) {
+            if (fixed_bytes + 2 * per_lmo_bytes > eff_budget) {
+                std::ostringstream msg;
+                msg << "DLPNO cuEST DF Ints: minimum single-LMO footprint (" << (fixed_bytes + 2 * per_lmo_bytes)
+                    << " B = plan " << plan_persistent << " B + J^1/2 " << jhalf_bytes << " B + coeffs "
+                    << (cleft_bytes + cright_bytes) << " B + 1-LMO B+R " << (2 * per_lmo_bytes)
+                    << " B) exceeds GPU budget " << eff_budget << " B (free=" << free_bytes << " B).";
+                throw PSIEXCEPTION(msg.str());
+            }
+            plan_tiles(full_rem_budget, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp,
+                       last_fail_status, max_var_tried);
+            rem_budget = full_rem_budget;
+        }
+
+        if (tile_lmo == 0) {
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << budget
+                << " B (fixed=" << fixed_bytes << " B, 1-LMO B+R=" << (2 * per_lmo_bytes) << " B";
+            if (min_queried_temp != std::numeric_limits<size_t>::max()) {
+                msg << ", min DFMO scratch=" << min_queried_temp << " B";
+            }
+            if (max_var_tried > 0) {
+                msg << ", max_var_tried=" << max_var_tried << " B";
+            }
+            if (last_fail_status != CUEST_STATUS_SUCCESS) {
+                msg << ", last_cuest_status=" << cuest_common::status_name(last_fail_status)
+                    << "(" << static_cast<int>(last_fail_status) << ")";
+            }
+            msg << ", free=" << free_bytes
+                << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
+            throw PSIEXCEPTION(msg.str());
+        }
+
+        const size_t b_tile_elems = naux * tile_lmo * nbf;
+        const size_t r_slab_elems = naux * slab_lmo * nbf;
+        if (use_gpu_qia) {
+            clear_qia_host_superset();
+            cuest_common::print_memory_row("GPU-resident (Q|iu)", gpu_qia_bytes, 0);
+            gpu_qia_ = std::make_unique<DlpnoGpuQia>(naocc, naux, nbf);
+        } else {
+            allocate_target_qia();
+        }
+        cuest_common::print_memory_row("DFMO tile (B+R_slab)", (b_tile_elems + r_slab_elems) * sizeof(double),
+                                       queried_temp_bytes);
+
+        DlpnoCuestDeviceBuf<double> d_B(b_tile_elems, "DLPNO fitted tile d_B");
+        DlpnoCuestDeviceBuf<double> d_R_slab(r_slab_elems, "DLPNO unfitted slab d_R");
+        DlpnoCuestPinnedBuf<double> h_R[2];
+        DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0, ev_u1;
+        const size_t max_temp_cap = rem_budget - (tile_lmo + slab_lmo) * per_lmo_bytes;
+
+        for (size_t i_start = 0; i_start < naocc; i_start += tile_lmo) {
+            const size_t n_i = std::min(tile_lmo, naocc - i_start);
+            const size_t M_full = n_i * nbf;
+            ++n_tiles;
+
+            auto t_tile0 = clock::now();
+            double tile_unfit_s = 0.0;
+            timer_on("cuEST DF Ints: DFMO Transform");
+            ev_t0.record(stream_handle);
+            mo_ints.compute_3c_ints({n_i}, {nbf}, d_Cleft.get() + i_start * nbf, d_Cright.get(),
+                                    d_B.get(), chosen_var_bytes, max_temp_cap);
+            ev_t1.record(stream_handle);
+            timer_off("cuEST DF Ints: DFMO Transform");
+
+            for (size_t i_off = 0; i_off < n_i; i_off += slab_lmo) {
+                const size_t cur_i = std::min(slab_lmo, n_i - i_off);
+                const size_t M_sub = cur_i * nbf;
+
+                timer_on("cuEST DF Ints: Metric Unfit");
+                ev_u0.record(stream_handle);
+                // Row-major R_slab[naux, cur_i, nbf] = Jhalf[naux, naux] * B_slab[naux, cur_i, nbf]
+                // <=> Column-major R_sub[M_sub, naux] = B_sub[M_sub, naux] (lda=M_full) * Jhalf[naux, naux].
+                CHECK_CUBLAS(cublasDgemm(
+                    cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    static_cast<int>(M_sub), static_cast<int>(naux), static_cast<int>(naux),
+                    &one, d_B.get() + i_off * nbf, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
+                    &zero, d_R_slab.get(), static_cast<int>(M_sub)));
+                ev_u1.record(stream_handle);
+                timer_off("cuEST DF Ints: Metric Unfit");
+
+                timer_on("cuEST DF Ints: D2H + Scatter");
+                if (use_gpu_qia) {
+                    gpu_qia_->scatter_tile_from_device(d_R_slab.get(), i_start + i_off, cur_i);
+                    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+                } else {
+                    const size_t q_chunk = std::max<size_t>(1, QIA_STAGE_ELEMS / std::max<size_t>(1, M_sub));
+                    const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
+                    const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
+                    h_R[0].ensure(max_slice_el, "DLPNO qia pinned h_R0");
+                    if (n_slices > 1) h_R[1].ensure(max_slice_el, "DLPNO qia pinned h_R1");
+
+                    auto launch_slice = [&](size_t si, int slot) {
+                        const size_t q_beg = si * q_chunk;
+                        const size_t q_cnt = std::min(q_chunk, naux - q_beg);
+                        CHECK_CUDA(cudaMemcpyAsync(
+                            h_R[slot].get(), d_R_slab.get() + q_beg * M_sub,
+                            q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                        ev_d2h[slot].record(stream_handle);
+                    };
+
+                    launch_slice(0, 0);
+                    for (size_t si = 0; si < n_slices; ++si) {
+                        const int cur_s = static_cast<int>(si & 1);
+                        const int nxt_s = cur_s ^ 1;
+                        if (si + 1 < n_slices) {
+                            launch_slice(si + 1, nxt_s);
+                        }
+                        CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
+
+                        const size_t q_beg = si * q_chunk;
+                        const size_t q_end = std::min(naux, q_beg + q_chunk);
+                        const double* h_R_ptr = h_R[cur_s].get();
+#pragma omp parallel for schedule(static)
+                        for (size_t q = q_beg; q < q_end; ++q) {
+                            const int centerQ = q_to_center[q];
+                            const auto& lmo_dense = (*target_lmos_dense)[centerQ];
+                            const auto& pao_list = (*target_paos_ext)[centerQ];
+                            const size_t npao_q = pao_list.size();
+                            if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
+
+                            double** qia_q = (*target_qia)[q]->pointer();
+                            const double* q_base = h_R_ptr + (q - q_beg) * M_sub;
+                            for (size_t ii = 0; ii < cur_i; ++ii) {
+                                const int i_local = lmo_dense[i_start + i_off + ii];
+                                if (i_local == -1) continue;
+                                double* dst = qia_q[i_local];
+                                const double* src = q_base + ii * nbf;
+                                for (size_t u_local = 0; u_local < npao_q; ++u_local) {
+                                    dst[u_local] = src[pao_list[u_local]];
+                                }
                             }
                         }
                     }
                 }
+                tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
+                timer_off("cuEST DF Ints: D2H + Scatter");
             }
-            tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
-            timer_off("cuEST DF Ints: D2H + Scatter");
+            const double tile_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
+            t_transform_s += tile_tr_s;
+            t_unfit_s += tile_unfit_s;
+            t_scatter_s += std::max(0.0, ms_since(t_tile0) - tile_tr_s - tile_unfit_s);
         }
-        const double tile_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
-        t_transform_s += tile_tr_s;
-        t_unfit_s += tile_unfit_s;
-        t_scatter_s += std::max(0.0, ms_since(t_tile0) - tile_tr_s - tile_unfit_s);
     }
 
     if (use_host_superset) {
@@ -2253,18 +2788,38 @@ void DLPNO::compute_qia_cuest() {
         cuest_df_cache_ = std::move(cache);
     }
 
-    outfile->Printf(
-        "\n    cuEST DF Ints summary: plan=%.3fs%s, J^1/2=%.3fs%s, transform=%.3fs, unfit=%.3fs, d2h+scatter=%.3fs\n"
-        "      tiles=%zu (tile_lmo=%zu/%zu, slab=%zu), direct=%s, mode=%s, qia=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
-        t_plan_s, reused_df_cache ? " (cached)" : "",
-        t_metric_s, reused_df_cache ? " (cached)" : "",
-        t_transform_s, t_unfit_s, t_scatter_s,
-        n_tiles, tile_lmo, naocc, slab_lmo,
-        mo_ints.integral_direct() ? "true" : "false",
-        mixed_precision ? "mixed" : "FP64",
-        use_gpu_qia ? "GPU-resident" : (use_host_superset ? "host-sparse(superset)" : "host-sparse"),
-        n_dropped_eigs,
-        static_cast<double>(eff_budget) / (1024.0 * 1024.0 * 1024.0));
+    if (use_pruned_qia) {
+        const double avg_v = (naocc > 0) ? (static_cast<double>(pruned_sum_lmo_v) / static_cast<double>(naocc)) : 0.0;
+        const double avg_q = (naocc > 0) ? (static_cast<double>(pruned_sum_lmo_q) / static_cast<double>(naocc)) : 0.0;
+        outfile->Printf(
+            "\n    cuEST DF Ints summary: plan=%.3fs%s, J^1/2=%.3fs%s, transform=%.3fs, unfit=%.3fs, d2h+scatter=%.3fs\n"
+            "      pruned=true (tiles=%zu, batches=%zu, q_slabs=%zu, avg_V=%.1f/%zu [%.1f%%], avg_Q=%.1f/%zu [%.1f%%]),\n"
+            "      direct=%s, mode=%s, qia=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
+            t_plan_s, reused_df_cache ? " (cached)" : "",
+            t_metric_s, reused_df_cache ? " (cached)" : "",
+            t_transform_s, t_unfit_s, t_scatter_s,
+            n_tiles, pruned_batches, pruned_q_slabs_total,
+            avg_v, nbf, (nbf > 0) ? (100.0 * avg_v / static_cast<double>(nbf)) : 0.0,
+            avg_q, naux, (naux > 0) ? (100.0 * avg_q / static_cast<double>(naux)) : 0.0,
+            mo_ints.integral_direct() ? "true" : "false",
+            mixed_precision ? "mixed" : "FP64",
+            use_host_superset ? "host-sparse(superset)" : "host-sparse",
+            n_dropped_eigs,
+            static_cast<double>(eff_budget) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        outfile->Printf(
+            "\n    cuEST DF Ints summary: plan=%.3fs%s, J^1/2=%.3fs%s, transform=%.3fs, unfit=%.3fs, d2h+scatter=%.3fs\n"
+            "      tiles=%zu (tile_lmo=%zu/%zu, slab=%zu), pruned=false, direct=%s, mode=%s, qia=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
+            t_plan_s, reused_df_cache ? " (cached)" : "",
+            t_metric_s, reused_df_cache ? " (cached)" : "",
+            t_transform_s, t_unfit_s, t_scatter_s,
+            n_tiles, tile_lmo, naocc, slab_lmo,
+            mo_ints.integral_direct() ? "true" : "false",
+            mixed_precision ? "mixed" : "FP64",
+            use_gpu_qia ? "GPU-resident" : (use_host_superset ? "host-sparse(superset)" : "host-sparse"),
+            n_dropped_eigs,
+            static_cast<double>(eff_budget) / (1024.0 * 1024.0 * 1024.0));
+    }
 
     timer_off("(mn|K) -> (ia|K)");
 }
