@@ -438,6 +438,7 @@ void cuESTJK::compute_df_blocks() {
         try {
             for (size_t slot = 0; slot < b.shards.size(); ++slot)
                 b.enqueue(slot, occ, lr_symmetric_, do_J_, do_K_);
+            run_host_task();
             b.finish(do_J_ ? J_ao_[i]->get_pointer() : nullptr, do_K_ ? K_ao_[i]->get_pointer() : nullptr);
         } catch (...) {
             // Pinned buffers may still be in flight if a later device failed.

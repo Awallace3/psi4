@@ -204,6 +204,7 @@ void cuESTJK::compute_df_occupied() {
         };
         cuest_common::parallel_slots(count, work, [&] {
             if (i == 0 && form_host_density) form_D();
+            run_host_task();
         });
         if (do_J_) {
             const double* from = slots[0].host_j.ptr.get();

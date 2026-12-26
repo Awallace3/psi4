@@ -630,6 +630,13 @@ void JK::AO2USO() {
 }
 void JK::initialize() { preiterations(); }
 
+void JK::run_host_task() {
+    if (!host_task_) return;
+    const auto task = std::move(host_task_);
+    host_task_ = nullptr;
+    task();
+}
+
 void JK::compute() {
     // Is this density symmetric?
     if (C_left_.size() && !C_right_.size()) {
@@ -688,6 +695,7 @@ void JK::compute() {
     timer_on("JK: JK");
     compute_JK();
     timer_off("JK: JK");
+    run_host_task();
 
     if (C1()) {
         timer_on("JK: AO2USO");

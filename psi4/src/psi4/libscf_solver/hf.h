@@ -233,7 +233,7 @@ class HF : public Wavefunction {
     /// Start building the cuEST pair lists of a large basis set in the background
     void prepare_cuest();
 
-    /// D = C_occ C_occ^T for one spin, on the GPU if cuEST is active and the basis is large
+    /// D = C_occ C_occ^T for one spin, on the GPU if cuEST is active and the system is large
     void form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D);
 
     /** Form Fia (for DIIS) **/

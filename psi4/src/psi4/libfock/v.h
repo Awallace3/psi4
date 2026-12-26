@@ -42,7 +42,6 @@
 #ifdef USING_cuEST
 #include <cuest.h>
 #include <functional>
-#include <future>
 #endif
 
 namespace psi {
@@ -116,8 +115,6 @@ class PSI_API VBase {
     /// Vector of GPU matrices of occupied orbitals
     double* d_Coccs_AO_ = nullptr;
     std::vector<uint64_t> d_Cocc_noccs_;
-    /// Functional evaluation between start_V and finish_V
-    std::future<void> cuest_functional_;
 #endif
     /// Quadrature values obtained during integration
     std::map<std::string, double> quad_values_;
@@ -187,12 +184,13 @@ class PSI_API VBase {
 
     /// Throws by default
     virtual void compute_V(std::vector<SharedMatrix> ret);
-    /** Begin computing V and return while the functional is evaluated on the host in the background, so that the
-     *  devices can do other work before finish_V. Returns false without doing anything if this object, functional or
-     *  number of devices has no such split. Then only compute_V applies.
+    /** Compute the density on the grid, which is the first of three steps to V. Returns false without doing anything
+     *  if this object, functional or number of devices has no such steps. Then only compute_V applies.
      */
     virtual bool start_V() { return false; }
-    /// Complete the V that start_V began
+    /// Evaluate the functional for start_V. This uses only the host, so the devices can do other work meanwhile.
+    virtual void evaluate_functional() {}
+    /// Complete the V that start_V began. This evaluates the functional if that has not been done.
     virtual void finish_V(std::vector<SharedMatrix> ret);
     /// Throws by default. Compute the orbital derivative of the KS potential for each spin,
     /// contract against Dx, and putting the result in ret.
@@ -230,6 +228,7 @@ class RV : public VBase {
     void cuest_rks_grid(bool density);
     /// Replace the density on the host by the weighted functional derivatives.
     void cuest_rks_functional();
+    bool functional_pending_ = false;
     void cuest_rks_potential(SharedMatrix& out);
     bool use_cuest_rks_shards() const;
     void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
@@ -246,6 +245,7 @@ class RV : public VBase {
     void compute_V(std::vector<SharedMatrix> ret) override;
 #ifdef USING_cuEST
     bool start_V() override;
+    void evaluate_functional() override;
     void finish_V(std::vector<SharedMatrix> ret) override;
 #endif
     /// Compute the orbital derivative of the KS potential, contract against Dx, and

@@ -192,6 +192,7 @@ void RHF::form_G() {
     C.push_back(Ca_subset("SO", "OCC"));
 
     // Run the JK object
+    if (split_V) jk_->set_host_task([this] { potential_->evaluate_functional(); });
     jk_->compute();
 
     if (functional_->needs_xc()) {

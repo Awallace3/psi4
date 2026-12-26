@@ -1515,9 +1515,11 @@ void HF::prepare_cuest() {
 
 void HF::form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D) {
 #ifdef USING_cuEST
-    // Moving small matrices takes longer than multiplying them on the host.
-    constexpr int DEVICE_MIN = 512;
-    if (options_.get_bool("USE_CUEST") && nirrep_ == 1 && nsopi_[0] >= DEVICE_MIN && nocc[0] > 0) {
+    // Moving the matrices takes longer than multiplying them on the host, unless there are many orbitals too.
+    // On an H200 with eight cores the two are equal at about 3e8 multiplications.
+    constexpr double DEVICE_MIN_WORK = 1.0e9;
+    if (options_.get_bool("USE_CUEST") && nirrep_ == 1 &&
+        double(nsopi_[0]) * nsopi_[0] * nocc[0] >= DEVICE_MIN_WORK) {
         cuest_common::ensure_cuest_initialized();
         const auto& ctx = cuest_common::device_context(0);
         const int nso = nsopi_[0], nmo = nmopi_[0];

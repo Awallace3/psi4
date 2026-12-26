@@ -1143,7 +1143,6 @@ std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks
 size_t VBase::nblocks() { return grid_->blocks().size(); }
 void VBase::finalize() {
 #ifdef USING_cuEST
-    if (cuest_functional_.valid()) cuest_functional_.wait();
     const bool allocated = d_Coccs_AO_ || cuest_xcint_ws_ptr_ || cuest_vv10_xcint_ws_ptr_;
     const int device = allocated && cuest_handle ? cuest_common::device_context(0).device_id : -1;
     cuest_common::ScopedCudaDevice guard(device, std::nothrow);
@@ -1850,17 +1849,23 @@ bool RV::start_V() {
     if (!use_cuest_rks_shards() || d_Cocc_noccs_.size() != 1) return false;
     timer_on("RV: Form V");
     cuest_common::ensure_cuest_initialized();
-    if (cuest_functional_.valid()) cuest_functional_.wait();
     cuest_rks_grid(true);
-    cuest_functional_ = std::async(std::launch::async, [this] { cuest_rks_functional(); });
+    functional_pending_ = true;
     timer_off("RV: Form V");
     return true;
 }
 
+void RV::evaluate_functional() {
+    if (!functional_pending_) return;
+    timer_on("RV: Functional");
+    cuest_rks_functional();
+    functional_pending_ = false;
+    timer_off("RV: Functional");
+}
 void RV::finish_V(std::vector<SharedMatrix> ret) {
-    if (ret.size() != 1 || !cuest_functional_.valid()) throw PSIEXCEPTION("V: finish_V needs one matrix and start_V.");
+    if (ret.size() != 1) throw PSIEXCEPTION("V: finish_V needs one matrix.");
+    evaluate_functional();
     timer_on("RV: Form V");
-    cuest_functional_.get();
     cuest_rks_potential(ret[0]);
     timer_off("RV: Form V");
 }
