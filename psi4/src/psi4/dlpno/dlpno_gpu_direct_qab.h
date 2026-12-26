@@ -36,6 +36,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -91,6 +92,56 @@ void dlpno_build_jhalf_on_gpu(
 
 // Compute 3D Morton Z-order codes for all atoms in a molecule.
 std::vector<uint32_t> dlpno_atom_morton_codes(const std::shared_ptr<Molecule>& molecule);
+
+// Ordered cuEST DFMO variable scratch probe candidates for a remaining VRAM budget avail_rem.
+// Tries 2 GiB (clamped to avail_rem/2) first to preserve behavior on small/medium systems,
+// scales UP monotonically (4/8/16/32 GiB, avail_rem/2, 3*avail_rem/4) for large systems on high-VRAM GPUs,
+// then falls back downward (1 GiB .. 1 MiB) for tight-VRAM runs.
+inline std::vector<size_t> dlpno_build_cuest_var_candidates(size_t avail_rem) {
+    std::vector<size_t> out;
+    if (avail_rem == 0) return out;
+
+    const size_t first = std::min<size_t>(2ULL << 30, avail_rem / 2);
+    if (first > 0) out.push_back(first);
+
+    // Monotonic upward scale-up beyond `first` (clamped to <= avail_rem).
+    const size_t up_raw[] = {
+        4ULL << 30,
+        8ULL << 30,
+        16ULL << 30,
+        32ULL << 30,
+        avail_rem / 2,
+        (avail_rem * 3) / 4,
+    };
+    std::vector<size_t> up;
+    up.reserve(sizeof(up_raw) / sizeof(up_raw[0]));
+    for (size_t v : up_raw) {
+        if (v > first && v <= avail_rem) up.push_back(v);
+    }
+    std::sort(up.begin(), up.end());
+    up.erase(std::unique(up.begin(), up.end()), up.end());
+    out.insert(out.end(), up.begin(), up.end());
+
+    // Monotonic downward fallbacks below `first`.
+    const size_t down_raw[] = {
+        1ULL << 30,
+        512ULL << 20,
+        256ULL << 20,
+        128ULL << 20,
+        64ULL << 20,
+        16ULL << 20,
+        4ULL << 20,
+        1ULL << 20,
+    };
+    for (size_t v : down_raw) {
+        if (v > 0 && v < first && v <= avail_rem &&
+            std::find(out.begin(), out.end(), v) == out.end()) {
+            out.push_back(v);
+        }
+    }
+    if (out.empty()) out.push_back(avail_rem);
+    return out;
+}
 
 struct DirectQabTile {
     int tile_id = 0;

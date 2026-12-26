@@ -71,10 +71,34 @@ inline void check_cublas(cublasStatus_t status, const char* func) {
     }
 }
 
+inline const char* status_name(cuestStatus_t status) noexcept {
+    switch (static_cast<int>(status)) {
+        case CUEST_STATUS_SUCCESS: return "CUEST_STATUS_SUCCESS";
+        case CUEST_STATUS_EXCEPTION: return "CUEST_STATUS_EXCEPTION";
+        case CUEST_STATUS_NULL_POINTER: return "CUEST_STATUS_NULL_POINTER";
+        case CUEST_STATUS_INVALID_ARGUMENT: return "CUEST_STATUS_INVALID_ARGUMENT";
+        case CUEST_STATUS_INVALID_SIZE: return "CUEST_STATUS_INVALID_SIZE";
+        case CUEST_STATUS_INVALID_TYPE: return "CUEST_STATUS_INVALID_TYPE";
+        case CUEST_STATUS_INVALID_PARAMETER: return "CUEST_STATUS_INVALID_PARAMETER";
+        case CUEST_STATUS_INVALID_ATTRIBUTE: return "CUEST_STATUS_INVALID_ATTRIBUTE";
+        case CUEST_STATUS_INVALID_HANDLE: return "CUEST_STATUS_INVALID_HANDLE";
+        case CUEST_STATUS_UNKNOWN_ERROR: return "CUEST_STATUS_UNKNOWN_ERROR";
+        case CUEST_STATUS_UNSUPPORTED_ARGUMENT: return "CUEST_STATUS_UNSUPPORTED_ARGUMENT";
+        case CUEST_STATUS_UNSUPPORTED_ARCHITECTURE: return "CUEST_STATUS_UNSUPPORTED_ARCHITECTURE";
+        case CUEST_STATUS_INVALID_PLAN: return "CUEST_STATUS_INVALID_PLAN";
+        case 13: return "CUEST_STATUS_HOME_NOT_FOUND";
+        case 14: return "CUEST_STATUS_UNRECOVERABLE_ERROR";
+        case 15: return "CUEST_STATUS_UNRECOVERABLE_ON_ENTRY";
+        case 16: return "CUEST_STATUS_EXCEEDS_MAX_L";
+        default: return "CUEST_STATUS_UNKNOWN";
+    }
+}
+
 inline void check_cuest(cuestStatus_t status, const char* func) {
     if (status != CUEST_STATUS_SUCCESS) {
         std::ostringstream msg;
-        msg << "cuEST error in " << func << " (status code " << static_cast<int>(status) << ")";
+        msg << "cuEST error in " << func << ": " << status_name(status)
+            << " (status code " << static_cast<int>(status) << ")";
         throw PsiException(msg.str(), __FILE__, __LINE__);
     }
 }

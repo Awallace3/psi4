@@ -206,26 +206,6 @@ inline uint32_t expand_bits_10(uint32_t v) noexcept {
     return v;
 }
 
-inline std::vector<size_t> build_cuest_var_candidates(size_t avail_rem) {
-    std::vector<size_t> out;
-    const size_t raw[] = {
-        std::min<size_t>(2000000000ULL, avail_rem / 2),
-        std::min<size_t>(2000000000ULL, avail_rem / 3),
-        256ULL << 20,
-        64ULL << 20,
-        16ULL << 20,
-        4ULL << 20,
-        1ULL << 20,
-    };
-    for (size_t v : raw) {
-        if (v > 0 && v <= avail_rem && std::find(out.begin(), out.end(), v) == out.end()) {
-            out.push_back(v);
-        }
-    }
-    if (out.empty() && avail_rem > 0) out.push_back(avail_rem);
-    return out;
-}
-
 // Gather selected rows of row-major [nbf, nbf] d_Cpao -> row-major [n_rows, nbf] d_dst.
 // Grid: (n_rows), Block: 256.
 __global__ void direct_qab_gather_rows_kernel(
@@ -1049,6 +1029,9 @@ void DlpnoDirectQabStreamer::stream_tiles(
         size_t batch_c_rows = 0;
         size_t chosen_var = 0;
         size_t chosen_temp_ws = 0;
+        cuestStatus_t last_fail_status = CUEST_STATUS_SUCCESS;
+        size_t max_var_tried = 0;
+        size_t min_queried_temp = std::numeric_limits<size_t>::max();
 
         auto probe_batch = [&](const std::vector<uint64_t>& nl, const std::vector<uint64_t>& nr,
                                size_t b_el, size_t c_rows, size_t& out_var, size_t& out_temp) -> bool {
@@ -1057,14 +1040,19 @@ void DlpnoDirectQabStreamer::stream_tiles(
             // Leave headroom for cuEST temp workspace + a minimum Q-slab during unfit.
             if (b_bytes + c_bytes + (16ULL << 20) >= avail_vram) return false;
             const size_t rem_for_ws = avail_vram - b_bytes - c_bytes;
-            for (size_t var_try : build_cuest_var_candidates(rem_for_ws)) {
+            for (size_t var_try : dlpno_build_cuest_var_candidates(rem_for_ws)) {
+                max_var_tried = std::max(max_var_tried, var_try);
                 cuestWorkspaceDescriptor_t desc{};
-                if (mo_ints.try_query_3c_ints_workspace(nl, nr, var_try, &desc)) {
+                cuestStatus_t st = CUEST_STATUS_SUCCESS;
+                if (mo_ints.try_query_3c_ints_workspace(nl, nr, var_try, &desc, &st)) {
+                    min_queried_temp = std::min(min_queried_temp, desc.deviceBufferSizeInBytes);
                     if (desc.deviceBufferSizeInBytes <= rem_for_ws) {
                         out_var = var_try;
                         out_temp = desc.deviceBufferSizeInBytes;
                         return true;
                     }
+                } else {
+                    last_fail_status = st;
                 }
             }
             return false;
@@ -1112,7 +1100,18 @@ void DlpnoDirectQabStreamer::stream_tiles(
             oss << "DLPNO DirectQabStreamer: even single tile " << t << " (n_u=" << tile.u_paos.size()
                 << ", n_v=" << tile.v_paos.size() << ", naux=" << plan.naux
                 << ", B_bytes=" << (naux_sz * tile.u_paos.size() * tile.v_paos.size() * sizeof(double))
-                << " B) does not fit inside streamer VRAM budget (" << avail_vram << " B).";
+                << " B) does not fit inside streamer VRAM budget (" << avail_vram << " B";
+            if (min_queried_temp != std::numeric_limits<size_t>::max()) {
+                oss << ", min DFMO scratch=" << min_queried_temp << " B";
+            }
+            if (max_var_tried > 0) {
+                oss << ", max_var_tried=" << max_var_tried << " B";
+            }
+            if (last_fail_status != CUEST_STATUS_SUCCESS) {
+                oss << ", last_cuest_status=" << cuest_common::status_name(last_fail_status)
+                    << "(" << static_cast<int>(last_fail_status) << ")";
+            }
+            oss << ").";
             throw PSIEXCEPTION(oss.str());
         }
 

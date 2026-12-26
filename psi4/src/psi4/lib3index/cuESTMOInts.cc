@@ -341,7 +341,8 @@ cuestWorkspaceDescriptor_t cuESTMOInts::query_3c_ints_workspace(const std::vecto
 bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft,
                                               const std::vector<uint64_t>& nright,
                                               size_t variable_device_bytes,
-                                              cuestWorkspaceDescriptor_t* out_desc) const {
+                                              cuestWorkspaceDescriptor_t* out_desc,
+                                              cuestStatus_t* out_status) const {
     if (!out_desc) {
         throw PSIEXCEPTION("cuESTMOInts::try_query_3c_ints_workspace: out_desc must not be null.");
     }
@@ -356,6 +357,7 @@ bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft
         }
     }
     if (variable_device_bytes == 0) {
+        if (out_status) *out_status = CUEST_STATUS_INVALID_ARGUMENT;
         return false;
     }
 
@@ -377,6 +379,7 @@ bool cuESTMOInts::try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft
         nullptr,
         nullptr,
         nullptr);
+    if (out_status) *out_status = status;
     if (status == CUEST_STATUS_SUCCESS) {
         *out_desc = temporaryWorkspaceDescriptor;
         return true;

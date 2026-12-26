@@ -1944,51 +1944,39 @@ void DLPNO::compute_qia_cuest() {
 
     auto plan_tiles = [&](size_t avail_rem,
                           size_t& out_tile, size_t& out_slab, size_t& out_var,
-                          size_t& out_temp, size_t& out_min_temp) -> bool {
+                          size_t& out_temp, size_t& out_min_temp,
+                          cuestStatus_t& out_last_fail_status, size_t& out_max_var_tried) -> bool {
         out_tile = 0;
         out_slab = 0;
         out_var = 0;
         out_temp = 0;
         out_min_temp = std::numeric_limits<size_t>::max();
+        out_last_fail_status = CUEST_STATUS_SUCCESS;
+        out_max_var_tried = 0;
         if (avail_rem < 2 * per_lmo_bytes) return false;
 
         const size_t max_tile_by_dev = std::max<size_t>(1, (avail_rem / per_lmo_bytes) - 1);
         const size_t init_tile = std::min({naocc, max_tile_by_int, max_tile_by_dev});
 
-        std::vector<size_t> var_candidates;
-        const size_t raw_candidates[] = {
-            std::min<size_t>(2000000000ULL, avail_rem / 2),
-            std::min<size_t>(2000000000ULL, avail_rem / 3),
-            256ULL << 20,
-            64ULL << 20,
-            16ULL << 20,
-            4ULL << 20,
-            1ULL << 20,
-        };
-        for (size_t v : raw_candidates) {
-            if (v > 0 && v <= avail_rem &&
-                std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
-                var_candidates.push_back(v);
-            }
-        }
-        if (var_candidates.empty() && avail_rem > 0) {
-            var_candidates.push_back(avail_rem);
-        }
-
-        for (size_t var_try : var_candidates) {
+        for (size_t var_try : dlpno_build_cuest_var_candidates(avail_rem)) {
+            out_max_var_tried = std::max(out_max_var_tried, var_try);
             auto fits = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
                 if ((cand + 1) * per_lmo_bytes > avail_rem) return false;
                 cuestWorkspaceDescriptor_t desc{};
-                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
+                cuestStatus_t st = CUEST_STATUS_SUCCESS;
+                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc, &st);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
                 if (ok && naocc % cand != 0) {
                     cuestWorkspaceDescriptor_t last_desc{};
-                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {nbf}, var_try, &last_desc);
+                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {nbf}, var_try, &last_desc, &st);
                     if (ok) {
                         req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
                     }
                 }
-                if (!ok) return false;
+                if (!ok) {
+                    out_last_fail_status = st;
+                    return false;
+                }
                 out_min_temp = std::min(out_min_temp, req_temp);
                 if (req_temp >= avail_rem) return false;
                 const size_t post_ws = avail_rem - req_temp;
@@ -2045,18 +2033,22 @@ void DLPNO::compute_qia_cuest() {
     size_t chosen_var_bytes = 0;
     size_t queried_temp_bytes = 0;
     size_t min_queried_temp = std::numeric_limits<size_t>::max();
+    cuestStatus_t last_fail_status = CUEST_STATUS_SUCCESS;
+    size_t max_var_tried = 0;
     bool use_gpu_qia = false;
     size_t rem_budget = full_rem_budget;
 
     if (want_gpu_qia && gpu_qia_bytes <= budget / 2 && full_rem_budget > gpu_qia_bytes) {
         size_t qia_rem = full_rem_budget - gpu_qia_bytes;
-        if (plan_tiles(qia_rem, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp)) {
+        if (plan_tiles(qia_rem, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp,
+                       last_fail_status, max_var_tried)) {
             use_gpu_qia = true;
             rem_budget = qia_rem;
         }
     }
     if (!use_gpu_qia) {
-        plan_tiles(full_rem_budget, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp);
+        plan_tiles(full_rem_budget, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp,
+                   last_fail_status, max_var_tried);
         rem_budget = full_rem_budget;
     }
 
@@ -2066,6 +2058,13 @@ void DLPNO::compute_qia_cuest() {
             << " B (fixed=" << fixed_bytes << " B, 1-LMO B+R=" << (2 * per_lmo_bytes) << " B";
         if (min_queried_temp != std::numeric_limits<size_t>::max()) {
             msg << ", min DFMO scratch=" << min_queried_temp << " B";
+        }
+        if (max_var_tried > 0) {
+            msg << ", max_var_tried=" << max_var_tried << " B";
+        }
+        if (last_fail_status != CUEST_STATUS_SUCCESS) {
+            msg << ", last_cuest_status=" << cuest_common::status_name(last_fail_status)
+                << "(" << static_cast<int>(last_fail_status) << ")";
         }
         msg << ", free=" << free_bytes
             << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
@@ -2528,26 +2527,6 @@ void DLPNO::compute_qij_cuest(bool keep_df_cache) {
     const double one = 1.0, zero = 0.0;
     constexpr size_t DF_STAGE_ELEMS = 32ULL << 20;
 
-    auto build_var_candidates = [](size_t avail_rem) {
-        std::vector<size_t> out;
-        const size_t raw[] = {
-            std::min<size_t>(2000000000ULL, avail_rem / 2),
-            std::min<size_t>(2000000000ULL, avail_rem / 3),
-            256ULL << 20,
-            64ULL << 20,
-            16ULL << 20,
-            4ULL << 20,
-            1ULL << 20,
-        };
-        for (size_t v : raw) {
-            if (v > 0 && v <= avail_rem && std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
-            }
-        }
-        if (out.empty() && avail_rem > 0) out.push_back(avail_rem);
-        return out;
-    };
-
     double t_qij_s = 0.0;
     size_t qij_tiles = 0;
     if (naocc > 0) {
@@ -2576,18 +2555,28 @@ void DLPNO::compute_qij_cuest(bool keep_df_cache) {
         const size_t init_tile_i = std::min({naocc, max_tile_by_dev, max_tile_by_int});
 
         size_t tile_i = 0, slab_i = 0, chosen_var_ij = 0, queried_temp_ij = 0;
-        for (size_t var_try : build_var_candidates(rem_ij)) {
+        size_t min_temp_ij = std::numeric_limits<size_t>::max();
+        size_t max_var_ij = 0;
+        cuestStatus_t last_fail_ij = CUEST_STATUS_SUCCESS;
+        for (size_t var_try : dlpno_build_cuest_var_candidates(rem_ij)) {
+            max_var_ij = std::max(max_var_ij, var_try);
             auto fits_ij = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
                 if ((cand + 1) * per_i_bytes > rem_ij) return false;
                 cuestWorkspaceDescriptor_t desc{};
-                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {naocc}, var_try, &desc);
+                cuestStatus_t st = CUEST_STATUS_SUCCESS;
+                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {naocc}, var_try, &desc, &st);
                 size_t req_temp = desc.deviceBufferSizeInBytes;
                 if (ok && naocc % cand != 0) {
                     cuestWorkspaceDescriptor_t last_desc{};
-                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {naocc}, var_try, &last_desc);
+                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {naocc}, var_try, &last_desc, &st);
                     if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
                 }
-                if (!ok || req_temp >= rem_ij) return false;
+                if (!ok) {
+                    last_fail_ij = st;
+                    return false;
+                }
+                min_temp_ij = std::min(min_temp_ij, req_temp);
+                if (req_temp >= rem_ij) return false;
                 const size_t post_ws = rem_ij - req_temp;
                 const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
                 const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_i_bytes)});
@@ -2634,7 +2623,18 @@ void DLPNO::compute_qij_cuest(bool keep_df_cache) {
         if (tile_i == 0) {
             std::ostringstream msg;
             msg << "DLPNO cuEST DF Ints (qij): even a 1-LMO tile does not fit inside GPU budget " << budget
-                << " B (remaining=" << rem_ij << " B).";
+                << " B (remaining=" << rem_ij << " B";
+            if (min_temp_ij != std::numeric_limits<size_t>::max()) {
+                msg << ", min DFMO scratch=" << min_temp_ij << " B";
+            }
+            if (max_var_ij > 0) {
+                msg << ", max_var_tried=" << max_var_ij << " B";
+            }
+            if (last_fail_ij != CUEST_STATUS_SUCCESS) {
+                msg << ", last_cuest_status=" << cuest_common::status_name(last_fail_ij)
+                    << "(" << static_cast<int>(last_fail_ij) << ")";
+            }
+            msg << ").";
             throw PSIEXCEPTION(msg.str());
         }
 
@@ -2911,26 +2911,6 @@ void DLPNO::compute_qab_cuest() {
     const double one = 1.0, zero = 0.0;
     constexpr size_t DF_STAGE_ELEMS = 32ULL << 20;
 
-    auto build_var_candidates = [](size_t avail_rem) {
-        std::vector<size_t> out;
-        const size_t raw[] = {
-            std::min<size_t>(2000000000ULL, avail_rem / 2),
-            std::min<size_t>(2000000000ULL, avail_rem / 3),
-            256ULL << 20,
-            64ULL << 20,
-            16ULL << 20,
-            4ULL << 20,
-            1ULL << 20,
-        };
-        for (size_t v : raw) {
-            if (v > 0 && v <= avail_rem && std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
-            }
-        }
-        if (out.empty() && avail_rem > 0) out.push_back(avail_rem);
-        return out;
-    };
-
     double t_qab_transform_s = 0.0;
     double t_qab_unfit_s = 0.0;
     double t_qab_gather_s = 0.0;
@@ -2985,18 +2965,28 @@ void DLPNO::compute_qab_cuest() {
     const size_t init_tile_u = std::min({nbf, max_tile_by_dev, max_tile_by_int});
 
     size_t tile_u = 0, slab_u = 0, chosen_var_ab = 0, queried_temp_ab = 0, max_compact_elems = 0;
-    for (size_t var_try : build_var_candidates(rem_ab)) {
+    size_t min_temp_ab = std::numeric_limits<size_t>::max();
+    size_t max_var_ab = 0;
+    cuestStatus_t last_fail_ab = CUEST_STATUS_SUCCESS;
+    for (size_t var_try : dlpno_build_cuest_var_candidates(rem_ab)) {
+        max_var_ab = std::max(max_var_ab, var_try);
         auto fits_ab = [&](size_t cand, size_t& req_temp_out, size_t& c_elems_out, size_t& slab_out) -> bool {
             if ((cand + 1) * per_u_b_bytes + (8ULL << 20) > rem_ab) return false;
             cuestWorkspaceDescriptor_t desc{};
-            bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
+            cuestStatus_t st = CUEST_STATUS_SUCCESS;
+            bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc, &st);
             size_t req_temp = desc.deviceBufferSizeInBytes;
             if (ok && nbf % cand != 0) {
                 cuestWorkspaceDescriptor_t last_desc{};
-                ok = mo_ints.try_query_3c_ints_workspace({nbf % cand}, {nbf}, var_try, &last_desc);
+                ok = mo_ints.try_query_3c_ints_workspace({nbf % cand}, {nbf}, var_try, &last_desc, &st);
                 if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
             }
-            if (!ok || req_temp + (8ULL << 20) >= rem_ab) return false;
+            if (!ok) {
+                last_fail_ab = st;
+                return false;
+            }
+            min_temp_ab = std::min(min_temp_ab, req_temp);
+            if (req_temp + (8ULL << 20) >= rem_ab) return false;
             const size_t post_ws = rem_ab - req_temp - (8ULL << 20);
             const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
             const size_t s_u = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_u_b_bytes)});
@@ -3052,7 +3042,18 @@ void DLPNO::compute_qab_cuest() {
     if (tile_u == 0) {
         std::ostringstream msg;
         msg << "DLPNO cuEST DF Ints (qab): even a 1-PAO tile does not fit inside GPU budget " << budget
-            << " B (remaining=" << rem_ab << " B).";
+            << " B (remaining=" << rem_ab << " B";
+        if (min_temp_ab != std::numeric_limits<size_t>::max()) {
+            msg << ", min DFMO scratch=" << min_temp_ab << " B";
+        }
+        if (max_var_ab > 0) {
+            msg << ", max_var_tried=" << max_var_ab << " B";
+        }
+        if (last_fail_ab != CUEST_STATUS_SUCCESS) {
+            msg << ", last_cuest_status=" << cuest_common::status_name(last_fail_ab)
+                << "(" << static_cast<int>(last_fail_ab) << ")";
+        }
+        msg << ").";
         throw PSIEXCEPTION(msg.str());
     }
     qab_tile_u_chosen = tile_u;

@@ -101,12 +101,14 @@ class cuESTMOInts {
     /**
      * Non-throwing workspace probe for tile-budget negotiation. Returns false
      * if cuEST rejects the requested variable buffer size; still throws on
-     * handle/plan/unrecoverable cuEST errors.
+     * handle/plan/unrecoverable cuEST errors. If out_status is non-null, writes
+     * the exact cuestStatus_t returned by cuestDFMOIntegralsComputeWorkspaceQuery.
      */
     bool try_query_3c_ints_workspace(const std::vector<uint64_t>& nleft,
                                      const std::vector<uint64_t>& nright,
                                      size_t variable_device_bytes,
-                                     cuestWorkspaceDescriptor_t* out_desc) const;
+                                     cuestWorkspaceDescriptor_t* out_desc,
+                                     cuestStatus_t* out_status = nullptr) const;
 
     /**
      * Fitted 3-index MO integrals B(Q|lr) = sum_mn B(Q|mn) C_ml C_nr for each (left, right) pair.
