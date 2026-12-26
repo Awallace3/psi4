@@ -51,6 +51,7 @@ void PCMPotentialInt::compute(PCMPotentialIntFunctor &functor) {
     size_t npoints = Zxyz_.size();
     size_t nthreads = engines_.size();
     functor.initialize(nthreads);
+    const auto &pairs = shellpairs();
 #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int point = 0; point < npoints; ++point) {
         size_t rank = 0;
@@ -58,7 +59,7 @@ void PCMPotentialInt::compute(PCMPotentialIntFunctor &functor) {
         rank = omp_get_thread_num();
 #endif
         engines_[rank]->set_params(std::vector<std::pair<double, std::array<double, 3>>>{Zxyz_[point]});
-        for (const auto &pair : shellpairs_) {
+        for (const auto &pair : pairs) {
             int p1 = pair.first;
             int p2 = pair.second;
 

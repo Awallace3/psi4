@@ -29,6 +29,7 @@
 #ifndef _psi_src_lib_libmints_onebody_h_
 #define _psi_src_lib_libmints_onebody_h_
 
+#include <mutex>
 #include <vector>
 #ifdef _POSIX_C_SOURCE
 #undef _POSIX_C_SOURCE
@@ -90,7 +91,9 @@ class PSI_API OneBodyAOInt {
     /// the layout of operators and derivatives.  The Libint2 wiki has a detailed description of this.
     std::vector<const double*> buffers_;
 
-    std::vector<std::pair<int, int>> shellpairs_;
+    /// Filled by the first call of shellpairs()
+    mutable std::vector<std::pair<int, int>> shellpairs_;
+    mutable std::once_flag shellpairs_built_;
 
     OneBodyAOInt(std::vector<SphericalTransform>&, std::shared_ptr<BasisSet> bs1, std::shared_ptr<BasisSet> bs2,
                  int deriv = 0);
@@ -117,7 +120,8 @@ class PSI_API OneBodyAOInt {
     /// Basis set on center two.
     std::shared_ptr<BasisSet> basis2();
 
-    const auto& shellpairs() const { return shellpairs_; }
+    /// Significant shell pairs. Threads that each own an integral object usually need only the list of the first.
+    const std::vector<std::pair<int, int>>& shellpairs() const;
 
     /// Number of chunks. Normally 1, but dipoles (3) quadrupoles (6).
     int nchunk() const { return nchunk_; }
