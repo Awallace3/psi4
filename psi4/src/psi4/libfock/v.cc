@@ -1078,6 +1078,7 @@ void VBase::initialize() {
 }
 SharedMatrix VBase::compute_gradient() { throw PSIEXCEPTION("VBase: gradient not implemented for this V instance."); }
 SharedMatrix VBase::compute_hessian() { throw PSIEXCEPTION("VBase: hessian not implemented for this V instance."); }
+void VBase::finish_V(std::vector<SharedMatrix> ret) { throw PSIEXCEPTION("VBase: finish_V needs start_V."); }
 void VBase::compute_V(std::vector<SharedMatrix> ret) {
     throw PSIEXCEPTION("VBase: deriv not implemented for this V instance.");
 }
@@ -1142,6 +1143,7 @@ std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks
 size_t VBase::nblocks() { return grid_->blocks().size(); }
 void VBase::finalize() {
 #ifdef USING_cuEST
+    if (cuest_functional_.valid()) cuest_functional_.wait();
     const bool allocated = d_Coccs_AO_ || cuest_xcint_ws_ptr_ || cuest_vv10_xcint_ws_ptr_;
     const int device = allocated && cuest_handle ? cuest_common::device_context(0).device_id : -1;
     cuest_common::ScopedCudaDevice guard(device, std::nothrow);
@@ -1695,9 +1697,13 @@ void RV::initialize() {
 void RV::finalize() { VBase::finalize(); }
 void RV::print_header() const { VBase::print_header(); }
 #ifdef USING_cuEST
-// Issue the two GPU phases around a single OpenMP team. Splitting LibXC
-// between independent OpenMP teams can oversubscribe the SCF thread budget.
-void RV::compute_cuest_rks_shards(SharedMatrix& out) {
+bool RV::use_cuest_rks_shards() const {
+    return options_.get_bool("USE_CUEST") && !cuest_shards_.empty() && !functional_->needs_vv10();
+}
+
+// The two GPU phases surround one LibXC evaluation for all devices. A team of threads for each device would
+// oversubscribe the SCF thread budget.
+void RV::cuest_rks_grid(bool density) {
     const auto rung = functional_->ansatz();
     const cuestXCAdvancedComputeParametersApproximation_t types[] = {
         CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA, CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA,
@@ -1707,13 +1713,6 @@ void RV::compute_cuest_rks_shards(SharedMatrix& out) {
     const size_t nc = rung == 0 ? 1 : rung + 3;
     const size_t nn = size_t(nbf_) * nbf_;
     const int count = cuest_shards_.size();
-    constexpr size_t chunk = 1024;
-    struct Block {
-        CuestShard::RKS* data;
-        size_t begin;
-        double energy = 0.0, density = 0.0;
-    };
-    std::vector<Block> blocks;
     for (int slot = 0; slot < count; ++slot) {
         auto& shard = *cuest_shards_[slot];
         if (!shard.rks) {
@@ -1723,56 +1722,66 @@ void RV::compute_cuest_rks_shards(SharedMatrix& out) {
                               shard.plan, shard.device, nc, nn);
             shard.rks = std::move(cache);
         }
-        for (size_t i = 0; i < shard.rks->points; i += chunk) blocks.push_back({shard.rks.get(), i});
     }
 
-    auto phase = [&](bool density) {
-        auto params = xc_parameters(density ? CUEST_XCDENSITYCOMPUTE_PARAMETERS : CUEST_XCPOTENTIALCOMPUTE_PARAMETERS);
-        cuestWorkspaceDescriptor_t variable{0, 512ULL << 20};
-        try {
-            for (int slot = 0; slot < count; ++slot) {
-                const auto& ctx = cuest_common::device_context(slot);
-                cuest_common::ScopedCudaDevice guard(ctx.device_id);
-                auto& shard = *cuest_shards_[slot];
-                auto& data = *shard.rks;
-                const auto bytes = data.points * nc * sizeof(double);
-                cuestWorkspaceDescriptor_t desc{};
-                if (density) {
-                    auto coeff = slot ? reinterpret_cast<double*>(shard.coefficients->deviceBuffer) : d_Coccs_AO_;
-                    CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
-                        &variable, &desc, d_Cocc_noccs_[0], coeff, data.grid_data()));
-                    data.reserve(desc, ctx.device_id);
-                    CHECK_CUEST(cuestXCDensityCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
-                        data.scratch.get(), d_Cocc_noccs_[0], coeff, data.grid_data()));
-                    CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.grid_data(), bytes, cudaMemcpyDeviceToHost,
-                                               ctx.stream));
-                } else {
-                    CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
-                        &variable, &desc, data.grid_data(), data.ao_data()));
-                    data.reserve(desc, ctx.device_id);
-                    CHECK_CUDA(cudaMemcpyAsync(data.grid_data(), data.host.get(), bytes, cudaMemcpyHostToDevice,
-                                               ctx.stream));
-                    CHECK_CUEST(cuestXCPotentialCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
-                        data.scratch.get(), data.grid_data(), data.ao_data()));
-                    CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.ao_data(), nn * sizeof(double),
-                                               cudaMemcpyDeviceToHost, ctx.stream));
-                }
+    auto params = xc_parameters(density ? CUEST_XCDENSITYCOMPUTE_PARAMETERS : CUEST_XCPOTENTIALCOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t variable{0, 512ULL << 20};
+    try {
+        for (int slot = 0; slot < count; ++slot) {
+            const auto& ctx = cuest_common::device_context(slot);
+            cuest_common::ScopedCudaDevice guard(ctx.device_id);
+            auto& shard = *cuest_shards_[slot];
+            auto& data = *shard.rks;
+            const auto bytes = data.points * nc * sizeof(double);
+            cuestWorkspaceDescriptor_t desc{};
+            if (density) {
+                auto coeff = slot ? reinterpret_cast<double*>(shard.coefficients->deviceBuffer) : d_Coccs_AO_;
+                CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
+                    &variable, &desc, d_Cocc_noccs_[0], coeff, data.grid_data()));
+                data.reserve(desc, ctx.device_id);
+                CHECK_CUEST(cuestXCDensityCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
+                    data.scratch.get(), d_Cocc_noccs_[0], coeff, data.grid_data()));
+                CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.grid_data(), bytes, cudaMemcpyDeviceToHost,
+                                           ctx.stream));
+            } else {
+                CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(ctx.cuest, shard.plan, type, params.get(),
+                    &variable, &desc, data.grid_data(), data.ao_data()));
+                data.reserve(desc, ctx.device_id);
+                CHECK_CUDA(cudaMemcpyAsync(data.grid_data(), data.host.get(), bytes, cudaMemcpyHostToDevice,
+                                           ctx.stream));
+                CHECK_CUEST(cuestXCPotentialCompute(ctx.cuest, shard.plan, type, params.get(), &variable,
+                    data.scratch.get(), data.grid_data(), data.ao_data()));
+                CHECK_CUDA(cudaMemcpyAsync(data.host.get(), data.ao_data(), nn * sizeof(double),
+                                           cudaMemcpyDeviceToHost, ctx.stream));
             }
-            for (int slot = 0; slot < count; ++slot) {
-                const auto& ctx = cuest_common::device_context(slot);
-                cuest_common::ScopedCudaDevice guard(ctx.device_id);
-                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-            }
-        } catch (...) {
-            for (int slot = 0; slot < count; ++slot) {
-                const auto& ctx = cuest_common::device_context(slot);
-                cuest_common::ScopedCudaDevice guard(ctx.device_id, std::nothrow);
-                cudaStreamSynchronize(ctx.stream);
-            }
-            throw;
         }
+        for (int slot = 0; slot < count; ++slot) {
+            const auto& ctx = cuest_common::device_context(slot);
+            cuest_common::ScopedCudaDevice guard(ctx.device_id);
+            CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+        }
+    } catch (...) {
+        for (int slot = 0; slot < count; ++slot) {
+            const auto& ctx = cuest_common::device_context(slot);
+            cuest_common::ScopedCudaDevice guard(ctx.device_id, std::nothrow);
+            cudaStreamSynchronize(ctx.stream);
+        }
+        throw;
+    }
+}
+
+void RV::cuest_rks_functional() {
+    const auto rung = functional_->ansatz();
+    const size_t nc = rung == 0 ? 1 : rung + 3;
+    constexpr size_t chunk = 1024;
+    struct Block {
+        CuestShard::RKS* data;
+        size_t begin;
+        double energy = 0.0, density = 0.0;
     };
-    phase(true);
+    std::vector<Block> blocks;
+    for (const auto& shard : cuest_shards_)
+        for (size_t i = 0; i < shard->rks->points; i += chunk) blocks.push_back({shard->rks.get(), i});
 
     // Process contiguous grid points in cache-sized blocks. Each block
     // accumulates in grid order, independently of OpenMP scheduling.
@@ -1809,7 +1818,6 @@ void RV::compute_cuest_rks_shards(SharedMatrix& out) {
             if (rung == 2) d[4] = w[i] * vt[i];
         }
     }
-    phase(false);
     double energy = 0.0, density = 0.0;
     for (const auto& block : blocks) {
         energy += block.energy;
@@ -1818,15 +1826,43 @@ void RV::compute_cuest_rks_shards(SharedMatrix& out) {
     quad_values_["FUNCTIONAL"] = energy;
     quad_values_["RHO_A"] = quad_values_["RHO_B"] = density;
     quad_values_["VV10"] = 0.0;
+}
+
+void RV::cuest_rks_potential(SharedMatrix& out) {
+    const int count = cuest_shards_.size();
+    const size_t nn = size_t(nbf_) * nbf_;
+    cuest_rks_grid(false);
     auto ao = AO2USO_ ? std::make_shared<Matrix>("V AO", nbf_, nbf_) : out;
     auto* dst = ao->get_pointer();
-    std::copy_n(cuest_shards_[0]->rks->host.get(), nn, dst);
-    for (int slot = 1; slot < count; ++slot) {
-        const double* src = cuest_shards_[slot]->rks->host.get();
-        for (size_t i = 0; i < nn; ++i) dst[i] += src[i];
+    std::vector<const double*> parts;
+    for (const auto& shard : cuest_shards_) parts.push_back(shard->rks->host.get());
+#pragma omp parallel for schedule(static) num_threads(num_threads_)
+    for (size_t i = 0; i < nn; ++i) {
+        double sum = 0.0;
+        for (const double* part : parts) sum += part[i];
+        dst[i] = sum;
     }
     if (AO2USO_) out->apply_symmetry(ao, AO2USO_);
     cuest_common::last_parallel_slots = count;
+}
+
+bool RV::start_V() {
+    if (!use_cuest_rks_shards() || d_Cocc_noccs_.size() != 1) return false;
+    timer_on("RV: Form V");
+    cuest_common::ensure_cuest_initialized();
+    if (cuest_functional_.valid()) cuest_functional_.wait();
+    cuest_rks_grid(true);
+    cuest_functional_ = std::async(std::launch::async, [this] { cuest_rks_functional(); });
+    timer_off("RV: Form V");
+    return true;
+}
+
+void RV::finish_V(std::vector<SharedMatrix> ret) {
+    if (ret.size() != 1 || !cuest_functional_.valid()) throw PSIEXCEPTION("V: finish_V needs one matrix and start_V.");
+    timer_on("RV: Form V");
+    cuest_functional_.get();
+    cuest_rks_potential(ret[0]);
+    timer_off("RV: Form V");
 }
 
 void RV::compute_cuest_tile(const CuestTile& tile, CuestMatrices& out, CuestValues& values) {
@@ -2270,8 +2306,10 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         if ((d_Cocc_noccs_.size() != 1)) {
             throw PSIEXCEPTION("V: RKS should have only one Cocc Matrix");
         }
-        if (!cuest_shards_.empty() && !functional_->needs_vv10()) {
-            compute_cuest_rks_shards(ret[0]);
+        if (use_cuest_rks_shards()) {
+            cuest_rks_grid(true);
+            cuest_rks_functional();
+            cuest_rks_potential(ret[0]);
             timer_off("RV: Form V");
             return;
         }
