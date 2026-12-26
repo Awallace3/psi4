@@ -39,6 +39,11 @@
 #include "psi4/libmints/matrix.h"
 #include "psi4/libmints/vector.h"
 #include "psi4/libmints/orthog.h"
+#ifdef USING_cuEST
+#include "psi4/libfock/cuESTDFBuffers.h"
+#include "psi4/liboptions/liboptions.h"
+#include "psi4/libpsi4util/process.h"
+#endif
 
 namespace psi {
 
@@ -99,7 +104,10 @@ void BasisSetOrthogonalization::compute_overlap_eig() {
     // Eigenvalues
     eigval_ = std::make_shared<Vector>(normalized_overlap_->colspi());
     normalized_overlap_->diagonalize(eigvec_, eigval_);
+    analyze_overlap_eig();
+}
 
+void BasisSetOrthogonalization::analyze_overlap_eig() {
     // Find minimum eigenvalue
     bool min_S_initialized = false;
     for (int h = 0; h < eigval_->nirrep(); ++h) {
@@ -193,8 +201,7 @@ void BasisSetOrthogonalization::compute_symmetric_orthog() {
     X_->gemm(false, true, 1.0, Us, eigvec_, 0.0);
 }
 
-void BasisSetOrthogonalization::compute_canonical_orthog() {
-    if (!eigval_) compute_overlap_eig();
+Dimension BasisSetOrthogonalization::canonical_skipped() const {
     if (rcond_ <= DBL_EPSILON)
         outfile->Printf(
             "WARNING: overlap condition number is close to machine precision %14.10E, indicating a pathologically "
@@ -217,6 +224,14 @@ void BasisSetOrthogonalization::compute_canonical_orthog() {
     }
     if (nmo.sum() != nbf.sum() && print_)
         outfile->Printf("  Overall, %d of %d possible MOs eliminated.\n\n", nbf.sum() - nmo.sum(), nbf.sum());
+    return nbf - nmo;
+}
+
+void BasisSetOrthogonalization::compute_canonical_orthog() {
+    if (!eigval_) compute_overlap_eig();
+    const Dimension& nbf = eigval_->dimpi();
+    const int nirrep = eigval_->nirrep();
+    const Dimension nmo = nbf - canonical_skipped();
 
     // Form vectors
     X_ = std::make_shared<Matrix>("X (Canonical Orthogonalization)", nbf, nmo);
@@ -333,19 +348,120 @@ void BasisSetOrthogonalization::compute_partial_cholesky_orthog() {
     X_ = padX;
 }
 
+void BasisSetOrthogonalization::choose_method() {
+    if (rcond_ <= DBL_EPSILON || !std::isnormal(rcond_))
+        orthog_method_ = PartialCholesky;
+    else if (min_S_ < lindep_tol_)
+        orthog_method_ = Canonical;
+    else
+        orthog_method_ = Symmetric;
+}
+
+bool BasisSetOrthogonalization::compute_orthog_trans_cuest() {
+#ifdef USING_cuEST
+    // cuSOLVER loses to LAPACK for small matrices. HF::diagonalize_F switches at the same size.
+    constexpr int DEVICE_EIG_MIN = 512;
+    if (!Process::environment.options.get_bool("USE_CUEST") || overlap_->nirrep() != 1 ||
+        overlap_->rowdim() < DEVICE_EIG_MIN || orthog_method_ == PartialCholesky)
+        return false;
+
+    cuest_common::ensure_cuest_initialized();
+    const auto& ctx = cuest_common::device_context(0);
+    cuest_common::ScopedCudaDevice device(ctx.device_id);
+    const int n = overlap_->rowdim();
+    const size_t nn = size_t(n) * n;
+    const double one = 1.0, zero = 0.0;
+    cuest_split::DeviceBuffer s, u, values, work, scaled, x, sx;
+
+    // Row-major Psi4 matrices are the transposes of what cuBLAS and cuSOLVER see.
+    CHECK_CUDA(cudaMemcpy(s.reserve(nn, ctx.device_id), overlap_->get_pointer(), nn * sizeof(double),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(u.reserve(nn, ctx.device_id), normalized_overlap_->get_pointer(), nn * sizeof(double),
+                          cudaMemcpyHostToDevice));
+    // Eigenvalues, their inverse square roots, the normalization factors, and one word for the solver status
+    double* eps = values.reserve(3 * size_t(n) + 1, ctx.device_id);
+    double *d_scale = eps + n, *d_norm = eps + 2 * n;
+    int* d_info = reinterpret_cast<int*>(eps + 3 * n);
+
+    int lwork = 0, info = 0;
+    CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n,
+                                               u.data(), n, eps, &lwork));
+    CHECK_CUSOLVER(cusolverDnDsyevd(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, u.data(), n, eps,
+                                    work.reserve(lwork, ctx.device_id), lwork, d_info));
+    eigval_ = std::make_shared<Vector>(normalized_overlap_->colspi());
+    CHECK_CUDA(cudaMemcpyAsync(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream));
+    CHECK_CUDA(cudaMemcpyAsync(eigval_->pointer(), eps, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+    work.storage.reset();
+    if (info != 0) throw PSIEXCEPTION("BasisSetOrthogonalization: cusolverDnDsyevd failed for the overlap matrix.");
+    analyze_overlap_eig();
+
+    if (orthog_method_ == Automatic) choose_method();
+    if (orthog_method_ == PartialCholesky) {
+        eigval_ = nullptr;
+        return false;
+    }
+    const bool symmetric = orthog_method_ == Symmetric;
+    if (print_) outfile->Printf("    Using %s orthogonalization.\n", symmetric ? "symmetric" : "canonical");
+    if (symmetric && min_S_ < lindep_tol_)
+        outfile->Printf("WARNING: smallest overlap eigenvalue %e is smaller than S_TOLERANCE!\n", min_S_);
+    const int skipped = symmetric ? 0 : canonical_skipped()[0];
+    const int nmo = n - skipped;
+
+    std::vector<double> scale(n, 0.0);
+    for (int i = skipped; i < n; ++i) scale[i] = 1.0 / std::sqrt(eigval_->get(i));
+    CHECK_CUDA(cudaMemcpy(d_scale, scale.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_norm, normalization_->pointer(), n * sizeof(double), cudaMemcpyHostToDevice));
+
+    // The eigenvectors are the columns of u, in increasing order. Buffer x holds X transposed, which is nmo x n.
+    const double* vectors = u.data() + size_t(skipped) * n;
+    scaled.reserve(nn, ctx.device_id);
+    x.reserve(nn, ctx.device_id);
+    CHECK_CUBLAS(cublasDdgmm(ctx.cublas, CUBLAS_SIDE_RIGHT, n, nmo, vectors, n, d_scale + skipped, 1, scaled.data(), n));
+    if (symmetric) {
+        CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, n, n, n, &one, scaled.data(), n, vectors, n,
+                                 &zero, x.data(), n));
+    } else {
+        CHECK_CUBLAS(cublasDgeam(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_T, nmo, n, &one, scaled.data(), n, &zero,
+                                 scaled.data(), n, x.data(), nmo));
+    }
+    // Include the normalization of the basis functions
+    CHECK_CUBLAS(cublasDdgmm(ctx.cublas, CUBLAS_SIDE_RIGHT, nmo, n, x.data(), nmo, d_norm, 1, x.data(), nmo));
+
+    // Check that X'SX = 1
+    sx.reserve(nn, ctx.device_id);
+    CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_N, nmo, n, n, &one, x.data(), nmo, s.data(), n, &zero,
+                             sx.data(), nmo));
+    CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, nmo, nmo, n, &one, sx.data(), nmo, x.data(), nmo,
+                             &zero, scaled.data(), nmo));
+    const std::vector<double> minus_ones(nmo, -1.0);
+    CHECK_CUDA(cudaMemcpy(d_scale, minus_ones.data(), nmo * sizeof(double), cudaMemcpyHostToDevice));
+    CHECK_CUBLAS(cublasDaxpy(ctx.cublas, nmo, &one, d_scale, 1, scaled.data(), nmo + 1));
+    double norm = 0.0;
+    CHECK_CUBLAS(cublasDnrm2(ctx.cublas, size_t(nmo) * nmo, scaled.data(), 1, &norm));
+    norm *= norm;
+    if (print_ > 2) outfile->Printf("  MO non-orthonormality %e\n", norm);
+    if (!(norm < 1e-10)) throw PSIEXCEPTION("BasisSetOrthogonalization: orbitals are not orthonormal");
+
+    X_ = std::make_shared<Matrix>(symmetric ? "X (Symmetric Orthogonalization)" : "X (Canonical Orthogonalization)", n,
+                                  nmo);
+    CHECK_CUDA(cudaMemcpy(X_->get_pointer(), x.data(), size_t(n) * nmo * sizeof(double), cudaMemcpyDeviceToHost));
+    return true;
+#else
+    return false;
+#endif
+}
+
 void BasisSetOrthogonalization::compute_orthog_trans() {
     // Normalize basis
     normalize();
 
+    if (compute_orthog_trans_cuest()) return;
+
     // Determine what method to use
     if (orthog_method_ == Automatic) {
         compute_overlap_eig();
-        if (rcond_ <= DBL_EPSILON || !std::isnormal(rcond_))
-            orthog_method_ = PartialCholesky;
-        else if (min_S_ < lindep_tol_)
-            orthog_method_ = Canonical;
-        else
-            orthog_method_ = Symmetric;
+        choose_method();
     }
 
     switch (orthog_method_) {

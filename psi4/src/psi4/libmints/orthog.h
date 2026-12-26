@@ -90,8 +90,16 @@ class PSI_API BasisSetOrthogonalization {
     void compute_inverse();
     /// Compute eigendecomposition
     void compute_overlap_eig();
+    /// Find and print the smallest eigenvalue and the condition number
+    void analyze_overlap_eig();
+    /// Resolve the automatic method from the overlap eigenvalues
+    void choose_method();
+    /// Do all steps of compute_orthog_trans on the GPU. Returns false if the caller has to continue on the host.
+    bool compute_orthog_trans_cuest();
     /// Symmetric orthogonalization
     void compute_symmetric_orthog();
+    /// Number of eigenvectors that canonical orthogonalization drops. Prints a summary.
+    Dimension canonical_skipped() const;
     /// Canonical orthogonalization
     void compute_canonical_orthog();
     /// Partial Cholesky orthogonalization
