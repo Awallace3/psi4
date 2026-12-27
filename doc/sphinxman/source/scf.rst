@@ -859,19 +859,7 @@ weights and temporary buffers are reused across iterations.
 
 Initialization and transfers can outweigh the savings in repeated builds.
 When evaluating performance, compare full SCF times at the same CPU thread
-count as well as the cost of repeated J/K builds. The benchmark in
-``devtools/scripts/bench_cuest_scaling.py`` reports these times separately.
-For example, run the following command in an empty directory with two GPUs
-visible and eight physical CPU cores available.
-
-.. code-block:: bash
-
-    python /path/to/psi4/devtools/scripts/bench_cuest_scaling.py --c60 --gpus 1 2 --cpus 8 --repeats 3 --calls 62
-
-The fixed-density results in ``scaling.md`` include a cumulative comparison
-over 64 builds, counting setup and both warmup calls. The lead column shows
-the first build from which two GPUs stayed ahead through the last build.
-Compare this count with the number of iterations in the full SCF run.
+count as well as the cost of repeated J/K builds.
 
 To use grid exchange with cuEST (SDK 0.3 or newer), select both the algorithm
 and its provider. For example::
