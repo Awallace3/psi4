@@ -50,6 +50,12 @@ bool enable_peer_access(int count) {
     return direct;
 }
 
+/// Waits for a stream, so that a failure does not release buffers that the device still uses
+struct Drain {
+    cudaStream_t stream;
+    ~Drain() { cudaStreamSynchronize(stream); }
+};
+
 /// Shell pairs that cuEST keeps. Its overlap is exactly zero for the pairs that its pair list leaves out.
 cuest_split::ShellMask significant_shell_pairs(std::shared_ptr<BasisSet> basis) {
     const auto overlap = MintsHelper(basis).ao_overlap();
@@ -109,7 +115,7 @@ struct cuESTJK::DFBlocks {
     size_t available(int sharing) const;
     void upload_index();
     size_t stored_up_to(int region) const;
-    double estimate(size_t free, size_t reserve, int naux, int copies) const;
+    double estimate(const BasisSet& basis, size_t free, size_t reserve, int naux, int copies) const;
     bool choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies,
                        int least_rounds);
     void fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, cuest_split::Exchange exchange,
@@ -117,7 +123,7 @@ struct cuESTJK::DFBlocks {
     void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, size_t naux,
                    bool weighted, size_t tile_limit, int sharing);
     cuest_common::TensorChunks view(const Factors& factors) const;
-    void enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k);
+    void contract(int slot, int occ, bool symmetric, bool build_j, bool build_k);
     void finish(double* j, double* k);
 };
 
@@ -272,7 +278,7 @@ cuest_common::TensorChunks cuESTJK::DFBlocks::view(const Factors& factors) const
 
 /// Seconds that the setup would take on H200s with the current layout and tasks, or infinity if a device would run
 /// out of memory. Every round gives each device one integral plan.
-double cuESTJK::DFBlocks::estimate(size_t free, size_t reserve, int naux, int copies) const {
+double cuESTJK::DFBlocks::estimate(const BasisSet& basis, size_t free, size_t reserve, int naux, int copies) const {
     constexpr double NEVER = std::numeric_limits<double>::infinity();
     const size_t count = shards.size();
     const double factors = factor_bytes(), metric = 8.0 * naux * naux;
@@ -294,6 +300,20 @@ double cuESTJK::DFBlocks::estimate(size_t free, size_t reserve, int naux, int co
         const double use = 0.52 * pairs + metric + 0.25 * reserve;
         if (std::max(before + build, after + use) > free) return NEVER;
         seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 4.5e-6 * naux * pairs / GIB;
+        // The transformation writes and reads a dense matrix of all functions in the plan for every coefficient pair,
+        // and multiplies it by the left vectors. Half of the memory that remains holds the output.
+        double slowest = 0.0;
+        const size_t limit = 0.5 * (free - after - 0.52 * pairs - metric) / sizeof(double) / naux;
+        for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
+            const double functions = cuest_split::count_functions(basis, tasks[i]);
+            double dense = 0.0, products = 0.0;
+            for (const auto& pair : cuest_split::make_coefficient_pairs(basis, layout, tasks[i], limit)) {
+                dense += 16.0 * naux * functions * functions;
+                products += 2.0 * naux * functions * (functions * pair.rows + pair.outputs());
+            }
+            slowest = std::max(slowest, dense / 2.0e12 + products / 4.0e13);
+        }
+        seconds += slowest;
     }
     return seconds;
 }
@@ -306,7 +326,8 @@ size_t cuESTJK::DFBlocks::stored_up_to(int region) const {
     return end;
 }
 
-/// Find the layout and the fewest integral plans that fit. Every plan repeats the factorization of the metric.
+/// Find the layout and the integral plans that take the least time. Every plan repeats the factorization of the metric,
+/// but small plans take less memory and transform faster.
 bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux,
                                       int copies, int least_rounds) {
     constexpr int MAX_ROUNDS = 8;
@@ -325,14 +346,15 @@ bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t fr
             layout = cuest_split::make_screened_layout(
                 *basis, significant, cuest_split::divide_atoms(*basis, fractions), padding);
             tasks = cuest_split::make_integral_tasks(*basis, significant, layout, single);
-            const double seconds = estimate(free, reserve, naux, copies);
+            const double seconds = estimate(*basis, free, reserve, naux, copies);
             if (seconds < best) {
                 best = seconds;
                 best_layout = layout;
                 best_tasks = tasks;
             }
         };
-        for (int rounds = least_rounds; rounds <= MAX_ROUNDS && !std::isfinite(best); ++rounds) {
+        double previous = std::numeric_limits<double>::infinity();
+        for (int rounds = least_rounds; rounds <= MAX_ROUNDS; ++rounds) {
             // One plan for each region covers its pairs with all earlier regions.
             attempt(rounds * count, 1.0, false);
             // Without room for the factors, no choice of plans can help.
@@ -343,6 +365,9 @@ bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t fr
             int regions = 3;
             while ((regions + 1) * regions / 2 <= rounds * count) ++regions;
             if (regions * (regions - 1) / 2 > (rounds - 1) * count) attempt(regions, 1.0, true);
+            // Stop once another round costs more than it saves.
+            if (std::isfinite(best) && best == previous) break;
+            previous = best;
         }
         if (std::isfinite(best)) {
             layout = std::move(best_layout);
@@ -442,11 +467,7 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
     // A small workspace forces repeated transformations even with a single output batch.
     cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(free / 4, 8ULL << 30)};
     WorkspacePtr scratch;
-    // A failure must not release buffers while copies to a peer are in flight.
-    struct Drain {
-        cudaStream_t stream;
-        ~Drain() { cudaStreamSynchronize(stream); }
-    } drain{src.stream};
+    const Drain drain{src.stream};
     for (const auto& pair : work) {
         std::vector<size_t> nonzero;
         for (const auto& [row, function] : pair.left) nonzero.push_back(row * n + position[layout.ao[function]]);
@@ -507,12 +528,13 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
     shards[slot].transform += seconds_since(start) - distribute;
 }
 
-// Queue every device before waiting for any device. All transfers use pinned
-// host memory and the slot stream, so no per-iteration CPU thread pool is needed.
-void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k) {
+// Every device has its own host thread. A stream holds only some of the many small products, so a single thread would
+// wait for one device before it could supply the next.
+void cuESTJK::DFBlocks::contract(int slot, int occ, bool symmetric, bool build_j, bool build_k) {
     const auto& ctx = cuest_common::device_context(slot);
     const int dev = ctx.device_id;
     ScopedCudaDevice guard(dev);
+    const Drain drain{ctx.stream};
     auto& s = shards[slot];
     const int n = layout.nbf, nn = n * n;
     const double one = 1.0, zero = 0.0;
@@ -524,8 +546,18 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
         return dst;
     };
     if (build_j) {
+        // The orbitals give the density sooner than the host does.
+        double* d = s.d.reserve(nn, dev);
+        if (!symmetric || !build_k) {
+            upload(s.d, density.ptr.get(), nn);
+        } else if (occ) {
+            const double* c = upload(s.cl, left.ptr.get(), size_t(n) * occ);
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, occ, &one, c, occ, c, occ, &zero, d,
+                                     n));
+        } else {
+            CHECK_CUDA(cudaMemsetAsync(d, 0, bytes, ctx.stream));
+        }
         // View a chunk as a column-major (row column) x Q matrix.
-        const double* d = upload(s.d, density.ptr.get(), nn);
         double* pd = s.packed_d.reserve(layout.stored, dev);
         double* pj = s.packed_j.reserve(layout.stored, dev);
         double* v = s.charges.reserve(s.rows, dev);
@@ -545,7 +577,10 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
         cuest_common::unpack_symmetric(j, pj, index, layout.stored, n, ctx.stream);
         CHECK_CUDA(cudaMemcpyAsync(s.host_j.reserve(nn), j, bytes, cudaMemcpyDeviceToHost, ctx.stream));
     }
-    if (!build_k) return;
+    if (!build_k) {
+        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+        return;
+    }
     double* k = s.k.reserve(nn, dev);
     if (occ == 0) {
         CHECK_CUDA(cudaMemsetAsync(k, 0, bytes, ctx.stream));
@@ -568,8 +603,8 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
         const auto factors = view(s.weighted.empty() ? s.coulomb : s.weighted);
         for (int q = 0; q < s.rows; q += tile) {
             const int batch = std::min(tile, s.rows - q), depth = batch * occ;
-            cuest_common::expand_rows(rows, factors, index + layout.stored, index + layout.stored + expanded, expanded, q,
-                                      batch, ctx.stream);
+            cuest_common::expand_rows(rows, factors, index + layout.stored, index + layout.stored + expanded, expanded,
+                                      q, batch, ctx.stream);
             // One GEMM per orbital basis function gives W[mu, Q, i], so a single product sums over both Q and i.
             const auto transform = [&](const double* c, double* w) {
                 for (size_t g = 0; g < layout.groups.size(); ++g) {
@@ -597,14 +632,10 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
     }
     CHECK_CUDA(cudaGetLastError());
     CHECK_CUDA(cudaMemcpyAsync(s.host_k.reserve(nn), k, bytes, cudaMemcpyDeviceToHost, ctx.stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
 }
 
 void cuESTJK::DFBlocks::finish(double* j, double* k) {
-    for (size_t slot = 0; slot < shards.size(); ++slot) {
-        const auto& ctx = cuest_common::device_context(slot);
-        ScopedCudaDevice guard(ctx.device_id);
-        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-    }
     const size_t n = layout.nbf;
 #pragma omp parallel for schedule(static)
     for (size_t row = 0; row < n; ++row) {
@@ -625,27 +656,22 @@ void cuESTJK::DFBlocks::finish(double* j, double* k) {
 void cuESTJK::compute_df_blocks() {
     auto& b = *blocks_;
     const size_t n = b.layout.nbf;
+    // The devices make their own density from the orbitals, so the host can form D while they work.
+    const bool form_host_density = forms_density_later();
     for (size_t i = 0; i < D_ao_.size(); ++i) {
         const int occ = C_left_ao_[i]->ncol();
-        if (do_J_) std::copy_n(D_ao_[i]->get_pointer(), n * n, b.density.reserve(n * n));
+        if (do_J_ && (!lr_symmetric_ || !do_K_)) std::copy_n(D_ao_[i]->get_pointer(), n * n, b.density.reserve(n * n));
         if (do_K_ && occ) {
             std::copy_n(C_left_ao_[i]->get_pointer(), n * occ, b.left.reserve(n * occ));
             if (!lr_symmetric_) std::copy_n(C_right_ao_[i]->get_pointer(), n * occ, b.right.reserve(n * occ));
         }
-        try {
-            for (size_t slot = 0; slot < b.shards.size(); ++slot)
-                b.enqueue(slot, occ, lr_symmetric_, do_J_, do_K_);
-            run_host_task();
-            b.finish(do_J_ ? J_ao_[i]->get_pointer() : nullptr, do_K_ ? K_ao_[i]->get_pointer() : nullptr);
-        } catch (...) {
-            // Pinned buffers may still be in flight if a later device failed.
-            for (size_t slot = 0; slot < b.shards.size(); ++slot) {
-                const auto& ctx = cuest_common::device_context(slot);
-                ScopedCudaDevice guard(ctx.device_id, std::nothrow);
-                cudaStreamSynchronize(ctx.stream);
-            }
-            throw;
-        }
+        cuest_common::parallel_slots(
+            b.shards.size(), [&](int slot) { b.contract(slot, occ, lr_symmetric_, do_J_, do_K_); },
+            [&] {
+                if (i == 0 && form_host_density) form_D();
+                run_host_task();
+            });
+        b.finish(do_J_ ? J_ao_[i]->get_pointer() : nullptr, do_K_ ? K_ao_[i]->get_pointer() : nullptr);
         cuest_common::last_parallel_slots = b.shards.size();
     }
 }

@@ -91,6 +91,16 @@ bool cuESTJK::prefer_auxiliary_partition() const {
     return significant_pairs(*primary_, pq_threshold_) > 0.35;
 }
 
+bool cuESTJK::full_df_plan_fits() const {
+    if (!auxiliary_ || options_.get_str("CUEST_DF_PARTITION") != "AUTO") return true;
+    const auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
+    size_t free, total;
+    ScopedCudaDevice guard(cuest_common::device_context(0).device_id);
+    CHECK_CUDA(cudaMemGetInfo(&free, &total));
+    return cuest_split::df_plan_bytes(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_,
+                                      options_.get_str("CUEST_DF_FIT") == "QR") < free;
+}
+
 void cuESTJK::initialize_df_occupied(int count) {
     const auto start = clock_type::now();
     std::vector<double> pair_seconds(count), plan_seconds(count);
@@ -118,8 +128,12 @@ void cuESTJK::initialize_df_occupied(int count) {
     if (print_) outfile->Printf("    cuEST DF exchange splits the occupied orbitals over %d devices\n", count);
 }
 
+bool cuESTJK::forms_density_later() const {
+    return (occupied_ || blocks_) && lr_symmetric_ && AO2USO_->nirrep() == 1 && do_K_;
+}
+
 void cuESTJK::compute_D() {
-    if (occupied_ && lr_symmetric_ && AO2USO_->nirrep() == 1 && do_K_) {
+    if (forms_density_later()) {
         allocate_D();
     } else {
         JK::compute_D();

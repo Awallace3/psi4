@@ -51,8 +51,8 @@ std::vector<int> divide_atoms(const BasisSet& basis, const std::vector<double>& 
         int axis = 0;
         double longest = -1.0, total = 0.0;
         for (int d = 0; d < 3 && begin != end; ++d) {
-            const auto [low, high] =
-                std::minmax_element(begin, end, [&](int a, int b) { return molecule->xyz(a)[d] < molecule->xyz(b)[d]; });
+            const auto [low, high] = std::minmax_element(
+                begin, end, [&](int a, int b) { return molecule->xyz(a)[d] < molecule->xyz(b)[d]; });
             const double length = molecule->xyz(*high)[d] - molecule->xyz(*low)[d];
             // Rounding must not decide between equal sides.
             if (length > longest + 1.0e-6) {
@@ -228,12 +228,17 @@ std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const Shell
     return tasks;
 }
 
+size_t count_functions(const BasisSet& basis, const IntegralTask& task) {
+    size_t functions = 0;
+    for (int p : task.shells) functions += basis.shell(p).nfunction();
+    return functions;
+}
+
 std::vector<CoefficientPair> make_coefficient_pairs(const BasisSet& basis, const ScreenedLayout& layout,
                                                     const IntegralTask& task, size_t limit) {
     // cuEST expands all integrals of the plan once for every pair. That takes as long as this many left vectors.
     constexpr double PAIR_COST = 100.0;
-    size_t functions = 0;
-    for (int p : task.shells) functions += basis.shell(p).nfunction();
+    const double functions = count_functions(basis, task);
     struct Row {
         const IntegralTask::Block* block;
         int row;
@@ -315,7 +320,7 @@ std::vector<CoefficientPair> make_coefficient_pairs(const BasisSet& basis, const
         std::vector<Stack> trial;
         auto covered = cover(height, trial);
         double cost = PAIR_COST * covered.size();
-        for (const auto& set : covered) cost += set.rows * (1.0 + double(set.columns) / functions);
+        for (const auto& set : covered) cost += set.rows * (1.0 + set.columns / functions);
         if (cost < best) {
             best = cost;
             stacks = std::move(trial);

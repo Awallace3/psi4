@@ -67,6 +67,9 @@ struct IntegralTask {
 std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const ShellMask& significant,
                                               const ScreenedLayout& layout, bool single);
 
+/// Number of basis functions in the shells of a task
+size_t count_functions(const BasisSet& basis, const IntegralTask& task);
+
 /// Unit vectors as coefficients for cuEST's MO transformation, and where its output [left, right] holds the elements of
 /// the tensor. A left vector may add up distant functions. Each right function is significant for only one of them.
 struct CoefficientPair {

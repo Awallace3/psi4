@@ -80,41 +80,14 @@ cuest_split::DFPlan::~DFPlan() {
     cuest_common::freeWorkspace(workspace);
 }
 
-std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
-                                                          std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
-                                                          double condition, bool integral_direct,
-                                                          size_t cache_budget, bool qr) {
-    cuest_common::ScopedCudaDevice device(pairs->device_id);
-    auto df = std::make_shared<DFPlan>();
-    df->pairs = pairs;
-    df->auxiliary = auxiliary;
-    if (!auxiliary || auxiliary->name() == "(Empty Basis Set)")
-        throw PSIEXCEPTION("cuEST DF requires an auxiliary basis.");
-    // Only a tasked DF builder needs a spherical-harmonic auxiliary basis.
-    if (!auxiliary->has_puream()) {
-        throw PSIEXCEPTION(
-            "cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
-            "the auxiliary basis set '" +
-            auxiliary->name() +
-            "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
-            "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
-            "the orbital (primary) basis may remain Cartesian.");
-    }
-    auto primary_basis = pairs->basis;
-    auto auxiliary_basis = auxiliary->cuest_basis(pairs->slot);
-    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+namespace {
+void destroy_df_parameters(void* params) { cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, params); }
+
+std::unique_ptr<void, decltype(&destroy_df_parameters)> df_parameters(cuest_split::Exchange exchange, double condition,
+                                                                      bool qr) {
     cuestDFIntPlanParameters_t dfint_params{};
     CHECK_CUEST(cuestParametersCreate(CUEST_DFINTPLAN_PARAMETERS, reinterpret_cast<void**>(&dfint_params)));
-    auto release = [](void* p) { cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, p); };
-    std::unique_ptr<void, decltype(release)> guard(dfint_params, release);
-    auto set_direct = [&] {
-        const int32_t direct = 1;
-        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
-            CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct, sizeof(direct)));
-        df->integral_direct = true;
-    };
-    if (integral_direct) set_direct();
-
+    std::unique_ptr<void, decltype(&destroy_df_parameters)> guard(dfint_params, destroy_df_parameters);
     // Psi4 and cuEST both represent exact exchange as alpha / r + beta erf(omega r) / r.
     double exchange_fraction = exchange.alpha;
     // Functionals without range separation request beta = 1 with omega = 0, where the second
@@ -160,6 +133,52 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF,
         &fitting_cutoff,
         sizeof(double)));
+    return guard;
+}
+}  // namespace
+
+size_t cuest_split::df_plan_bytes(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
+                                  double condition, bool qr) {
+    cuest_common::ScopedCudaDevice device(pairs->device_id);
+    const auto params = df_parameters(exchange, condition, qr);
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(pairs->handle, pairs->basis, auxiliary->cuest_basis(pairs->slot),
+                                                   pairs->list, params.get(), &persistent, &temporary, nullptr));
+    return persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes;
+}
+
+std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs> pairs,
+                                                          std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
+                                                          double condition, bool integral_direct,
+                                                          size_t cache_budget, bool qr) {
+    cuest_common::ScopedCudaDevice device(pairs->device_id);
+    auto df = std::make_shared<DFPlan>();
+    df->pairs = pairs;
+    df->auxiliary = auxiliary;
+    if (!auxiliary || auxiliary->name() == "(Empty Basis Set)")
+        throw PSIEXCEPTION("cuEST DF requires an auxiliary basis.");
+    // Only a tasked DF builder needs a spherical-harmonic auxiliary basis.
+    if (!auxiliary->has_puream()) {
+        throw PSIEXCEPTION(
+            "cuESTJK requires a spherical-harmonic auxiliary (DF) basis set; "
+            "the auxiliary basis set '" +
+            auxiliary->name() +
+            "' is Cartesian. Set DF_BASIS_SCF/DF_BASIS_MP2 to a basis with spherical "
+            "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
+            "the orbital (primary) basis may remain Cartesian.");
+    }
+    auto primary_basis = pairs->basis;
+    auto auxiliary_basis = auxiliary->cuest_basis(pairs->slot);
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    const auto guard = df_parameters(exchange, condition, qr);
+    const auto dfint_params = guard.get();
+    auto set_direct = [&] {
+        const int32_t direct = 1;
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+            CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &direct, sizeof(direct)));
+        df->integral_direct = true;
+    };
+    if (integral_direct) set_direct();
 
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(pairs->handle, primary_basis, auxiliary_basis, pairs->list,
                                                    dfint_params, &persistent, &temporary, nullptr));
@@ -204,7 +223,7 @@ void cuESTJK::preiterations() {
     int count = cuest_common::active_device_count(options_);
     if (count > 1 && !gridk_ && !directj_ && (do_J_ || do_K_)) {
         cuest_split::configure_math(options_);
-        if (prefer_auxiliary_partition() && initialize_df_blocks(count)) return;
+        if ((prefer_auxiliary_partition() || !full_df_plan_fits()) && initialize_df_blocks(count)) return;
         // cuEST cannot divide a Coulomb build, which is short enough for one device.
         if (do_K_) initialize_df_occupied(count);
         count = occupied_ ? 0 : 1;
