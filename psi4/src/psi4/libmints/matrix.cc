@@ -3598,10 +3598,8 @@ namespace detail {
 /// allocate a block matrix -- analogous to libciomr's block_matrix
 double **matrix(int nrow, int ncol) {
     double **mat = (double **)malloc(sizeof(double *) * nrow);
-    const size_t size = nrow * (size_t)ncol;
-    mat[0] = (double *)malloc(size * sizeof(double));
-    double *data = mat[0];
-    for_chunks(size, [=](size_t first, size_t count) { std::fill_n(data + first, count, 0.0); });
+    // Fresh pages from calloc are already zero, so they take neither time nor memory until they are written.
+    mat[0] = (double *)calloc(nrow * (size_t)ncol, sizeof(double));
     for (int r = 1; r < nrow; ++r) mat[r] = mat[r - 1] + ncol;
     return mat;
 }
