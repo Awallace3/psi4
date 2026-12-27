@@ -827,8 +827,8 @@ class BasisSet(object):
         ecp_atom_basis_ncore = collections.OrderedDict()
         names = {}
         # Parse each (source, entry) once per construction rather than once per
-        # atom. Cached results are copied before postprocessing or attachment
-        # so no two atoms share mutable shell objects.
+        # atom. Cached results are copied for each label and basis, so shells can
+        # be modified for one label without changing another.
         parsed_entries = {}
         summary = []
         bastitles = []
