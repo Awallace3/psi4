@@ -8,8 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <numeric>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <tuple>
 
 namespace psi::cuest_split {
@@ -191,7 +192,20 @@ std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const Shell
     for (auto& [key, blocks] : members) {
         auto& task = tasks.emplace_back();
         task.region = key.first;
-        task.blocks = std::move(blocks);
+        // Join the ranges of partners of a group that follow each other.
+        std::sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.group, a.first_column) < std::tie(b.group, b.first_column);
+        });
+        for (const auto& block : blocks) {
+            if (!task.blocks.empty()) {
+                auto& last = task.blocks.back();
+                if (last.group == block.group && last.first_column + last.columns == block.first_column) {
+                    last.columns += block.columns;
+                    continue;
+                }
+            }
+            task.blocks.push_back(block);
+        }
         std::vector<char> needed(basis.nshell());
         for (const auto& block : task.blocks) {
             const auto& group = layout.groups[block.group];
@@ -212,6 +226,132 @@ std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const Shell
         task.pairs = pairs;
     }
     return tasks;
+}
+
+std::vector<CoefficientPair> make_coefficient_pairs(const BasisSet& basis, const ScreenedLayout& layout,
+                                                    const IntegralTask& task, size_t limit) {
+    // cuEST expands all integrals of the plan once for every pair. That takes as long as this many left vectors.
+    constexpr double PAIR_COST = 100.0;
+    size_t functions = 0;
+    for (int p : task.shells) functions += basis.shell(p).nfunction();
+    struct Row {
+        const IntegralTask::Block* block;
+        int row;
+    };
+    /// Rows from neighbouring atoms and the sorted functions that they need and touch
+    struct Stack {
+        std::vector<Row> rows;
+        std::vector<int> requested, significant;
+    };
+    struct Set {
+        std::vector<const Stack*> stacks;
+        std::vector<char> requested, significant;
+        size_t rows = 0, columns = 0;
+    };
+    const auto cover = [&](int height, std::vector<Stack>& stacks) {
+        const int parts = (layout.nbf + height - 1) / height;
+        const auto part = divide_atoms(basis, std::vector<double>(parts, 1.0));
+        std::vector<std::vector<Row>> rows(parts);
+        for (const auto& block : task.blocks)
+            for (int r = 0; r < block.rows; ++r)
+                rows[part[basis.shell(layout.shell[layout.groups[block.group].first + block.first_row + r]).ncenter()]]
+                    .push_back({&block, r});
+        std::vector<char> requested(layout.nbf), significant(layout.nbf);
+        for (const auto& all : rows) {
+            for (size_t first = 0, last = 0; first < all.size(); first = last) {
+                std::fill(requested.begin(), requested.end(), 0);
+                std::fill(significant.begin(), significant.end(), 0);
+                size_t columns = 0;
+                for (; last < all.size(); ++last) {
+                    const auto& block = *all[last].block;
+                    const auto& group = layout.groups[block.group];
+                    const int* partners = &layout.partners[group.partners];
+                    if (last == first || all[last - 1].block != all[last].block) {
+                        size_t wider = columns;
+                        for (int c = 0; c < block.columns; ++c) wider += !requested[partners[block.first_column + c]];
+                        if (last > first && (last + 1 - first) * wider > limit) break;
+                        for (int c = 0; c < block.columns; ++c) requested[partners[block.first_column + c]] = 1;
+                        for (int c = 0; c < group.columns; ++c) significant[partners[c]] = 1;
+                        columns = wider;
+                    } else if ((last + 1 - first) * columns > limit) {
+                        break;
+                    }
+                }
+                Stack stack{{all.begin() + first, all.begin() + last}, {}, {}};
+                for (int f = 0; f < layout.nbf; ++f) {
+                    if (requested[f]) stack.requested.push_back(f);
+                    if (significant[f]) stack.significant.push_back(f);
+                }
+                stacks.push_back(std::move(stack));
+            }
+        }
+        // A set is as tall as its tallest stack, so stacks of similar height belong together.
+        std::stable_sort(stacks.begin(), stacks.end(),
+                         [](const auto& a, const auto& b) { return a.rows.size() > b.rows.size(); });
+        std::vector<Set> sets;
+        for (const auto& stack : stacks) {
+            auto set = std::find_if(sets.begin(), sets.end(), [&](const Set& s) {
+                const auto free = [](const std::vector<int>& list, const std::vector<char>& taken) {
+                    return std::none_of(list.begin(), list.end(), [&](int f) { return taken[f]; });
+                };
+                return s.rows * (s.columns + stack.requested.size()) <= limit &&
+                       free(stack.requested, s.significant) && free(stack.significant, s.requested);
+            });
+            if (set == sets.end()) {
+                set = sets.insert(set, Set{{}, std::vector<char>(layout.nbf), std::vector<char>(layout.nbf)});
+                set->rows = stack.rows.size();
+            }
+            set->stacks.push_back(&stack);
+            set->columns += stack.requested.size();
+            for (int f : stack.requested) set->requested[f] = 1;
+            for (int f : stack.significant) set->significant[f] = 1;
+        }
+        return sets;
+    };
+    double best = std::numeric_limits<double>::infinity();
+    std::vector<Stack> stacks;
+    std::vector<Set> sets;
+    for (const int height : {24, 48, 96, 192, 384}) {
+        std::vector<Stack> trial;
+        auto covered = cover(height, trial);
+        double cost = PAIR_COST * covered.size();
+        for (const auto& set : covered) cost += set.rows * (1.0 + double(set.columns) / functions);
+        if (cost < best) {
+            best = cost;
+            stacks = std::move(trial);
+            sets = std::move(covered);
+        }
+    }
+
+    std::vector<CoefficientPair> pairs;
+    std::vector<int> position(layout.nbf);
+    for (const auto& set : sets) {
+        auto& pair = pairs.emplace_back();
+        pair.rows = set.rows;
+        for (const auto* stack : set.stacks) {
+            for (int f : stack->requested) {
+                position[f] = pair.right.size();
+                pair.right.push_back(f);
+            }
+        }
+        for (const auto* stack : set.stacks) {
+            for (size_t r = 0; r < stack->rows.size(); ++r) {
+                const auto& block = *stack->rows[r].block;
+                const auto& group = layout.groups[block.group];
+                const int row = block.first_row + stack->rows[r].row;
+                pair.left.emplace_back(r, group.first + row);
+                const size_t stored = group.stored + size_t(row) * group.lower + block.first_column;
+                if (!pair.runs.empty() && pair.runs.back().stored + pair.runs.back().count == stored)
+                    pair.runs.back().count += block.columns;
+                else
+                    pair.runs.push_back({stored, pair.source.size(), size_t(block.columns)});
+                const int* partners = &layout.partners[group.partners + block.first_column];
+                for (int c = 0; c < block.columns; ++c)
+                    pair.source.push_back(r * set.columns + position[partners[c]]);
+            }
+        }
+    }
+    return pairs;
 }
 
 }  // namespace psi::cuest_split

@@ -20,6 +20,13 @@ void unpack_symmetric(double* matrix, const double* packed, const int* index, si
 /// packed[i, :] = full[row[i], :] for row-major matrices with the same number of columns
 void gather_rows(double* packed, const double* full, const int* row, size_t count, int columns, cudaStream_t stream);
 
+/// matrix[at[i]] = 1
+void set_ones(double* matrix, const size_t* at, size_t count, cudaStream_t stream);
+
+/// packed[q, i] = full[q, at[i]] for q < rows, where a row of ``full`` has ``width`` elements
+void gather_columns(double* packed, const double* full, const int* at, size_t count, size_t width, int rows,
+                    cudaStream_t stream);
+
 /// Expand rows [first, first + rows) of a tensor that is stored in chunks of [Q, width]. Element i of a row comes
 /// from chunk[i] at offset[i], or is zero if the offset is negative.
 struct TensorChunks {

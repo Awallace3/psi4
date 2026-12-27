@@ -39,6 +39,16 @@ __global__ void gather_rows_kernel(double* packed, const double* full, const int
     if (i < count * columns) packed[i] = full[size_t(row[i / columns]) * columns + i % columns];
 }
 
+__global__ void set_ones_kernel(double* matrix, const size_t* at, size_t count) {
+    const size_t i = size_t(blockIdx.x) * THREADS + threadIdx.x;
+    if (i < count) matrix[at[i]] = 1.0;
+}
+
+__global__ void gather_columns_kernel(double* packed, const double* full, const int* at, size_t count, size_t width) {
+    const size_t i = size_t(blockIdx.x) * THREADS + threadIdx.x, q = blockIdx.y;
+    if (i < count) packed[q * count + i] = full[q * width + at[i]];
+}
+
 __global__ void expand_rows_kernel(double* expanded, TensorChunks chunks, const int* chunk, const int* offset,
                                    size_t count, int first) {
     const size_t i = size_t(blockIdx.x) * THREADS + threadIdx.x, q = blockIdx.y;
@@ -66,6 +76,17 @@ void unpack_symmetric(double* matrix, const double* packed, const int* index, si
 
 void gather_rows(double* packed, const double* full, const int* row, size_t count, int columns, cudaStream_t stream) {
     gather_rows_kernel<<<blocks_for(count * columns), THREADS, 0, stream>>>(packed, full, row, count, columns);
+}
+
+void set_ones(double* matrix, const size_t* at, size_t count, cudaStream_t stream) {
+    set_ones_kernel<<<blocks_for(count), THREADS, 0, stream>>>(matrix, at, count);
+}
+
+void gather_columns(double* packed, const double* full, const int* at, size_t count, size_t width, int rows,
+                    cudaStream_t stream) {
+    for (int q = 0; q < rows; q += MAX_GRID)
+        gather_columns_kernel<<<dim3(blocks_for(count), std::min(rows - q, MAX_GRID)), THREADS, 0, stream>>>(
+            packed + q * count, full + q * width, at, count, width);
 }
 
 void expand_rows(double* expanded, const TensorChunks& chunks, const int* chunk, const int* offset, size_t count,

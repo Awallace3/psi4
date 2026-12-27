@@ -96,8 +96,6 @@ struct cuESTJK::DFBlocks {
         int calls = 0;
     };
 
-    using Tile = cuest_split::IntegralTask::Block;
-
     cuest_split::ScreenedLayout layout;
     std::vector<cuest_split::IntegralTask> tasks;
     /// Stored elements per Q that precede each chunk, and their total. One round of tasks fills a chunk.
@@ -116,7 +114,7 @@ struct cuESTJK::DFBlocks {
                        int least_rounds);
     void fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, cuest_split::Exchange exchange,
              double threshold, double condition, bool weighted, size_t tile_limit, int sharing);
-    void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, int naux,
+    void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, size_t naux,
                    bool weighted, size_t tile_limit, int sharing);
     cuest_common::TensorChunks view(const Factors& factors) const;
     void enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k);
@@ -393,7 +391,7 @@ void cuESTJK::DFBlocks::fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<B
 
 // Transform tiles for all fitted rows, then send the rows to their owners.
 void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task,
-                                  int naux, bool weighted, size_t tile_limit, int sharing) {
+                                  size_t naux, bool weighted, size_t tile_limit, int sharing) {
     const auto start = std::chrono::steady_clock::now();
     double distribute = 0.0;
     const auto& src = cuest_common::device_context(slot);
@@ -414,56 +412,22 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
         }
     }
 
-    // Rows of the identity as coefficients expose the fitted integrals through cuEST's public MO API.
-    DFBuffer identity, coefficients, selection, stage;
-    {
-        std::vector<double> unit(n * n);
-        for (size_t i = 0; i < n; ++i) unit[i * n + i] = 1.0;
-        CHECK_CUDA(cudaMemcpy(identity.reserve(n * n, src.device_id), unit.data(), n * n * sizeof(double),
-                              cudaMemcpyHostToDevice));
-    }
+    // Unit vectors as coefficients expose the fitted integrals through cuEST's public MO API.
     size_t free, total;
     CHECK_CUDA(cudaMemGetInfo(&free, &total));
     free /= sharing;
     const size_t limit = (tile_limit ? std::min(tile_limit, free / 2) : free / 2) / sizeof(double);
-    const auto elements_of = [&](const Tile& t) { return size_t(naux) * t.rows * t.columns; };
-    std::vector<Tile> work;
-    for (auto block : task.blocks) {
-        const int rows = std::clamp<size_t>(limit / (size_t(naux) * block.columns), 1, block.rows);
-        for (int r = 0; r < block.rows; r += rows)
-            work.push_back({block.group, r, std::min(rows, block.rows - r), block.first_column, block.columns});
+    const auto work = cuest_split::make_coefficient_pairs(primary, layout, task, limit / naux);
+    size_t largest_output = 0, largest_source = 0, largest_vectors = 0;
+    for (const auto& pair : work) {
+        largest_output = std::max(largest_output, pair.outputs());
+        largest_source = std::max(largest_source, pair.source.size());
+        largest_vectors = std::max(largest_vectors, pair.rows + pair.right.size());
     }
-    struct Batch {
-        size_t first, last, left = 0, right = 0, elements = 0;
-    };
-    const auto make_batch = [&](size_t first, size_t last) {
-        Batch b{first, last};
-        for (size_t t = first; t < last; ++t) {
-            b.left += work[t].rows;
-            b.right += work[t].columns;
-            b.elements += elements_of(work[t]);
-        }
-        return b;
-    };
-    // One cuEST call transforms every tile that fits in the staging buffer.
-    std::vector<Batch> batches;
-    for (size_t first = 0, last = 0; first < work.size(); first = last) {
-        size_t elements = 0;
-        for (; last < work.size(); ++last) {
-            elements += elements_of(work[last]) + (work[last].rows + work[last].columns) * n;
-            if (last > first && elements > limit) break;
-        }
-        batches.push_back(make_batch(first, last));
-    }
-    std::reverse(batches.begin(), batches.end());
-    size_t largest_rows = 0, largest_output = 0;
-    for (const auto& b : batches) {
-        largest_rows = std::max(largest_rows, b.left + b.right);
-        largest_output = std::max(largest_output, b.elements);
-    }
-    double* const left = coefficients.reserve(largest_rows * n, src.device_id);
-    int* const selected = reinterpret_cast<int*>(selection.reserve((largest_rows + 1) / 2, src.device_id));
-    double* const out = stage.reserve(largest_output, src.device_id);
+    DFBuffer coefficients, ones, source, stage, packed;
+    double* const left = coefficients.reserve(largest_vectors * n, src.device_id);
+    double* const out = stage.reserve(largest_output * naux, src.device_id);
+    double* const pack = packed.reserve(largest_source * shards.front().rows, src.device_id);
 
     cuestDFMOIntegralsComputeParameters_t params{};
     CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, &params));
@@ -483,81 +447,58 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
         cudaStream_t stream;
         ~Drain() { cudaStreamSynchronize(stream); }
     } drain{src.stream};
-    while (!batches.empty()) {
-        const auto batch = batches.back();
-        batches.pop_back();
-        std::vector<uint64_t> rows, columns;
-        std::vector<int> functions;
-        for (size_t t = batch.first; t < batch.last; ++t) {
-            const auto& tile = work[t];
-            rows.push_back(tile.rows);
-            columns.push_back(tile.columns);
-            const int first = layout.groups[tile.group].first + tile.first_row;
-            for (int r = 0; r < tile.rows; ++r) functions.push_back(position[layout.ao[first + r]]);
-        }
-        for (size_t t = batch.first; t < batch.last; ++t) {
-            const size_t first = layout.groups[work[t].group].partners + work[t].first_column;
-            for (int c = 0; c < work[t].columns; ++c)
-                functions.push_back(position[layout.ao[layout.partners[first + c]]]);
-        }
-        CHECK_CUDA(cudaMemcpy(selected, functions.data(), functions.size() * sizeof(int), cudaMemcpyHostToDevice));
-        cuest_common::gather_rows(left, identity.data(), selected, functions.size(), n, src.stream);
+    for (const auto& pair : work) {
+        std::vector<size_t> nonzero;
+        for (const auto& [row, function] : pair.left) nonzero.push_back(row * n + position[layout.ao[function]]);
+        double* const right = left + pair.rows * n;
+        for (size_t c = 0; c < pair.right.size(); ++c)
+            nonzero.push_back((pair.rows + c) * n + position[layout.ao[pair.right[c]]]);
+        auto* const at = reinterpret_cast<size_t*>(ones.reserve(nonzero.size(), src.device_id));
+        CHECK_CUDA(cudaMemcpy(at, nonzero.data(), nonzero.size() * sizeof(size_t), cudaMemcpyHostToDevice));
+        auto* const from = reinterpret_cast<int*>(source.reserve((pair.source.size() + 1) / 2, src.device_id));
+        CHECK_CUDA(cudaMemcpy(from, pair.source.data(), pair.source.size() * sizeof(int), cudaMemcpyHostToDevice));
+        const uint64_t rows = pair.rows, columns = pair.right.size();
+        CHECK_CUDA(cudaMemsetAsync(left, 0, (rows + columns) * n * sizeof(double), src.stream));
+        cuest_common::set_ones(left, at, nonzero.size(), src.stream);
         CHECK_CUDA(cudaGetLastError());
         CHECK_CUDA(cudaStreamSynchronize(src.stream));
-        double* const right = left + batch.left * n;
         cuestWorkspaceDescriptor_t desc{};
-        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(src.cuest, plan.plan, params, &variable, &desc, rows.size(),
-                                                            rows.data(), columns.data(), left, right, out));
-        if (desc.deviceBufferSizeInBytes > free && batch.last - batch.first > 1) {
-            const size_t middle = (batch.first + batch.last) / 2;
-            batches.push_back(make_batch(middle, batch.last));
-            batches.push_back(make_batch(batch.first, middle));
-            continue;
-        }
+        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(src.cuest, plan.plan, params, &variable, &desc, 1, &rows,
+                                                            &columns, left, right, out));
         if (!scratch || desc.deviceBufferSizeInBytes > scratch->deviceBufferSizeInBytes ||
             desc.hostBufferSizeInBytes > scratch->hostBufferSizeInBytes) {
             scratch.reset();
             scratch = cuest_common::allocateWorkspaceSafe(desc);
         }
-        CHECK_CUEST(cuestDFMOIntegralsCompute(src.cuest, plan.plan, params, &variable, scratch.get(), rows.size(),
-                                               rows.data(), columns.data(), left, right, out));
+        CHECK_CUEST(cuestDFMOIntegralsCompute(src.cuest, plan.plan, params, &variable, scratch.get(), 1, &rows,
+                                              &columns, left, right, out));
         CHECK_CUDA(cudaStreamSynchronize(src.stream));
         ++shards[slot].calls;
         const auto transformed = std::chrono::steady_clock::now();
-        const double* tensor = out;
-        for (size_t t = batch.first; t < batch.last; ++t) {
-            const auto& tile = work[t];
-            const auto& group = layout.groups[tile.group];
-            const size_t c = std::upper_bound(chunks.begin(), chunks.end(), group.stored) - chunks.begin() - 1;
-            const size_t pitch = (chunks[c + 1] - chunks[c]) * sizeof(double);
-            // Complete rows of a group follow each other in the chunk.
-            const bool complete = tile.columns == group.lower;
-            const size_t strips = complete ? 1 : tile.rows, width = size_t(tile.columns) * (complete ? tile.rows : 1);
-            const size_t from_pitch = size_t(tile.rows) * tile.columns * sizeof(double);
-            for (size_t i = 0; i < shards.size(); ++i) {
-                auto& s = shards[i];
-                const int dest = cuest_common::device_context(i).device_id;
-                const auto extent = make_cudaExtent(width * sizeof(double), s.rows, 1);
-                for (size_t strip = 0; strip < strips; ++strip) {
-                    auto* dst = (weighted ? s.weighted : s.coulomb)[c].data() + (group.stored - chunks[c]) +
-                                (tile.first_row + strip) * group.lower + tile.first_column;
-                    auto* from = const_cast<double*>(tensor + size_t(s.first) * tile.rows * tile.columns +
-                                                     strip * tile.columns);
-                    if (dest == src.device_id) {
-                        CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, from, from_pitch, extent.width, s.rows,
-                                                     cudaMemcpyDeviceToDevice, src.stream));
-                    } else {
-                        cudaMemcpy3DPeerParms copy{};
-                        copy.srcDevice = src.device_id;
-                        copy.dstDevice = dest;
-                        copy.srcPtr = make_cudaPitchedPtr(from, from_pitch, extent.width, s.rows);
-                        copy.dstPtr = make_cudaPitchedPtr(dst, pitch, extent.width, s.rows);
-                        copy.extent = extent;
-                        CHECK_CUDA(cudaMemcpy3DPeerAsync(&copy, src.stream));
-                    }
+        const size_t count = pair.source.size(), from_pitch = count * sizeof(double);
+        for (size_t i = 0; i < shards.size(); ++i) {
+            auto& s = shards[i];
+            const int dest = cuest_common::device_context(i).device_id;
+            cuest_common::gather_columns(pack, out + s.first * pair.outputs(), from, count, pair.outputs(), s.rows,
+                                         src.stream);
+            CHECK_CUDA(cudaGetLastError());
+            for (const auto& run : pair.runs) {
+                const size_t c = std::upper_bound(chunks.begin(), chunks.end(), run.stored) - chunks.begin() - 1;
+                const size_t pitch = (chunks[c + 1] - chunks[c]) * sizeof(double), width = run.count * sizeof(double);
+                double* const dst = (weighted ? s.weighted : s.coulomb)[c].data() + (run.stored - chunks[c]);
+                if (dest == src.device_id) {
+                    CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, pack + run.first, from_pitch, width, s.rows,
+                                                 cudaMemcpyDeviceToDevice, src.stream));
+                } else {
+                    cudaMemcpy3DPeerParms copy{};
+                    copy.srcDevice = src.device_id;
+                    copy.dstDevice = dest;
+                    copy.srcPtr = make_cudaPitchedPtr(pack + run.first, from_pitch, width, s.rows);
+                    copy.dstPtr = make_cudaPitchedPtr(dst, pitch, width, s.rows);
+                    copy.extent = make_cudaExtent(width, s.rows, 1);
+                    CHECK_CUDA(cudaMemcpy3DPeerAsync(&copy, src.stream));
                 }
             }
-            tensor += elements_of(tile);
         }
         CHECK_CUDA(cudaStreamSynchronize(src.stream));
         distribute += seconds_since(transformed);

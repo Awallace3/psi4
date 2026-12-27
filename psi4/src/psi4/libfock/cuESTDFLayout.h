@@ -3,6 +3,7 @@
 
 #ifdef USING_cuEST
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace psi {
@@ -65,6 +66,25 @@ struct IntegralTask {
 /// earlier regions or a single one of them.
 std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const ShellMask& significant,
                                               const ScreenedLayout& layout, bool single);
+
+/// Unit vectors as coefficients for cuEST's MO transformation, and where its output [left, right] holds the elements of
+/// the tensor. A left vector may add up distant functions. Each right function is significant for only one of them.
+struct CoefficientPair {
+    std::vector<std::pair<int, int>> left;  ///< left vector and sorted function of every nonzero coefficient
+    std::vector<int> right;                 ///< sorted function of every right vector
+    int rows = 0;                           ///< number of left vectors
+    /// Elements that follow each other both in the tensor and in ``source``
+    struct Run {
+        size_t stored, first, count;
+    };
+    std::vector<Run> runs;
+    std::vector<int> source;                ///< position in the output of the stored elements
+    size_t outputs() const { return rows * right.size(); }
+};
+
+/// Cover a task with few coefficient pairs of at most ``limit`` output elements (or a single row).
+std::vector<CoefficientPair> make_coefficient_pairs(const BasisSet& basis, const ScreenedLayout& layout,
+                                                    const IntegralTask& task, size_t limit);
 
 }  // namespace cuest_split
 }  // namespace psi
