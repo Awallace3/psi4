@@ -83,7 +83,6 @@ cuest_split::ShellMask significant_shell_pairs(std::shared_ptr<BasisSet> basis) 
 struct cuESTJK::DFBlocks {
     using DFBuffer = cuest_split::DeviceBuffer;
     using PinnedMatrix = cuest_split::PinnedBuffer;
-    using Group = cuest_split::ScreenedLayout::Group;
 
     /// The factors of one device. A chunk holds consecutive groups in the order [Q, group, row, column].
     using Factors = std::vector<DFBuffer>;
@@ -113,7 +112,8 @@ struct cuESTJK::DFBlocks {
     void upload_index();
     size_t stored_up_to(int region) const;
     double estimate(size_t free, size_t reserve, int naux, int copies) const;
-    bool choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies, int least_rounds);
+    bool choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies,
+                       int least_rounds);
     void fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, cuest_split::Exchange exchange,
              double threshold, double condition, bool weighted, size_t tile_limit, int sharing);
     void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, int naux,
@@ -282,8 +282,8 @@ double cuESTJK::DFBlocks::estimate(size_t free, size_t reserve, int naux, int co
     const auto held = [&](int region) { return double(stored_up_to(region)) * shards.front().rows * sizeof(double); };
     double seconds = 0.0;
     for (size_t t = 0; t < tasks.size(); t += count) {
-        // cuEST holds the metric and 1.3 times the unique pairs in a plan, and needs almost as much again for the
-        // pairs to build it. The factorization of the metric takes the memory of six matrices.
+        // cuEST holds the metric and each pair once, and needs almost as much again for the pairs to build a plan.
+        // The factorization of the metric takes the memory of six matrices.
         double pairs = 0.0;
         size_t last = 0;
         for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
@@ -292,9 +292,10 @@ double cuESTJK::DFBlocks::estimate(size_t free, size_t reserve, int naux, int co
         }
         const double before = (copies - 1) * factors + (t ? held(tasks[t - 1].region) : 0.0);
         const double after = (copies - 1) * factors + held(last);
-        const double build = std::max(1.25 * pairs + metric, 6.0 * metric), use = 0.65 * pairs + metric + 0.25 * reserve;
+        const double build = std::max(pairs + metric, 6.0 * metric);
+        const double use = 0.52 * pairs + metric + 0.25 * reserve;
         if (std::max(before + build, after + use) > free) return NEVER;
-        seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 5.5e-6 * naux * pairs / GIB;
+        seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 4.5e-6 * naux * pairs / GIB;
     }
     return seconds;
 }
@@ -308,8 +309,8 @@ size_t cuESTJK::DFBlocks::stored_up_to(int region) const {
 }
 
 /// Find the layout and the fewest integral plans that fit. Every plan repeats the factorization of the metric.
-bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies,
-                                      int least_rounds) {
+bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux,
+                                      int copies, int least_rounds) {
     constexpr int MAX_ROUNDS = 8;
     static_assert(MAX_ROUNDS <= cuest_common::TensorChunks::MAX);
     const int count = shards.size();
@@ -338,7 +339,8 @@ bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t fr
             attempt(rounds * count, 1.0, false);
             // Without room for the factors, no choice of plans can help.
             if (rounds == least_rounds && copies * double(factor_bytes()) + reserve > free) break;
-            if (rounds > 1) attempt(rounds * count, 0.6, false);
+            if (rounds > 1)
+                for (const double taper : {0.8, 0.6, 0.4}) attempt(rounds * count, taper, false);
             // In a compact molecule every region is close to all others. Plans for two regions are smaller.
             int regions = 3;
             while ((regions + 1) * regions / 2 <= rounds * count) ++regions;
