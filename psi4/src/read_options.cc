@@ -175,8 +175,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_int("CUEST_NUM_GPUS", 0);
     /*- How cuEST divides density-fitted J and K among multiple GPUs. ``OCCUPIED`` gives each GPU all screened
     integrals and a share of the occupied orbitals. ``AUXILIARY`` pools the memory: each GPU stores the screened
-    integrals for its share of the auxiliary functions. ``AUTO`` selects ``AUXILIARY`` for compact molecules, where
-    more than 35% of the orbital pairs are significant, and when one GPU cannot hold all integrals. -*/
+    integrals for its share of the auxiliary functions. ``AUTO`` selects ``AUXILIARY`` when one GPU cannot hold all
+    integrals. -*/
     options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
     /*- How cuEST inverts the density-fitting metric. ``POWER`` forms the symmetric inverse square root.
     ``QR`` uses the QR-based inverse, which sets up faster and shifts energies slightly. !expert -*/

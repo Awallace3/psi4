@@ -816,9 +816,8 @@ selects one of them.
   integrals for its share of the auxiliary functions, so more GPUs hold larger
   molecules. Setup takes longer because cuEST cannot divide its integral plans.
 
-The default, ``AUTO``, uses ``AUXILIARY`` for compact molecules, where more than
-35% of the orbital pairs are significant, and whenever one device cannot hold
-all integrals. Otherwise it uses ``OCCUPIED``, or a single device for J without
+The default, ``AUTO``, uses ``AUXILIARY`` when one device cannot hold all
+integrals. Otherwise it uses ``OCCUPIED``, or a single device for J without
 exchange. The output reports the scheme in use.
 
 In the auxiliary scheme, |PSIfour| stores each significant orbital pair once and

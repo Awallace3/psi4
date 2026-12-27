@@ -68,9 +68,8 @@ class PSI_API cuESTJK : public JK {
     struct DFOccupied;
     std::shared_ptr<DFOccupied> occupied_;
     /// Split DF work over devices by auxiliary function instead of occupied orbital?
-    bool prefer_auxiliary_partition() const;
-    /// Whether the first device can hold a plan with all orbital pairs. An explicit partition is always tried.
-    bool full_df_plan_fits() const;
+    /// Whether the devices share one set of fitted integrals instead of holding a full plan each
+    bool pools_df_integrals() const;
     /// Whether the devices make the density from the orbitals and the host forms D in the meantime
     bool forms_density_later() const;
     void initialize_df_occupied(int count);

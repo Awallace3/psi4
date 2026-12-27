@@ -67,7 +67,7 @@ def bases(mol, cart=False):
 def test_fixed_jk(slots, route, mode, cart):
     mol = psi4.geometry(WATER + ("@H 3 0 0\n" if cart else ""))
     primary, aux = bases(mol, cart)
-    psi4.set_options({"scf_type": route, "cuest_k_build": mode})
+    psi4.set_options({"scf_type": route, "cuest_k_build": mode, "cuest_df_partition": "auxiliary"})
     rng = np.random.default_rng(427)
     coeff = [core.Matrix.from_array(rng.normal(size=(primary.nbf(), n)) / np.sqrt(primary.nbf()))
              for n in (5, 1, 4)]
@@ -206,7 +206,7 @@ def test_df_occupied(slots, omega, fit):
             for label, got, want in zip(("J", "K"), actual, expected):
                 for g, w in zip(got, want):
                     check("occupied_" + label, g, w)
-        # Different left and right orbitals need the dense factors, built on demand.
+        # Different left and right orbitals need the pooled integrals, built on demand.
         response = compute(many, left, right)
         for label, got, want in zip(("J", "K"), response, ref_response):
             for g, w in zip(got, want):
@@ -225,18 +225,20 @@ def test_df_occupied(slots, omega, fit):
     assert core._cuest_df_partition(many) == ""
 
 
-def test_df_partition_choice(slots):
-    far = "".join(f"O {x} 0 0\nH {x} 0.78 0.6\nH {x} -0.78 0.6\n" for x in (40, 80))
-    for extra, build_k, omega, expected in (("", True, 0.0, "AUXILIARY"), (far, True, 0.0, "OCCUPIED"),
-                                            ("", True, 0.3, "OCCUPIED"), ("", False, 0.0, "")):
-        jk = core.JK.build_JK(*bases(psi4.geometry(WATER + extra)))
-        jk.set_do_J(True)
-        jk.set_do_K(build_k)
-        jk.set_omega(omega)
-        jk.set_omega_beta(1.0)  # as in the HF functional
-        jk.initialize()
-        assert core._cuest_df_partition(jk) == expected
-        jk.finalize()
+@pytest.mark.parametrize("partition", ["AUTO", "OCCUPIED", "AUXILIARY"])
+@pytest.mark.parametrize("build_k, omega", [(True, 0.0), (True, 0.3), (False, 0.0)])
+def test_df_partition_choice(slots, partition, build_k, omega):
+    psi4.set_options({"cuest_df_partition": partition})
+    jk = core.JK.build_JK(*bases(psi4.geometry(WATER)))
+    jk.set_do_J(True)
+    jk.set_do_K(build_k)
+    jk.set_omega(omega)
+    jk.set_omega_beta(1.0)  # as in the HF functional
+    jk.initialize()
+    # AUTO pools the integrals only if they exceed the memory of one GPU. A single device builds J alone.
+    expected = partition if partition == "AUXILIARY" else "OCCUPIED" if build_k else ""
+    assert core._cuest_df_partition(jk) == expected
+    jk.finalize()
 
 
 @pytest.mark.parametrize("unrestricted", [False, True])

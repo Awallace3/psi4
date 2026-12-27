@@ -223,7 +223,7 @@ void cuESTJK::preiterations() {
     int count = cuest_common::active_device_count(options_);
     if (count > 1 && !gridk_ && !directj_ && (do_J_ || do_K_)) {
         cuest_split::configure_math(options_);
-        if ((prefer_auxiliary_partition() || !full_df_plan_fits()) && initialize_df_blocks(count)) return;
+        if (pools_df_integrals() && initialize_df_blocks(count)) return;
         // cuEST cannot divide a Coulomb build, which is short enough for one device.
         if (do_K_) initialize_df_occupied(count);
         count = occupied_ ? 0 : 1;
@@ -326,7 +326,7 @@ void cuESTJK::print_header() const {
 
 void cuESTJK::compute_JK() {
     if (occupied_ && !blocks_ && do_K_ && !lr_symmetric_) {
-        // cuEST's exchange takes a single set of orbitals. The dense factors allow two.
+        // cuEST's exchange takes a single set of orbitals. The pooled integrals allow two.
         cuest_split::configure_math(options_);
         if (!initialize_df_blocks(df_.size()))
             throw PSIEXCEPTION("cuEST DF exchange with different left and right orbitals exceeds the device memory.");

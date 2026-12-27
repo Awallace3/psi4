@@ -6,7 +6,6 @@
 #include "cuESTDFBuffers.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/matrix.h"
-#include "psi4/libmints/molecule.h"
 #include "psi4/liboptions/liboptions.h"
 #include "psi4/libpsi4util/PsiOutStream.h"
 #include "psi4/psi4-dec.h"
@@ -44,28 +43,6 @@ struct cuESTJK::DFOccupied {
     cuest_split::PinnedBuffer orbitals;
 };
 
-/// Fraction of basis function pairs whose most diffuse primitives overlap
-static double significant_pairs(const BasisSet& basis, double threshold) {
-    const int nshell = basis.nshell();
-    std::vector<double> diffuse(nshell);
-    for (int p = 0; p < nshell; ++p) {
-        const auto& shell = basis.shell(p);
-        diffuse[p] = shell.exp(0);
-        for (int i = 1; i < shell.nprimitive(); ++i) diffuse[p] = std::min(diffuse[p], shell.exp(i));
-    }
-    const double cutoff = threshold > 0.0 ? -std::log(threshold) : std::numeric_limits<double>::infinity();
-    const auto molecule = basis.molecule();
-    double kept = 0.0;
-    for (int p = 0; p < nshell; ++p) {
-        for (int q = 0; q <= p; ++q) {
-            const double r = (molecule->xyz(basis.shell(p).ncenter()) - molecule->xyz(basis.shell(q).ncenter())).norm();
-            if (diffuse[p] * diffuse[q] / (diffuse[p] + diffuse[q]) * r * r > cutoff) continue;
-            kept += (p == q ? 1.0 : 2.0) * basis.shell(p).nfunction() * basis.shell(q).nfunction();
-        }
-    }
-    return kept / (double(basis.nbf()) * basis.nbf());
-}
-
 /// Orbitals per device. Building J costs the first device about as much as
 /// this many orbitals, so it receives fewer.
 static std::vector<int> occupied_ranges(int nocc, int count, bool build_j) {
@@ -80,25 +57,18 @@ static std::vector<int> occupied_ranges(int nocc, int count, bool build_j) {
     return rows;
 }
 
-bool cuESTJK::prefer_auxiliary_partition() const {
+bool cuESTJK::pools_df_integrals() const {
     const auto partition = options_.get_str("CUEST_DF_PARTITION");
     if (partition != "AUTO") return partition == "AUXILIARY";
-    // J alone takes too little time to repay the setup of the dense factors.
-    // Range separation would need two sets of them from an integral-direct plan.
-    if (!do_K_ || (omega_beta_ != 0.0 && omega_ != 0.0)) return false;
-    // Dense factors gain nothing from screening. They pay off only for compact systems.
-    // On two H200s they win for 24 waters (0.38) and lose for 24 waters in cc-pVTZ (0.30).
-    return significant_pairs(*primary_, pq_threshold_) > 0.35;
-}
-
-bool cuESTJK::full_df_plan_fits() const {
-    if (!auxiliary_ || options_.get_str("CUEST_DF_PARTITION") != "AUTO") return true;
+    // Iterations take the same time in both schemes, but pooled integrals take longer to set up. They pay off only
+    // where one device cannot hold a plan with all orbital pairs.
+    if (!auxiliary_) return false;
     const auto pairs = cuest_split::make_pairs(primary_, pq_threshold_, 0);
     size_t free, total;
     ScopedCudaDevice guard(cuest_common::device_context(0).device_id);
     CHECK_CUDA(cudaMemGetInfo(&free, &total));
     return cuest_split::df_plan_bytes(pairs, auxiliary_, {omega_alpha_, omega_beta_, omega_}, condition_,
-                                      options_.get_str("CUEST_DF_FIT") == "QR") < free;
+                                      options_.get_str("CUEST_DF_FIT") == "QR") > free;
 }
 
 void cuESTJK::initialize_df_occupied(int count) {
