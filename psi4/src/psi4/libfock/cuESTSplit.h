@@ -17,6 +17,9 @@ struct Pairs {
     int slot = 0, device_id = -1;
     cuestHandle_t handle = nullptr;
     std::shared_ptr<BasisSet> primary;
+    cuestAOBasis_t basis = nullptr;
+    /// Owns ``basis`` if it holds only some of the shells
+    std::shared_ptr<cuestAOBasis_t> sub_basis;
     double threshold = 0.0;
     std::vector<double> geometry;
     cuestAOPairList_t list = nullptr;
@@ -25,6 +28,9 @@ struct Pairs {
 };
 // Returns the existing pair list if any integral plan still uses it.
 std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot = 0);
+// A new pair list for some of the shells, as BasisSet::cuest_sub_basis describes.
+std::shared_ptr<Pairs> make_sub_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot,
+                                      const std::vector<int>& shells);
 
 // Both operands and the caller-provided scratch live on the device.
 struct Operation {

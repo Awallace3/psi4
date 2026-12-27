@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+#ifdef USING_cuEST
+#include "cuESTDFLayout.h"
+
+#include "psi4/libmints/basisset.h"
+#include "psi4/libmints/molecule.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <map>
+#include <tuple>
+
+namespace psi::cuest_split {
+
+/// Position along a curve that keeps neighbouring cells of space close to each other
+static uint64_t morton_code(const Vector3& r, const Vector3& origin) {
+    constexpr double CELL = 6.0;  // bohr
+    constexpr int BITS = 21;
+    uint64_t code = 0;
+    for (int d = 0; d < 3; ++d) {
+        const auto cell = std::min<uint64_t>((r[d] - origin[d]) / CELL, (1ULL << BITS) - 1);
+        for (int bit = 0; bit < BITS; ++bit) code |= ((cell >> bit) & 1ULL) << (3 * bit + d);
+    }
+    return code;
+}
+
+std::vector<int> divide_atoms(const BasisSet& basis, const std::vector<double>& fractions) {
+    const auto molecule = basis.molecule();
+    const int natom = molecule->natom();
+    std::vector<double> functions(natom);
+    for (int p = 0; p < basis.nshell(); ++p) functions[basis.shell(p).ncenter()] += basis.shell(p).nfunction();
+    std::vector<int> region(natom), atoms(natom);
+    std::iota(atoms.begin(), atoms.end(), 0);
+
+    // Cut the longest side of each part until every part is one region.
+    struct Part {
+        int first_atom, last_atom, first_region, last_region;
+    };
+    std::vector<Part> parts{{0, natom, 0, int(fractions.size())}};
+    while (!parts.empty()) {
+        const auto part = parts.back();
+        parts.pop_back();
+        const auto begin = atoms.begin() + part.first_atom, end = atoms.begin() + part.last_atom;
+        if (part.last_region - part.first_region == 1) {
+            for (auto a = begin; a != end; ++a) region[*a] = part.first_region;
+            continue;
+        }
+        int axis = 0;
+        double longest = -1.0, total = 0.0;
+        for (int d = 0; d < 3 && begin != end; ++d) {
+            const auto [low, high] =
+                std::minmax_element(begin, end, [&](int a, int b) { return molecule->xyz(a)[d] < molecule->xyz(b)[d]; });
+            const double length = molecule->xyz(*high)[d] - molecule->xyz(*low)[d];
+            // Rounding must not decide between equal sides.
+            if (length > longest + 1.0e-6) {
+                longest = length;
+                axis = d;
+            }
+        }
+        std::stable_sort(begin, end, [&](int a, int b) { return molecule->xyz(a)[axis] < molecule->xyz(b)[axis]; });
+        for (auto a = begin; a != end; ++a) total += functions[*a];
+        const int middle = (part.first_region + part.last_region + 1) / 2;
+        const auto sum = [&](int from, int to) {
+            return std::accumulate(fractions.begin() + from, fractions.begin() + to, 0.0);
+        };
+        const double share = total * sum(part.first_region, middle) / sum(part.first_region, part.last_region);
+        int cut = part.first_atom;
+        for (double held = 0.0; cut < part.last_atom && held + 0.5 * functions[atoms[cut]] < share; ++cut)
+            held += functions[atoms[cut]];
+        parts.push_back({part.first_atom, cut, part.first_region, middle});
+        parts.push_back({cut, part.last_atom, middle, part.last_region});
+    }
+    return region;
+}
+
+ScreenedLayout make_screened_layout(const BasisSet& basis, const ShellMask& significant,
+                                    const std::vector<int>& atom_region, double padding) {
+    constexpr int MAX_ROWS = 96;
+    const int nshell = basis.nshell();
+    const auto molecule = basis.molecule();
+    Vector3 origin = molecule->xyz(0);
+    for (int a = 1; a < molecule->natom(); ++a)
+        for (int d = 0; d < 3; ++d) origin[d] = std::min(origin[d], molecule->xyz(a)[d]);
+
+    // Shells share partners if they have a similar extent and are close in space.
+    std::vector<std::tuple<int, int, uint64_t, int>> key(nshell);
+    for (int p = 0; p < nshell; ++p) {
+        const auto& shell = basis.shell(p);
+        double diffuse = shell.exp(0);
+        for (int i = 1; i < shell.nprimitive(); ++i) diffuse = std::min(diffuse, shell.exp(i));
+        key[p] = {atom_region[shell.ncenter()], int(std::lround(std::log2(diffuse))),
+                  morton_code(molecule->xyz(shell.ncenter()), origin), p};
+    }
+    std::vector<int> order(nshell);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int p, int q) { return key[p] < key[q]; });
+
+    ScreenedLayout layout;
+    layout.nbf = basis.nbf();
+    layout.regions = *std::max_element(atom_region.begin(), atom_region.end()) + 1;
+    std::vector<int> width(nshell), start(nshell);
+    for (int i = 0; i < nshell; ++i) {
+        const auto& shell = basis.shell(order[i]);
+        width[i] = shell.nfunction();
+        start[i] = layout.ao.size();
+        for (int f = 0; f < width[i]; ++f) {
+            layout.ao.push_back(shell.function_index() + f);
+            layout.shell.push_back(order[i]);
+            layout.region.push_back(atom_region[shell.ncenter()]);
+        }
+    }
+    const auto keeps = [&](int i, int j) { return significant[size_t(order[i]) * nshell + order[j]] != 0; };
+
+    std::vector<char> shared(nshell), merged(nshell);
+    const auto merge = [&](int i, size_t& exact) {
+        int columns = 0, own = 0;
+        for (int j = 0; j < nshell; ++j) {
+            const bool keep = keeps(i, j);
+            merged[j] = shared[j] || keep;
+            columns += merged[j] ? width[j] : 0;
+            own += keep ? width[j] : 0;
+        }
+        exact += size_t(own) * width[i];
+        return columns;
+    };
+    for (int i = 0; i < nshell;) {
+        std::fill(shared.begin(), shared.end(), 0);
+        size_t exact = 0;
+        int columns = merge(i, exact), rows = width[i], next = i + 1;
+        shared.swap(merged);
+        for (; next < nshell && rows + width[next] <= MAX_ROWS; ++next) {
+            if (layout.region[start[next]] != layout.region[start[i]]) break;
+            size_t needed = exact;
+            const int wider = merge(next, needed);
+            if (double(wider) * (rows + width[next]) > (1.0 + padding) * needed) break;
+            shared.swap(merged);
+            exact = needed;
+            columns = wider;
+            rows += width[next];
+        }
+        ScreenedLayout::Group group{layout.region[start[i]], start[i], rows, columns, 0, layout.partners.size(),
+                                    layout.elements};
+        for (int j = 0; j < nshell; ++j) {
+            if (!shared[j]) continue;
+            for (int f = 0; f < width[j]; ++f) layout.partners.push_back(start[j] + f);
+            if (j < next) group.lower += width[j];
+        }
+        layout.groups.push_back(group);
+        layout.elements += group.size();
+        i = next;
+    }
+    return layout;
+}
+
+std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const ShellMask& significant,
+                                              const ScreenedLayout& layout, bool single) {
+    // The partners are sorted, so those in one region follow each other.
+    struct Cut {
+        int region, other;
+        IntegralTask::Block block;
+    };
+    std::vector<Cut> cuts;
+    for (size_t g = 0; g < layout.groups.size(); ++g) {
+        const auto& group = layout.groups[g];
+        for (int c = 0, end; c < group.lower; c = end) {
+            const auto region = [&](int column) { return layout.region[layout.partners[group.partners + column]]; };
+            for (end = c + 1; end < group.lower && region(end) == region(c); ++end);
+            cuts.push_back({group.region, region(c), {int(g), 0, group.rows, c, end - c}});
+        }
+    }
+    std::map<std::pair<int, int>, std::vector<IntegralTask::Block>> members;
+    std::vector<std::pair<int, int>> home(layout.regions, {-1, -1});
+    for (const auto& cut : cuts) {
+        if (cut.region == cut.other) continue;
+        const std::pair<int, int> key{cut.region, single ? cut.other : 0};
+        members[key].push_back(cut.block);
+        for (int r : {cut.region, cut.other})
+            if (home[r].first < 0 || key < home[r]) home[r] = key;
+    }
+    // Pairs within a region join a task that needs most of its shells anyway.
+    for (const auto& cut : cuts) {
+        if (cut.region != cut.other) continue;
+        auto& key = home[cut.region];
+        if (!single || key.first < 0) key = {cut.region, 0};
+        members[key].push_back(cut.block);
+    }
+    std::vector<IntegralTask> tasks;
+    for (auto& [key, blocks] : members) {
+        auto& task = tasks.emplace_back();
+        task.region = key.first;
+        task.blocks = std::move(blocks);
+        std::vector<char> needed(basis.nshell());
+        for (const auto& block : task.blocks) {
+            const auto& group = layout.groups[block.group];
+            for (int r = 0; r < group.rows; ++r) needed[layout.shell[group.first + r]] = 1;
+            for (int c = 0; c < block.columns; ++c)
+                needed[layout.shell[layout.partners[group.partners + block.first_column + c]]] = 1;
+        }
+        for (int p = 0; p < basis.nshell(); ++p)
+            if (needed[p]) task.shells.push_back(p);
+        size_t pairs = 0;
+#pragma omp parallel for reduction(+ : pairs)
+        for (size_t i = 0; i < task.shells.size(); ++i) {
+            const char* row = &significant[size_t(task.shells[i]) * basis.nshell()];
+            size_t columns = 0;
+            for (int q : task.shells) columns += row[q] ? basis.shell(q).nfunction() : 0;
+            pairs += columns * basis.shell(task.shells[i]).nfunction();
+        }
+        task.pairs = pairs;
+    }
+    return tasks;
+}
+
+}  // namespace psi::cuest_split
+#endif

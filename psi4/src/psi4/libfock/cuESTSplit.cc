@@ -68,26 +68,14 @@ Pairs::~Pairs() {
     cuest_common::freeWorkspace(workspace);
 }
 
-std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot) {
-    // The cache never extends the lifetime of a pair list.
-    static std::mutex cache_mutex;
-    static std::vector<std::weak_ptr<Pairs>> cache;
-    const auto coordinates = primary->molecule()->geometry();
-    const std::vector<double> geometry(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        cache.erase(std::remove_if(cache.begin(), cache.end(), [](const auto& entry) { return entry.expired(); }),
-                    cache.end());
-        for (const auto& entry : cache) {
-            const auto pairs = entry.lock();
-            if (pairs && pairs->primary == primary && pairs->slot == slot && pairs->threshold == threshold &&
-                pairs->geometry == geometry)
-                return pairs;
-        }
-    }
+// The list covers the whole basis unless ``shells`` selects a part of it.
+static std::shared_ptr<Pairs> create_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot,
+                                           const std::vector<int>* shells) {
     auto pairs = std::make_shared<Pairs>();
     pairs->threshold = threshold;
-    pairs->geometry = geometry;
+    const auto coordinates = primary->molecule()->geometry();
+    pairs->geometry.assign(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
+    const auto& geometry = pairs->geometry;
     if (slot == 0) cuest_common::ensure_cuest_initialized();
     const auto& ctx = cuest_common::device_context(slot);
     pairs->slot = slot;
@@ -95,7 +83,13 @@ std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double thre
     pairs->handle = ctx.cuest;
     cuest_common::ScopedCudaDevice device(ctx.device_id);
     pairs->primary = primary;
-    auto basis = primary->cuest_basis(pairs->slot);
+    if (shells) {
+        pairs->sub_basis = primary->cuest_sub_basis(slot, *shells);
+        pairs->basis = *pairs->sub_basis;
+    } else {
+        pairs->basis = primary->cuest_basis(slot);
+    }
+    const auto basis = pairs->basis;
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
     const uint64_t natom = geometry.size() / 3;
     cuestAOPairListParameters_t pair_params;
@@ -114,10 +108,35 @@ std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double thre
 
     cuest_common::freeWorkspace(temporaryPairListWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
+    return pairs;
+}
 
+std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot) {
+    // The cache never extends the lifetime of a pair list.
+    static std::mutex cache_mutex;
+    static std::vector<std::weak_ptr<Pairs>> cache;
+    const auto coordinates = primary->molecule()->geometry();
+    const std::vector<double> geometry(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache.erase(std::remove_if(cache.begin(), cache.end(), [](const auto& entry) { return entry.expired(); }),
+                    cache.end());
+        for (const auto& entry : cache) {
+            const auto pairs = entry.lock();
+            if (pairs && pairs->primary == primary && pairs->slot == slot && pairs->threshold == threshold &&
+                pairs->geometry == geometry)
+                return pairs;
+        }
+    }
+    const auto pairs = create_pairs(primary, threshold, slot, nullptr);
     std::lock_guard<std::mutex> lock(cache_mutex);
     cache.push_back(pairs);
     return pairs;
+}
+
+std::shared_ptr<Pairs> make_sub_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot,
+                                      const std::vector<int>& shells) {
+    return create_pairs(primary, threshold, slot, &shells);
 }
 
 void configure_math(Options& options) {
@@ -164,12 +183,12 @@ struct Direct final : Operation {
         cuestDirectIntPlanParameters_t params = nullptr;
         CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTINTPLAN_PARAMETERS, reinterpret_cast<void**>(&params)));
         cuestWorkspaceDescriptor_t persistent{}, temporary{};
-        CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(pairs->handle, pairs->primary->cuest_basis(pairs->slot), pairs->list,
+        CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(pairs->handle, pairs->basis, pairs->list,
                                                            params, &persistent, &temporary, nullptr));
         cuest_directj_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
         {
             auto scratch = make_workspace(temporary);
-            CHECK_CUEST(cuestDirectIntPlanCreate(pairs->handle, pairs->primary->cuest_basis(pairs->slot), pairs->list, params,
+            CHECK_CUEST(cuestDirectIntPlanCreate(pairs->handle, pairs->basis, pairs->list, params,
                                                  cuest_directj_plan_ws_, scratch.get(), &cuest_directj_plan_));
         }
         CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTINTPLAN_PARAMETERS, params));
@@ -321,11 +340,11 @@ struct Grid final : Operation {
         {
             cuestOEIntPlanParameters_t oe_params = nullptr;
             CHECK_CUEST(cuestParametersCreate(CUEST_OEINTPLAN_PARAMETERS, reinterpret_cast<void**>(&oe_params)));
-            CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(pairs->handle, pairs->primary->cuest_basis(pairs->slot), pairs->list,
+            CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(pairs->handle, pairs->basis, pairs->list,
                                                            oe_params, &persistent, &temporary, nullptr));
             cuest_gridk_oeint_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
             auto scratch = make_workspace(temporary);
-            CHECK_CUEST(cuestOEIntPlanCreate(pairs->handle, pairs->primary->cuest_basis(pairs->slot), pairs->list, oe_params,
+            CHECK_CUEST(cuestOEIntPlanCreate(pairs->handle, pairs->basis, pairs->list, oe_params,
                                              cuest_gridk_oeint_plan_ws_, scratch.get(), &cuest_gridk_oeint_plan_));
             CHECK_CUEST(cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, oe_params));
         }

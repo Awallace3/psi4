@@ -4,9 +4,14 @@
 #ifdef USING_cuEST
 #include "cuESTCommon.h"
 
+#include <chrono>
 #include <memory>
 
 namespace psi::cuest_split {
+
+inline double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
 
 /// Device allocation kept across SCF iterations. It grows when the number of
 /// occupied columns exceeds that of the initial guess.

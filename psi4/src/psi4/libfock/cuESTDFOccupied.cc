@@ -19,10 +19,7 @@
 namespace psi {
 
 using clock_type = std::chrono::steady_clock;
-
-static double seconds_since(clock_type::time_point start) {
-    return std::chrono::duration<double>(clock_type::now() - start).count();
-}
+using cuest_split::seconds_since;
 
 /// Every device holds a complete screened plan. Exchange is a sum over occupied
 /// orbitals, so each device takes a range of them. The first also builds J.

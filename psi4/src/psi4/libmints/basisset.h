@@ -185,9 +185,13 @@ class PSI_API BasisSet {
     std::mutex cuest_basis_mutex_;
 
     void cuest_finalize();
+    std::shared_ptr<CuestBasis> make_cuest_basis(int slot, const std::vector<int>& shells) const;
 
    public:
     cuestAOBasis_t cuest_basis(int slot = 0);
+    /// A new cuEST basis with some of the shells, in ascending order. cuEST needs a shell on every atom, so atoms
+    /// without any get a tight s function that overlaps with nothing else.
+    std::shared_ptr<cuestAOBasis_t> cuest_sub_basis(int slot, const std::vector<int>& shells) const;
 #endif
 
    public:

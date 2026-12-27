@@ -111,9 +111,11 @@ def test_fixed_jk(slots, route, mode, cart):
 
 
 @pytest.mark.parametrize("build_j,build_k", [(True, False), (False, True), (True, True)])
-def test_df_auxiliary_blocks(slots, build_j, build_k):
-    # Small tiles force both an incomplete AO staging slab and K contraction tails.
-    mol = psi4.geometry(WATER + "O 3 0 0\nH 3 0.78 0.6\nH 3 -0.78 0.6\n")
+@pytest.mark.parametrize("spacing,stored", [(3, 1.0), (8, 0.7)])
+def test_df_auxiliary_blocks(slots, build_j, build_k, spacing, stored):
+    # Small tiles force several rounds of the transformation and K contraction tails.
+    waters = "".join(f"O {x} 0 0\nH {x} 0.78 0.6\nH {x} -0.78 0.6\n" for x in (spacing, 2 * spacing))
+    mol = psi4.geometry(WATER + waters)
     basis, aux = bases(mol)
     n, q = basis.nbf(), aux.nbf()
     psi4.set_options(dict(cuest_df_block_mb=1, cuest_df_partition="auxiliary"))
@@ -129,6 +131,9 @@ def test_df_auxiliary_blocks(slots, build_j, build_k):
     try:
         counts = core._cuest_df_block_sizes(jk)
         assert len(counts) == slots and sum(counts) == q and max(counts) - min(counts) <= 1
+        # Insignificant pairs of distant molecules take no storage.
+        significant = np.count_nonzero(np.abs(b).max(axis=0))
+        assert significant <= core._cuest_df_stored_pairs(jk) <= stored * n * n
         rng = np.random.default_rng(58)
         for cols in (1, 53, 3):
             jk.C_clear()
@@ -365,8 +370,8 @@ def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_t
     check("Fock", fock, fref, fock_tol)
 
 
-@pytest.mark.parametrize("method,plan", [("hf", "cached"), ("b3lyp", "cached"), ("wb97m-v", "direct")])
-def test_df_setup_plan(slots, method, plan, tmp_path):
+@pytest.mark.parametrize("method,tensors", [("hf", 1), ("b3lyp", 1), ("wb97m-v", 2)])
+def test_df_setup_plan(slots, method, tensors, tmp_path):
     # HF has x_beta=1 but omega=0 and must not take the costlier range-separated setup.
     output = tmp_path / "setup.out"
     psi4.set_options({"bench": 1, "cuest_df_partition": "auxiliary"})
@@ -377,7 +382,8 @@ def test_df_setup_plan(slots, method, plan, tmp_path):
         core.set_output_file("pytest_output.dat", True)
     text = output.read_text()
     assert text.count("cuEST DF setup slot") == slots
-    assert text.count(f"({plan}) plan") == slots
+    # Each device builds the integrals of a different part of the molecule.
+    assert f" {tensors * slots} integral plans" in text
 
 
 @pytest.mark.parametrize("method", ["hf", "pbe", "b3lyp"])

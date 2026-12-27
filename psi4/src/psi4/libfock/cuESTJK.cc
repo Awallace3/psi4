@@ -100,7 +100,7 @@ std::shared_ptr<cuest_split::DFPlan> cuest_split::make_df(std::shared_ptr<Pairs>
             "harmonics, or add 'puream true' scoped to the auxiliary basis if supported; "
             "the orbital (primary) basis may remain Cartesian.");
     }
-    auto primary_basis = pairs->primary->cuest_basis(pairs->slot);
+    auto primary_basis = pairs->basis;
     auto auxiliary_basis = auxiliary->cuest_basis(pairs->slot);
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
     cuestDFIntPlanParameters_t dfint_params{};

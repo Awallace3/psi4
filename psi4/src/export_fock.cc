@@ -57,6 +57,10 @@ void export_fock(py::module &m) {
         const auto* df = dynamic_cast<const cuESTJK*>(&jk);
         return df ? df->df_block_sizes() : std::vector<int>{};
     });
+    m.def("_cuest_df_stored_pairs", [](const JK& jk) {
+        const auto* df = dynamic_cast<const cuESTJK*>(&jk);
+        return df ? df->df_stored_pairs() : 0;
+    });
     m.def("_cuest_df_partition", [](const JK& jk) {
         const auto* df = dynamic_cast<const cuESTJK*>(&jk);
         return df ? df->df_partition() : std::string();

@@ -28,6 +28,7 @@ list(APPEND sources
   v.cc
   wrapper.cc
   cuESTDFBlocks.cc
+  cuESTDFLayout.cc
   cuESTDFOccupied.cc
   )
 
