@@ -805,6 +805,17 @@ with cuEST, use the following settings.
 8.0 or higher. The default of zero selects all eligible devices. Set it to
 one to use the single-device cuEST routines.
 
+.. note:: Grid exchange (``DIRECTJ+GRIDK`` or ``DFJ+GRIDK``) gains little from a
+   second GPU in a restricted calculation with the default overlap fit. The fit
+   needs the whole exchange grid, and cuEST returns only the finished exchange
+   matrix, so one GPU builds all of the exchange while another builds Coulomb.
+   To share exchange between the GPUs, consider ``CUEST_K_BUILD=GRID_RAW``,
+   which gives each GPU part of the grid. |PSIfour| does not choose it
+   automatically, because it changes the energy. Unfitted exchange has a
+   different grid error, so check convergence with the grid and use the same
+   setting for all energies that you compare. With two densities (UHF or UKS),
+   each GPU builds Coulomb and exchange for one of them in either mode.
+
 Two schemes divide density-fitted J and K among the GPUs. ``CUEST_DF_PARTITION``
 selects one of them.
 
@@ -874,17 +885,12 @@ route with ``USE_CUEST=true`` and ``CUEST_J_BUILD=DIRECT``. Ordinary ``DF``
 still defaults to DF-J/DF-K with either provider; bare ``DIRECT`` is not a
 grid-exchange selector.
 
-On several GPUs, ``GRID_RAW`` divides the exchange grid of each density by
-atoms, so every GPU takes part in each exchange build. The overlap fit needs
-the whole grid, so one GPU then builds all of the exchange of a density while
-another builds Coulomb. Choose ``CUEST_K_BUILD=GRID_RAW`` to speed up a
-restricted calculation with a second GPU, and converge the grid, because
-unfitted exchange depends on it more strongly. With two densities, each GPU
-builds Coulomb and exchange for one of them in either mode. Grid exchange and
-four-center Coulomb store no three-index integrals. Their device memory grows
-with the square of the basis set size, which allows larger systems than density
-fitting. ``DFJ+GRIDK`` keeps the three-index integrals only if they fit in a
-quarter of the free device memory, and otherwise recomputes them.
+Grid exchange and four-center Coulomb store no three-index integrals. Their
+device memory grows with the square of the basis set size, which allows larger
+systems than density fitting. ``DFJ+GRIDK`` keeps the three-index integrals
+only if they fit in a quarter of the free device memory, and otherwise
+recomputes them. See the note on several GPUs above before running grid
+exchange on more than one.
 
 For some of these algorithms, Schwarz and/or density sieving can be used to
 identify negligible integral contributions in extended systems. To activate
