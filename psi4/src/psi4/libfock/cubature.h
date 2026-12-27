@@ -99,7 +99,7 @@ class MolecularGrid {
     int cuest_device_ = -1;
     int cuest_slot_ = 0;
     int cuest_shards_ = 1;
-    /// Other work of the first shard, in grid points
+    /// Other work of the first shard, in grid points per atom
     uint64_t cuest_atom_load_ = 0;
     /// Radial shells of each atom and the geometry, from which cuest_grid() builds the device grid.
     struct CuestAtomShells {

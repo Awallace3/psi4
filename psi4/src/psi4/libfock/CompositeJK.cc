@@ -302,7 +302,7 @@ void CompositeJK::incfock_postiter() {
 
 void CompositeJK::compute_D() {
     // The devices make their own densities from the orbitals, so the host can form D while they work.
-    device_density_ = cuest_components_ && lr_symmetric_ && AO2USO_->nirrep() == 1 &&
+    device_density_ = cuest_components_ && (do_J_ || do_K_) && lr_symmetric_ && AO2USO_->nirrep() == 1 &&
                       std::all_of(C_left_.begin(), C_left_.end(), [](const SharedMatrix& C) {
                           return C->nirrep() == 1 && C->ncol() <= C->nrow();
                       });

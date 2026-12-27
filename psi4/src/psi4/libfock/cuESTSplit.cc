@@ -561,8 +561,8 @@ void build_distributed(const Matrices& densities, bool symmetric, const Operatio
             // The orbitals wait in the space for a result. Their rows are the columns that cuBLAS sees.
             double* c = (build.k ? build.exchange : build.coulomb).data();
             cuest_common::upload(ctx, c, orbitals[i]->get_pointer(), nbf * nocc);
-            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, nbf, nbf, nocc, &one, c, nocc, c, nocc, &zero,
-                                     build.density.data(), nbf));
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, nbf, nbf, nocc, &one, c, nocc, c, nocc,
+                                     &zero, build.density.data(), nbf));
         }
         run_devices(workers, [&](int slot) {
             if (index(slot) < densities.size()) builds[slot].compute(symmetric, slot);
