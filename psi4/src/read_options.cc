@@ -173,17 +173,16 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     options.add_bool("USE_CUEST", false);
     /*- Maximum number of cuEST GPU devices. Zero uses all visible GPUs with compute capability 8.0 or higher. -*/
     options.add_int("CUEST_NUM_GPUS", 0);
-    /*- How cuEST divides density-fitted exchange among multiple GPUs. ``AUXILIARY`` stores dense fitted
-    integrals split by auxiliary function. Iterations are fastest for compact molecules but setup takes longer.
-    ``OCCUPIED`` gives each GPU the screened integrals and a share of the occupied orbitals. ``AUTO`` selects
-    ``AUXILIARY`` when more than 35% of the orbital basis function pairs are significant. -*/
+    /*- How cuEST divides density-fitted J and K among multiple GPUs. ``OCCUPIED`` gives each GPU all screened
+    integrals and a share of the occupied orbitals. ``AUXILIARY`` pools the memory: each GPU stores the screened
+    integrals for its share of the auxiliary functions. ``AUTO`` selects ``AUXILIARY`` for compact molecules, where
+    more than 35% of the orbital pairs are significant, and when one GPU cannot hold all integrals. -*/
     options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
     /*- How cuEST inverts the density-fitting metric. ``POWER`` forms the symmetric inverse square root.
     ``QR`` uses the QR-based inverse, which sets up faster and shifts energies slightly. !expert -*/
     options.add_str("CUEST_DF_FIT", "POWER", "POWER QR");
-    /*- Target size in MiB for multi-GPU DF transformation tiles. Zero chooses
-    automatically. At least one row is processed. The persistent fitted tensor
-    and cuEST scratch are separate from this target. !expert -*/
+    /*- Target size in MiB of the temporary tiles that build and contract the pooled integrals of the ``AUXILIARY``
+    partition. Zero chooses automatically. The stored integrals and cuEST scratch are extra. !expert -*/
     options.add_int("CUEST_DF_BLOCK_MB", 0);
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries) -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);

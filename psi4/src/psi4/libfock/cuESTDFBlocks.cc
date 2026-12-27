@@ -286,8 +286,8 @@ double cuESTJK::DFBlocks::estimate(const BasisSet& basis, size_t free, size_t re
     const auto held = [&](int region) { return double(stored_up_to(region)) * shards.front().rows * sizeof(double); };
     double seconds = 0.0;
     for (size_t t = 0; t < tasks.size(); t += count) {
-        // cuEST holds the metric and each pair once, and needs almost as much again for the pairs to build a plan.
-        // The factorization of the metric takes the memory of six matrices.
+        // cuEST holds the metric and each pair once. To build a plan, it also needs either almost as much again for the
+        // pairs or five matrices for the factorization of the metric.
         double pairs = 0.0;
         size_t last = 0;
         for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
@@ -296,7 +296,7 @@ double cuESTJK::DFBlocks::estimate(const BasisSet& basis, size_t free, size_t re
         }
         const double before = (copies - 1) * factors + (t ? held(tasks[t - 1].region) : 0.0);
         const double after = (copies - 1) * factors + held(last);
-        const double build = std::max(pairs + metric, 6.0 * metric);
+        const double build = 0.52 * pairs + metric + std::max(0.5 * pairs, 5.0 * metric);
         const double use = 0.52 * pairs + metric + 0.25 * reserve;
         if (std::max(before + build, after + use) > free) return NEVER;
         seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 4.5e-6 * naux * pairs / GIB;
@@ -311,7 +311,7 @@ double cuESTJK::DFBlocks::estimate(const BasisSet& basis, size_t free, size_t re
                 dense += 16.0 * naux * functions * functions;
                 products += 2.0 * naux * functions * (functions * pair.rows + pair.outputs());
             }
-            slowest = std::max(slowest, dense / 2.0e12 + products / 4.0e13);
+            slowest = std::max(slowest, dense / 2.5e12 + products / 4.5e13);
         }
         seconds += slowest;
     }
@@ -347,7 +347,8 @@ bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t fr
                 *basis, significant, cuest_split::divide_atoms(*basis, fractions), padding);
             tasks = cuest_split::make_integral_tasks(*basis, significant, layout, single);
             const double seconds = estimate(*basis, free, reserve, naux, copies);
-            if (seconds < best) {
+            // The estimate cannot tell similar times apart. Fewer plans come first.
+            if (seconds < 0.95 * best) {
                 best = seconds;
                 best_layout = layout;
                 best_tasks = tasks;

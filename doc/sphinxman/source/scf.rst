@@ -805,41 +805,33 @@ with cuEST, use the following settings.
 8.0 or higher. The default of zero selects all eligible devices. Set it to
 one to use the single-device cuEST routines.
 
-Two schemes divide density-fitted exchange among the GPUs. By default,
-``CUEST_DF_PARTITION`` selects one from the fraction of orbital pairs that
-survive screening.
+Two schemes divide density-fitted J and K among the GPUs. ``CUEST_DF_PARTITION``
+selects one of them.
 
-- ``OCCUPIED`` gives every device the screened integrals used on one GPU
-  and a share of the occupied orbitals. The first device also builds J and
-  receives fewer orbitals. Setup costs about the same as on one GPU. It is
-  the default for extended systems, where at most 35% of the pairs are
-  significant, and for range-separated exchange.
-- ``AUXILIARY`` stores dense fitted integrals, which take longer to set up
-  but make iterations faster for compact systems.
+- ``OCCUPIED`` gives every device all screened integrals and a share of the
+  occupied orbitals. The first device also builds J and receives fewer
+  orbitals. Setup costs about the same as on one GPU, and so does the memory
+  on each device.
+- ``AUXILIARY`` pools the memory of the devices. Each one stores the screened
+  integrals for its share of the auxiliary functions, so more GPUs hold larger
+  molecules. Setup takes longer because cuEST cannot divide its integral plans.
 
-Without exchange, one device builds J. The auxiliary scheme also handles
-different left and right orbitals, and its factors are built on demand.
+The default, ``AUTO``, uses ``AUXILIARY`` for compact molecules, where more than
+35% of the orbital pairs are significant, and whenever one device cannot hold
+all integrals. Otherwise it uses ``OCCUPIED``, or a single device for J without
+exchange. The output reports the scheme in use.
 
-In the auxiliary scheme, every device fits with the complete auxiliary
-metric but transforms only its share of the unique orbital pairs. The devices
-then exchange the results, directly over NVLink or PCIe where CUDA supports
-peer access. Each one retains a disjoint range of fitted auxiliary rows
-across SCF iterations and contracts those rows with the full density for J
-and the occupied coefficients for K. |PSIfour| sums the partial matrices on
-the host in device order. The contractions use double precision.
-Range-separated exchange uses separate operator-weighted factors alongside
-the unweighted Coulomb factors.
-
-Each dense factor needs eight bytes per auxiliary row and ordered pair of
-orbital basis functions. If these factors would occupy more than half of
-the available memory on a device, the builder falls back to the occupied
-scheme. The output reports the scheme in use. ``CUEST_DF_BLOCK_MB`` controls the target
-size in MiB of temporary transformation tiles. Zero selects automatic sizing.
-This setting excludes persistent factors and SDK scratch space. For a
-Coulomb fit without range separation, each device temporarily caches screened
-integrals if they fit in half of the memory left after its factors. Larger
-fits and range-separated exchange use an integral-direct plan. A gradient can
-also require a cached plan on the first device.
+In the auxiliary scheme, |PSIfour| stores each significant orbital pair once and
+leaves out the pairs that cuEST screens. The devices build cuEST plans for
+regions of the molecule, always with the complete auxiliary metric, and send the
+fitted integrals to their owners over NVLink or PCIe. |PSIfour| chooses the
+regions so that plans and stored integrals fit in memory together. Every
+iteration, each device contracts its integrals with the density for J and with
+the occupied orbitals for K, and the host adds up the results. The contractions
+use double precision. Range-separated functionals need a second set of
+integrals. Gradients still require a plan with all integrals on the first device,
+so molecules beyond the memory of one GPU are limited to energies.
+``CUEST_DF_BLOCK_MB`` limits the temporary tiles. Zero selects automatic sizing.
 
 ``CUEST_DF_FIT`` selects how cuEST factorizes the auxiliary metric. The default
 is ``POWER``. ``QR`` is faster to set up on one or several GPUs. The two differ by
