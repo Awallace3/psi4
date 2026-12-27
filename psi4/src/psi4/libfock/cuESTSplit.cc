@@ -33,6 +33,7 @@
 #ifdef USING_cuEST
 
 #include "cuESTCommon.h"
+#include "cuESTDFBuffers.h"
 
 #include "psi4/libfock/cubature.h"
 #include "psi4/libmints/molecule.h"
@@ -49,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace psi::cuest_split {
@@ -392,61 +394,14 @@ std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, std::shared_p
 
 /// The exchange quadrature follows the DFT_* grid options. It is a separate GPU-resident grid from any XC grid.
 static std::shared_ptr<DFTGrid> exchange_grid(std::shared_ptr<BasisSet> primary, Options& options, int slot,
-                                              int shards, uint64_t first_load = 0) {
-    return std::make_shared<DFTGrid>(primary->molecule(), primary, options, true, slot, shards, first_load);
+                                              int shards, uint64_t atom_load = 0) {
+    return std::make_shared<DFTGrid>(primary->molecule(), primary, options, true, slot, shards, atom_load);
 }
 
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& options, Exchange exchange, bool fit,
                                      int print, int shards) {
     auto grid = exchange_grid(pairs->primary, options, pairs->slot, shards);
     return make_grid(std::move(pairs), std::move(grid), options, exchange, fit, print);
-}
-
-void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
-           bool bench, int slot) {
-    if (densities.empty() || (!j && !k)) return;
-    const auto stream = cuest_common::device_context(slot).stream;
-    const size_t nbf = densities.front()->nrow();
-    const size_t bytes = nbf * nbf * sizeof(double);
-    const auto check_cuda = [](cudaError_t status) {
-        if (status != cudaSuccess)
-            throw PSIEXCEPTION(std::string("cuESTJK Grid-K CUDA error: ") + cudaGetErrorString(status));
-    };
-
-    // Grid-K consumes the AO density, not orbital factors, so one staging
-    // buffer per matrix serves any number of densities, symmetric or not.
-    cuestWorkspaceDescriptor_t matrix{};
-    matrix.deviceBufferSizeInBytes = bytes;
-    auto density = make_workspace(matrix);
-    auto j_buffer = j ? make_workspace(matrix) : Workspace{};
-    auto k_buffer = k ? make_workspace(matrix) : Workspace{};
-    auto d_D = reinterpret_cast<double*>(density->deviceBuffer);
-    auto d_J = j ? reinterpret_cast<double*>(j_buffer->deviceBuffer) : nullptr;
-    auto d_K = k ? reinterpret_cast<double*>(k_buffer->deviceBuffer) : nullptr;
-
-    cuestWorkspaceDescriptor_t j_desc{}, k_desc{}, total{};
-    if (j) j->query(symmetric, &j_desc, d_D, d_J);
-    if (k) k->query(symmetric, &k_desc, d_D, d_K);
-    total.deviceBufferSizeInBytes = std::max(j_desc.deviceBufferSizeInBytes, k_desc.deviceBufferSizeInBytes);
-    total.hostBufferSizeInBytes = std::max(j_desc.hostBufferSizeInBytes, k_desc.hostBufferSizeInBytes);
-    auto scratch = make_workspace(total);
-
-    for (size_t n = 0; n < densities.size(); ++n) {
-        check_cuda(cudaMemcpy(d_D, densities[n]->get_pointer(), bytes, cudaMemcpyHostToDevice));
-        if (j) {
-            j->compute(symmetric, scratch.get(), d_D, d_J);
-            check_cuda(cudaStreamSynchronize(stream));
-            check_cuda(cudaMemcpy(coulomb[n]->get_pointer(), d_J, bytes, cudaMemcpyDeviceToHost));
-        }
-        if (k) {
-            k->compute(symmetric, scratch.get(), d_D, d_K);
-            check_cuda(cudaStreamSynchronize(stream));
-            check_cuda(cudaMemcpy(exchange[n]->get_pointer(), d_K, bytes, cudaMemcpyDeviceToHost));
-        }
-    }
-    if (bench)
-        outfile->Printf("    cuEST density batch: %zu H2D, %zu bytes per density; shared device scratch %zu bytes\n",
-                        densities.size(), bytes, total.deviceBufferSizeInBytes);
 }
 
 namespace {
@@ -480,39 +435,31 @@ Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::s
     : SplitJK(primary, options), type_(std::move(type)), fit_(fit) {}
 
 uint64_t Component::coulomb_load() const {
-    // Per atom, from water clusters of 1152 to 5760 functions in cc-pVDZ on an H200
-    return uint64_t(primary_->molecule()->natom()) * (type_ == "DIRECTJ" ? 200 : 50);
+    // From water columns and a cube of 3000 to 10008 functions in cc-pVDZ on an H200
+    return type_ == "DIRECTJ" ? 300 : 50;
 }
 
 void Component::initialize(double threshold, std::shared_ptr<BasisSet> aux, Exchange exchange, int print, int count,
-                           uint64_t first_load) {
+                           uint64_t atom_load) {
     finalize();
     if (type_ != "DFJ" && type_ != "DIRECTJ" && type_ != "GRIDK")
         throw PSIEXCEPTION("Unknown cuEST component " + type_);
-    const auto add = [&](Operations& to, std::function<std::shared_ptr<Operation>()> make) {
-        if (count > 1) {
-            to.push_back(std::make_shared<Deferred>(std::move(make)));
-        } else {
-            to.push_back(make());
-        }
-    };
-    const int shards = type_ == "GRIDK" && !fit_ ? std::min(count, primary_->molecule()->natom()) : 1;
-    for (int slot = 0; slot < count; ++slot) {
-        const auto grid = type_ == "GRIDK" ? exchange_grid(primary_, options_, slot, 1) : nullptr;
-        add(ops_, [=]() -> std::shared_ptr<Operation> {
+    const auto add = [&](Operations& to, int slot, int shards, bool fit) {
+        const auto grid = type_ == "GRIDK" ? exchange_grid(primary_, options_, slot, shards, atom_load) : nullptr;
+        const auto make = [=]() -> std::shared_ptr<Operation> {
             const auto pairs = make_pairs(primary_, threshold, slot);
             if (type_ == "DIRECTJ") return make_direct(pairs, options_);
-            if (type_ == "GRIDK") return make_grid(pairs, grid, options_, exchange, fit_, print);
+            if (type_ == "GRIDK") return make_grid(pairs, grid, options_, exchange, fit, print);
             // The Coulomb operator does not depend on the functional.
             return make_df(pairs, aux, {1.0, 0.0, 0.0}, options_.get_double("DF_FITTING_CONDITION"), false,
                            df_coulomb_cache(slot, count));
-        });
-        if (shards > 1 && slot < shards) {
-            const auto shard = exchange_grid(primary_, options_, slot, shards, first_load);
-            add(raw_shards_, [=] {
-                return make_grid(make_pairs(primary_, threshold, slot), shard, options_, exchange, false, print);
-            });
-        }
+        };
+        to.push_back(count > 1 ? std::make_shared<Deferred>(make) : make());
+    };
+    const int shards = type_ == "GRIDK" && !fit_ ? std::min(count, primary_->molecule()->natom()) : 1;
+    for (int slot = 0; slot < count; ++slot) {
+        add(ops_, slot, 1, fit_);
+        if (shards > 1 && slot < shards) add(raw_shards_, slot, shards, false);
     }
 }
 
@@ -533,47 +480,116 @@ void run_devices(int count, const Work& work, const std::function<void()>& host_
         device_work.get();
     }
 }
+
+/// The matrices that one device holds during a J/K build
+struct DeviceBuild {
+    DeviceBuffer density, coulomb, exchange;
+    Operation *j = nullptr, *k = nullptr;
+    double setup_seconds = 0.0, j_seconds = 0.0, k_seconds = 0.0;
+
+    void compute(bool symmetric, int slot) {
+        const auto& ctx = cuest_common::device_context(slot);
+        auto begin = std::chrono::steady_clock::now();
+        const auto elapsed = [&] {
+            CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+            const auto now = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> seconds = now - std::exchange(begin, now);
+            return seconds.count();
+        };
+        const double* d = density.data();
+        // J and K share the larger of their scratch spaces.
+        cuestWorkspaceDescriptor_t j_need{}, k_need{};
+        if (j) j->query(symmetric, &j_need, d, coulomb.data());
+        if (k) k->query(symmetric, &k_need, d, exchange.data());
+        cuestWorkspaceDescriptor_t need{};
+        need.hostBufferSizeInBytes = std::max(j_need.hostBufferSizeInBytes, k_need.hostBufferSizeInBytes);
+        need.deviceBufferSizeInBytes = std::max(j_need.deviceBufferSizeInBytes, k_need.deviceBufferSizeInBytes);
+        const auto scratch = cuest_common::allocateWorkspaceSafe(need, 0, "cuEST J/K scratch", ctx.device_id);
+        setup_seconds = elapsed();
+        if (j) j->compute(symmetric, scratch.get(), d, coulomb.data());
+        j_seconds = elapsed();
+        if (k) k->compute(symmetric, scratch.get(), d, exchange.data());
+        k_seconds = elapsed();
+    }
+};
 }  // namespace
 
 void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
                        const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench,
-                       const std::function<void()>& host_work) {
+                       std::function<void()> host_work, const Matrices& orbitals) {
     const int count = std::max(j.size(), k.size());
     if (densities.empty() || !count) return;
-    if (count == 1) {
-        run_devices(1, [&](int) {
-            build(densities, symmetric, j.empty() ? nullptr : j.front().get(), coulomb,
-                  k.empty() ? nullptr : k.front().get(), exchange, bench);
-        }, host_work);
-        return;
-    }
-    if (densities.size() == 1) {
-        const bool raw = !k.empty() && !raw_shards.empty();
-        const int k_slot = !j.empty() && !k.empty() ? 1 : 0;
-        const size_t workers = raw ? raw_shards.size() : k_slot + 1;
-        // The first device writes its part of K in place.
-        Matrices partial;
-        if (raw) partial.push_back(exchange.front());
-        while (raw && partial.size() < workers) partial.push_back(exchange.front()->clone());
-        run_devices(workers, [&](int slot) {
-            auto* j_op = !slot && !j.empty() ? j[slot].get() : nullptr;
-            auto* k_op = raw ? raw_shards[slot].get() : !k.empty() && slot == k_slot ? k[slot].get() : nullptr;
-            Matrices out = raw ? Matrices{partial[slot]} : exchange;
-            build(densities, symmetric, j_op, coulomb, k_op, out, false, slot);
-        }, host_work);
-        for (size_t i = 1; i < partial.size(); ++i) exchange.front()->add(partial[i]);
-        return;
-    }
-    int workers = std::min<size_t>(count, densities.size());
-    run_devices(workers, [&](int slot) {
-        Matrices d, js, ks;
-        for (size_t i = slot; i < densities.size(); i += workers) {
-            d.push_back(densities[i]);
-            if (!j.empty()) js.push_back(coulomb[i]);
-            if (!k.empty()) ks.push_back(exchange[i]);
+    const size_t nbf = densities.front()->nrow(), nn = nbf * nbf;
+    // Several devices share a single density: the first makes J, and either the second or all of them make K.
+    const bool shared = count > 1 && densities.size() == 1;
+    const bool raw = shared && !k.empty() && !raw_shards.empty();
+    const int k_slot = shared && !j.empty() && !k.empty() ? 1 : 0;
+    const int workers = raw ? raw_shards.size() : shared ? k_slot + 1 : std::min<size_t>(count, densities.size());
+
+    std::vector<DeviceBuild> builds(workers);
+    for (int slot = 0; slot < workers; ++slot) {
+        auto& build = builds[slot];
+        const int device = cuest_common::device_context(slot).device_id;
+        if (!j.empty() && (!shared || slot == 0)) build.j = j[slot].get();
+        if (raw) {
+            build.k = raw_shards[slot].get();
+        } else if (!k.empty() && (!shared || slot == k_slot)) {
+            build.k = k[slot].get();
         }
-        build(d, symmetric, j.empty() ? nullptr : j[slot].get(), js, k.empty() ? nullptr : k[slot].get(), ks, false, slot);
-    }, host_work);
+        build.density.reserve(nn, device);
+        if (build.j) build.coulomb.reserve(nn, device);
+        if (build.k) build.exchange.reserve(nn, device);
+    }
+    const double one = 1.0, zero = 0.0;
+    for (size_t first = 0; first < densities.size(); first += workers) {
+        const auto index = [&](int slot) { return shared ? 0 : first + slot; };
+        // The copies use all threads, so they stay on this thread.
+        for (int slot = 0; slot < workers && index(slot) < densities.size(); ++slot) {
+            auto& build = builds[slot];
+            const auto& ctx = cuest_common::device_context(slot);
+            const size_t i = index(slot);
+            cuest_common::ScopedCudaDevice device(ctx.device_id);
+            if (orbitals.empty()) {
+                cuest_common::upload(ctx, build.density.data(), densities[i]->get_pointer(), nn);
+                continue;
+            }
+            const size_t nocc = orbitals[i]->ncol();
+            if (!nocc) {
+                CHECK_CUDA(cudaMemsetAsync(build.density.data(), 0, nn * sizeof(double), ctx.stream));
+                continue;
+            }
+            // The orbitals wait in the space for a result. Their rows are the columns that cuBLAS sees.
+            double* c = (build.k ? build.exchange : build.coulomb).data();
+            cuest_common::upload(ctx, c, orbitals[i]->get_pointer(), nbf * nocc);
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, nbf, nbf, nocc, &one, c, nocc, c, nocc, &zero,
+                                     build.density.data(), nbf));
+        }
+        run_devices(workers, [&](int slot) {
+            if (index(slot) < densities.size()) builds[slot].compute(symmetric, slot);
+        }, std::exchange(host_work, nullptr));
+
+        const auto& root = cuest_common::device_context(0);
+        for (int slot = 1; raw && slot < workers; ++slot) {
+            cuest_common::ScopedCudaDevice device(root.device_id);
+            double* part = builds[0].density.data();
+            CHECK_CUDA(cudaMemcpyPeer(part, root.device_id, builds[slot].exchange.data(),
+                                      cuest_common::device_context(slot).device_id, nn * sizeof(double)));
+            CHECK_CUBLAS(cublasDgeam(root.cublas, CUBLAS_OP_N, CUBLAS_OP_N, nbf, nbf, &one, part, nbf, &one,
+                                     builds[0].exchange.data(), nbf, builds[0].exchange.data(), nbf));
+            CHECK_CUDA(cudaStreamSynchronize(root.stream));
+        }
+        for (int slot = 0; slot < workers && index(slot) < densities.size(); ++slot) {
+            auto& build = builds[slot];
+            const auto& ctx = cuest_common::device_context(slot);
+            const size_t i = index(slot);
+            if (build.j) cuest_common::download(ctx, coulomb[i]->get_pointer(), build.coulomb.data(), nn);
+            if (build.k && (!raw || slot == 0))
+                cuest_common::download(ctx, exchange[i]->get_pointer(), build.exchange.data(), nn);
+            if (bench)
+                outfile->Printf("    cuEST J/K slot %d: setup=%8.2fms J=%8.2fms K=%8.2fms\n", slot,
+                                1e3 * build.setup_seconds, 1e3 * build.j_seconds, 1e3 * build.k_seconds);
+        }
+    }
 }
 
 void Component::print_header() const {

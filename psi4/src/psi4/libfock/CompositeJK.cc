@@ -300,6 +300,19 @@ void CompositeJK::incfock_postiter() {
     }
 }
 
+void CompositeJK::compute_D() {
+    // The devices make their own densities from the orbitals, so the host can form D while they work.
+    device_density_ = cuest_components_ && lr_symmetric_ && AO2USO_->nirrep() == 1 &&
+                      std::all_of(C_left_.begin(), C_left_.end(), [](const SharedMatrix& C) {
+                          return C->nirrep() == 1 && C->ncol() <= C->nrow();
+                      });
+    if (device_density_) {
+        allocate_D();
+    } else {
+        JK::compute_D();
+    }
+}
+
 void CompositeJK::compute_JK() {
 #ifdef USING_cuEST
     if (cuest_components_) {
@@ -309,7 +322,11 @@ void CompositeJK::compute_JK() {
         const cuest_split::Operations empty;
         cuest_split::build_distributed(D_ao_, lr_symmetric_, do_J_ ? j.operations() : empty, J_ao_,
                                        do_K_ ? k.operations() : empty, K_ao_, k.raw_shards(), bench_,
-                                       host_task_ ? [this] { run_host_task(); } : std::function<void()>{});
+                                       [this] {
+                                           if (device_density_) form_D();
+                                           run_host_task();
+                                       },
+                                       device_density_ ? C_left_ao_ : cuest_split::Matrices{});
         return;
     }
 #endif

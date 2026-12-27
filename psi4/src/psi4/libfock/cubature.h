@@ -100,7 +100,7 @@ class MolecularGrid {
     int cuest_slot_ = 0;
     int cuest_shards_ = 1;
     /// Other work of the first shard, in grid points
-    uint64_t cuest_first_load_ = 0;
+    uint64_t cuest_atom_load_ = 0;
     /// Radial shells of each atom and the geometry, from which cuest_grid() builds the device grid.
     struct CuestAtomShells {
         std::vector<double> r, w;
@@ -276,7 +276,7 @@ class DFTGrid : public MolecularGrid {
     /// DLPNO, THC, ZORA, ...) integrates on the host and needs a fully post-processed host grid,
     /// even in a run where the SCF itself is cuEST-accelerated.
     DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options& options,
-            bool use_cuest = false, int slot = 0, int shards = 1, uint64_t first_load = 0);
+            bool use_cuest = false, int slot = 0, int shards = 1, uint64_t atom_load = 0);
     DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary,
             std::map<std::string, int> int_opts_map, std::map<std::string, std::string> str_opts_map, Options& options,
             bool use_cuest = false);
