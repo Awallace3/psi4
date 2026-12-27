@@ -224,7 +224,7 @@ std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs> pairs, Options& op
 struct Grid final : Operation {
     std::shared_ptr<Pairs> pairs;
     // The grid must outlive the Grid-K plan.
-    std::unique_ptr<DFTGrid> gridk_grid_;
+    std::shared_ptr<DFTGrid> gridk_grid_;
     cuestGridKIntPlan_t cuest_gridk_plan_ = nullptr;
     cuestGridKSymmetricExchangeComputeParameters_t cuest_gridk_exchange_params_ = nullptr;
     cuestGridKNonsymmetricExchangeComputeParameters_t cuest_gridk_nonsym_exchange_params_ = nullptr;
@@ -283,7 +283,7 @@ struct Grid final : Operation {
                 pairs->handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, 1, d, g));
         }
     }
-    void initialize(Options& options, Exchange exchange, bool fit, int print, int shards) {
+    void initialize(Options& options, Exchange exchange, bool fit, int print) {
         variable.deviceBufferSizeInBytes = gridk_workspace_bytes(options);
         if (!(options.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD") >= 0))
             throw PSIEXCEPTION("CUEST_GRIDK_COLLOCATION_THRESHOLD must be nonnegative.");
@@ -293,9 +293,6 @@ struct Grid final : Operation {
             if (!(options.get_double("CUEST_GRIDK_FIT_ORTHO_CUTOFF") > 0))
                 throw PSIEXCEPTION("CUEST_GRIDK_FIT_ORTHO_CUTOFF must be positive.");
         }
-        // The exchange quadrature follows the DFT_* grid options; it is a separate
-        // GPU-resident grid from any XC grid.
-        gridk_grid_ = std::make_unique<DFTGrid>(pairs->primary->molecule(), pairs->primary, options, true, pairs->slot, shards);
 
         // Same operator convention as the DF plan: alpha / r + beta erf(omega r) / r.
         // A non-LRC functional still carries x_beta = 1 with omega = 0; do not hand
@@ -383,13 +380,26 @@ struct Grid final : Operation {
     }
 };
 
-std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& options, Exchange exchange, bool fit,
-                                     int print, int shards) {
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, std::shared_ptr<DFTGrid> grid, Options& options,
+                                     Exchange exchange, bool fit, int print) {
     auto plan = std::make_shared<Grid>();
     plan->pairs = std::move(pairs);
+    plan->gridk_grid_ = std::move(grid);
     cuest_common::ScopedCudaDevice device(plan->pairs->device_id);
-    plan->initialize(options, exchange, fit, print, shards);
+    plan->initialize(options, exchange, fit, print);
     return plan;
+}
+
+/// The exchange quadrature follows the DFT_* grid options. It is a separate GPU-resident grid from any XC grid.
+static std::shared_ptr<DFTGrid> exchange_grid(std::shared_ptr<BasisSet> primary, Options& options, int slot,
+                                              int shards, uint64_t first_load = 0) {
+    return std::make_shared<DFTGrid>(primary->molecule(), primary, options, true, slot, shards, first_load);
+}
+
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& options, Exchange exchange, bool fit,
+                                     int print, int shards) {
+    auto grid = exchange_grid(pairs->primary, options, pairs->slot, shards);
+    return make_grid(std::move(pairs), std::move(grid), options, exchange, fit, print);
 }
 
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
@@ -439,53 +449,123 @@ void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& co
                         densities.size(), bytes, total.deviceBufferSizeInBytes);
 }
 
+namespace {
+/// Makes an operation on first use, on the thread that drives its device, so that no device holds a plan
+/// that it never evaluates.
+struct Deferred final : Operation {
+    std::function<std::shared_ptr<Operation>()> make;
+    std::shared_ptr<Operation> made;
+    explicit Deferred(std::function<std::shared_ptr<Operation>()> make) : make(std::move(make)) {}
+    Operation& get() {
+        if (!made) made = make();
+        return *made;
+    }
+    void query(bool symmetric, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
+        get().query(symmetric, desc, d, g);
+    }
+    void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
+        get().compute(symmetric, scratch, d, g);
+    }
+};
+
+/// Device memory that cached three-index integrals may take when DF is used for J alone
+size_t df_coulomb_cache(int slot, int count) {
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!cuest_common::device_memory(&free_bytes, &total_bytes, cuest_common::device_context(slot).device_id)) return 0;
+    return free_bytes / (4 * cuest_common::slots_on_device(count));
+}
+}  // namespace
+
 Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit)
     : SplitJK(primary, options), type_(std::move(type)), fit_(fit) {}
 
-void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange,
-                           int print, int count) {
-    if (pairs->slot == 0) finalize();
-    if (type_ == "DFJ")
-        ops_.push_back(make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION")));
-    else if (type_ == "DIRECTJ")
-        ops_.push_back(make_direct(pairs, options_));
-    else if (type_ == "GRIDK") {
-        ops_.push_back(make_grid(pairs, options_, exchange, fit_, print));
-        int shards = std::min(count, pairs->primary->molecule()->natom());
-        if (!fit_ && shards > 1 && pairs->slot < shards)
-            raw_shards_.push_back(make_grid(pairs, options_, exchange, false, print, shards));
-    } else throw PSIEXCEPTION("Unknown cuEST component " + type_);
+uint64_t Component::coulomb_load() const {
+    // Per atom, from water clusters of 1152 to 5760 functions in cc-pVDZ on an H200
+    return uint64_t(primary_->molecule()->natom()) * (type_ == "DIRECTJ" ? 200 : 50);
 }
 
+void Component::initialize(double threshold, std::shared_ptr<BasisSet> aux, Exchange exchange, int print, int count,
+                           uint64_t first_load) {
+    finalize();
+    if (type_ != "DFJ" && type_ != "DIRECTJ" && type_ != "GRIDK")
+        throw PSIEXCEPTION("Unknown cuEST component " + type_);
+    const auto add = [&](Operations& to, std::function<std::shared_ptr<Operation>()> make) {
+        if (count > 1) {
+            to.push_back(std::make_shared<Deferred>(std::move(make)));
+        } else {
+            to.push_back(make());
+        }
+    };
+    const int shards = type_ == "GRIDK" && !fit_ ? std::min(count, primary_->molecule()->natom()) : 1;
+    for (int slot = 0; slot < count; ++slot) {
+        const auto grid = type_ == "GRIDK" ? exchange_grid(primary_, options_, slot, 1) : nullptr;
+        add(ops_, [=]() -> std::shared_ptr<Operation> {
+            const auto pairs = make_pairs(primary_, threshold, slot);
+            if (type_ == "DIRECTJ") return make_direct(pairs, options_);
+            if (type_ == "GRIDK") return make_grid(pairs, grid, options_, exchange, fit_, print);
+            // The Coulomb operator does not depend on the functional.
+            return make_df(pairs, aux, {1.0, 0.0, 0.0}, options_.get_double("DF_FITTING_CONDITION"), false,
+                           df_coulomb_cache(slot, count));
+        });
+        if (shards > 1 && slot < shards) {
+            const auto shard = exchange_grid(primary_, options_, slot, shards, first_load);
+            add(raw_shards_, [=] {
+                return make_grid(make_pairs(primary_, threshold, slot), shard, options_, exchange, false, print);
+            });
+        }
+    }
+}
+
+namespace {
+/// Run work on count devices while the calling thread runs host_work.
+template <typename Work>
+void run_devices(int count, const Work& work, const std::function<void()>& host_work) {
+    if (!host_work) {
+        cuest_common::parallel_slots(count, work);
+    } else if (count > 1) {
+        cuest_common::parallel_slots(count, work, host_work);
+    } else {
+        auto device_work = std::async(std::launch::async, [&] {
+            cuest_common::ScopedCudaDevice device(cuest_common::device_context(0).device_id);
+            work(0);
+        });
+        host_work();
+        device_work.get();
+    }
+}
+}  // namespace
+
 void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
-                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench) {
+                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench,
+                       const std::function<void()>& host_work) {
     const int count = std::max(j.size(), k.size());
-    if (count <= 1) {
-        build(densities, symmetric, j.empty() ? nullptr : j.front().get(), coulomb,
-              k.empty() ? nullptr : k.front().get(), exchange, bench);
+    if (densities.empty() || !count) return;
+    if (count == 1) {
+        run_devices(1, [&](int) {
+            build(densities, symmetric, j.empty() ? nullptr : j.front().get(), coulomb,
+                  k.empty() ? nullptr : k.front().get(), exchange, bench);
+        }, host_work);
         return;
     }
-    if (densities.empty()) return;
     if (densities.size() == 1) {
         const bool raw = !k.empty() && !raw_shards.empty();
         const int k_slot = !j.empty() && !k.empty() ? 1 : 0;
-        const int workers = raw ? raw_shards.size() : k_slot + 1;
-        Matrices partial(workers);
-        if (raw) for (auto& m : partial) m = exchange.front()->clone();
-        cuest_common::parallel_slots(workers, [&](int slot) {
+        const size_t workers = raw ? raw_shards.size() : k_slot + 1;
+        // The first device writes its part of K in place.
+        Matrices partial;
+        if (raw) partial.push_back(exchange.front());
+        while (raw && partial.size() < workers) partial.push_back(exchange.front()->clone());
+        run_devices(workers, [&](int slot) {
             auto* j_op = !slot && !j.empty() ? j[slot].get() : nullptr;
             auto* k_op = raw ? raw_shards[slot].get() : !k.empty() && slot == k_slot ? k[slot].get() : nullptr;
             Matrices out = raw ? Matrices{partial[slot]} : exchange;
             build(densities, symmetric, j_op, coulomb, k_op, out, false, slot);
-        });
-        if (raw) {
-            exchange.front()->copy(partial.front());
-            for (int i = 1; i < workers; ++i) exchange.front()->add(partial[i]);
-        }
+        }, host_work);
+        for (size_t i = 1; i < partial.size(); ++i) exchange.front()->add(partial[i]);
         return;
     }
     int workers = std::min<size_t>(count, densities.size());
-    cuest_common::parallel_slots(workers, [&](int slot) {
+    run_devices(workers, [&](int slot) {
         Matrices d, js, ks;
         for (size_t i = slot; i < densities.size(); i += workers) {
             d.push_back(densities[i]);
@@ -493,7 +573,7 @@ void build_distributed(const Matrices& densities, bool symmetric, const Operatio
             if (!k.empty()) ks.push_back(exchange[i]);
         }
         build(d, symmetric, j.empty() ? nullptr : j[slot].get(), js, k.empty() ? nullptr : k[slot].get(), ks, false, slot);
-    });
+    }, host_work);
 }
 
 void Component::print_header() const {

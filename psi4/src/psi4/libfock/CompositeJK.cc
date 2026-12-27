@@ -261,11 +261,10 @@ void CompositeJK::preiterations() {
     if (cuest_components_ && (do_J_ || do_K_)) {
         const int count = cuest_common::active_device_count(options_);
         cuest_split::Exchange exchange{omega_alpha_, omega_beta_, omega_};
-        for (int slot = 0; slot < count; ++slot) {
-            auto pairs = cuest_split::make_pairs(primary_, cutoff_, slot);
-            if (do_J_) static_cast<cuest_split::Component&>(*j_algo_).initialize(pairs, auxiliary_, exchange, print_, count);
-            if (do_K_) static_cast<cuest_split::Component&>(*k_algo_).initialize(pairs, nullptr, exchange, print_, count);
-        }
+        auto& j = static_cast<cuest_split::Component&>(*j_algo_);
+        auto& k = static_cast<cuest_split::Component&>(*k_algo_);
+        if (do_J_) j.initialize(cutoff_, auxiliary_, exchange, print_, count);
+        if (do_K_) k.initialize(cutoff_, nullptr, exchange, print_, count, do_J_ ? j.coulomb_load() : 0);
         cuest_split::configure_math(options_);
     }
 #endif
@@ -309,7 +308,8 @@ void CompositeJK::compute_JK() {
         const auto& k = static_cast<cuest_split::Component&>(*k_algo_);
         const cuest_split::Operations empty;
         cuest_split::build_distributed(D_ao_, lr_symmetric_, do_J_ ? j.operations() : empty, J_ao_,
-                                       do_K_ ? k.operations() : empty, K_ao_, k.raw_shards(), bench_);
+                                       do_K_ ? k.operations() : empty, K_ao_, k.raw_shards(), bench_,
+                                       host_task_ ? [this] { run_host_task(); } : std::function<void()>{});
         return;
     }
 #endif

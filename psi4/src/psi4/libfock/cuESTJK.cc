@@ -337,7 +337,8 @@ void cuESTJK::compute_JK() {
     }
     cuest_split::configure_math(options_);
     if (gridk_) {
-        cuest_split::build_distributed(D_ao_, lr_symmetric_, coulomb_, J_ao_, grid_, K_ao_, raw_shards_, bench_);
+        cuest_split::build_distributed(D_ao_, lr_symmetric_, coulomb_, J_ao_, grid_, K_ao_, raw_shards_, bench_,
+                                       host_task_ ? [this] { run_host_task(); } : std::function<void()>{});
         return;
     }
     if (occupied_) {

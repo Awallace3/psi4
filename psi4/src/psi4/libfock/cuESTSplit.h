@@ -4,7 +4,13 @@
 #ifdef USING_cuEST
 #include "SplitJK.h"
 #include <cuest.h>
+#include <cstdint>
+#include <functional>
 #include <limits>
+
+namespace psi {
+class DFTGrid;
+}
 
 namespace psi::cuest_split {
 
@@ -59,6 +65,9 @@ std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet
 size_t df_plan_bytes(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
                      double condition, bool qr);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
+/// The grid must come from the main thread, because its constructor uses the global timers.
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, std::shared_ptr<DFTGrid>, Options&, Exchange, bool fit,
+                                     int print);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
 void configure_math(Options&);
 
@@ -68,8 +77,10 @@ void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& co
            bool bench, int slot = 0);
 
 using Operations = std::vector<std::shared_ptr<Operation>>;
+// The calling thread runs host_work, if any, while the devices are busy.
 void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
-                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench);
+                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench,
+                       const std::function<void()>& host_work = {});
 
 class Component final : public SplitJK {
     std::string type_;
@@ -78,7 +89,12 @@ class Component final : public SplitJK {
 
    public:
     Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit);
-    void initialize(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet> aux, Exchange, int print, int count);
+    /// Prepare the operators of count devices. With several devices, each plan waits for its first use.
+    /// The first device also spends as much time on other work as exchange takes on first_load grid points.
+    void initialize(double threshold, std::shared_ptr<BasisSet> aux, Exchange, int print, int count,
+                    uint64_t first_load = 0);
+    /// Cost of one Coulomb build in grid points of exchange
+    uint64_t coulomb_load() const;
     void finalize() { ops_.clear(); raw_shards_.clear(); }
     const Operations& operations() const { return ops_; }
     const Operations& raw_shards() const { return raw_shards_; }

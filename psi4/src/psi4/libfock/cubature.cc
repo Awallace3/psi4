@@ -4060,6 +4060,7 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
 #ifdef USING_cuEST
     if (is_cuest) {
         std::vector<uint64_t> assigned_points(cuest_shards_, 0);
+        assigned_points[0] = cuest_first_load_;
         uint64_t natom = molecule_->natom();
         const Matrix geom = molecule_->geometry();
         cuest_geometry_.assign(geom.get_pointer(), geom.get_pointer() + 3 * natom);
@@ -4610,11 +4611,12 @@ void BlockOPoints::print(std::string out, int print) {
     }
 }
 DFTGrid::DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options &options,
-                 bool use_cuest, int slot, int shards)
+                 bool use_cuest, int slot, int shards, uint64_t first_load)
     : MolecularGrid(molecule), primary_(primary), options_(options) {
 #ifdef USING_cuEST
     cuest_slot_ = slot;
     cuest_shards_ = shards;
+    cuest_first_load_ = first_load;
 #endif
     std::map<std::string, std::string> str_opts_map;
     std::map<std::string, int> int_opts_map;
