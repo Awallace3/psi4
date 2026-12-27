@@ -85,42 +85,40 @@ struct cuESTJK::DFBlocks {
     using PinnedMatrix = cuest_split::PinnedBuffer;
     using Group = cuest_split::ScreenedLayout::Group;
 
-    /// The factors of one device in the order [Q, row, column] for every group
-    struct Factors {
-        std::vector<DFBuffer> chunks;
-        std::vector<double*> group;
-    };
+    /// The factors of one device. A chunk holds consecutive groups in the order [Q, group, row, column].
+    using Factors = std::vector<DFBuffer>;
 
     struct DFShard {
         int first, rows;
         Factors coulomb, weighted;
-        DFBuffer index, d, j, k, packed_d, packed_j, charges, cl, cr, packed_cl, packed_cr, wl, wr;
+        DFBuffer index, d, j, k, packed_d, packed_j, charges, cl, cr, packed_cl, packed_cr, expanded, wl, wr;
         PinnedMatrix host_j, host_k;
         double plan = 0.0, transform = 0.0, distribute = 0.0;
         int calls = 0;
-        const int* elements() const { return reinterpret_cast<const int*>(index.data()); }
     };
 
     using Tile = cuest_split::IntegralTask::Block;
 
     cuest_split::ScreenedLayout layout;
     std::vector<cuest_split::IntegralTask> tasks;
+    /// Stored elements per Q that precede each chunk, and their total. One round of tasks fills a chunk.
+    std::vector<size_t> chunks;
     std::vector<DFShard> shards;
     PinnedMatrix density, left, right;
     size_t tile_bytes;
     double exchange_scale;
 
-    size_t factor_bytes() const { return layout.elements * shards.front().rows * sizeof(double); }
+    size_t factor_bytes() const { return layout.stored * shards.front().rows * sizeof(double); }
     size_t available(int sharing) const;
     void upload_index();
-    double held(const std::vector<size_t>& ready, int region) const;
+    size_t stored_up_to(int region) const;
     double estimate(size_t free, size_t reserve, int naux, int copies) const;
     bool choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies, int least_rounds);
     void fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, cuest_split::Exchange exchange,
              double threshold, double condition, bool weighted, size_t tile_limit, int sharing);
     void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, int naux,
                    bool weighted, size_t tile_limit, int sharing);
-    void fill(Factors DFShard::*part);
+    cuest_common::TensorChunks view(const Factors& factors) const;
     void enqueue(int slot, int occ, bool symmetric, bool build_j, bool build_k);
     void finish(double* j, double* k);
 };
@@ -132,7 +130,7 @@ std::vector<int> cuESTJK::df_block_sizes() const {
     return sizes;
 }
 
-size_t cuESTJK::df_stored_pairs() const { return blocks_ ? blocks_->layout.elements : 0; }
+size_t cuESTJK::df_stored_pairs() const { return blocks_ ? blocks_->layout.stored : 0; }
 
 bool cuESTJK::initialize_df_blocks(int count) {
     if (!auxiliary_ || auxiliary_->nbf() < 2) return false;
@@ -193,7 +191,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
     }
     if (print_) {
         outfile->Printf("    cuEST DF factors: %.1f%% of the orbital pairs in %zu groups, %.2f GiB per device\n",
-                        100.0 * blocks->layout.elements / (double(n) * n), blocks->layout.groups.size(),
+                        100.0 * blocks->layout.expanded / (double(n) * n), blocks->layout.groups.size(),
                         copies * blocks->factor_bytes() / GIB);
         for (int slot = 0; slot < count; ++slot) {
             const auto& s = blocks->shards[slot];
@@ -216,24 +214,62 @@ size_t cuESTJK::DFBlocks::available(int sharing) const {
     return least;
 }
 
-/// Send every device the location of the stored pairs in an n x n matrix, then the partners of all groups.
+/// Send every device the index lists that the kernels need: the pair of each stored element, the chunk and offset
+/// that supply each element with all columns, and the partners of all groups.
 void cuESTJK::DFBlocks::upload_index() {
-    std::vector<int> index(layout.elements + layout.partners.size());
-#pragma omp parallel for schedule(dynamic)
-    for (size_t g = 0; g < layout.groups.size(); ++g) {
-        const auto& group = layout.groups[g];
-        size_t at = group.elements;
-        for (int r = 0; r < group.rows; ++r)
-            for (int c = 0; c < group.columns; ++c)
-                index[at++] = layout.ao[group.first + r] * layout.nbf + layout.ao[layout.partners[group.partners + c]];
+    const auto& groups = layout.groups;
+    const size_t n = layout.nbf, source = layout.stored, offset = source + layout.expanded,
+                 partners = offset + layout.expanded;
+    std::vector<int> index(partners + layout.partners.size(), -1), owner(n), chunk(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g) {
+        for (int r = 0; r < groups[g].rows; ++r) owner[groups[g].first + r] = g;
+        chunk[g] = std::upper_bound(chunks.begin(), chunks.end(), groups[g].stored) - chunks.begin() - 1;
     }
-    for (size_t c = 0; c < layout.partners.size(); ++c) index[layout.elements + c] = layout.ao[layout.partners[c]];
+#pragma omp parallel for schedule(dynamic)
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        const int* list = &layout.partners[group.partners];
+        for (int c = 0; c < group.columns; ++c) {
+            // A stored element, or its mirror image in the group of the partner
+            const auto& other = groups[owner[list[c]]];
+            const int* others = &layout.partners[other.partners];
+            for (int r = 0; r < group.rows; ++r) {
+                const int row = group.first + r;
+                const size_t at = group.expanded + size_t(r) * group.columns + c;
+                if (c < group.lower) {
+                    const size_t stored = group.stored + size_t(r) * group.lower + c;
+                    const int pair = layout.ao[row] * n + layout.ao[list[c]];
+                    // Pairs within a group are stored in both orders.
+                    index[stored] = list[c] < group.first ? pair : ~pair;
+                    index[source + at] = chunk[g];
+                    index[offset + at] = stored - chunks[chunk[g]];
+                } else {
+                    const int* found = std::lower_bound(others, others + other.lower, row);
+                    if (found == others + other.lower || *found != row) continue;
+                    const size_t stored =
+                        other.stored + size_t(list[c] - other.first) * other.lower + (found - others);
+                    index[source + at] = chunk[owner[list[c]]];
+                    index[offset + at] = stored - chunks[chunk[owner[list[c]]]];
+                }
+            }
+        }
+    }
+    for (size_t c = 0; c < layout.partners.size(); ++c) index[partners + c] = layout.ao[layout.partners[c]];
     for (size_t slot = 0; slot < shards.size(); ++slot) {
         const int device = cuest_common::device_context(slot).device_id;
         ScopedCudaDevice guard(device);
         CHECK_CUDA(cudaMemcpy(shards[slot].index.reserve((index.size() + 1) / 2, device), index.data(),
                               index.size() * sizeof(int), cudaMemcpyHostToDevice));
     }
+}
+
+cuest_common::TensorChunks cuESTJK::DFBlocks::view(const Factors& factors) const {
+    cuest_common::TensorChunks result{};
+    for (size_t c = 0; c < factors.size(); ++c) {
+        result.data[c] = factors[c].data();
+        result.width[c] = chunks[c + 1] - chunks[c];
+    }
+    return result;
 }
 
 /// Seconds that the setup would take on H200s with the current layout and tasks, or infinity if a device would run
@@ -243,38 +279,39 @@ double cuESTJK::DFBlocks::estimate(size_t free, size_t reserve, int naux, int co
     const size_t count = shards.size();
     const double factors = factor_bytes(), metric = 8.0 * naux * naux;
     if (copies * factors + reserve > free) return NEVER;
-    std::vector<size_t> ready(layout.regions);
-    for (const auto& group : layout.groups) ready[group.region] = group.elements + group.size();
+    const auto held = [&](int region) { return double(stored_up_to(region)) * shards.front().rows * sizeof(double); };
     double seconds = 0.0;
     for (size_t t = 0; t < tasks.size(); t += count) {
-        // cuEST holds 1.3 times the unique pairs in a plan and needs as much again to build it. The
-        // factorization of the metric takes the memory of six matrices.
+        // cuEST holds the metric and 1.3 times the unique pairs in a plan, and needs almost as much again for the
+        // pairs to build it. The factorization of the metric takes the memory of six matrices.
         double pairs = 0.0;
         size_t last = 0;
         for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
             pairs = std::max(pairs, 8.0 * naux * tasks[i].pairs);
             last = std::max<size_t>(last, tasks[i].region);
         }
-        const double before = (copies - 1) * factors + (t ? held(ready, tasks[t - 1].region) : 0.0);
-        const double after = (copies - 1) * factors + held(ready, last);
-        const double build = std::max(1.25 * pairs, 6.0 * metric), use = 0.65 * pairs + 0.25 * reserve;
+        const double before = (copies - 1) * factors + (t ? held(tasks[t - 1].region) : 0.0);
+        const double after = (copies - 1) * factors + held(last);
+        const double build = std::max(1.25 * pairs + metric, 6.0 * metric), use = 0.65 * pairs + metric + 0.25 * reserve;
         if (std::max(before + build, after + use) > free) return NEVER;
         seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 5.5e-6 * naux * pairs / GIB;
     }
     return seconds;
 }
 
-/// Bytes on one device for the groups of the regions up to ``region``
-double cuESTJK::DFBlocks::held(const std::vector<size_t>& ready, int region) const {
-    size_t elements = 0;
-    for (int r = 0; r <= region; ++r) elements = std::max(elements, ready[r]);
-    return double(elements) * shards.front().rows * sizeof(double);
+/// Stored elements per Q of the regions up to ``region``
+size_t cuESTJK::DFBlocks::stored_up_to(int region) const {
+    size_t end = 0;
+    for (const auto& group : layout.groups)
+        if (group.region <= region) end = group.stored + size_t(group.rows) * group.lower;
+    return end;
 }
 
 /// Find the layout and the fewest integral plans that fit. Every plan repeats the factorization of the metric.
 bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies,
                                       int least_rounds) {
     constexpr int MAX_ROUNDS = 8;
+    static_assert(MAX_ROUNDS <= cuest_common::TensorChunks::MAX);
     const int count = shards.size();
     const auto significant = significant_shell_pairs(basis);
     // Large groups contract faster. Small ones waste less memory.
@@ -310,6 +347,11 @@ bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t fr
         if (std::isfinite(best)) {
             layout = std::move(best_layout);
             tasks = std::move(best_tasks);
+            chunks = {0};
+            for (size_t first = 0; first < tasks.size(); first += count) {
+                const size_t end = stored_up_to(tasks[std::min(first + count, tasks.size()) - 1].region);
+                if (end > chunks.back()) chunks.push_back(end);
+            }
             return true;
         }
     }
@@ -323,8 +365,6 @@ void cuESTJK::DFBlocks::fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<B
                             size_t tile_limit, int sharing) {
     const size_t count = shards.size();
     const auto part = weighted ? &DFShard::weighted : &DFShard::coulomb;
-    for (auto& s : shards) (s.*part).group.resize(layout.groups.size());
-    size_t reserved = 0;
     for (size_t first = 0; first < tasks.size(); first += count) {
         const int active = std::min(count, tasks.size() - first);
         std::vector<std::shared_ptr<cuest_split::DFPlan>> plans(active);
@@ -335,27 +375,18 @@ void cuESTJK::DFBlocks::fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<B
             shards[slot].plan += seconds_since(begin);
         });
         // Every destination must exist before the first device starts sending.
-        size_t last = reserved;
-        while (last < layout.groups.size() && layout.groups[last].region <= tasks[first + active - 1].region) ++last;
-        if (last > reserved) {
-            const auto &front = layout.groups[reserved], &back = layout.groups[last - 1];
-            const size_t elements = back.elements + back.size() - front.elements;
+        const size_t needed = stored_up_to(tasks[first + active - 1].region);
+        for (size_t c = (shards.front().*part).size(); chunks[c] < needed; ++c)
             for (size_t slot = 0; slot < count; ++slot) {
                 auto& s = shards[slot];
-                auto& factors = s.*part;
-                double* data = factors.chunks.emplace_back().reserve(elements * s.rows,
-                                                                     cuest_common::device_context(slot).device_id);
-                for (size_t g = reserved; g < last; ++g)
-                    factors.group[g] = data + (layout.groups[g].elements - front.elements) * s.rows;
+                (s.*part).emplace_back().reserve((chunks[c + 1] - chunks[c]) * s.rows,
+                                                 cuest_common::device_context(slot).device_id);
             }
-            reserved = last;
-        }
         cuest_common::parallel_slots(active, [&](int slot) {
             transform(slot, *plans[slot], tasks[first + slot], auxiliary->nbf(), weighted, tile_limit, sharing);
             plans[slot].reset();
         });
     }
-    fill(part);
 }
 
 // Transform tiles for all fitted rows, then send the rows to their owners.
@@ -495,31 +526,33 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
         for (size_t t = batch.first; t < batch.last; ++t) {
             const auto& tile = work[t];
             const auto& group = layout.groups[tile.group];
-            const size_t bytes = tile.columns * sizeof(double), pitch = group.columns * sizeof(double);
+            const size_t c = std::upper_bound(chunks.begin(), chunks.end(), group.stored) - chunks.begin() - 1;
+            const size_t pitch = (chunks[c + 1] - chunks[c]) * sizeof(double);
+            // Complete rows of a group follow each other in the chunk.
+            const bool complete = tile.columns == group.lower;
+            const size_t strips = complete ? 1 : tile.rows, width = size_t(tile.columns) * (complete ? tile.rows : 1);
+            const size_t from_pitch = size_t(tile.rows) * tile.columns * sizeof(double);
             for (size_t i = 0; i < shards.size(); ++i) {
                 auto& s = shards[i];
                 const int dest = cuest_common::device_context(i).device_id;
-                auto* dst = (weighted ? s.weighted : s.coulomb).group[tile.group] +
-                            size_t(tile.first_row) * group.columns + tile.first_column;
-                auto* from = const_cast<double*>(tensor + size_t(s.first) * tile.rows * tile.columns);
-                const auto src_ptr = make_cudaPitchedPtr(from, bytes, bytes, tile.rows);
-                const auto dst_ptr = make_cudaPitchedPtr(dst, pitch, pitch, group.rows);
-                const auto extent = make_cudaExtent(bytes, tile.rows, s.rows);
-                if (dest == src.device_id) {
-                    cudaMemcpy3DParms copy{};
-                    copy.srcPtr = src_ptr;
-                    copy.dstPtr = dst_ptr;
-                    copy.extent = extent;
-                    copy.kind = cudaMemcpyDeviceToDevice;
-                    CHECK_CUDA(cudaMemcpy3DAsync(&copy, src.stream));
-                } else {
-                    cudaMemcpy3DPeerParms copy{};
-                    copy.srcDevice = src.device_id;
-                    copy.dstDevice = dest;
-                    copy.srcPtr = src_ptr;
-                    copy.dstPtr = dst_ptr;
-                    copy.extent = extent;
-                    CHECK_CUDA(cudaMemcpy3DPeerAsync(&copy, src.stream));
+                const auto extent = make_cudaExtent(width * sizeof(double), s.rows, 1);
+                for (size_t strip = 0; strip < strips; ++strip) {
+                    auto* dst = (weighted ? s.weighted : s.coulomb)[c].data() + (group.stored - chunks[c]) +
+                                (tile.first_row + strip) * group.lower + tile.first_column;
+                    auto* from = const_cast<double*>(tensor + size_t(s.first) * tile.rows * tile.columns +
+                                                     strip * tile.columns);
+                    if (dest == src.device_id) {
+                        CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, from, from_pitch, extent.width, s.rows,
+                                                     cudaMemcpyDeviceToDevice, src.stream));
+                    } else {
+                        cudaMemcpy3DPeerParms copy{};
+                        copy.srcDevice = src.device_id;
+                        copy.dstDevice = dest;
+                        copy.srcPtr = make_cudaPitchedPtr(from, from_pitch, extent.width, s.rows);
+                        copy.dstPtr = make_cudaPitchedPtr(dst, pitch, extent.width, s.rows);
+                        copy.extent = extent;
+                        CHECK_CUDA(cudaMemcpy3DPeerAsync(&copy, src.stream));
+                    }
                 }
             }
             tensor += elements_of(tile);
@@ -529,50 +562,6 @@ void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, con
     }
     shards[slot].distribute += distribute;
     shards[slot].transform += seconds_since(start) - distribute;
-}
-
-// Every group received only its partners up to its own last row. Copy the others from the later groups.
-void cuESTJK::DFBlocks::fill(Factors DFShard::*part) {
-    const size_t n = layout.nbf, ngroup = layout.groups.size();
-    // first, columns, owner, position and partners, as ScreenedBlocks describes them
-    std::vector<int> table(2 * ngroup + 1 + n + ngroup * n + layout.partners.size(), -1);
-    const size_t columns = ngroup + 1, owner = columns + ngroup, position = owner + n, partners = position + ngroup * n;
-    for (size_t g = 0; g < ngroup; ++g) {
-        const auto& group = layout.groups[g];
-        table[g] = group.first;
-        table[columns + g] = group.columns;
-        for (int r = 0; r < group.rows; ++r) table[owner + group.first + r] = g;
-        for (int c = 0; c < group.columns; ++c) table[position + g * n + layout.partners[group.partners + c]] = c;
-    }
-    table[ngroup] = n;
-    std::copy(layout.partners.begin(), layout.partners.end(), table.begin() + partners);
-    std::vector<DFBuffer> tables(shards.size()), pointers(shards.size());
-    for (size_t slot = 0; slot < shards.size(); ++slot) {
-        const auto& ctx = cuest_common::device_context(slot);
-        ScopedCudaDevice guard(ctx.device_id);
-        const auto& s = shards[slot];
-        const auto& data = (s.*part).group;
-        static_assert(sizeof(double*) == sizeof(double));
-        const int* t = reinterpret_cast<int*>(tables[slot].reserve((table.size() + 1) / 2, ctx.device_id));
-        CHECK_CUDA(cudaMemcpy(tables[slot].data(), table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemcpy(pointers[slot].reserve(ngroup, ctx.device_id), data.data(), ngroup * sizeof(double*),
-                              cudaMemcpyHostToDevice));
-        const cuest_common::ScreenedBlocks view{reinterpret_cast<double* const*>(pointers[slot].data()),
-                                                t, t + columns, t + owner, t + position, int(n)};
-        for (size_t g = 0; g < ngroup; ++g) {
-            const auto& group = layout.groups[g];
-            const int missing = group.columns - group.lower;
-            if (missing)
-                cuest_common::fill_upper(view, g, group.rows, group.lower, t + partners + group.partners + group.lower,
-                                         missing, s.rows, ctx.stream);
-        }
-        CHECK_CUDA(cudaGetLastError());
-    }
-    for (size_t slot = 0; slot < shards.size(); ++slot) {
-        const auto& ctx = cuest_common::device_context(slot);
-        ScopedCudaDevice guard(ctx.device_id);
-        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-    }
 }
 
 // Queue every device before waiting for any device. All transfers use pinned
@@ -585,32 +574,32 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
     const int n = layout.nbf, nn = n * n;
     const double one = 1.0, zero = 0.0;
     const size_t bytes = sizeof(double) * nn;
+    const int* index = reinterpret_cast<const int*>(s.index.data());
     auto upload = [&](DFBuffer& buffer, const double* host, size_t elements) {
         double* dst = buffer.reserve(elements, dev);
         CHECK_CUDA(cudaMemcpyAsync(dst, host, elements * sizeof(double), cudaMemcpyHostToDevice, ctx.stream));
         return dst;
     };
     if (build_j) {
-        // View a group as a column-major (row column) x Q matrix.
+        // View a chunk as a column-major (row column) x Q matrix.
         const double* d = upload(s.d, density.ptr.get(), nn);
-        double* pd = s.packed_d.reserve(layout.elements, dev);
-        double* pj = s.packed_j.reserve(layout.elements, dev);
+        double* pd = s.packed_d.reserve(layout.stored, dev);
+        double* pj = s.packed_j.reserve(layout.stored, dev);
         double* v = s.charges.reserve(s.rows, dev);
         double* j = s.j.reserve(nn, dev);
-        cuest_common::gather(pd, d, s.elements(), layout.elements, ctx.stream);
-        CHECK_CUDA(cudaMemsetAsync(v, 0, s.rows * sizeof(double), ctx.stream));
+        cuest_common::pack_density(pd, d, index, layout.stored, n, ctx.stream);
+        for (size_t c = 0; c < s.coulomb.size(); ++c) {
+            const int size = chunks[c + 1] - chunks[c];
+            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_T, size, s.rows, &one, s.coulomb[c].data(), size,
+                                     pd + chunks[c], 1, c ? &one : &zero, v, 1));
+        }
+        for (size_t c = 0; c < s.coulomb.size(); ++c) {
+            const int size = chunks[c + 1] - chunks[c];
+            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_N, size, s.rows, &one, s.coulomb[c].data(), size, v, 1,
+                                     &zero, pj + chunks[c], 1));
+        }
         CHECK_CUDA(cudaMemsetAsync(j, 0, bytes, ctx.stream));
-        for (size_t g = 0; g < layout.groups.size(); ++g) {
-            const int size = layout.groups[g].size();
-            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_T, size, s.rows, &one, s.coulomb.group[g], size,
-                                     pd + layout.groups[g].elements, 1, &one, v, 1));
-        }
-        for (size_t g = 0; g < layout.groups.size(); ++g) {
-            const int size = layout.groups[g].size();
-            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_N, size, s.rows, &one, s.coulomb.group[g], size, v, 1, &zero,
-                                     pj + layout.groups[g].elements, 1));
-        }
-        cuest_common::scatter(j, pj, s.elements(), layout.elements, ctx.stream);
+        cuest_common::unpack_symmetric(j, pj, index, layout.stored, n, ctx.stream);
         CHECK_CUDA(cudaMemcpyAsync(s.host_j.reserve(nn), j, bytes, cudaMemcpyDeviceToHost, ctx.stream));
     }
     if (!build_k) return;
@@ -618,31 +607,34 @@ void cuESTJK::DFBlocks::enqueue(int slot, int occ, bool symmetric, bool build_j,
     if (occ == 0) {
         CHECK_CUDA(cudaMemsetAsync(k, 0, bytes, ctx.stream));
     } else {
-        const size_t nc = size_t(n) * occ, partners = layout.partners.size();
-        const int tile = std::clamp<size_t>(tile_bytes / (nc * sizeof(double)), 1,
+        const size_t nc = size_t(n) * occ, partners = layout.partners.size(), expanded = layout.expanded;
+        const int tile = std::clamp<size_t>(tile_bytes / ((nc + expanded) * sizeof(double)), 1,
                                             std::min(s.rows, std::numeric_limits<int>::max() / occ));
         // Coefficients of the partners of every group, one group after the other
         const auto gather = [&](DFBuffer& full, DFBuffer& packed, const double* host) {
             const double* c = upload(full, host, nc);
             double* p = packed.reserve(partners * occ, dev);
-            cuest_common::gather_rows(p, c, s.elements() + layout.elements, partners, occ, ctx.stream);
+            cuest_common::gather_rows(p, c, index + layout.stored + 2 * expanded, partners, occ, ctx.stream);
             return p;
         };
         const double* cl = gather(s.cl, s.packed_cl, left.ptr.get());
         const double* cr = symmetric ? cl : gather(s.cr, s.packed_cr, right.ptr.get());
         double* wl = s.wl.reserve(tile * nc, dev);
         double* wr = symmetric ? wl : s.wr.reserve(tile * nc, dev);
-        const auto& factors = s.weighted.group.empty() ? s.coulomb : s.weighted;
+        double* rows = s.expanded.reserve(tile * expanded, dev);
+        const auto factors = view(s.weighted.empty() ? s.coulomb : s.weighted);
         for (int q = 0; q < s.rows; q += tile) {
             const int batch = std::min(tile, s.rows - q), depth = batch * occ;
+            cuest_common::expand_rows(rows, factors, index + layout.stored, index + layout.stored + expanded, expanded, q,
+                                      batch, ctx.stream);
             // One GEMM per orbital basis function gives W[mu, Q, i], so a single product sums over both Q and i.
             const auto transform = [&](const double* c, double* w) {
                 for (size_t g = 0; g < layout.groups.size(); ++g) {
                     const auto& group = layout.groups[g];
                     CHECK_CUBLAS(cublasDgemmStridedBatched(
                         ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_N, occ, batch, group.columns, &one,
-                        c + group.partners * occ, occ, 0, factors.group[g] + q * group.size(), group.size(),
-                        group.columns, &zero, w + size_t(group.first) * depth, occ, depth, group.rows));
+                        c + group.partners * occ, occ, 0, rows + group.expanded, expanded, group.columns, &zero,
+                        w + size_t(group.first) * depth, occ, depth, group.rows));
                 }
             };
             transform(cl, wl);

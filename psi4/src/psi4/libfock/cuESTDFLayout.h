@@ -16,18 +16,20 @@ using ShellMask = std::vector<char>;
 /// Storage order of a three-index tensor B[Q, mu, nu] that leaves out insignificant orbital pairs.
 ///
 /// Neighbouring shells of similar extent form groups of consecutive rows. All rows of a group share one list of
-/// partner functions, so a group is a dense block [rows, columns] for every Q. Both (mu, nu) and (nu, mu) are stored.
-/// Rows and partners are numbered in the sorted order. ``ao`` returns the original function. The groups of one region
-/// of space follow each other.
+/// partner functions, so a group is a dense block [rows, columns] for every Q. Rows and partners are numbered in the
+/// sorted order. ``ao`` returns the original function. The groups of one region of space follow each other.
+///
+/// Only the first ``lower`` columns are stored. They hold the partners that do not come after the group. The other
+/// columns repeat elements of later groups and exist only while a few rows of Q are expanded for a contraction.
 struct ScreenedLayout {
     struct Group {
         int region;
         int first, rows;       ///< range of sorted functions
         int columns;           ///< number of partners, in ascending order
-        int lower;             ///< number of partners below first + rows, the only ones that need a transformation
+        int lower;             ///< number of partners below first + rows
         size_t partners;       ///< where the partners start in the list of all groups
-        size_t elements;       ///< doubles per Q that precede this group
-        size_t size() const { return size_t(rows) * columns; }
+        size_t stored;         ///< stored doubles per Q that precede this group
+        size_t expanded;       ///< doubles per Q that precede this group with all columns
     };
     int nbf = 0, regions = 0;
     std::vector<int> ao;
@@ -35,8 +37,8 @@ struct ScreenedLayout {
     std::vector<int> region;   ///< region of each sorted function
     std::vector<int> partners;
     std::vector<Group> groups;
-    /// Doubles per Q in total
-    size_t elements = 0;
+    /// Doubles per Q in total, stored and with all columns
+    size_t stored = 0, expanded = 0;
 };
 
 /// Divide the atoms into compact regions that hold the given fractions of the basis functions.
@@ -47,7 +49,7 @@ std::vector<int> divide_atoms(const BasisSet& basis, const std::vector<double>& 
 ScreenedLayout make_screened_layout(const BasisSet& basis, const ShellMask& significant,
                                     const std::vector<int>& atom_region, double padding);
 
-/// Part of the lower half of the tensor that one integral plan can deliver. The plan needs only some of the shells.
+/// Part of the stored tensor that one integral plan can deliver. The plan needs only some of the shells.
 struct IntegralTask {
     /// Rows of one group and a range of their partners
     struct Block {
@@ -59,7 +61,7 @@ struct IntegralTask {
     size_t pairs;              ///< significant ordered pairs of functions among the shells
 };
 
-/// Divide the lower half of the tensor into tasks, ordered by region. A task holds one region with either all
+/// Divide the stored tensor into tasks, ordered by region. A task holds one region with either all
 /// earlier regions or a single one of them.
 std::vector<IntegralTask> make_integral_tasks(const BasisSet& basis, const ShellMask& significant,
                                               const ScreenedLayout& layout, bool single);

@@ -113,7 +113,7 @@ class PSI_API cuESTJK : public JK {
     cuestDFIntPlan_t cuest_df_plan();
     /// Fitted auxiliary rows on each device in the auxiliary partition
     std::vector<int> df_block_sizes() const;
-    /// Ordered pairs of orbital functions in the auxiliary partition
+    /// Pairs of orbital functions for which the auxiliary partition stores integrals
     size_t df_stored_pairs() const;
     /// AUXILIARY, OCCUPIED, or empty when a single device builds J and K
     std::string df_partition() const;

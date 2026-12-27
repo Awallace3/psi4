@@ -11,26 +11,24 @@ namespace cuest_common {
 /// Copy the lower triangle of a row-major n x n matrix to its upper triangle.
 void mirror_lower(double* matrix, int n, cudaStream_t stream);
 
-/// packed[i] = full[index[i]]
-void gather(double* packed, const double* full, const int* index, size_t count, cudaStream_t stream);
-/// full[index[i]] = packed[i]
-void scatter(double* full, const double* packed, const int* index, size_t count, cudaStream_t stream);
+/// Collect the elements of a symmetric operator's density. An index row * n + column stands for both orders of the
+/// pair and collects their sum. The complement of an index stands for that element alone.
+void pack_density(double* packed, const double* density, const int* index, size_t count, int n, cudaStream_t stream);
+/// Put packed elements into both triangles of a symmetric matrix, with the same indices.
+void unpack_symmetric(double* matrix, const double* packed, const int* index, size_t count, int n,
+                      cudaStream_t stream);
 /// packed[i, :] = full[row[i], :] for row-major matrices with the same number of columns
 void gather_rows(double* packed, const double* full, const int* row, size_t count, int columns, cudaStream_t stream);
 
-/// Device copy of a cuest_split::ScreenedLayout with the location of every group on that device
-struct ScreenedBlocks {
-    double* const* data;      ///< [Q, row, column] of each group
-    const int* first;         ///< first row of each group
-    const int* columns;       ///< number of partners of each group
-    const int* owner;         ///< group of each function
-    const int* position;      ///< [group, function] column of a function in a group, or -1
-    int nbf;
+/// Expand rows [first, first + rows) of a tensor that is stored in chunks of [Q, width]. Element i of a row comes
+/// from chunk[i] at offset[i], or is zero if the offset is negative.
+struct TensorChunks {
+    static constexpr int MAX = 16;
+    const double* data[MAX];
+    size_t width[MAX];
 };
-/// Complete one group from its symmetric counterparts. ``partners`` lists the functions of the
-/// ``count`` columns from ``lower`` on, which belong to later groups.
-void fill_upper(const ScreenedBlocks& blocks, int group, int rows, int lower, const int* partners, int count,
-                int naux, cudaStream_t stream);
+void expand_rows(double* expanded, const TensorChunks& chunks, const int* chunk, const int* offset, size_t count,
+                 int first, int rows, cudaStream_t stream);
 
 }  // namespace cuest_common
 }  // namespace psi

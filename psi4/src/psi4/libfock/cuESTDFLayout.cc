@@ -141,14 +141,15 @@ ScreenedLayout make_screened_layout(const BasisSet& basis, const ShellMask& sign
             rows += width[next];
         }
         ScreenedLayout::Group group{layout.region[start[i]], start[i], rows, columns, 0, layout.partners.size(),
-                                    layout.elements};
+                                    layout.stored, layout.expanded};
         for (int j = 0; j < nshell; ++j) {
             if (!shared[j]) continue;
             for (int f = 0; f < width[j]; ++f) layout.partners.push_back(start[j] + f);
             if (j < next) group.lower += width[j];
         }
         layout.groups.push_back(group);
-        layout.elements += group.size();
+        layout.stored += size_t(group.rows) * group.lower;
+        layout.expanded += size_t(group.rows) * group.columns;
         i = next;
     }
     return layout;
