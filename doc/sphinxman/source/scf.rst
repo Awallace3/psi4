@@ -841,7 +841,10 @@ always uses ``POWER`` because its devices need the same symmetric factor.
 ``CUEST_DIIS`` keeps the DIIS history on the first GPU and forms the
 orbital gradients and extrapolated Fock matrices there. It helps large systems
 on one or several GPUs. It requires C1 symmetry and an RHF, RKS, UHF or UKS
-reference.
+reference. If ``DIIS_MAX_VECS`` vectors need more than
+``CUEST_DIIS_MAX_MEMORY_MB`` or the free GPU memory, the whole history stays in
+host memory and the GPU only forms the gradients. If the workspace for those
+does not fit either, DIIS runs on the CPU. The number of vectors never changes.
 
 For restricted Kohn--Sham calculations without VV10, the devices evaluate
 the density and potential on separate sets of atomic grids. One OpenMP team
