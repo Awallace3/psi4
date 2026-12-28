@@ -1724,11 +1724,11 @@ class DlpnoCublasMathGuard {
     // RAII parameter guard for cuEST parameter handles used by Q-chunked stored DFMO.
     template <typename T>
     class DlpnoCuestParamGuard {
-        cuestParameterType_t type_;
+        cuestParametersType_t type_;
         T handle_ = nullptr;
 
        public:
-        explicit DlpnoCuestParamGuard(cuestParameterType_t type) : type_(type) {
+        explicit DlpnoCuestParamGuard(cuestParametersType_t type) : type_(type) {
             CHECK_CUEST(cuestParametersCreate(type_, reinterpret_cast<void**>(&handle_)));
         }
         ~DlpnoCuestParamGuard() noexcept {
