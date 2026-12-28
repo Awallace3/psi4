@@ -67,6 +67,18 @@ class BoundedProperties:
     def refined_tensors(self):
         return tuple(r.refined_tensors for r in self.refinements)
 
+    def anisotropic_dispersion(self, other=None, *, max_order=10):
+        """Anisotropic C_n between the refined sites of this molecule and ``other`` (default: itself).
+
+        Both molecules must share one frequency grid. Site axes are the declared local frames.
+        """
+        from .isapol_anisotropic import anisotropic_dispersion
+        weights = self.dispersion.cp_weights
+        if other is not None and (other.frequencies != self.frequencies or other.dispersion.cp_weights != weights):
+            raise ValueError('both molecules need the same Casimir-Polder grid')
+        return anisotropic_dispersion(self.refined_tensors, weights,
+                                      None if other is None else other.refined_tensors, max_order=max_order)
+
 
 @contextmanager
 def _closes_failed_stage(log):
