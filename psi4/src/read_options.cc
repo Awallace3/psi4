@@ -178,6 +178,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     integrals for its share of the auxiliary functions. ``AUTO`` selects ``AUXILIARY`` when one GPU cannot hold all
     integrals. -*/
     options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
+    /*- Code for the gradient of the density-fitted J and K energies on GPUs. ``PSI4`` divides the integrals and
+    orbital pairs among all devices. ``CUEST`` runs on the first device, which must hold all integrals. ``AUTO``
+    selects ``PSI4`` on several devices, or when one device cannot hold the integrals. !expert -*/
+    options.add_str("CUEST_DF_GRADIENT", "AUTO", "AUTO PSI4 CUEST");
     /*- How cuEST inverts the density-fitting metric. ``POWER`` forms the symmetric inverse square root.
     ``QR`` uses the QR-based inverse, which sets up faster and shifts energies slightly. !expert -*/
     options.add_str("CUEST_DF_FIT", "POWER", "POWER QR");

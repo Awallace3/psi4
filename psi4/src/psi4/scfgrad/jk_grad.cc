@@ -3208,140 +3208,67 @@ void cuESTJKGrad::compute_gradient() {
 
     bool restricted = (Ca_ == Cb_);
 
-    double* d_grad = nullptr;
-    cudaMalloc(reinterpret_cast<void**>(&d_grad), sizeof(double) * 3 * natom);
+    const auto cuest_jk = std::dynamic_pointer_cast<cuESTJK>(jk_);
+    if (!cuest_jk) throw PSIEXCEPTION("cuESTJKGrad needs a cuESTJK object.");
+    const double scale = (restricted ? 1.0 : 0.5) * x_alpha_;
+    const auto share = [&](bool one_device) {
+        std::vector<SharedMatrix> occupied{Ca_};
+        if (!restricted) occupied.push_back(Cb_);
+        const auto shared = cuest_jk->shared_gradient(*Dt_, occupied, scale, one_device);
+        if (shared) gradients_["Coulomb"] = shared;
+        return shared != nullptr;
+    };
+    if (share(false)) return;
 
-    double* d_D = nullptr;
-    cudaMalloc(reinterpret_cast<void**>(&d_D), sizeof(double) * nao * nao);
-    cudaMemcpy(d_D, Dt_->get_pointer(), sizeof(double) * nao * nao, cudaMemcpyHostToDevice);
-
-    cuestWorkspaceDescriptor_t* temporaryWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    cuestWorkspaceDescriptor_t* variableBufferSize = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    variableBufferSize->hostBufferSizeInBytes = 0;
-    variableBufferSize->deviceBufferSizeInBytes = 4000000000;
-    
-    cuestDFSymmetricDerivativeComputeParameters_t df_grad_compute_parameters;
-    CHECK_CUEST(cuestParametersCreate(
-        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, 
-        &df_grad_compute_parameters));
-
-    if (restricted) {
-        std::vector<double> Ca_row_major(na * nao);
-        double* Ca_ptr = Ca_->get_pointer();
-        for (int i = 0; i < na; i++) {
-            for (int mu = 0; mu < nao; mu++) {
-                Ca_row_major[i * nao + mu] = Ca_ptr[mu * na + i];
-            }
-        }
-
-        double* d_C = nullptr;
-        cudaMalloc(reinterpret_cast<void**>(&d_C), sizeof(double) * na * nao);
-        cudaMemcpy(d_C, Ca_row_major.data(), sizeof(double) * na * nao, cudaMemcpyHostToDevice);
-
-        std::shared_ptr<cuESTJK> cuest_jk = std::dynamic_pointer_cast<cuESTJK>(jk_);
-        cuestDFIntPlan_t cuest_df_plan = cuest_jk->cuest_df_plan();
-        
-        *temporaryWorkspaceDescriptor = query_df_derivative_workspace(
-            cuest_df_plan,
-            df_grad_compute_parameters,
-            variableBufferSize,
-            0.5,
-            d_D,
-            1.0 * x_alpha_,
-            1,
-            nocc.data(),
-            d_C,
-            d_grad);
-
-        cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-        CHECK_CUEST(cuestDFSymmetricDerivativeCompute(
-            cuest_handle,
-            cuest_df_plan,
-            df_grad_compute_parameters,
-            variableBufferSize, 
-            temporaryWorkspace,
-            0.5,
-            d_D,
-            1.0 * x_alpha_,
-            1,
-            nocc.data(),
-            d_C,
-            d_grad));
-
-        cuest_common::freeWorkspace(temporaryWorkspace);
-
-        cudaFree(d_C);
-    } else {
-        std::vector<double> Ca_row_major(na * nao);
-        double* Ca_ptr = Ca_->get_pointer();
-        for (int i = 0; i < na; i++) {
-            for (int mu = 0; mu < nao; mu++) {
-                Ca_row_major[i * nao + mu] = Ca_ptr[mu * na + i];
-            }
-        }
-
-        std::vector<double> Cb_row_major(nb * nao);
-        double* Cb_ptr = Cb_->get_pointer();
-        for (int i = 0; i < nb; i++) {
-            for (int mu = 0; mu < nao; mu++) {
-                Cb_row_major[i * nao + mu] = Cb_ptr[mu * nb + i];
-            }
-        }
-
-        double* d_C = nullptr;
-        cudaMalloc(reinterpret_cast<void**>(&d_C), sizeof(double) * (na + nb) * nao);
-        cudaMemcpy(d_C, Ca_row_major.data(), sizeof(double) * na * nao, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_C + na * nao, Cb_row_major.data(), sizeof(double) * nb * nao, cudaMemcpyHostToDevice);
-
-        std::shared_ptr<cuESTJK> cuest_jk = std::dynamic_pointer_cast<cuESTJK>(jk_);
-        cuestDFIntPlan_t cuest_df_plan = cuest_jk->cuest_df_plan();
-        
-        *temporaryWorkspaceDescriptor = query_df_derivative_workspace(
-            cuest_df_plan,
-            df_grad_compute_parameters,
-            variableBufferSize,
-            0.5,
-            d_D,
-            0.5 * x_alpha_,
-            2,
-            nocc.data(),
-            d_C,
-            d_grad);
-
-        cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-        CHECK_CUEST(cuestDFSymmetricDerivativeCompute(
-            cuest_handle,
-            cuest_df_plan,
-            df_grad_compute_parameters,
-            variableBufferSize, 
-            temporaryWorkspace,
-            0.5,
-            d_D,
-            0.5 * x_alpha_,
-            2,
-            nocc.data(),
-            d_C,
-            d_grad));
-
-        cuest_common::freeWorkspace(temporaryWorkspace);
-
-        cudaFree(d_C);
+    const auto plan = cuest_jk->cuest_df_plan();
+    const auto on_device = [](size_t elements) {
+        return cuest_common::allocateWorkspaceSafe({0, std::max<size_t>(elements, 1) * sizeof(double)});
+    };
+    const auto data = [](const cuest_common::WorkspacePtr& buffer) {
+        return reinterpret_cast<double*>(buffer->deviceBuffer);
+    };
+    const size_t coefficients = size_t(nao) * (na + (restricted ? 0 : nb));
+    const auto density = on_device(size_t(nao) * nao), orbitals = on_device(coefficients), gradient = on_device(3 * natom);
+    CHECK_CUDA(cudaMemcpy(data(density), Dt_->get_pointer(), sizeof(double) * nao * nao, cudaMemcpyHostToDevice));
+    // cuEST takes orbitals as rows.
+    std::vector<SharedMatrix> rows{Ca_->transpose()};
+    if (!restricted) rows.push_back(Cb_->transpose());
+    size_t offset = 0;
+    for (const auto& c : rows) {
+        const size_t elements = size_t(c->nrow()) * c->ncol();
+        if (elements)
+            CHECK_CUDA(cudaMemcpy(data(orbitals) + offset, c->get_pointer(), elements * sizeof(double),
+                                  cudaMemcpyHostToDevice));
+        offset += elements;
     }
 
-    free(temporaryWorkspaceDescriptor);
-    free(variableBufferSize);
-
-    cudaMemcpy(gradients_["Coulomb"]->get_pointer(), d_grad, sizeof(double) * natom * 3, cudaMemcpyDeviceToHost);
-
-    CHECK_CUEST(cuestParametersDestroy(
-        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS,
-        df_grad_compute_parameters));
-
-    cudaFree(d_D);
-    cudaFree(d_grad);
-
+    void* handle = nullptr;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, &handle));
+    const auto release = [](void* p) { cuestParametersDestroy(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, p); };
+    const std::unique_ptr<void, decltype(release)> params(handle, release);
+    const cuestWorkspaceDescriptor_t variable{0, 4000000000};
+    cuestWorkspaceDescriptor_t scratch_size{};
+    bool fits = false;
+    // cuEST is fastest with a second copy of the integrals. Without room for one, it computes them again afterwards.
+    for (const auto policy : {CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE,
+                              CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE}) {
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, params.get(),
+                                             CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS_MEMORY_POLICY, &policy,
+                                             sizeof(policy)));
+        scratch_size = query_df_derivative_workspace(plan, params.get(), &variable, 0.5, data(density), scale,
+                                                     rows.size(), nocc.data(), data(orbitals), data(gradient));
+        size_t free, total;
+        CHECK_CUDA(cudaMemGetInfo(&free, &total));
+        fits = scratch_size.deviceBufferSizeInBytes < free;
+        if (fits) break;
+    }
+    if (!fits && share(true)) return;
+    const auto scratch = cuest_common::allocateWorkspaceSafe(scratch_size);
+    CHECK_CUEST(cuestDFSymmetricDerivativeCompute(cuest_handle, plan, params.get(), &variable, scratch.get(), 0.5,
+                                                  data(density), scale, rows.size(), nocc.data(), data(orbitals),
+                                                  data(gradient)));
+    CHECK_CUDA(cudaMemcpy(gradients_["Coulomb"]->get_pointer(), data(gradient), sizeof(double) * natom * 3,
+                          cudaMemcpyDeviceToHost));
 }
 void cuESTJKGrad::compute_hessian() {
     throw PSIEXCEPTION("cuESTJKGrad does not support analytic hessians");

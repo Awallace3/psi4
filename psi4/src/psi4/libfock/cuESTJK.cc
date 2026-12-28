@@ -269,6 +269,7 @@ void cuESTJK::preiterations() {
 }
 
 cuestDFIntPlan_t cuESTJK::cuest_df_plan() {
+    restore_integrals();
     // cuEST exchange derivatives require a cached plan. Materialize it on
     // demand so energy-only calculations never replicate the three-index cache.
     if (blocks_ && df_.empty()) {
@@ -325,6 +326,7 @@ void cuESTJK::print_header() const {
 }
 
 void cuESTJK::compute_JK() {
+    restore_integrals();
     if (occupied_ && !blocks_ && do_K_ && !lr_symmetric_) {
         // cuEST's exchange takes a single set of orbitals. The pooled integrals allow two.
         cuest_split::configure_math(options_);
