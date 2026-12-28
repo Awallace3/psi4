@@ -1,222 +1,808 @@
 [
  {
-  "shape": "cube",
-  "waters": 27,
-  "nbf": 648,
-  "method": "b3lyp",
-  "cuest1": 0.87,
-  "new1": 0.69,
-  "new2": 0.48,
-  "scf1": 1.52,
-  "scf2": 1.31,
-  "peak_cuest1": 11.1,
-  "peak1": 14.9,
-  "peak2": 12.8,
-  "eff": 71.875,
-  "eff_scf": 58.01526717557252
- },
- {
-  "shape": "cube",
-  "waters": 27,
-  "nbf": 648,
-  "method": "hf",
-  "cuest1": 0.41,
-  "new1": 0.23,
-  "new2": 0.23,
-  "scf1": 1.06,
-  "scf2": 0.87,
-  "peak_cuest1": 10.5,
-  "peak1": 14.3,
-  "peak2": 12.3,
-  "eff": 50.0,
-  "eff_scf": 60.91954022988506
- },
- {
   "shape": "column",
   "waters": 48,
-  "nbf": 1152,
-  "method": "b3lyp",
-  "cuest1": 1.94,
-  "new1": 1.42,
-  "new2": 0.9,
-  "scf1": 5.12,
-  "scf2": 3.77,
-  "peak_cuest1": 21.8,
-  "peak1": 26.6,
-  "peak2": 29.7,
-  "eff": 78.88888888888889,
-  "eff_scf": 67.90450928381964
- },
- {
-  "shape": "column",
-  "waters": 48,
-  "nbf": 1152,
   "method": "hf",
-  "cuest1": 1.08,
-  "new1": 0.58,
-  "new2": 0.45,
-  "scf1": 2.85,
-  "scf2": 2.22,
-  "peak_cuest1": 21.1,
-  "peak1": 25.9,
-  "peak2": 29.0,
-  "eff": 64.44444444444443,
-  "eff_scf": 64.18918918918918
- },
- {
-  "shape": "cube",
-  "waters": 64,
-  "nbf": 1536,
-  "method": "b3lyp",
-  "cuest1": 4.06,
-  "new1": 2.95,
-  "new2": 1.67,
-  "scf1": 8.75,
-  "scf2": 6.41,
-  "peak_cuest1": 51.2,
-  "peak1": 38.6,
-  "peak2": 42.7,
-  "eff": 88.32335329341318,
-  "eff_scf": 68.25273010920436
- },
- {
-  "shape": "cube",
-  "waters": 64,
-  "nbf": 1536,
-  "method": "hf",
-  "cuest1": 2.55,
-  "new1": 1.41,
-  "new2": 0.87,
-  "scf1": 6.89,
-  "scf2": 5.17,
-  "peak_cuest1": 50.5,
-  "peak1": 37.9,
-  "peak2": 42.1,
-  "eff": 81.03448275862068,
-  "eff_scf": 66.63442940038685
+  "parity": {
+   "same": 1e-10,
+   "base_base": 1.4e-12,
+   "new_base": 9e-10,
+   "two_one": 3.4e-13
+  },
+  "nbf": 1152,
+  "base": {
+   "seconds": 3.11,
+   "range": [
+    3.097,
+    3.1180000000000003
+   ],
+   "runs": 3,
+   "scf": 2.893,
+   "rss": 1.2,
+   "rss_scf": 1.23,
+   "gib": 19.5,
+   "net": 6.397993246309852e-11,
+   "clock": 1980,
+   "temp": 55
+  },
+  "cuest": {
+   "seconds": 1.099,
+   "range": [
+    1.0945,
+    1.1015000000000001
+   ],
+   "runs": 3,
+   "scf": 2.881,
+   "rss": 1.24,
+   "rss_scf": 1.29,
+   "gib": 21.1,
+   "net": 1.1324274851176597e-12,
+   "clock": 1965,
+   "temp": 56
+  },
+  "new1": {
+   "seconds": 0.592,
+   "range": [
+    0.59,
+    0.5934999999999999
+   ],
+   "runs": 3,
+   "scf": 2.881,
+   "rss": 1.31,
+   "rss_scf": 1.29,
+   "gib": 25.9,
+   "net": 2.1165291741453984e-12,
+   "clock": 1912,
+   "temp": 57
+  },
+  "new2": {
+   "seconds": 0.47,
+   "range": [
+    0.4545,
+    0.523
+   ],
+   "runs": 3,
+   "scf": 2.253,
+   "rss": 1.53,
+   "rss_scf": 1.52,
+   "gib": 29.0,
+   "net": 1.7963408538435033e-12,
+   "clock": 1965,
+   "temp": 54
+  },
+  "eff": 62.97872340425532,
+  "eff_scf": 63.93697292498889
  },
  {
   "shape": "column",
   "waters": 96,
-  "nbf": 2304,
-  "method": "b3lyp",
-  "cuest1": 9.65,
-  "new1": 6.21,
-  "new2": 3.46,
-  "scf1": 29.72,
-  "scf2": 18.95,
-  "peak_cuest1": 85.7,
-  "peak1": 55.1,
-  "peak2": 56.1,
-  "eff": 89.73988439306359,
-  "eff_scf": 78.41688654353563
- },
- {
-  "shape": "column",
-  "waters": 96,
-  "nbf": 2304,
   "method": "hf",
-  "cuest1": 7.22,
-  "new1": 3.78,
-  "new2": 2.16,
-  "scf1": 20.54,
-  "scf2": 13.25,
-  "peak_cuest1": 84.7,
-  "peak1": 54.2,
-  "peak2": 55.3,
-  "eff": 87.5,
-  "eff_scf": 77.50943396226415
- },
- {
-  "shape": "cube",
-  "waters": 125,
-  "nbf": 3000,
-  "method": "b3lyp",
-  "cuest1": null,
-  "new1": 15.8,
-  "new2": 8.66,
-  "scf1": 67.53,
-  "scf2": 39.58,
-  "peak_cuest1": null,
-  "peak1": 113.8,
-  "peak2": 113.1,
-  "eff": 91.22401847575057,
-  "eff_scf": 85.30823648307226
- },
- {
-  "shape": "cube",
-  "waters": 125,
-  "nbf": 3000,
-  "method": "hf",
-  "cuest1": null,
-  "new1": 10.95,
-  "new2": 5.9,
-  "scf1": 63.39,
-  "scf2": 36.01,
-  "peak_cuest1": null,
-  "peak1": 112.7,
-  "peak2": 112.2,
-  "eff": 92.79661016949152,
-  "eff_scf": 88.01721743960012
+  "parity": {
+   "same": 1.4e-10,
+   "base_base": 1.4e-12,
+   "new_base": 9.6e-10,
+   "two_one": 7.1e-13
+  },
+  "nbf": 2304,
+  "base": {
+   "seconds": 22.421,
+   "range": [
+    22.3935,
+    22.424999999999997
+   ],
+   "runs": 3,
+   "scf": 20.719,
+   "rss": 1.71,
+   "rss_scf": 1.78,
+   "gib": 83.2,
+   "net": 1.1141043643192461e-10,
+   "clock": 1980,
+   "temp": 65
+  },
+  "cuest": {
+   "seconds": 7.298,
+   "range": [
+    7.2925,
+    7.306
+   ],
+   "runs": 3,
+   "scf": 20.771,
+   "rss": 1.72,
+   "rss_scf": 1.82,
+   "gib": 84.7,
+   "net": 2.97895041967422e-12,
+   "clock": 1545,
+   "temp": 69
+  },
+  "new1": {
+   "seconds": 3.821,
+   "range": [
+    3.8200000000000003,
+    3.8525
+   ],
+   "runs": 3,
+   "scf": 20.771,
+   "rss": 1.85,
+   "rss_scf": 1.82,
+   "gib": 54.2,
+   "net": 4.491518268423533e-12,
+   "clock": 1680,
+   "temp": 70
+  },
+  "new2": {
+   "seconds": 2.19,
+   "range": [
+    2.1875,
+    2.202
+   ],
+   "runs": 3,
+   "scf": 13.426,
+   "rss": 2.18,
+   "rss_scf": 2.15,
+   "gib": 55.3,
+   "net": 2.4149571231646405e-12,
+   "clock": 1680,
+   "temp": 70
+  },
+  "eff": 87.23744292237444,
+  "eff_scf": 77.35364218680172
  },
  {
   "shape": "column",
   "waters": 160,
-  "nbf": 3840,
-  "method": "b3lyp",
-  "cuest1": null,
-  "new1": 26.87,
-  "new2": 14.13,
-  "scf1": 154.71,
-  "scf2": 90.28,
-  "peak_cuest1": null,
-  "peak1": 131.3,
-  "peak2": 124.6,
-  "eff": 95.08138711960368,
-  "eff_scf": 85.68342933097031
- },
- {
-  "shape": "column",
-  "waters": 160,
-  "nbf": 3840,
   "method": "hf",
-  "cuest1": null,
-  "new1": 20.73,
-  "new2": 10.88,
-  "scf1": 110.58,
-  "scf2": 65.22,
-  "peak_cuest1": null,
-  "peak1": 130.7,
-  "peak2": 124.1,
-  "eff": 95.26654411764706,
-  "eff_scf": 84.77460901563937
- },
- {
-  "shape": "cube",
-  "waters": 180,
-  "nbf": 4320,
-  "method": "hf",
-  "cuest1": null,
-  "new1": null,
-  "new2": 19.7,
-  "scf1": null,
-  "scf2": 229.29,
-  "peak_cuest1": null,
-  "peak1": null,
-  "peak2": 90.6
+  "parity": {
+   "two_one": 1.4e-12
+  },
+  "nbf": 3840,
+  "base": {
+   "error": "Fatal Error: cuEST workspace: failed to allocate 158897765888 device bytes: out of memory (free=74063151104 B, total=150123511808 B) Error occurred in file: /storage/project/r-cs207-0/awallace43/gits/"
+  },
+  "new1": {
+   "seconds": 20.846,
+   "range": [
+    20.836,
+    20.86
+   ],
+   "runs": 3,
+   "scf": 110.976,
+   "rss": 3.02,
+   "rss_scf": 3.03,
+   "gib": 130.7,
+   "net": 3.420019822897302e-11,
+   "clock": 1620,
+   "temp": 62
+  },
+  "new2": {
+   "seconds": 10.809,
+   "range": [
+    10.7835,
+    10.817
+   ],
+   "runs": 3,
+   "scf": 65.587,
+   "rss": 3.6,
+   "rss_scf": 3.64,
+   "gib": 124.1,
+   "net": 1.5345058557159064e-11,
+   "clock": 1575,
+   "temp": 62
+  },
+  "eff": 96.42890184105838,
+  "eff_scf": 84.60213151996585
  },
  {
   "shape": "column",
   "waters": 256,
-  "nbf": 6144,
   "method": "hf",
-  "cuest1": null,
-  "new1": null,
-  "new2": 53.66,
-  "scf1": null,
-  "scf2": 424.1,
-  "peak_cuest1": null,
-  "peak1": null,
-  "peak2": 118.7
+  "parity": {},
+  "nbf": 6144,
+  "new2": {
+   "seconds": 53.861,
+   "range": [
+    53.8615,
+    53.8615
+   ],
+   "runs": 1,
+   "scf": 425.014,
+   "rss": 7.19,
+   "rss_scf": 7.53,
+   "gib": 118.7,
+   "net": 1.2077006061872453e-10,
+   "clock": 1620,
+   "temp": 57
+  }
+ },
+ {
+  "shape": "cube",
+  "waters": 27,
+  "method": "hf",
+  "parity": {
+   "same": 1e-10,
+   "base_base": 1.2e-12,
+   "new_base": 9.1e-10,
+   "two_one": 7.1e-13
+  },
+  "nbf": 648,
+  "base": {
+   "seconds": 0.76,
+   "range": [
+    0.7585,
+    0.761
+   ],
+   "runs": 3,
+   "scf": 1.043,
+   "rss": 1.03,
+   "rss_scf": 1.05,
+   "gib": 8.9,
+   "net": 1.460298548749961e-11,
+   "clock": 1965,
+   "temp": 51
+  },
+  "cuest": {
+   "seconds": 0.412,
+   "range": [
+    0.4115,
+    0.413
+   ],
+   "runs": 3,
+   "scf": 1.063,
+   "rss": 1.11,
+   "rss_scf": 1.15,
+   "gib": 10.5,
+   "net": 1.078692690725802e-12,
+   "clock": 1965,
+   "temp": 50
+  },
+  "new1": {
+   "seconds": 0.227,
+   "range": [
+    0.2255,
+    0.23299999999999998
+   ],
+   "runs": 3,
+   "scf": 1.063,
+   "rss": 1.15,
+   "rss_scf": 1.15,
+   "gib": 14.3,
+   "net": 1.2647660696529783e-12,
+   "clock": 1980,
+   "temp": 50
+  },
+  "new2": {
+   "seconds": 0.276,
+   "range": [
+    0.2505,
+    0.2855
+   ],
+   "runs": 3,
+   "scf": 0.896,
+   "rss": 1.36,
+   "rss_scf": 1.36,
+   "gib": 12.3,
+   "net": 7.638334409421077e-13,
+   "clock": 1980,
+   "temp": 47
+  },
+  "eff": 41.123188405797094,
+  "eff_scf": 59.31919642857142
+ },
+ {
+  "shape": "cube",
+  "waters": 64,
+  "method": "hf",
+  "parity": {
+   "same": 1.6e-10,
+   "base_base": 1.4e-12,
+   "new_base": 1e-09,
+   "two_one": 1.7e-12
+  },
+  "nbf": 1536,
+  "base": {
+   "seconds": 6.97,
+   "range": [
+    6.9670000000000005,
+    6.9704999999999995
+   ],
+   "runs": 3,
+   "scf": 6.985,
+   "rss": 1.34,
+   "rss_scf": 1.38,
+   "gib": 48.9,
+   "net": 4.136069264859543e-11,
+   "clock": 1980,
+   "temp": 59
+  },
+  "cuest": {
+   "seconds": 2.579,
+   "range": [
+    2.5780000000000003,
+    2.5854999999999997
+   ],
+   "runs": 3,
+   "scf": 7.007,
+   "rss": 1.39,
+   "rss_scf": 1.46,
+   "gib": 50.5,
+   "net": 2.8466118351389014e-12,
+   "clock": 1965,
+   "temp": 59
+  },
+  "new1": {
+   "seconds": 1.446,
+   "range": [
+    1.441,
+    1.4489999999999998
+   ],
+   "runs": 3,
+   "scf": 7.007,
+   "rss": 1.52,
+   "rss_scf": 1.46,
+   "gib": 37.9,
+   "net": 2.6783020246057276e-12,
+   "clock": 1845,
+   "temp": 61
+  },
+  "new2": {
+   "seconds": 0.875,
+   "range": [
+    0.872,
+    0.8915
+   ],
+   "runs": 3,
+   "scf": 5.191,
+   "rss": 1.74,
+   "rss_scf": 1.68,
+   "gib": 42.1,
+   "net": 1.3100631690576847e-12,
+   "clock": 1912,
+   "temp": 59
+  },
+  "eff": 82.62857142857142,
+  "eff_scf": 67.49181275284145
+ },
+ {
+  "shape": "cube",
+  "waters": 125,
+  "method": "hf",
+  "parity": {
+   "two_one": 2.1e-12
+  },
+  "nbf": 3000,
+  "base": {
+   "error": "Fatal Error: cuEST workspace: failed to allocate 161431533824 device bytes: out of memory (free=75105435648 B, total=150123511808 B) Error occurred in file: /storage/project/r-cs207-0/awallace43/gits/"
+  },
+  "new1": {
+   "seconds": 11.06,
+   "range": [
+    11.058499999999999,
+    11.2285
+   ],
+   "runs": 3,
+   "scf": 63.577,
+   "rss": 2.43,
+   "rss_scf": 2.28,
+   "gib": 112.7,
+   "net": 6.3527932914198004e-12,
+   "clock": 1740,
+   "temp": 62
+  },
+  "new2": {
+   "seconds": 5.981,
+   "range": [
+    5.970000000000001,
+    6.0075
+   ],
+   "runs": 3,
+   "scf": 36.225,
+   "rss": 2.87,
+   "rss_scf": 2.75,
+   "gib": 112.2,
+   "net": 7.769784815536696e-12,
+   "clock": 1755,
+   "temp": 61
+  },
+  "eff": 92.45945494064537,
+  "eff_scf": 87.75293305728087
+ },
+ {
+  "shape": "cube",
+  "waters": 180,
+  "method": "hf",
+  "parity": {},
+  "nbf": 4320,
+  "new2": {
+   "seconds": 19.401,
+   "range": [
+    19.4005,
+    19.4005
+   ],
+   "runs": 1,
+   "scf": 225.673,
+   "rss": 4.52,
+   "rss_scf": 4.41,
+   "gib": 90.6,
+   "net": 7.0254912998279906e-12,
+   "clock": 1665,
+   "temp": 59
+  }
+ },
+ {
+  "shape": "column",
+  "waters": 48,
+  "method": "b3lyp",
+  "parity": {
+   "same": 1.1e-10,
+   "base_base": 4.5e-13,
+   "new_base": 9.6e-10,
+   "two_one": 5.1e-13
+  },
+  "nbf": 1152,
+  "base": {
+   "seconds": 4.075,
+   "range": [
+    4.0745000000000005,
+    4.0855
+   ],
+   "runs": 3,
+   "scf": 5.225,
+   "rss": 1.56,
+   "rss_scf": 1.36,
+   "gib": 20.2,
+   "net": 5.640735101231087e-11,
+   "clock": 1980,
+   "temp": 57
+  },
+  "cuest": {
+   "seconds": 1.958,
+   "range": [
+    1.957,
+    1.972
+   ],
+   "runs": 3,
+   "scf": 5.21,
+   "rss": 1.37,
+   "rss_scf": 1.39,
+   "gib": 21.8,
+   "net": 3.688965799497623e-12,
+   "clock": 1980,
+   "temp": 58
+  },
+  "new1": {
+   "seconds": 1.45,
+   "range": [
+    1.4465,
+    1.4705
+   ],
+   "runs": 3,
+   "scf": 5.21,
+   "rss": 1.43,
+   "rss_scf": 1.39,
+   "gib": 26.6,
+   "net": 2.297939616369149e-12,
+   "clock": 1980,
+   "temp": 56
+  },
+  "new2": {
+   "seconds": 0.944,
+   "range": [
+    0.924,
+    1.001
+   ],
+   "runs": 3,
+   "scf": 3.812,
+   "rss": 1.68,
+   "rss_scf": 1.65,
+   "gib": 29.7,
+   "net": 1.0049183707394604e-12,
+   "clock": 1965,
+   "temp": 54
+  },
+  "eff": 76.80084745762713,
+  "eff_scf": 68.33683105981113
+ },
+ {
+  "shape": "column",
+  "waters": 96,
+  "method": "b3lyp",
+  "parity": {
+   "same": 1.5e-10,
+   "base_base": 6e-13,
+   "new_base": 1e-09,
+   "two_one": 9e-13
+  },
+  "nbf": 2304,
+  "base": {
+   "seconds": 25.03,
+   "range": [
+    25.0285,
+    25.105
+   ],
+   "runs": 3,
+   "scf": 29.758,
+   "rss": 2.45,
+   "rss_scf": 2.03,
+   "gib": 84.1,
+   "net": 1.1191125803833302e-10,
+   "clock": 1980,
+   "temp": 67
+  },
+  "cuest": {
+   "seconds": 9.742,
+   "range": [
+    9.7375,
+    9.7515
+   ],
+   "runs": 3,
+   "scf": 29.7,
+   "rss": 1.97,
+   "rss_scf": 2.02,
+   "gib": 85.7,
+   "net": 4.734629355240827e-12,
+   "clock": 1965,
+   "temp": 70
+  },
+  "new1": {
+   "seconds": 6.282,
+   "range": [
+    6.261,
+    6.307
+   ],
+   "runs": 3,
+   "scf": 29.7,
+   "rss": 2.08,
+   "rss_scf": 2.02,
+   "gib": 55.1,
+   "net": 2.765176976282646e-12,
+   "clock": 1935,
+   "temp": 69
+  },
+  "new2": {
+   "seconds": 3.508,
+   "range": [
+    3.503,
+    3.517
+   ],
+   "runs": 3,
+   "scf": 19.152,
+   "rss": 2.43,
+   "rss_scf": 2.37,
+   "gib": 56.1,
+   "net": 7.131795154435849e-12,
+   "clock": 1965,
+   "temp": 68
+  },
+  "eff": 89.5381984036488,
+  "eff_scf": 77.5375939849624
+ },
+ {
+  "shape": "column",
+  "waters": 160,
+  "method": "b3lyp",
+  "parity": {
+   "two_one": 1.5e-12
+  },
+  "nbf": 3840,
+  "new1": {
+   "seconds": 27.062,
+   "range": [
+    27.0195,
+    27.185000000000002
+   ],
+   "runs": 3,
+   "scf": 155.642,
+   "rss": 3.49,
+   "rss_scf": 3.43,
+   "gib": 131.3,
+   "net": 1.1582707015733718e-11,
+   "clock": 1680,
+   "temp": 61
+  },
+  "new2": {
+   "seconds": 14.116,
+   "range": [
+    14.085999999999999,
+    14.135
+   ],
+   "runs": 3,
+   "scf": 90.652,
+   "rss": 4.12,
+   "rss_scf": 4.13,
+   "gib": 124.6,
+   "net": 8.531980677517481e-12,
+   "clock": 1650,
+   "temp": 61
+  },
+  "eff": 95.8557665060924,
+  "eff_scf": 85.84587212637338
+ },
+ {
+  "shape": "cube",
+  "waters": 27,
+  "method": "b3lyp",
+  "parity": {
+   "same": 1.1e-10,
+   "base_base": 5.3e-13,
+   "new_base": 9.7e-10,
+   "two_one": 8.9e-13
+  },
+  "nbf": 648,
+  "base": {
+   "seconds": 1.289,
+   "range": [
+    1.2875,
+    1.2959999999999998
+   ],
+   "runs": 3,
+   "scf": 1.493,
+   "rss": 1.27,
+   "rss_scf": 1.17,
+   "gib": 9.5,
+   "net": 1.8260615242127187e-11,
+   "clock": 1980,
+   "temp": 51
+  },
+  "cuest": {
+   "seconds": 0.878,
+   "range": [
+    0.8775,
+    0.88
+   ],
+   "runs": 3,
+   "scf": 1.531,
+   "rss": 1.18,
+   "rss_scf": 1.19,
+   "gib": 11.1,
+   "net": 5.094785704429228e-12,
+   "clock": 1965,
+   "temp": 51
+  },
+  "new1": {
+   "seconds": 0.698,
+   "range": [
+    0.6935,
+    0.698
+   ],
+   "runs": 3,
+   "scf": 1.531,
+   "rss": 1.22,
+   "rss_scf": 1.19,
+   "gib": 14.9,
+   "net": 8.306411114489265e-13,
+   "clock": 1980,
+   "temp": 50
+  },
+  "new2": {
+   "seconds": 0.504,
+   "range": [
+    0.5,
+    0.509
+   ],
+   "runs": 3,
+   "scf": 1.33,
+   "rss": 1.42,
+   "rss_scf": 1.41,
+   "gib": 12.8,
+   "net": 6.652733919310094e-13,
+   "clock": 1980,
+   "temp": 48
+  },
+  "eff": 69.24603174603175,
+  "eff_scf": 57.556390977443606
+ },
+ {
+  "shape": "cube",
+  "waters": 64,
+  "method": "b3lyp",
+  "parity": {
+   "same": 1.8e-10,
+   "base_base": 7.7e-13,
+   "new_base": 1.1e-09,
+   "two_one": 1e-12
+  },
+  "nbf": 1536,
+  "base": {
+   "seconds": 8.654,
+   "range": [
+    8.644,
+    8.694500000000001
+   ],
+   "runs": 3,
+   "scf": 8.791,
+   "rss": 1.82,
+   "rss_scf": 1.56,
+   "gib": 49.6,
+   "net": 3.9483310067603417e-11,
+   "clock": 1980,
+   "temp": 60
+  },
+  "cuest": {
+   "seconds": 4.141,
+   "range": [
+    4.109500000000001,
+    4.1515
+   ],
+   "runs": 3,
+   "scf": 8.796,
+   "rss": 1.57,
+   "rss_scf": 1.58,
+   "gib": 51.2,
+   "net": 2.0264918215717742e-12,
+   "clock": 1980,
+   "temp": 61
+  },
+  "new1": {
+   "seconds": 2.985,
+   "range": [
+    2.96,
+    2.9935
+   ],
+   "runs": 3,
+   "scf": 8.796,
+   "rss": 1.68,
+   "rss_scf": 1.58,
+   "gib": 38.6,
+   "net": 2.983363556197105e-12,
+   "clock": 1980,
+   "temp": 62
+  },
+  "new2": {
+   "seconds": 1.683,
+   "range": [
+    1.6749999999999998,
+    1.688
+   ],
+   "runs": 3,
+   "scf": 6.438,
+   "rss": 1.92,
+   "rss_scf": 1.86,
+   "gib": 42.7,
+   "net": 3.1868674366108962e-12,
+   "clock": 1965,
+   "temp": 60
+  },
+  "eff": 88.68092691622103,
+  "eff_scf": 68.31314072693382
+ },
+ {
+  "shape": "cube",
+  "waters": 125,
+  "method": "b3lyp",
+  "parity": {
+   "two_one": 3.7e-12
+  },
+  "nbf": 3000,
+  "new1": {
+   "seconds": 15.987,
+   "range": [
+    15.954,
+    15.9895
+   ],
+   "runs": 3,
+   "scf": 67.717,
+   "rss": 2.76,
+   "rss_scf": 2.57,
+   "gib": 113.8,
+   "net": 1.5696971500389623e-11,
+   "clock": 1890,
+   "temp": 61
+  },
+  "new2": {
+   "seconds": 8.755,
+   "range": [
+    8.742,
+    8.771
+   ],
+   "runs": 3,
+   "scf": 39.793,
+   "rss": 3.19,
+   "rss_scf": 3.06,
+   "gib": 113.1,
+   "net": 1.0160983165974358e-11,
+   "clock": 1890,
+   "temp": 60
+  },
+  "eff": 91.30211307824099,
+  "eff_scf": 85.08657301535446
  }
 ]
