@@ -31,6 +31,12 @@ def test_symmetric_top(group, n):
     assert mol.get_full_point_group() == group.replace("{n}", str(n)).replace("{2n}", str(2 * n))
 
 
+def test_perpendicular_c2_with_axial_atoms_last():
+    """The atoms that show the perpendicular C2 axes need not be the last element listed."""
+    mol = qcdb.Molecule("units angstrom\n" + "\n".join(["P 0 0 0"] + ring("F", 3, 1.6, 0) + ["Cl 0 0 2.1", "Cl 0 0 -2.1"]))
+    assert mol.get_full_point_group() == "D3h"
+
+
 def test_long_column_tries_few_rotations(monkeypatch):
     """A long column of waters counts as a symmetric top, but few atoms share a height."""
     calls = []

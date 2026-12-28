@@ -2239,12 +2239,12 @@ class LibmintsMolecule():
 
             # Check for perpendicular C2's.
             # Loop through pairs of atoms to find c2 axis candidates.
-            same_Z = np.array([self.Z(at) == self.Z(j) for j in range(self.natom())])
+            charges = np.array([self.Z(at) for at in range(self.natom())])
             dist2 = np.sum(np.square(geom), axis=1)
             for i in range(self.natom()):
                 A = [geom[i][0], geom[i][1], geom[i][2]]
                 # ensure same atomic number and (loosely) same distance from com
-                for j in np.flatnonzero(same_Z[:i] & (np.abs(dist2[:i] - dist2[i]) <= 1.0e-6)):
+                for j in np.flatnonzero((charges[:i] == charges[i]) & (np.abs(dist2[:i] - dist2[i]) <= 1.0e-6)):
                     B = [geom[j][0], geom[j][1], geom[j][2]]
 
                     # Use sum of atom vectors as axis if not 0.
