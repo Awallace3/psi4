@@ -146,13 +146,22 @@ def test_cuest_dlpno_ccsdt_water_parity():
 
 
 @uusing("cuest")
-def test_cuest_dlpno_ccsd_pentane_sparse_and_tiling():
+def test_cuest_dlpno_ccsd_pentane_sparse_and_tiling(tmp_path):
     _, scf_wfn = _run_scf(_PENTANE, "def2-svp", use_cuest=False)
     ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False)
     gpu = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0)
     cap = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=96)
+    out_qc = tmp_path / "pentane_ccsd_qchunk.out"
+    psi4.core.set_output_file(str(out_qc), False)
+    qchunk = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"dlpno_cuest_df_q_chunk_atoms": 4},
+    )
+    txt_qc = out_qc.read_text(errors="replace")
+    assert "cuEST DF Ints summary (Q-chunked stored)" in txt_qc
+    assert "cuEST DF Ints (qij+qab) summary (Q-chunked stored)" in txt_qc
 
-    for label, res in [("gpu", gpu), ("cap96", cap)]:
+    for label, res in [("gpu", gpu), ("cap96", cap), ("qchunk4", qchunk)]:
         compare_values(ref["mp2"], res["mp2"], 7, f"pentane {label} MP2 total")
         compare_values(ref["ccsd"], res["ccsd"], 7, f"pentane {label} CCSD total")
         compare_values(ref["weak"], res["weak"], 7, f"pentane {label} weak pair")
@@ -216,7 +225,11 @@ def test_cuest_dlpno_ccsdt_pentane_and_low_mem_ovl(tmp_path):
         scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0,
         extra_opts={"write_triples_intermediates": True, "write_triples_amplitudes": True},
     )
-    for label, res in [("gpu", gpu_t), ("cap96", cap_t), ("disk", disk_t)]:
+    qchunk_t = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd(t)", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"dlpno_cuest_df_q_chunk_atoms": 5},
+    )
+    for label, res in [("gpu", gpu_t), ("cap96", cap_t), ("disk", disk_t), ("qchunk5", qchunk_t)]:
         compare_values(ref_t["ccsd"], res["ccsd"], 7, f"pentane (T) {label} CCSD total")
         compare_values(ref_t["t0"], res["t0"], 8, f"pentane (T) {label} (T0) energy")
         compare_values(ref_t["total"], res["total"], 7, f"pentane (T) {label} CCSD(T) total")
