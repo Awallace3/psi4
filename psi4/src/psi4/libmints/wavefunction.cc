@@ -486,9 +486,15 @@ void Wavefunction::common_init() {
 
     nirrep_ = nsopi_.n();
 
-    S_ = factory_->create_shared_matrix("S");
-    std::shared_ptr<OneBodySOInt> Sint(integral_->so_overlap());
-    Sint->compute(S_);
+    if (nirrep_ == 1) {
+        // The AO and SO bases are the same, and the AO integrals run in parallel.
+        S_ = mintshelper_->ao_overlap(basisset_, basisset_);
+        S_->set_name("S");
+    } else {
+        S_ = factory_->create_shared_matrix("S");
+        std::shared_ptr<OneBodySOInt> Sint(integral_->so_overlap());
+        Sint->compute(S_);
+    }
 
     // Initialize array that hold dimensionality information
     nmopi_ = Dimension(nirrep_, "MOs per irrep");
@@ -880,9 +886,11 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
     }
     auto C2 = std::make_shared<Matrix>("C " + basis + " " + subset, nsopi_, nmopi);
     for (int h = 0; h < (int)positions.size(); h++) {
-        for (int i = 0; i < (int)positions[h].size(); i++) {
-            C_DCOPY(nsopi_[h], &C->pointer(h)[0][positions[h][i]], nmopi_[h], &C2->pointer(h)[0][i], nmopi[h]);
-        }
+        if (nsopi_[h] == 0 || positions[h].empty()) continue;
+        double **Cp = C->pointer(h), **C2p = C2->pointer(h);
+#pragma omp parallel for
+        for (int mu = 0; mu < nsopi_[h]; mu++)
+            for (int i = 0; i < (int)positions[h].size(); i++) C2p[mu][i] = Cp[mu][positions[h][i]];
     }
 
     if (basis == "AO") {
@@ -907,6 +915,11 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
 
             if (!nso) continue;
 
+            if (nirrep_ == 1) {
+                // Without symmetry the AO and SO bases are the same. Only the order can change.
+                C_DCOPY(nao, &C3->pointer(h)[0][i], nmopi[h], &C2->pointer()[0][index], nmopi.sum());
+                continue;
+            }
             C_DGEMV('N', nao, nso, 1.0, AO2SO_->pointer(h)[0], nso, &C3->pointer(h)[0][i], nmopi[h], 0.0,
                     &C2->pointer()[0][index], nmopi.sum());
         }
@@ -965,9 +978,18 @@ SharedVector Wavefunction::epsilon_subset_helper(SharedVector epsilon, const Dim
 SharedMatrix Wavefunction::matrix_subset_helper(SharedMatrix M, SharedMatrix C, const std::string &basis,
                                                 const std::string matrix_basename, bool MO_as_overlap) const {
     if (basis == "AO") {
-        auto temp = std::vector<double>(AO2SO_->max_ncol() * AO2SO_->max_nrow());
         std::string m2_name = matrix_basename + " (AO basis)";
         auto M2 = std::make_shared<Matrix>(m2_name, basisset_->nbf(), basisset_->nbf());
+        if (AO2SO_->nirrep() == 1) {
+            // Without symmetry the AO and SO bases are the same.
+            const size_t n = basisset_->nbf();
+            const double *from = M->get_pointer();
+            double *to = M2->get_pointer();
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < n * n; ++i) to[i] = from[i];
+            return M2;
+        }
+        auto temp = std::vector<double>(AO2SO_->max_ncol() * AO2SO_->max_nrow());
         int symm = M->symmetry();
         for (int h = 0; h < AO2SO_->nirrep(); ++h) {
             int nao = AO2SO_->rowspi()[0];

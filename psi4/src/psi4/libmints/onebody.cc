@@ -112,8 +112,11 @@ std::vector<std::pair<int, int>> build_shell_pair_list_no_spdata(std::shared_ptr
 #pragma omp parallel num_threads(nthreads)
     {
         int thread_id = 0;
+        // A nested region may get fewer threads than requested.
+        int team = 1;
 #ifdef _OPENMP
         thread_id = omp_get_thread_num();
+        team = omp_get_num_threads();
 #endif
         auto &engine = engines[thread_id];
         const auto &buf = engine.results();
@@ -124,11 +127,12 @@ std::vector<std::pair<int, int>> build_shell_pair_list_no_spdata(std::shared_ptr
 
             auto s2_max = bs1_equiv_bs2 ? s1 : nsh2 - 1;
             for (auto s2 = 0; s2 <= s2_max; ++s2, ++s12) {
-                if (s12 % nthreads != thread_id) continue;
+                if (s12 % team != thread_id) continue;
 
                 auto on_same_center = (bs1->shell(s1).center() == bs2->shell(s2).center());
-                bool significant = on_same_center;
-                if (!on_same_center) {
+                // Without a threshold every pair counts, so the overlap is not needed.
+                bool significant = on_same_center || threshold == 0.0;
+                if (!significant) {
                     auto n2 = bs2->shell(s2).nfunction();
                     engines[thread_id].compute(bs1->l2_shell(s1), bs2->l2_shell(s2));
                     double normsq = std::inner_product(buf[0], buf[0] + n1 * n2, buf[0], 0.0);
@@ -161,9 +165,14 @@ OneBodyAOInt::OneBodyAOInt(std::vector<SphericalTransform> &spherical_transforms
 
     tformbuf_ = new double[buffsize];
     target_ = new double[buffsize];
+}
 
-    auto threshold = Process::environment.options.get_double("INTS_TOLERANCE");
-    shellpairs_ = build_shell_pair_list_no_spdata(bs1, bs2, threshold);
+const std::vector<std::pair<int, int>> &OneBodyAOInt::shellpairs() const {
+    std::call_once(shellpairs_built_, [this] {
+        const auto threshold = Process::environment.options.get_double("INTS_TOLERANCE");
+        shellpairs_ = build_shell_pair_list_no_spdata(bs1_, bs2_, threshold);
+    });
+    return shellpairs_;
 }
 
 OneBodyAOInt::~OneBodyAOInt() {
@@ -276,7 +285,7 @@ void OneBodyAOInt::compute(SharedMatrix &result) {
     const auto bs1_equiv_bs2 = (bs1_ == bs2_);
 
     double sign = is_antisymmetric() ? -1 : 1;
-    for (auto pair : shellpairs_) {
+    for (const auto &pair : shellpairs()) {
         int p1 = pair.first;
         int p2 = pair.second;
 
@@ -323,7 +332,7 @@ void OneBodyAOInt::compute(std::vector<SharedMatrix> &result) {
     }
 
     double sign = is_antisymmetric() ? -1 : 1;
-    for (const auto &pair : shellpairs_) {
+    for (const auto &pair : shellpairs()) {
         int p1 = pair.first;
         int p2 = pair.second;
 

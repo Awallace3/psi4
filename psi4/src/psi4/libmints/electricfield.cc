@@ -81,7 +81,7 @@ void ElectricFieldInt::compute(std::vector<SharedMatrix> &result) {
         }
     }
 
-    for (const auto &pair : shellpairs_) {
+    for (const auto &pair : shellpairs()) {
         int p1 = pair.first;
         int p2 = pair.second;
 
@@ -146,10 +146,11 @@ void ElectricFieldInt::compute_with_functor(ContractionFunctor functor, SharedMa
     }
     bool bs1_is_bs2 = bs1_ == bs2_;
     engine0_->set_params(Zxyz);
-    size_t npairs = shellpairs_.size();
+    const auto &pairs = shellpairs();
+    size_t npairs = pairs.size();
     for (int shellpair = 0; shellpair < npairs; ++shellpair) {
-        int idx1 = shellpairs_[shellpair].first;
-        int idx2 = shellpairs_[shellpair].second;
+        int idx1 = pairs[shellpair].first;
+        int idx2 = pairs[shellpair].second;
 
         const auto &s1 = bs1_->l2_shell(idx1);
         const auto &s2 = bs2_->l2_shell(idx2);
