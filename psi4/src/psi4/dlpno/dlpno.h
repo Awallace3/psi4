@@ -288,6 +288,9 @@ class DLPNO : public Wavefunction {
     void clear_qia_host_superset();
     /// Compute three-index integrals in LMO/PAO basis using cuEST on GPU
     void compute_qia_cuest();
+    /// RI-atom Q-chunked stored cuEST DFMO path (unblocks >5K bf DFMO scratch and high-AM RI in direct mode)
+    void compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double pq_tol, double df_cond,
+                                    bool mixed_precision, size_t max_chunk_atoms);
     /// Scatter GPU-resident (Q|iu) into host sparse qia_ (using current refined domains) and release GPU buffer
     void materialize_host_qia_from_gpu();
     /// Compute three-index (Q|ij) and (Q|ab) integrals using one shared cuEST plan and J^{1/2} on GPU

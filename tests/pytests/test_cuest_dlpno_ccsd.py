@@ -151,8 +151,12 @@ def test_cuest_dlpno_ccsd_pentane_sparse_and_tiling():
     ref = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=False)
     gpu = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0)
     cap = _run_dlpno_cc(scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=96)
+    qchunk = _run_dlpno_cc(
+        scf_wfn, "dlpno-ccsd", "def2-svp", use_cuest=True, gpu_mem_mb=0,
+        extra_opts={"dlpno_cuest_df_q_chunk_atoms": 4},
+    )
 
-    for label, res in [("gpu", gpu), ("cap96", cap)]:
+    for label, res in [("gpu", gpu), ("cap96", cap), ("qchunk4", qchunk)]:
         compare_values(ref["mp2"], res["mp2"], 7, f"pentane {label} MP2 total")
         compare_values(ref["ccsd"], res["ccsd"], 7, f"pentane {label} CCSD total")
         compare_values(ref["weak"], res["weak"], 7, f"pentane {label} weak pair")
