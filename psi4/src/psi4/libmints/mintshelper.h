@@ -133,6 +133,10 @@ class PSI_API MintsHelper {
     std::shared_ptr<CuestPlan> cuest_plan_;
     const CuestPlan& cuest_plan();
 
+    SharedMatrix cuest_overlap_grad(const Matrix& D);
+    SharedMatrix cuest_kinetic_grad(const Matrix& D);
+    SharedMatrix cuest_potential_grad(const Matrix& D);
+
     void form_S_cuest(SharedMatrix hostS);
     void form_T_cuest(SharedMatrix hostT);
     void form_V_cuest(SharedMatrix hostV);
