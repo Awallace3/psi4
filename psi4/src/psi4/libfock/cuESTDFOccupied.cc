@@ -17,6 +17,8 @@
 
 namespace psi {
 
+using cuest_common::ScopedCudaDevice;
+
 using clock_type = std::chrono::steady_clock;
 using cuest_split::seconds_since;
 
