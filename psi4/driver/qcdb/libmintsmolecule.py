@@ -2239,16 +2239,13 @@ class LibmintsMolecule():
 
             # Check for perpendicular C2's.
             # Loop through pairs of atoms to find c2 axis candidates.
+            charges = np.array([self.Z(at) for at in range(self.natom())])
+            dist2 = np.sum(np.square(geom), axis=1)
             for i in range(self.natom()):
                 A = [geom[i][0], geom[i][1], geom[i][2]]
-                AdotA = dot(A, A)
-                for j in range(i):
-                    if self.Z(at) != self.Z(j):
-                        continue  # ensure same atomic number
-
-                    B = [geom[j][0], geom[j][1], geom[j][2]]  # ensure same distance from com
-                    if abs(AdotA - dot(B, B)) > 1.0e-6:
-                        continue  # loose check
+                # ensure same atomic number and (loosely) same distance from com
+                for j in np.flatnonzero((charges[:i] == charges[i]) & (np.abs(dist2[:i] - dist2[i]) <= 1.0e-6)):
+                    B = [geom[j][0], geom[j][1], geom[j][2]]
 
                     # Use sum of atom vectors as axis if not 0.
                     axis = add(A, B)
@@ -2263,6 +2260,9 @@ class LibmintsMolecule():
                     # Do the thorough check for C2.
                     if matrix_3d_rotation_Cn(geom, axis, False, tol, 2) == 2:
                         is_D = True
+                        break
+                if is_D:
+                    break
             if verbose > 2:
                 print("""  perp. C2's                       : %s""" % ('yes' if is_D else 'no'))
 
@@ -3145,6 +3145,27 @@ def atom_present_in_geom(geom, b, tol=DEFAULT_SYM_TOL):
     return False
 
 
+def _max_rotation_order(coord, axis, window=1.0e-3):
+    """Upper bound on the order of a Cn or Sn along *axis* through the origin.
+
+    Repeating the operation takes an off-axis atom through at least n positions
+    that share its distance from the axis and its height up to sign, so n cannot
+    exceed the number of such atoms. *window* is far looser than any symmetry
+    tolerance, which can only raise the bound.
+
+    """
+    xyz = np.asarray(coord, dtype=float)
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    height = xyz @ axis
+    radius = np.linalg.norm(xyz - np.outer(height, axis), axis=1)
+    height = np.abs(height)
+    bound = len(xyz)
+    for r, h in zip(radius, height):
+        if r > window:
+            bound = min(bound, np.count_nonzero((np.abs(radius - r) < window) & (np.abs(height - h) < window)))
+    return int(bound)
+
+
 def matrix_3d_rotation_Cn(coord, axis, reflect, tol=DEFAULT_SYM_TOL, max_Cn_to_check=-1):
     """Find maximum n in Cn around given axis, i.e., the highest-order rotation axis.
     @param coord Matrix    : points to rotate - column dim is 3
@@ -3153,8 +3174,7 @@ def matrix_3d_rotation_Cn(coord, axis, reflect, tol=DEFAULT_SYM_TOL, max_Cn_to_c
     @returns n
 
     """
-    # Check all atoms. In future, make more intelligent.
-    max_possible = len(coord) if max_Cn_to_check == -1 else max_Cn_to_check
+    max_possible = _max_rotation_order(coord, axis) if max_Cn_to_check == -1 else max_Cn_to_check
 
     Cn = 1  # C1 is there for sure
     for n in range(2, max_possible + 1):
