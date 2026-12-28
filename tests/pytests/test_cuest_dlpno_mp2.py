@@ -420,10 +420,10 @@ def test_cuest_dlpno_mp2_qchunked_parity_water_and_decane(tmp_path):
 @uusing("cuest")
 @uusing("cuda_cc8")
 def test_cuest_dlpno_mp2_high_am_br_and_jqz_direct_fallback(tmp_path):
-    # cuEST 0.3.0.1 rejects L_aux >= 5 (H/I shells) in direct DFMO mode, but supports L_aux <= 8
-    # in stored mode. Verify automatic fallback to Q-chunked stored mode (and forced multi-chunk
-    # with ghost atoms) on Br/jun-cc-pVTZ (H RI), H2O/jun-cc-pVQZ (G primary + H RI), and
-    # HBr/jun-cc-pVQZ (G primary + I RI).
+    # Verify high-AM primary (G) and RI (H on Br/O, I on Br) bases with both default direct
+    # mode and multi-chunk Q-chunked stored mode (including counterpoise ghost atoms) on
+    # Br/jun-cc-pVTZ (H RI), HBr+@H2O/jun-cc-pVTZ (ghost), H2O/jun-cc-pVQZ (G primary + H RI),
+    # and HBr/jun-cc-pVQZ (G primary + I RI).
     hbr = """
     0 1
     Br 0.000000 0.000000 0.000000
@@ -446,50 +446,68 @@ def test_cuest_dlpno_mp2_high_am_br_and_jqz_direct_fallback(tmp_path):
     no_com
     """
 
-    # 1. HBr / jun-cc-pVTZ (Br has H shell in jun-cc-pVTZ-ri): auto direct fallback + forced 2 chunks.
+    # 1. HBr / jun-cc-pVTZ (Br has H shell in jun-cc-pVTZ-ri): auto direct + forced 2 chunks.
     _, hbr_jtz_scf = _run_scf(hbr, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
     hbr_jtz_cpu = _run_dlpno_on_ref(hbr_jtz_scf, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
-    out_br = tmp_path / "hbr_jtz_direct.out"
-    psi4.core.set_output_file(str(out_br), False)
     hbr_jtz_auto = _run_dlpno_on_ref(hbr_jtz_scf, "jun-cc-pvtz", use_cuest=True, df_ints_gpu=True,
                                      pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True)
-    assert "Q-chunked stored" in out_br.read_text(errors="replace")
+    out_br_2c = tmp_path / "hbr_jtz_2chunk.out"
+    psi4.core.set_output_file(str(out_br_2c), False)
     hbr_jtz_2c = _run_dlpno_on_ref(hbr_jtz_scf, "jun-cc-pvtz", use_cuest=True, df_ints_gpu=True,
                                    pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True,
                                    extra_opts={"dlpno_cuest_df_q_chunk_atoms": 1})
+    assert "Q-chunked stored" in out_br_2c.read_text(errors="replace")
     for label, res in (("auto", hbr_jtz_auto), ("2chunk", hbr_jtz_2c)):
         for key in ("total", "corr", "os", "ss"):
             assert compare_values(hbr_jtz_cpu[key], res[key], 1e-9, f"HBr jTZ {label} {key}")
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(hbr_jtz_auto[key], hbr_jtz_2c[key], 1e-11, f"HBr jTZ auto vs 2chunk {key}")
 
     # 2. Counterpoise ghost monomer with Br (HBr + @H2O, jun-cc-pVTZ), forced multi-chunk.
     _, ghost_scf = _run_scf(hbr_cp_ghost, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
     ghost_cpu = _run_dlpno_on_ref(ghost_scf, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
+    ghost_auto = _run_dlpno_on_ref(ghost_scf, "jun-cc-pvtz", use_cuest=True, df_ints_gpu=True,
+                                   pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True)
+    out_ghost = tmp_path / "hbr_ghost_jtz_2chunk.out"
+    psi4.core.set_output_file(str(out_ghost), False)
     ghost_gpu = _run_dlpno_on_ref(ghost_scf, "jun-cc-pvtz", use_cuest=True, df_ints_gpu=True,
                                   pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True,
                                   extra_opts={"dlpno_cuest_df_q_chunk_atoms": 2})
+    assert "Q-chunked stored" in out_ghost.read_text(errors="replace")
     for key in ("total", "corr", "os", "ss"):
         assert compare_values(ghost_cpu[key], ghost_gpu[key], 1e-9, f"HBr+@H2O jTZ ghost q-chunk {key}")
+        assert compare_values(ghost_auto[key], ghost_gpu[key], 1e-11, f"HBr+@H2O jTZ auto vs q-chunk {key}")
 
-    # 3. H2O / jun-cc-pVQZ (G primary + H RI): auto direct fallback + forced 3 chunks.
+    # 3. H2O / jun-cc-pVQZ (G primary + H RI): auto direct + forced 3 chunks.
     _, w_jqz_scf = _run_scf(_WATER, "jun-cc-pvqz", use_cuest=False, freeze_core=True)
     w_jqz_cpu = _run_dlpno_on_ref(w_jqz_scf, "jun-cc-pvqz", use_cuest=False, freeze_core=True)
-    out_jqz = tmp_path / "water_jqz_direct.out"
-    psi4.core.set_output_file(str(out_jqz), False)
     w_jqz_auto = _run_dlpno_on_ref(w_jqz_scf, "jun-cc-pvqz", use_cuest=True, df_ints_gpu=True,
                                    pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True)
-    assert "Q-chunked stored" in out_jqz.read_text(errors="replace")
+    out_jqz_3c = tmp_path / "water_jqz_3chunk.out"
+    psi4.core.set_output_file(str(out_jqz_3c), False)
     w_jqz_3c = _run_dlpno_on_ref(w_jqz_scf, "jun-cc-pvqz", use_cuest=True, df_ints_gpu=True,
                                  pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True,
                                  extra_opts={"dlpno_cuest_df_q_chunk_atoms": 1})
+    assert "Q-chunked stored" in out_jqz_3c.read_text(errors="replace")
     for label, res in (("auto", w_jqz_auto), ("3chunk", w_jqz_3c)):
         for key in ("total", "corr", "os", "ss"):
             assert compare_values(w_jqz_cpu[key], res[key], 1e-9, f"water jQZ {label} {key}")
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(w_jqz_auto[key], w_jqz_3c[key], 1e-11, f"water jQZ auto vs 3chunk {key}")
 
-    # 4. HBr / jun-cc-pVQZ (G primary + I (L=6) RI on Br): auto direct fallback.
+    # 4. HBr / jun-cc-pVQZ (G primary + I (L=6) RI on Br): auto direct + forced 2 chunks.
     _, hbr_jqz_scf = _run_scf(hbr, "jun-cc-pvqz", use_cuest=False, freeze_core=True)
     hbr_jqz_cpu = _run_dlpno_on_ref(hbr_jqz_scf, "jun-cc-pvqz", use_cuest=False, freeze_core=True)
+    hbr_jqz_auto = _run_dlpno_on_ref(hbr_jqz_scf, "jun-cc-pvqz", use_cuest=True, df_ints_gpu=True,
+                                     pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True)
+    out_br_jqz = tmp_path / "hbr_jqz_2chunk.out"
+    psi4.core.set_output_file(str(out_br_jqz), False)
     hbr_jqz_gpu = _run_dlpno_on_ref(hbr_jqz_scf, "jun-cc-pvqz", use_cuest=True, df_ints_gpu=True,
                                     pno_gpu=True, lmp2_gpu=True, ints_direct=True, freeze_core=True,
                                     extra_opts={"dlpno_cuest_df_q_chunk_atoms": 1})
+    assert "Q-chunked stored" in out_br_jqz.read_text(errors="replace")
+    for label, res in (("auto", hbr_jqz_auto), ("2chunk", hbr_jqz_gpu)):
+        for key in ("total", "corr", "os", "ss"):
+            assert compare_values(hbr_jqz_cpu[key], res[key], 1e-9, f"HBr jQZ I-shell {label} {key}")
     for key in ("total", "corr", "os", "ss"):
-        assert compare_values(hbr_jqz_cpu[key], hbr_jqz_gpu[key], 1e-9, f"HBr jQZ I-shell q-chunk {key}")
+        assert compare_values(hbr_jqz_auto[key], hbr_jqz_gpu[key], 1e-11, f"HBr jQZ auto vs 2chunk {key}")
