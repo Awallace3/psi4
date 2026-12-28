@@ -790,6 +790,68 @@ The Cholesky-decomposition algorithm, ``SCF_TYPE = CD``, has no on-disk counterp
 ``SCF_SUBTYPE = AUTO`` and ``SCF_SUBTYPE = INCORE``, while ``SCF_SUBTYPE = OUT_OF_CORE`` (and any other
 ``SCF_SUBTYPE``) throws an exception. Use ``SCF_TYPE = DISK_DF`` if an out-of-core algorithm is needed.
 
+To distribute density-fitted Coulomb and exchange across two CUDA devices
+with cuEST, use the following settings.
+
+.. code-block:: text
+
+    set {
+        scf_type        DF
+        use_cuest       true
+        cuest_num_gpus  2
+    }
+
+``CUEST_NUM_GPUS`` caps the number of visible devices with compute capability
+8.0 or higher. The default of zero selects all eligible devices. Set it to
+one to use the single-device cuEST routines.
+
+Two schemes divide density-fitted J and K among the GPUs. ``CUEST_DF_PARTITION``
+selects one of them.
+
+- ``OCCUPIED`` gives every device all screened integrals and a share of the
+  occupied orbitals. The first device also builds J and receives fewer
+  orbitals. Setup costs about the same as on one GPU, and so does the memory
+  on each device.
+- ``AUXILIARY`` pools the memory of the devices. Each one stores the screened
+  integrals for its share of the auxiliary functions, so more GPUs hold larger
+  molecules. Setup takes longer because cuEST cannot divide its integral plans.
+
+The default, ``AUTO``, uses ``AUXILIARY`` when one device cannot hold all
+integrals. Otherwise it uses ``OCCUPIED``, or a single device for J without
+exchange. The output reports the scheme in use.
+
+In the auxiliary scheme, |PSIfour| stores each significant orbital pair once and
+leaves out the pairs that cuEST screens. The devices build cuEST plans for
+regions of the molecule, always with the complete auxiliary metric, and send the
+fitted integrals to their owners over NVLink or PCIe. |PSIfour| chooses the
+regions so that plans and stored integrals fit in memory together. Every
+iteration, each device contracts its integrals with the density for J and with
+the occupied orbitals for K, and the host adds up the results. The contractions
+use double precision. Range-separated functionals need a second set of
+integrals. Gradients still require a plan with all integrals on the first device,
+so molecules beyond the memory of one GPU are limited to energies.
+``CUEST_DF_BLOCK_MB`` limits the temporary tiles. Zero selects automatic sizing.
+
+``CUEST_DF_FIT`` selects how cuEST factorizes the auxiliary metric. The default
+is ``POWER``. ``QR`` is faster to set up on one or several GPUs. The two differ by
+a rotation of the auxiliary index, so energies and gradients agree up to
+numerical error (3e-8 hartree for 160 water molecules). The auxiliary scheme
+always uses ``POWER`` because its devices need the same symmetric factor.
+
+``CUEST_DIIS`` keeps the DIIS history on the first GPU and forms the
+orbital gradients and extrapolated Fock matrices there. It helps large systems
+on one or several GPUs. It requires C1 symmetry and an RHF, RKS, UHF or UKS
+reference.
+
+For restricted Kohn--Sham calculations without VV10, the devices evaluate
+the density and potential on separate sets of atomic grids. One OpenMP team
+evaluates the semilocal functional across all sets on the CPU. The grid
+weights and temporary buffers are reused across iterations.
+
+Initialization and transfers can outweigh the savings in repeated builds.
+When evaluating performance, compare full SCF times at the same CPU thread
+count as well as the cost of repeated J/K builds.
+
 To use grid exchange with cuEST (SDK 0.3 or newer), select both the algorithm
 and its provider. For example::
 

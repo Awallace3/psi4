@@ -34,6 +34,7 @@
 
 #include "psi4/libqt/qt.h"
 #include "libciomr.h"
+#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -141,13 +142,17 @@ std::mutex g_cusolver_dsyev_mutex;
     cudaStream_t s = nullptr;
     CHECK_CUSOLVER(cusolverDnGetStream(cusolver_handle, &s));
 
-    // 1. Flatten input matrix from row-major array[i][j] to column-major tmp_A(j,i)
+    // 1. cuSOLVER needs one block of memory. Psi4 matrices are one already.
     const size_t n2 = static_cast<size_t>(N) * static_cast<size_t>(N);
-    std::vector<double> h_A(n2);
-    for (int i = 0, ij = 0; i < N; ++i) {
-        for (int j = 0; j < N; ++j, ++ij) {
-            h_A[ij] = array[j][i];  // column-major: A(j,i)
-        }
+    const auto contiguous = [N](const double* const* rows) {
+        for (int i = 1; i < N; ++i)
+            if (rows[i] != rows[0] + static_cast<size_t>(i) * N) return false;
+        return true;
+    };
+    std::vector<double> h_A;
+    if (!contiguous(array)) {
+        h_A.reserve(n2);
+        for (int i = 0; i < N; ++i) h_A.insert(h_A.end(), array[i], array[i] + N);
     }
 
     // 2. Allocate device memory with RAII cleanup on all exit paths.
@@ -160,15 +165,16 @@ std::mutex g_cusolver_dsyev_mutex;
     CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_info.ptr), sizeof(int)));
 
     // 3. Copy matrix to device on the cuSOLVER handle's stream.
-    CHECK_CUDA(cudaMemcpyAsync(d_A.ptr, h_A.data(), sizeof(double) * n2, cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_A.ptr, h_A.empty() ? array[0] : h_A.data(), sizeof(double) * n2,
+                               cudaMemcpyHostToDevice, s));
 
-    // 4. Query workspace size for Dsyevd
+    // 4. Query workspace size for Dsyevd. The upper triangle by rows is the lower one by columns.
     int lwork = 0;
     const cusolverEigMode_t jobz = e_vecs ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
     CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
         cusolver_handle,
         jobz,
-        CUBLAS_FILL_MODE_UPPER,
+        CUBLAS_FILL_MODE_LOWER,
         N,
         d_A.ptr,
         N,
@@ -182,7 +188,7 @@ std::mutex g_cusolver_dsyev_mutex;
     CHECK_CUSOLVER(cusolverDnDsyevd(
         cusolver_handle,
         jobz,
-        CUBLAS_FILL_MODE_UPPER,
+        CUBLAS_FILL_MODE_LOWER,
         N,
         d_A.ptr,
         N,
@@ -201,14 +207,23 @@ std::mutex g_cusolver_dsyev_mutex;
 
     CHECK_CUDA(cudaMemcpyAsync(e_vals, d_W.ptr, sizeof(double) * N, cudaMemcpyDeviceToHost, s));
 
-    // 7. If eigenvectors requested, copy them back and reorder to row-major
+    // 7. If eigenvectors requested, copy them back. They arrive as rows, so transpose them.
     if (e_vecs) {
-        std::vector<double> h_V(n2);
-        CHECK_CUDA(cudaMemcpyAsync(h_V.data(), d_A.ptr, sizeof(double) * n2, cudaMemcpyDeviceToHost, s));
+        std::vector<double> h_V;
+        const bool in_place = contiguous(e_vecs);
+        if (!in_place) h_V.resize(n2);
+        CHECK_CUDA(cudaMemcpyAsync(in_place ? e_vecs[0] : h_V.data(), d_A.ptr, sizeof(double) * n2,
+                                   cudaMemcpyDeviceToHost, s));
         CHECK_CUDA(cudaStreamSynchronize(s));
-        for (int j = 0, ij = 0; j < N; ++j) {
-            for (int i = 0; i < N; ++i, ++ij) {
-                e_vecs[i][j] = h_V[ij];
+        if (!in_place)
+            for (int i = 0; i < N; ++i) std::copy_n(h_V.data() + static_cast<size_t>(i) * N, N, e_vecs[i]);
+        constexpr int BLOCK = 32;
+#pragma omp parallel for schedule(dynamic)
+        for (int ib = 0; ib < N; ib += BLOCK) {
+            for (int jb = ib; jb < N; jb += BLOCK) {
+                for (int i = ib; i < std::min(ib + BLOCK, N); ++i)
+                    for (int j = std::max(jb, i + 1); j < std::min(jb + BLOCK, N); ++j)
+                        std::swap(e_vecs[i][j], e_vecs[j][i]);
             }
         }
     } else {

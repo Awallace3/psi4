@@ -70,6 +70,8 @@ class HF : public Wavefunction {
     /// Device copy of X
     std::vector<double *> d_X_;
 #endif
+    /// Pair lists made for the J/K builder while the driver sets up the other basis sets
+    std::shared_ptr<void> cuest_pairs_;
 
     /// List of external potentials to add to Fock matrix and updated at every iteration
     /// e.g. PCM potential
@@ -228,6 +230,12 @@ class HF : public Wavefunction {
     /** Transformation, diagonalization, and backtransform of Fock matrix */
     virtual void diagonalize_F(const SharedMatrix& F, SharedMatrix& C, std::shared_ptr<Vector>& eps);
 
+    /// Start building the cuEST pair lists of a large basis set in the background
+    void prepare_cuest();
+
+    /// D = C_occ C_occ^T for one spin, on the GPU if cuEST is active and the system is large
+    void form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D);
+
     /** Form Fia (for DIIS) **/
     virtual SharedMatrix form_Fia(SharedMatrix Fso, SharedMatrix Cso, const Dimension& noccpi);
 
@@ -304,6 +312,7 @@ class HF : public Wavefunction {
     void set_diis_manager(py::object& manager) { diis_manager_ = manager; }
     bool initialized_diis_manager() const { return initialized_diis_manager_; }
     void set_initialized_diis_manager(bool tf) { initialized_diis_manager_ = tf; }
+    SharedMatrix diis_orthogonalizer() const { return X_; }
 
     /// The JK object (or null if it has been deleted)
     std::shared_ptr<JK> jk() const { return jk_; }
@@ -351,6 +360,8 @@ class HF : public Wavefunction {
     /// Clears memory and closes files (Should they be open) prior to correlated code execution
     /// Derived classes override it for additional operations and then call HF::finalize()
     virtual void finalize();
+    /// W += C_occ diag(eps_occ) C_occ^T, in the SO basis
+    void add_energy_weighted_density(Matrix& W, const Matrix& C, const Vector& eps, const Dimension& nocc) const;
 
     /// Semicanonicalizes ROHF/CUHF orbitals, breaking the alpha-beta degeneracy
     /// On entrance, there's only one set of orbitals and orbital energies.  On

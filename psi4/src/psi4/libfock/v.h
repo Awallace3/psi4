@@ -41,6 +41,7 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include <functional>
 #endif
 
 namespace psi {
@@ -89,6 +90,20 @@ class PSI_API VBase {
     /// VV10 Grid
     std::shared_ptr<DFTGrid> vv10_grid_;
 #ifdef USING_cuEST
+    struct CuestShard;
+    std::vector<std::shared_ptr<CuestShard>> cuest_shards_;
+    struct CuestTile {
+        int slot, threads;
+        cuestHandle_t handle;
+        cuestMolecularGrid_t grid;
+        cuestXCIntPlan_t plan;
+        double* coefficients;
+    };
+    using CuestValues = std::map<std::string, double>;
+    using CuestMatrices = std::vector<SharedMatrix>;
+    template<class Evaluate> void compute_cuest_tiles(CuestMatrices& ret, Evaluate evaluate);
+    /// Create the full-grid plan unless it exists
+    void ensure_cuest_xc_plan();
     /// XC Integral Plan
     cuestXCIntPlan_t cuest_xcint_plan_ = nullptr;
     /// XC Integral Plan Persistent Workspace
@@ -169,6 +184,14 @@ class PSI_API VBase {
 
     /// Throws by default
     virtual void compute_V(std::vector<SharedMatrix> ret);
+    /** Compute the density on the grid, which is the first of three steps to V. Returns false without doing anything
+     *  if this object, functional or number of devices has no such steps. Then only compute_V applies.
+     */
+    virtual bool start_V() { return false; }
+    /// Evaluate the functional for start_V. This uses only the host, so the devices can do other work meanwhile.
+    virtual void evaluate_functional() {}
+    /// Complete the V that start_V began. This evaluates the functional if that has not been done.
+    virtual void finish_V(std::vector<SharedMatrix> ret);
     /// Throws by default. Compute the orbital derivative of the KS potential for each spin,
     /// contract against Dx, and putting the result in ret.
     virtual void compute_Vx(const std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret);
@@ -200,6 +223,16 @@ class SAP : public VBase {
 };
 
 class RV : public VBase {
+#ifdef USING_cuEST
+    /// Compute the density on each device's grid points, or turn the weighted functional derivatives into matrices.
+    void cuest_rks_grid(bool density);
+    /// Replace the density on the host by the weighted functional derivatives.
+    void cuest_rks_functional();
+    bool functional_pending_ = false;
+    void cuest_rks_potential(SharedMatrix& out);
+    bool use_cuest_rks_shards() const;
+    void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
+#endif
    protected:
    public:
     RV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);
@@ -210,6 +243,11 @@ class RV : public VBase {
 
     // compute_V assuming same orbitals for different spin. Computes V_alpha, not spin-summed V.
     void compute_V(std::vector<SharedMatrix> ret) override;
+#ifdef USING_cuEST
+    bool start_V() override;
+    void evaluate_functional() override;
+    void finish_V(std::vector<SharedMatrix> ret) override;
+#endif
     /// Compute the orbital derivative of the KS potential, contract against Dx, and
     /// putting the result in ret. ret[i] is Vx where x = Dx[i]. The "true" vector has
     /// 2^-0.5 Dx[i] for each input spin case and returns **half** the α component of the output.
@@ -228,6 +266,9 @@ class RV : public VBase {
 };
 
 class UV : public VBase {
+#ifdef USING_cuEST
+    void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
+#endif
    protected:
    public:
     UV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);

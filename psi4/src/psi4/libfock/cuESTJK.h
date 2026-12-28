@@ -59,14 +59,33 @@ class PSI_API cuESTJK : public JK {
     uint64_t dfk_slices_;
     uint64_t dfk_moduli_;
 
-    std::shared_ptr<cuest_split::DFPlan> df_;
-    std::shared_ptr<cuest_split::Operation> coulomb_, grid_;
+    std::vector<std::shared_ptr<cuest_split::DFPlan>> df_;
+    cuest_split::Operations coulomb_, grid_, raw_shards_;
+    struct DFBlocks;
+    std::shared_ptr<DFBlocks> blocks_;
+    bool initialize_df_blocks(int count);
+    void compute_df_blocks();
+    struct DFOccupied;
+    std::shared_ptr<DFOccupied> occupied_;
+    /// Split DF work over devices by auxiliary function instead of occupied orbital?
+    /// Whether the devices share one set of fitted integrals instead of holding a full plan each
+    bool pools_df_integrals() const;
+    /// Whether the devices make the density from the orbitals and the host forms D in the meantime
+    bool forms_density_later() const;
+    void initialize_df_occupied(int count);
+    std::shared_ptr<cuest_split::DFPlan> make_df_plan(std::shared_ptr<cuest_split::Pairs> pairs) const;
+    void compute_df_occupied();
+    /// J and K from one full DF plan on one device
+    void compute_df_one_device();
     cuestDFSymmetricExchangeComputeParameters_t cuest_exchange_compute_params_ = nullptr;
+    cuestDFNonsymmetricExchangeComputeParameters_t cuest_nonsymmetric_exchange_compute_params_ = nullptr;
     bool gridk_ = false, directj_ = false;
 
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
     bool C1() const override { return true; }
+    /// Leaves D_ to compute_df_occupied when that function builds J and K
+    void compute_D() override;
     void preiterations() override;
     void compute_JK() override;
     void postiterations() override;
@@ -94,7 +113,13 @@ class PSI_API cuESTJK : public JK {
     /// Is J built by integral-direct four-center Coulomb (CUEST_J_BUILD DIRECT) rather than DF?
     bool uses_directj() const { return directj_; }
 
-    cuestDFIntPlan_t cuest_df_plan() { return df_ ? df_->plan : nullptr; }
+    cuestDFIntPlan_t cuest_df_plan();
+    /// Fitted auxiliary rows on each device in the auxiliary partition
+    std::vector<int> df_block_sizes() const;
+    /// Pairs of orbital functions for which the auxiliary partition stores integrals
+    size_t df_stored_pairs() const;
+    /// AUXILIARY, OCCUPIED, or empty when a single device builds J and K
+    std::string df_partition() const;
 };
 
 #endif // USING_cuEST

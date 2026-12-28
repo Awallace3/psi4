@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace psi::cuest_split {
@@ -62,35 +63,80 @@ Workspace make_workspace(const cuestWorkspaceDescriptor_t& desc) {
 }  // namespace
 
 Pairs::~Pairs() {
+    cuest_common::ScopedCudaDevice device(device_id, std::nothrow);
     if (list) cuestAOPairListDestroy(list);
     cuest_common::freeWorkspace(workspace);
 }
 
-std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold) {
+// The list covers the whole basis unless ``shells`` selects a part of it.
+static std::shared_ptr<Pairs> create_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot,
+                                           const std::vector<int>* shells) {
     auto pairs = std::make_shared<Pairs>();
+    pairs->threshold = threshold;
+    const auto coordinates = primary->molecule()->geometry();
+    pairs->geometry.assign(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
+    const auto& geometry = pairs->geometry;
+    if (slot == 0) cuest_common::ensure_cuest_initialized();
+    const auto& ctx = cuest_common::device_context(slot);
+    pairs->slot = slot;
+    pairs->device_id = ctx.device_id;
+    pairs->handle = ctx.cuest;
+    cuest_common::ScopedCudaDevice device(ctx.device_id);
     pairs->primary = primary;
-    auto basis = primary->cuest_basis();
+    if (shells) {
+        pairs->sub_basis = primary->cuest_sub_basis(slot, *shells);
+        pairs->basis = *pairs->sub_basis;
+    } else {
+        pairs->basis = primary->cuest_basis(slot);
+    }
+    const auto basis = pairs->basis;
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
-    auto mol = primary->molecule();
-    size_t natom = mol->natom();
+    const uint64_t natom = geometry.size() / 3;
     cuestAOPairListParameters_t pair_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOPAIRLIST_PARAMETERS, reinterpret_cast<void**>(&pair_params)));
 
-    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(cuest_handle, basis, static_cast<uint64_t>(natom),
-                                                    mol->geometry().pointer()[0], threshold, pair_params, &persistent,
+    CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(pairs->handle, basis, natom,
+                                                    geometry.data(), threshold, pair_params, &persistent,
                                                     &temporary, nullptr));
 
     pairs->workspace = cuest_common::allocateWorkspace(&persistent);
     cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(&temporary);
 
-    CHECK_CUEST(cuestAOPairListCreate(cuest_handle, basis, static_cast<uint64_t>(natom), mol->geometry().pointer()[0],
+    CHECK_CUEST(cuestAOPairListCreate(pairs->handle, basis, natom, geometry.data(),
                                       threshold, pair_params, pairs->workspace, temporaryPairListWorkspace,
                                       &pairs->list));
 
     cuest_common::freeWorkspace(temporaryPairListWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
-
     return pairs;
+}
+
+std::shared_ptr<Pairs> make_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot) {
+    // The cache never extends the lifetime of a pair list.
+    static std::mutex cache_mutex;
+    static std::vector<std::weak_ptr<Pairs>> cache;
+    const auto coordinates = primary->molecule()->geometry();
+    const std::vector<double> geometry(coordinates.pointer()[0], coordinates.pointer()[0] + 3 * coordinates.nrow());
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache.erase(std::remove_if(cache.begin(), cache.end(), [](const auto& entry) { return entry.expired(); }),
+                    cache.end());
+        for (const auto& entry : cache) {
+            const auto pairs = entry.lock();
+            if (pairs && pairs->primary == primary && pairs->slot == slot && pairs->threshold == threshold &&
+                pairs->geometry == geometry)
+                return pairs;
+        }
+    }
+    const auto pairs = create_pairs(primary, threshold, slot, nullptr);
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache.push_back(pairs);
+    return pairs;
+}
+
+std::shared_ptr<Pairs> make_sub_pairs(std::shared_ptr<BasisSet> primary, double threshold, int slot,
+                                      const std::vector<int>& shells) {
+    return create_pairs(primary, threshold, slot, &shells);
 }
 
 void configure_math(Options& options) {
@@ -109,6 +155,7 @@ struct Direct final : Operation {
     cuestDirectCoulombComputeParameters_t cuest_directj_params_ = nullptr;
     cuestWorkspace_t* cuest_directj_plan_ws_ = nullptr;
     ~Direct() override {
+        cuest_common::ScopedCudaDevice device(pairs->device_id, std::nothrow);
         if (cuest_directj_params_) {
             cuestParametersDestroy(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, cuest_directj_params_);
             cuest_directj_params_ = nullptr;
@@ -123,25 +170,25 @@ struct Direct final : Operation {
         }
     }
     void query(bool symmetric, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
-        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(cuest_handle, cuest_directj_plan_, cuest_directj_params_,
+        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(pairs->handle, cuest_directj_plan_, cuest_directj_params_,
                                                             desc, 1, d, g));
     }
     void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
         // Four-center J sees only the symmetric part of D, so signed and
         // nonsymmetric response densities are passed through unchanged.
         CHECK_CUEST(
-            cuestDirectCoulombCompute(cuest_handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, d, g));
+            cuestDirectCoulombCompute(pairs->handle, cuest_directj_plan_, cuest_directj_params_, scratch, 1, d, g));
     }
     void initialize(Options& options) {
         cuestDirectIntPlanParameters_t params = nullptr;
         CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTINTPLAN_PARAMETERS, reinterpret_cast<void**>(&params)));
         cuestWorkspaceDescriptor_t persistent{}, temporary{};
-        CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(cuest_handle, pairs->primary->cuest_basis(), pairs->list,
+        CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(pairs->handle, pairs->basis, pairs->list,
                                                            params, &persistent, &temporary, nullptr));
         cuest_directj_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
         {
             auto scratch = make_workspace(temporary);
-            CHECK_CUEST(cuestDirectIntPlanCreate(cuest_handle, pairs->primary->cuest_basis(), pairs->list, params,
+            CHECK_CUEST(cuestDirectIntPlanCreate(pairs->handle, pairs->basis, pairs->list, params,
                                                  cuest_directj_plan_ws_, scratch.get(), &cuest_directj_plan_));
         }
         CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTINTPLAN_PARAMETERS, params));
@@ -169,6 +216,7 @@ struct Direct final : Operation {
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs> pairs, Options& options) {
     auto plan = std::make_shared<Direct>();
     plan->pairs = std::move(pairs);
+    cuest_common::ScopedCudaDevice device(plan->pairs->device_id);
     plan->initialize(options);
     return plan;
 }
@@ -187,6 +235,7 @@ struct Grid final : Operation {
     cuestWorkspace_t* cuest_gridk_oeint_plan_ws_ = nullptr;
     cuestWorkspaceDescriptor_t variable{};
     ~Grid() override {
+        cuest_common::ScopedCudaDevice device(pairs->device_id, std::nothrow);
         if (cuest_gridk_exchange_params_) {
             cuestParametersDestroy(CUEST_GRIDKSYMMETRICEXCHANGECOMPUTE_PARAMETERS, cuest_gridk_exchange_params_);
             cuest_gridk_exchange_params_ = nullptr;
@@ -217,24 +266,24 @@ struct Grid final : Operation {
     void query(bool symmetric, cuestWorkspaceDescriptor_t* desc, const double* d, double* g) override {
         if (symmetric) {
             CHECK_CUEST(cuestGridKSymmetricExchangeComputeWorkspaceQuery(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, desc, 1, d, g));
+                pairs->handle, cuest_gridk_plan_, cuest_gridk_exchange_params_, &variable, desc, 1, d, g));
         } else {
             CHECK_CUEST(cuestGridKNonsymmetricExchangeComputeWorkspaceQuery(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, desc, 1, d, g));
+                pairs->handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, desc, 1, d, g));
         }
     }
     void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
         // Response and SAPT densities are signed and nonsymmetric. Never
         // symmetrize D to reach the cheaper SCF kernel.
         if (symmetric) {
-            CHECK_CUEST(cuestGridKSymmetricExchangeCompute(cuest_handle, cuest_gridk_plan_,
+            CHECK_CUEST(cuestGridKSymmetricExchangeCompute(pairs->handle, cuest_gridk_plan_,
                                                            cuest_gridk_exchange_params_, &variable, scratch, 1, d, g));
         } else {
             CHECK_CUEST(cuestGridKNonsymmetricExchangeCompute(
-                cuest_handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, 1, d, g));
+                pairs->handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, 1, d, g));
         }
     }
-    void initialize(Options& options, Exchange exchange, bool fit, int print) {
+    void initialize(Options& options, Exchange exchange, bool fit, int print, int shards) {
         variable.deviceBufferSizeInBytes = gridk_workspace_bytes(options);
         if (!(options.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD") >= 0))
             throw PSIEXCEPTION("CUEST_GRIDK_COLLOCATION_THRESHOLD must be nonnegative.");
@@ -246,7 +295,7 @@ struct Grid final : Operation {
         }
         // The exchange quadrature follows the DFT_* grid options; it is a separate
         // GPU-resident grid from any XC grid.
-        gridk_grid_ = std::make_unique<DFTGrid>(pairs->primary->molecule(), pairs->primary, options, true);
+        gridk_grid_ = std::make_unique<DFTGrid>(pairs->primary->molecule(), pairs->primary, options, true, pairs->slot, shards);
 
         // Same operator convention as the DF plan: alpha / r + beta erf(omega r) / r.
         // A non-LRC functional still carries x_beta = 1 with omega = 0; do not hand
@@ -291,35 +340,35 @@ struct Grid final : Operation {
         {
             cuestOEIntPlanParameters_t oe_params = nullptr;
             CHECK_CUEST(cuestParametersCreate(CUEST_OEINTPLAN_PARAMETERS, reinterpret_cast<void**>(&oe_params)));
-            CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, pairs->primary->cuest_basis(), pairs->list,
+            CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(pairs->handle, pairs->basis, pairs->list,
                                                            oe_params, &persistent, &temporary, nullptr));
             cuest_gridk_oeint_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
             auto scratch = make_workspace(temporary);
-            CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, pairs->primary->cuest_basis(), pairs->list, oe_params,
+            CHECK_CUEST(cuestOEIntPlanCreate(pairs->handle, pairs->basis, pairs->list, oe_params,
                                              cuest_gridk_oeint_plan_ws_, scratch.get(), &cuest_gridk_oeint_plan_));
             CHECK_CUEST(cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, oe_params));
         }
 
         persistent = {};
         temporary = {};
-        CHECK_CUEST(cuestGridKIntPlanCreateWorkspaceQuery(cuest_handle, gridk_grid_->cuest_grid(),
+        CHECK_CUEST(cuestGridKIntPlanCreateWorkspaceQuery(pairs->handle, gridk_grid_->cuest_grid(),
                                                           cuest_gridk_oeint_plan_, params, &variable, &persistent,
                                                           &temporary, nullptr));
         cuest_gridk_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
         {
             auto scratch = make_workspace(temporary);
-            CHECK_CUEST(cuestGridKIntPlanCreate(cuest_handle, gridk_grid_->cuest_grid(), cuest_gridk_oeint_plan_,
+            CHECK_CUEST(cuestGridKIntPlanCreate(pairs->handle, gridk_grid_->cuest_grid(), cuest_gridk_oeint_plan_,
                                                 params, &variable, cuest_gridk_plan_ws_, scratch.get(),
                                                 &cuest_gridk_plan_));
         }
         if (fit && print) {
             uint64_t nmo = 0;
             double lo = 0.0, hi = 0.0;
-            CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
+            CHECK_CUEST(cuestQuery(pairs->handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
                                    CUEST_GRIDKINTPLAN_FITTING_NUM_MO, &nmo, sizeof(nmo)));
-            CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
+            CHECK_CUEST(cuestQuery(pairs->handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
                                    CUEST_GRIDKINTPLAN_FITTING_MIN_EIGENVALUE, &lo, sizeof(lo)));
-            CHECK_CUEST(cuestQuery(cuest_handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
+            CHECK_CUEST(cuestQuery(pairs->handle, CUEST_GRIDKINTPLAN, cuest_gridk_plan_,
                                    CUEST_GRIDKINTPLAN_FITTING_MAX_EIGENVALUE, &hi, sizeof(hi)));
             outfile->Printf(
                 "    Grid-K overlap fit: %llu of %d functions retained, quadrature overlap eigenvalues [%.3e, "
@@ -335,16 +384,18 @@ struct Grid final : Operation {
 };
 
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs> pairs, Options& options, Exchange exchange, bool fit,
-                                     int print) {
+                                     int print, int shards) {
     auto plan = std::make_shared<Grid>();
     plan->pairs = std::move(pairs);
-    plan->initialize(options, exchange, fit, print);
+    cuest_common::ScopedCudaDevice device(plan->pairs->device_id);
+    plan->initialize(options, exchange, fit, print, shards);
     return plan;
 }
 
 void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
-           bool bench) {
+           bool bench, int slot) {
     if (densities.empty() || (!j && !k)) return;
+    const auto stream = cuest_common::device_context(slot).stream;
     const size_t nbf = densities.front()->nrow();
     const size_t bytes = nbf * nbf * sizeof(double);
     const auto check_cuda = [](cudaError_t status) {
@@ -374,17 +425,15 @@ void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& co
         check_cuda(cudaMemcpy(d_D, densities[n]->get_pointer(), bytes, cudaMemcpyHostToDevice));
         if (j) {
             j->compute(symmetric, scratch.get(), d_D, d_J);
-            check_cuda(cudaDeviceSynchronize());
+            check_cuda(cudaStreamSynchronize(stream));
             check_cuda(cudaMemcpy(coulomb[n]->get_pointer(), d_J, bytes, cudaMemcpyDeviceToHost));
         }
         if (k) {
             k->compute(symmetric, scratch.get(), d_D, d_K);
-            check_cuda(cudaDeviceSynchronize());
+            check_cuda(cudaStreamSynchronize(stream));
             check_cuda(cudaMemcpy(exchange[n]->get_pointer(), d_K, bytes, cudaMemcpyDeviceToHost));
         }
     }
-    // Surface asynchronous kernel errors before the buffers are released.
-    check_cuda(cudaDeviceSynchronize());
     if (bench)
         outfile->Printf("    cuEST density batch: %zu H2D, %zu bytes per density; shared device scratch %zu bytes\n",
                         densities.size(), bytes, total.deviceBufferSizeInBytes);
@@ -393,20 +442,58 @@ void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& co
 Component::Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit)
     : SplitJK(primary, options), type_(std::move(type)), fit_(fit) {}
 
-void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange, int print) {
+void Component::initialize(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> aux, Exchange exchange,
+                           int print, int count) {
+    if (pairs->slot == 0) finalize();
     if (type_ == "DFJ")
-        op_ = make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION"));
+        ops_.push_back(make_df(pairs, aux, exchange, options_.get_double("DF_FITTING_CONDITION")));
     else if (type_ == "DIRECTJ")
-        op_ = make_direct(pairs, options_);
-    else if (type_ == "GRIDK")
-        op_ = make_grid(pairs, options_, exchange, fit_, print);
-    else
-        throw PSIEXCEPTION("Unknown cuEST component " + type_);
+        ops_.push_back(make_direct(pairs, options_));
+    else if (type_ == "GRIDK") {
+        ops_.push_back(make_grid(pairs, options_, exchange, fit_, print));
+        int shards = std::min(count, pairs->primary->molecule()->natom());
+        if (!fit_ && shards > 1 && pairs->slot < shards)
+            raw_shards_.push_back(make_grid(pairs, options_, exchange, false, print, shards));
+    } else throw PSIEXCEPTION("Unknown cuEST component " + type_);
 }
 
-Operation* Component::operation() const {
-    if (!op_) throw PSIEXCEPTION(type_ + " was not initialized for this task.");
-    return op_.get();
+void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
+                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench) {
+    const int count = std::max(j.size(), k.size());
+    if (count <= 1) {
+        build(densities, symmetric, j.empty() ? nullptr : j.front().get(), coulomb,
+              k.empty() ? nullptr : k.front().get(), exchange, bench);
+        return;
+    }
+    if (densities.empty()) return;
+    if (densities.size() == 1) {
+        const bool raw = !k.empty() && !raw_shards.empty();
+        const int k_slot = !j.empty() && !k.empty() ? 1 : 0;
+        const int workers = raw ? raw_shards.size() : k_slot + 1;
+        Matrices partial(workers);
+        if (raw) for (auto& m : partial) m = exchange.front()->clone();
+        cuest_common::parallel_slots(workers, [&](int slot) {
+            auto* j_op = !slot && !j.empty() ? j[slot].get() : nullptr;
+            auto* k_op = raw ? raw_shards[slot].get() : !k.empty() && slot == k_slot ? k[slot].get() : nullptr;
+            Matrices out = raw ? Matrices{partial[slot]} : exchange;
+            build(densities, symmetric, j_op, coulomb, k_op, out, false, slot);
+        });
+        if (raw) {
+            exchange.front()->copy(partial.front());
+            for (int i = 1; i < workers; ++i) exchange.front()->add(partial[i]);
+        }
+        return;
+    }
+    int workers = std::min<size_t>(count, densities.size());
+    cuest_common::parallel_slots(workers, [&](int slot) {
+        Matrices d, js, ks;
+        for (size_t i = slot; i < densities.size(); i += workers) {
+            d.push_back(densities[i]);
+            if (!j.empty()) js.push_back(coulomb[i]);
+            if (!k.empty()) ks.push_back(exchange[i]);
+        }
+        build(d, symmetric, j.empty() ? nullptr : j[slot].get(), js, k.empty() ? nullptr : k[slot].get(), ks, false, slot);
+    });
 }
 
 void Component::print_header() const {
@@ -417,7 +504,7 @@ void Component::print_header() const {
 
 void Component::build_G_component(Matrices& densities, Matrices& result, std::vector<std::shared_ptr<TwoBodyAOInt>>&) {
     Matrices unused;
-    build(densities, lr_symmetric_, operation(), result, nullptr, unused, bench_);
+    build_distributed(densities, lr_symmetric_, ops_, result, {}, unused, {}, bench_);
 }
 
 }  // namespace psi::cuest_split

@@ -828,6 +828,8 @@ class PSI_API Matrix : public std::enable_shared_from_this<Matrix> {
     double vector_dot(const Matrix* const rhs);
     double vector_dot(const SharedMatrix& rhs);
     double vector_dot(const Matrix& rhs);
+    /// Dot products of this matrix with several others of the same shape, in one pass over memory
+    std::vector<double> vector_dots(const std::vector<SharedMatrix>& rhs) const;
 
     /// @{
     /** General matrix multiply, saves result to this

@@ -51,6 +51,7 @@
 
 #ifdef USING_cuEST
 #include <cuest.h>
+#include <mutex>
 #endif
 
 namespace libint2 {
@@ -179,14 +180,18 @@ class PSI_API BasisSet {
 
 #ifdef USING_cuEST
    protected:
-    cuestAOBasis_t cuest_basis_;
-    cuestWorkspace_t* cuest_basis_ws_ptr_;
+    struct CuestBasis;
+    std::vector<std::shared_ptr<CuestBasis>> cuest_bases_;
+    std::mutex cuest_basis_mutex_;
 
-    void cuest_initialize();
     void cuest_finalize();
+    std::shared_ptr<CuestBasis> make_cuest_basis(int slot, const std::vector<int>& shells) const;
 
    public:
-    cuestAOBasis_t cuest_basis();
+    cuestAOBasis_t cuest_basis(int slot = 0);
+    /// A new cuEST basis with some of the shells, in ascending order. cuEST needs a shell on every atom, so atoms
+    /// without any get a tight s function that overlaps with nothing else.
+    std::shared_ptr<cuestAOBasis_t> cuest_sub_basis(int slot, const std::vector<int>& shells) const;
 #endif
 
    public:

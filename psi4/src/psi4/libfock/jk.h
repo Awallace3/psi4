@@ -34,6 +34,7 @@
 #include "psi4/pragma.h"
 PRAGMA_WARNING_PUSH
 PRAGMA_WARNING_IGNORE_DEPRECATED_DECLARATIONS
+#include <functional>
 #include <memory>
 #include <unordered_map>
 PRAGMA_WARNING_POP
@@ -314,8 +315,17 @@ class PSI_API JK {
 
     // => Per-Iteration Setup/Finalize Routines <= //
 
+    /// Work for the host while devices build J and K
+    std::function<void()> host_task_;
+    /// Do the host work, unless it is done already
+    void run_host_task();
+
     /// Build the pseudo-density D_, before compute_JK()
-    void compute_D();
+    virtual void compute_D();
+    /// Give D_ the shapes that belong to the current orbitals
+    void allocate_D();
+    /// Fill D_ from the current orbitals
+    void form_D();
     /// Transform current C_left_/C_right_/D_ to C_left_ao_/C_right_ao_/D_ao_, before compute_JK()
     void USO2AO();
     /// Transform finished J_ao_/K_ao_ to J_/K_, after compute_JK()
@@ -522,6 +532,8 @@ class PSI_API JK {
      * in D/J/K AFTER calling this.
      */
     void compute();
+    /// Run this on the calling thread during the next compute(), while the devices are busy if there are any
+    void set_host_task(std::function<void()> task) { host_task_ = std::move(task); }
     /**
      * Method to clear off memory without
      * totally destroying the object. The

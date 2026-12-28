@@ -271,6 +271,7 @@ void export_functional(py::module &m) {
         .def("build_collocation_cache", &VBase::build_collocation_cache,
              "Constructs a collocation cache to prevent recomputation.")
         .def("clear_collocation_cache", &VBase::clear_collocation_cache, "Clears the collocation cache.")
+        .def("set_Cocc", &VBase::set_Cocc, "Upload occupied AO coefficients for cuEST quadrature.")
         .def("set_D", &VBase::set_D, "Sets the internal density.")
         .def("Dao", &VBase::set_D, "Returns internal AO density.")
         .def("compute_V", &VBase::compute_V, "doctsring")

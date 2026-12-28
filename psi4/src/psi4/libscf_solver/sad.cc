@@ -278,8 +278,14 @@ void SADGuess::form_D() {
     run_atomic_calculations(DAO, HuckelC, HuckelE);
 
     // Transform Neutral D from AO to SO basis
-    Da_ = std::make_shared<Matrix>("Da SAD", AO2SO_->colspi(), AO2SO_->colspi());
-    Da_->apply_symmetry(DAO, AO2SO_);
+    if (AO2SO_->nirrep() == 1) {
+        // Without symmetry the AO and SO bases are the same.
+        Da_ = DAO;
+        Da_->set_name("Da SAD");
+    } else {
+        Da_ = std::make_shared<Matrix>("Da SAD", AO2SO_->colspi(), AO2SO_->colspi());
+        Da_->apply_symmetry(DAO, AO2SO_);
+    }
 
     // Set Db to Da
     Db_ = Da_;
@@ -290,7 +296,30 @@ void SADGuess::form_D() {
     }
 }
 void SADGuess::form_C() {
-    Ca_ = Da_->partial_cholesky_factorize(options_.get_double("SAD_CHOL_TOLERANCE"));
+    const double tolerance = options_.get_double("SAD_CHOL_TOLERANCE");
+    if (AO2SO_->nirrep() == 1) {
+        // The density has one block per atom, so factorize each block on its own.
+        const int natom = molecule_->natom();
+        std::vector<SharedMatrix> factors(natom);
+        int columns = 0;
+        for (int A = 0, first = 0; A < natom; first += atomic_bases_[A++]->nbf()) {
+            const int nbf = atomic_bases_[A]->nbf();
+            auto block = std::make_shared<Matrix>("Atomic SAD D", nbf, nbf);
+            for (int i = 0; i < nbf; ++i) C_DCOPY(nbf, &Da_->pointer()[first + i][first], 1, block->pointer()[i], 1);
+            factors[A] = block->partial_cholesky_factorize(tolerance);
+            columns += factors[A]->coldim();
+        }
+        Ca_ = std::make_shared<Matrix>("Ca SAD", basis_->nbf(), columns);
+        for (int A = 0, first = 0, column = 0; A < natom; ++A) {
+            const auto& factor = factors[A];
+            for (int i = 0; i < factor->rowdim() && factor->coldim(); ++i)
+                C_DCOPY(factor->coldim(), factor->pointer()[i], 1, &Ca_->pointer()[first + i][column], 1);
+            first += factor->rowdim();
+            column += factor->coldim();
+        }
+    } else {
+        Ca_ = Da_->partial_cholesky_factorize(tolerance);
+    }
     Ca_->set_name("Ca SAD");
     Cb_ = Ca_;
 
@@ -1240,6 +1269,7 @@ SharedMatrix SADGuess::huckel_guess(bool updated_rule) {
     huckelao->gemm(false, true, 1.0, SChu, scratch, 0.0);
 
     // Now, transform from AO to SO basis
+    if (AO2SO_->nirrep() == 1) return huckelao;
     auto huckel = std::make_shared<Matrix>("Huckel SO matrix", AO2SO_->colspi(), AO2SO_->colspi());
     huckel->apply_symmetry(huckelao, AO2SO_);
 

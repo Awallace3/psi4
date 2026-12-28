@@ -129,14 +129,9 @@ class PSI_API MintsHelper {
 
 #ifdef USING_cuEST
    private:
-    cuestAOPairList_t cuest_pair_list_;
-    cuestWorkspace_t* cuest_pair_list_ws_ptr_;
-
-    cuestOEIntPlan_t cuest_oeint_plan_;
-    cuestWorkspace_t* cuest_oeint_plan_ws_ptr_;
-
-    void cuest_initialize();
-    void cuest_finalize();
+    struct CuestPlan;
+    std::shared_ptr<CuestPlan> cuest_plan_;
+    const CuestPlan& cuest_plan();
 
     void form_S_cuest(SharedMatrix hostS);
     void form_T_cuest(SharedMatrix hostT);
@@ -146,8 +141,8 @@ class PSI_API MintsHelper {
     /// AO potential of point charges (Q, x, y, z [a0]) from the cuEST one-electron plan,
     /// with PotentialInt's sign convention: -sum_c Q_c (mu| 1/|r - R_c| |nu)
     void form_V_cuest_charges(SharedMatrix hostV, const std::vector<std::tuple<double, double, double, double>>& charges);
-    cuestAOPairList_t cuest_pair_list() { return cuest_pair_list_; };
-    cuestOEIntPlan_t cuest_oeint_plan() { return cuest_oeint_plan_; };
+    cuestAOPairList_t cuest_pair_list();
+    cuestOEIntPlan_t cuest_oeint_plan();
 #endif
 
    public:

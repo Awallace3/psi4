@@ -61,6 +61,8 @@ class cuESTMOInts {
     std::shared_ptr<BasisSet> primary_;
     std::shared_ptr<BasisSet> auxiliary_;
 
+    int slot_;
+    const cuest_common::DeviceContext& ctx_;
     double pq_threshold_;
     double condition_;
     int32_t integral_direct_;
@@ -81,7 +83,12 @@ class cuESTMOInts {
 
    public:
     cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                size_t max_device_bytes = 0, double pq_threshold_override = -1.0);
+                size_t max_device_bytes = 0, double pq_threshold_override = -1.0, int slot = 0);
+    /// Transform host row-major [orbital, AO] coefficients on independent slots.
+    /// Write the assembled [Q, left, right] tensor to the caller's slot-zero device buffer.
+    static void compute_sharded(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
+                                Options& options, size_t nleft, size_t nright, const double* left,
+                                const double* right, double* d_out);
     ~cuESTMOInts() noexcept;
 
     cuESTMOInts(const cuESTMOInts&) = delete;

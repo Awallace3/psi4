@@ -61,6 +61,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <list>
 
 #ifdef USING_cuEST
@@ -129,10 +130,6 @@ BasisSet::BasisSet() {
     target_ = "(Empty Basis Set)";
     shells_[0] = GaussianShell(Gaussian, 0, nprimitive_, uoriginal_coefficients_.data(), ucoefficients_.data(),
                                uerd_coefficients_.data(), uexponents_.data(), GaussianType(0), 0, xyz_.data(), 0);
-#ifdef USING_cuEST
-    cuest_basis_ = nullptr;
-    cuest_basis_ws_ptr_ = nullptr;
-#endif
 }
 
 BasisSet::~BasisSet() {
@@ -632,10 +629,6 @@ BasisSet::BasisSet(const std::string &basistype, SharedMolecule mol,
                    std::map<std::string, std::map<std::string, std::vector<ShellInfo>>> &shell_map,
                    std::map<std::string, std::map<std::string, std::vector<ShellInfo>>> &ecp_shell_map)
     : name_(basistype), molecule_(mol) {
-#ifdef USING_cuEST
-    cuest_basis_ = nullptr;
-    cuest_basis_ws_ptr_ = nullptr;
-#endif
 
     // Singletons
     initialize_singletons();
@@ -1309,76 +1302,104 @@ void BasisSet::negative_gaussian_normalization_to_coefficients() {
 }
 
 #ifdef USING_cuEST
-cuestAOBasis_t BasisSet::cuest_basis()
-{
-    if (cuest_basis_ == nullptr) {
-        cuest_common::ensure_cuest_initialized();
-        cuest_initialize();
+struct BasisSet::CuestBasis {
+    int device;
+    cuestAOBasis_t handle{};
+    cuest_common::WorkspacePtr workspace;
+    explicit CuestBasis(int device) : device(device) {}
+    ~CuestBasis() {
+        cuest_common::ScopedCudaDevice guard(device, std::nothrow);
+        if (handle) cuestAOBasisDestroy(handle);
+        workspace.reset();
     }
-    return cuest_basis_;
-}
+};
 
-void BasisSet::cuest_initialize()
-{
-    cuest_common::ensure_cuest_initialized();
-
+std::shared_ptr<BasisSet::CuestBasis> BasisSet::make_cuest_basis(int slot, const std::vector<int>& selected) const {
+    const bool complete = selected.size() == static_cast<size_t>(nshell());
+    const auto& ctx = cuest_common::device_context(slot);
+    cuest_common::ScopedCudaDevice guard(ctx.device_id);
+    auto basis = std::make_shared<CuestBasis>(ctx.device_id);
     int natom = molecule_->natom();
 
     cuestAOShellParameters_t shell_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOSHELL_PARAMETERS, reinterpret_cast<void**>(&shell_params)));
 
-    std::vector<cuestAOShell_t> shells_out;
+    struct Shells {
+        cuestAOShellParameters_t params;
+        std::vector<cuestAOShell_t> values;
+        ~Shells() {
+            for (auto shell : values) cuestAOShellDestroy(shell);
+            cuestParametersDestroy(CUEST_AOSHELL_PARAMETERS, params);
+        }
+    } shells{shell_params, {}};
+    shells.values.reserve(selected.size() + (complete ? 0 : natom));
+
     std::vector<uint64_t> shells_per_atom(natom);
 
+    const auto add_shell = [&](bool pure, int am, int nprimitive, const double* exps, const double* coefs) {
+        cuestAOShell_t cuest_shell;
+        CHECK_CUEST(cuestAOShellCreate(ctx.cuest, pure ? 1 : 0, static_cast<uint64_t>(am),
+                                       static_cast<uint64_t>(nprimitive), exps, coefs, shell_params, &cuest_shell));
+        shells.values.push_back(cuest_shell);
+    };
+    auto next = selected.begin();
     for (int A = 0; A < natom; A++) {
-        int nshell_on_atom = nshell_on_center(A);
-        shells_per_atom[A] = static_cast<uint64_t>(nshell_on_atom);
-        for (int Q = 0; Q < nshell_on_atom; Q++) {
-            int shell_idx = shell_on_center(A, Q);
-            const GaussianShell& gshell = shell(shell_idx);
-            cuestAOShell_t cuest_shell;
-            CHECK_CUEST(cuestAOShellCreate(cuest_handle, gshell.is_pure() ? 1 : 0,
-                                           static_cast<uint64_t>(gshell.am()),
-                                           static_cast<uint64_t>(gshell.nprimitive()),
-                                           gshell.exps(), gshell.coefs(), shell_params, &cuest_shell));
-            shells_out.push_back(cuest_shell);
+        const size_t before = shells.values.size();
+        for (; next != selected.end() && shell(*next).ncenter() == A; ++next) {
+            const GaussianShell& gshell = shell(*next);
+            add_shell(gshell.is_pure(), gshell.am(), gshell.nprimitive(), gshell.exps(), gshell.coefs());
         }
+        if (shells.values.size() == before && !complete) {
+            const double exponent = 1.0e4, coefficient = 1.0;
+            add_shell(has_puream(), 0, 1, &exponent, &coefficient);
+        }
+        shells_per_atom[A] = shells.values.size() - before;
     }
-    cuestParametersDestroy(CUEST_AOSHELL_PARAMETERS, shell_params);
 
     cuestAOBasisParameters_t basis_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_AOBASIS_PARAMETERS, reinterpret_cast<void**>(&basis_params)));
 
-    cuestWorkspaceDescriptor_t* persistentWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-    cuestWorkspaceDescriptor_t* temporaryWorkspaceDescriptor = (cuestWorkspaceDescriptor_t*) malloc(sizeof(cuestWorkspaceDescriptor_t));
-
-    CHECK_CUEST(cuestAOBasisCreateWorkspaceQuery(cuest_handle, static_cast<uint64_t>(natom),
-        shells_per_atom.data(), shells_out.data(), basis_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
-
-    cuest_basis_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
-    cuestWorkspace_t* temporaryBasisWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
-
-    CHECK_CUEST(cuestAOBasisCreate(cuest_handle, static_cast<uint64_t>(natom),
-        shells_per_atom.data(), shells_out.data(), basis_params, cuest_basis_ws_ptr_, temporaryBasisWorkspace, &cuest_basis_));
-
-    cuest_common::freeWorkspace(temporaryBasisWorkspace);
-    cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params);
-
-    free(persistentWorkspaceDescriptor);
-    free(temporaryWorkspaceDescriptor);
-
-    for (auto& s : shells_out) cuestAOShellDestroy(s);
+    try {
+        cuestWorkspaceDescriptor_t persistent{}, temporary{};
+        CHECK_CUEST(cuestAOBasisCreateWorkspaceQuery(ctx.cuest, natom, shells_per_atom.data(), shells.values.data(),
+                                                     basis_params, &persistent, &temporary, nullptr));
+        basis->workspace = cuest_common::allocateWorkspaceSafe(persistent);
+        auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
+        CHECK_CUEST(cuestAOBasisCreate(ctx.cuest, natom, shells_per_atom.data(), shells.values.data(), basis_params,
+                                       basis->workspace.get(), scratch.get(), &basis->handle));
+    } catch (...) {
+        cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params);
+        throw;
+    }
+    CHECK_CUEST(cuestParametersDestroy(CUEST_AOBASIS_PARAMETERS, basis_params));
+    return basis;
 }
 
-void BasisSet::cuest_finalize()
-{
-    if (cuest_basis_ != nullptr) {
-        cuestAOBasisDestroy(cuest_basis_);
-        cuest_basis_ = nullptr;
+cuestAOBasis_t BasisSet::cuest_basis(int slot) {
+    // Devices build their handles at the same time, so hold the lock only for the lookup and the insertion.
+    {
+        std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
+        if (slot >= 0 && static_cast<size_t>(slot) < cuest_bases_.size() && cuest_bases_[slot])
+            return cuest_bases_[slot]->handle;
     }
-    if (cuest_basis_ws_ptr_ != nullptr) {
-        cuest_common::freeWorkspace(cuest_basis_ws_ptr_);
-        cuest_basis_ws_ptr_ = nullptr;
-    }
+    if (slot == 0) cuest_common::ensure_cuest_initialized();
+    std::vector<int> all(nshell());
+    std::iota(all.begin(), all.end(), 0);
+    const auto basis = make_cuest_basis(slot, all);
+    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
+    if (cuest_bases_.size() <= slot) cuest_bases_.resize(slot + 1);
+    // Another thread may have finished first. Its handle could be in use already.
+    if (!cuest_bases_[slot]) cuest_bases_[slot] = basis;
+    return cuest_bases_[slot]->handle;
+}
+
+std::shared_ptr<cuestAOBasis_t> BasisSet::cuest_sub_basis(int slot, const std::vector<int>& shells) const {
+    const auto basis = make_cuest_basis(slot, shells);
+    return {basis, &basis->handle};
+}
+
+void BasisSet::cuest_finalize() {
+    std::lock_guard<std::mutex> lock(cuest_basis_mutex_);
+    cuest_bases_.clear();
 }
 #endif

@@ -30,6 +30,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
 #include "cubature.h"
+#include <numeric>
 #include "gridblocker.h"
 
 #include "psi4/libciomr/libciomr.h"
@@ -4011,19 +4012,61 @@ int RadialPruneMgr::ShellPruning(int ri, int Z, int radial_pts) {
     return LebedevGridMgr::findNPointsByOrder_roundUp(pruned_order);
 }
 
+#ifdef USING_cuEST
+void MolecularGrid::create_cuest_grid() {
+    if (cuest_slot_ == 0) cuest_common::ensure_cuest_initialized();
+    const auto& context = cuest_common::device_context(cuest_slot_);
+    cuest_device_ = context.device_id;
+    cuest_common::ScopedCudaDevice device(cuest_device_);
+    const auto handle = context.cuest;
+    const uint64_t natom = cuest_atoms_.size();
+
+    struct AtomGrids {
+        std::vector<cuestAtomGrid_t> values;
+        ~AtomGrids() {
+            for (auto grid : values) cuestAtomGridDestroy(grid);
+        }
+    } atom_grids;
+    atom_grids.values.reserve(natom);
+    auto release = [](void* p) { cuestParametersDestroy(CUEST_ATOMGRID_PARAMETERS, p); };
+    cuestAtomGridParameters_t atom_grid_params{};
+    CHECK_CUEST(cuestParametersCreate(CUEST_ATOMGRID_PARAMETERS, &atom_grid_params));
+    std::unique_ptr<void, decltype(release)> atom_guard(atom_grid_params, release);
+    for (const auto& atom : cuest_atoms_) {
+        cuestAtomGrid_t grid{};
+        CHECK_CUEST(cuestAtomGridCreate(handle, atom.r.size(), atom.r.data(), atom.w.data(), atom.nangular.data(),
+                                        atom_grid_params, &grid));
+        atom_grids.values.push_back(grid);
+    }
+
+    auto release_molecular = [](void* p) { cuestParametersDestroy(CUEST_MOLECULARGRID_PARAMETERS, p); };
+    cuestMolecularGridParameters_t molecular_grid_params{};
+    CHECK_CUEST(cuestParametersCreate(CUEST_MOLECULARGRID_PARAMETERS, &molecular_grid_params));
+    std::unique_ptr<void, decltype(release_molecular)> molecular_guard(molecular_grid_params, release_molecular);
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    CHECK_CUEST(cuestMolecularGridCreateWorkspaceQuery(handle, natom, atom_grids.values.data(), cuest_geometry_.data(),
+                                                       molecular_grid_params, &persistent, &temporary, nullptr));
+    auto scratch = cuest_common::allocateWorkspaceSafe(temporary);
+    cuest_molecular_grid_ws_ptr_ = cuest_common::allocateWorkspace(&persistent);
+    CHECK_CUEST(cuestMolecularGridCreate(handle, natom, atom_grids.values.data(), cuest_geometry_.data(),
+                                         molecular_grid_params, cuest_molecular_grid_ws_ptr_, scratch.get(),
+                                         &cuest_molecular_grid_));
+}
+#endif
+
 void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool is_cuest) {
     options_ = opt;  // Save a copy
 
 #ifdef USING_cuEST
     if (is_cuest) {
-        cuest_common::ensure_cuest_initialized();
-        cuestAtomGridParameters_t atom_grid_params;
-        CHECK_CUEST(cuestParametersCreate(CUEST_ATOMGRID_PARAMETERS, &atom_grid_params));
+        std::vector<uint64_t> assigned_points(cuest_shards_, 0);
         uint64_t natom = molecule_->natom();
-        Matrix geom = molecule_->geometry();
+        const Matrix geom = molecule_->geometry();
+        cuest_geometry_.assign(geom.get_pointer(), geom.get_pointer() + 3 * natom);
         RadialPruneMgr prune(opt);
 
-        std::vector<cuestAtomGrid_t> atom_grids(natom);
+        // The device grid follows on first use, so a grid that is never evaluated costs nothing.
+        cuest_atoms_.resize(natom);
         for (int A = 0; A < natom; A++) {
             int Z = molecule_->true_atomic_number(A);
             std::vector<double> rvalues;
@@ -4073,52 +4116,22 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
                     nangpts = StandardGridMgr::GetSG1npoints(Z);
                     break;
             }
+            // All nuclear centers take part in partitioning on every slot.
+            // A zero-weight shell removes only this atom's integration points.
+            if (cuest_shards_ > 1) {
+                auto lightest = std::min_element(assigned_points.begin(), assigned_points.end());
+                *lightest += std::accumulate(nangpts.begin(), nangpts.end(), uint64_t{0});
+                if (lightest - assigned_points.begin() != cuest_slot_) {
+                    rvalues = {1.0};
+                    wvalues = {0.0};
+                    nangpts = {6};
+                }
+            }
             uint64_t nradial = rvalues.size();
             // Record the nominal quadrature size for reporting; see cuest_npoints_.
             for (uint64_t i = 0; i < nradial; i++) cuest_npoints_ += nangpts[i];
-            CHECK_CUEST(cuestAtomGridCreate(
-                cuest_handle,
-                nradial,
-                rvalues.data(),
-                wvalues.data(),
-                nangpts.data(),
-                atom_grid_params,
-                &atom_grids[A]
-            ));
+            cuest_atoms_[A] = {std::move(rvalues), std::move(wvalues), std::move(nangpts)};
         }
-        CHECK_CUEST(cuestParametersDestroy(CUEST_ATOMGRID_PARAMETERS, atom_grid_params));
-        cuestMolecularGridParameters_t molecular_grid_params;
-        CHECK_CUEST(cuestParametersCreate(CUEST_MOLECULARGRID_PARAMETERS, &molecular_grid_params));
-        std::unique_ptr<cuestWorkspaceDescriptor_t> tmp_workspace_descriptor(new cuestWorkspaceDescriptor_t);
-        std::unique_ptr<cuestWorkspaceDescriptor_t> persistent_workspace_descriptor(new cuestWorkspaceDescriptor_t);
-        CHECK_CUEST(cuestMolecularGridCreateWorkspaceQuery(
-            cuest_handle,
-            natom,
-            atom_grids.data(),
-            geom.pointer()[0],
-            molecular_grid_params,
-            persistent_workspace_descriptor.get(),
-            tmp_workspace_descriptor.get(),
-            nullptr
-        ));
-        cuestWorkspace_t *tmp_workspace = cuest_common::allocateWorkspace(tmp_workspace_descriptor.get());
-        cuest_molecular_grid_ws_ptr_ = cuest_common::allocateWorkspace(persistent_workspace_descriptor.get());
-
-        CHECK_CUEST(cuestMolecularGridCreate(
-            cuest_handle,
-            natom,
-            atom_grids.data(),
-            geom.pointer()[0],
-            molecular_grid_params,
-            cuest_molecular_grid_ws_ptr_,
-            tmp_workspace,
-            &cuest_molecular_grid_
-        ));
-        CHECK_CUEST(cuestParametersDestroy(CUEST_MOLECULARGRID_PARAMETERS, molecular_grid_params));
-        for (int A = 0; A < natom; A++) {
-            CHECK_CUEST(cuestAtomGridDestroy(atom_grids[A]));
-        }
-        cuest_common::freeWorkspace(tmp_workspace);
         // We don't need to build the rest of the psi4 data; only the cuEST grids will be needed.
         return;
     }
@@ -4597,8 +4610,12 @@ void BlockOPoints::print(std::string out, int print) {
     }
 }
 DFTGrid::DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options &options,
-                 bool use_cuest)
+                 bool use_cuest, int slot, int shards)
     : MolecularGrid(molecule), primary_(primary), options_(options) {
+#ifdef USING_cuEST
+    cuest_slot_ = slot;
+    cuest_shards_ = shards;
+#endif
     std::map<std::string, std::string> str_opts_map;
     std::map<std::string, int> int_opts_map;
     std::map<std::string, double> float_opts_map;
@@ -4720,7 +4737,6 @@ void DFTGrid::buildGridFromOptions(std::map<std::string, int> int_opts_map,
     int min_points = full_int_options["DFT_BLOCK_MIN_POINTS"];
     double max_radius = full_float_options["DFT_BLOCK_MAX_RADIUS"];
     double epsilon = full_float_options["DFT_BASIS_TOLERANCE"];
-    auto extents = std::make_shared<BasisExtents>(primary_, epsilon);
     timer_on("build grid");
     // A cuEST grid lives on the GPU and has no host blocks/points, so the host post-processing
     // below is skipped for it. This is requested explicitly by the caller (see the DFTGrid
@@ -4735,6 +4751,7 @@ void DFTGrid::buildGridFromOptions(std::map<std::string, int> int_opts_map,
     timer_off("build grid");
     if (is_cuest) return;
     timer_on("post-process grid");
+    auto extents = std::make_shared<BasisExtents>(primary_, epsilon);
     postProcess(extents, max_points, min_points, max_radius);
     timer_off("post-process grid");
 }
@@ -4779,8 +4796,9 @@ MolecularGrid::MolecularGrid(std::shared_ptr<Molecule> molecule)
     : debug_(0), molecule_(molecule), npoints_(0), max_points_(0), max_functions_(0) {}
 MolecularGrid::~MolecularGrid() {
 #ifdef USING_cuEST
+    cuest_common::ScopedCudaDevice device(cuest_device_, std::nothrow);
     if (cuest_molecular_grid_) {
-        CHECK_CUEST(cuestMolecularGridDestroy(cuest_molecular_grid_));
+        cuestMolecularGridDestroy(cuest_molecular_grid_);
         cuest_molecular_grid_ = nullptr;
     }
     if (cuest_molecular_grid_ws_ptr_) {

@@ -96,6 +96,17 @@ class MolecularGrid {
 
     // ==> Clean Grid Specification <== //
 #if USING_cuEST
+    int cuest_device_ = -1;
+    int cuest_slot_ = 0;
+    int cuest_shards_ = 1;
+    /// Radial shells of each atom and the geometry, from which cuest_grid() builds the device grid.
+    struct CuestAtomShells {
+        std::vector<double> r, w;
+        std::vector<uint64_t> nangular;
+    };
+    std::vector<CuestAtomShells> cuest_atoms_;
+    std::vector<double> cuest_geometry_;
+    void create_cuest_grid();
     cuestMolecularGrid_t cuest_molecular_grid_ = nullptr;
     cuestWorkspace_t *cuest_molecular_grid_ws_ptr_ = nullptr;
     /// Nominal quadrature size of a GPU-resident grid, summed over atoms and radial
@@ -178,9 +189,13 @@ class MolecularGrid {
     const std::vector<std::vector<std::shared_ptr<SphericalGrid>>>& spherical_grids() const { return spherical_grids_; }
 
 #if USING_cuEST
-    cuestMolecularGrid_t cuest_grid() const { return cuest_molecular_grid_; }
+    /// The device grid, built on first use. Different grids may be built at the same time, each from one thread.
+    cuestMolecularGrid_t cuest_grid() {
+        if (!cuest_molecular_grid_ && is_cuest_grid()) create_cuest_grid();
+        return cuest_molecular_grid_;
+    }
     /// Is this grid GPU-resident (built for cuEST) rather than host-resident?
-    bool is_cuest_grid() const { return cuest_molecular_grid_ != nullptr; }
+    bool is_cuest_grid() const { return !cuest_atoms_.empty(); }
     /// Nominal, pre-screening quadrature size of a GPU-resident grid; see cuest_npoints_.
     long int cuest_npoints() const { return cuest_npoints_; }
 #endif
@@ -259,7 +274,7 @@ class DFTGrid : public MolecularGrid {
     /// DLPNO, THC, ZORA, ...) integrates on the host and needs a fully post-processed host grid,
     /// even in a run where the SCF itself is cuEST-accelerated.
     DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options& options,
-            bool use_cuest = false);
+            bool use_cuest = false, int slot = 0, int shards = 1);
     DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary,
             std::map<std::string, int> int_opts_map, std::map<std::string, std::string> str_opts_map, Options& options,
             bool use_cuest = false);

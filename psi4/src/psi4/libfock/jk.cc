@@ -342,6 +342,10 @@ size_t JK::memory_overhead() const {
     return mem;
 }
 void JK::compute_D() {
+    allocate_D();
+    form_D();
+}
+void JK::allocate_D() {
     /// Make sure the memory is there
     bool same = true;
     if (C_left_.size() != D_.size()) {
@@ -363,6 +367,8 @@ void JK::compute_D() {
         }
     }
 
+}
+void JK::form_D() {
     // Form the density, differs from dou
     for (size_t N = 0; N < D_.size(); ++N) {
         int symm = D_[N]->symmetry();
@@ -624,6 +630,13 @@ void JK::AO2USO() {
 }
 void JK::initialize() { preiterations(); }
 
+void JK::run_host_task() {
+    if (!host_task_) return;
+    const auto task = std::move(host_task_);
+    host_task_ = nullptr;
+    task();
+}
+
 void JK::compute() {
     // Is this density symmetric?
     if (C_left_.size() && !C_right_.size()) {
@@ -682,6 +695,7 @@ void JK::compute() {
     timer_on("JK: JK");
     compute_JK();
     timer_off("JK: JK");
+    run_host_task();
 
     if (C1()) {
         timer_on("JK: AO2USO");

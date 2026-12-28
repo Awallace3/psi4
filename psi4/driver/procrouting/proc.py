@@ -2114,11 +2114,11 @@ def scf_helper(name, post_scf=True, **kwargs):
     # Write checkpoint file (orbitals and basis); Can be disabled, e.g., for findif displacements
     if write_checkpoint_file and isinstance(_chkfile, str):
         filename = kwargs['write_orbitals']
-        scf_wfn.to_file(filename)
+        scf_wfn.to_file(filename, copy=False)
         # core.set_local_option("SCF", "ORBITALS_WRITE", filename)
     elif write_checkpoint_file:
         filename = scf_wfn.get_scratch_filename(180)
-        scf_wfn.to_file(filename)
+        scf_wfn.to_file(filename, copy=False)
         extras.register_numpy_file(filename) # retain with -m (messy) option
 
     _t_driver4 = time.perf_counter()

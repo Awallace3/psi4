@@ -171,8 +171,28 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 #endif
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
+    /*- Maximum number of cuEST GPU devices. Zero uses all visible GPUs with compute capability 8.0 or higher. -*/
+    options.add_int("CUEST_NUM_GPUS", 0);
+    /*- How cuEST divides density-fitted J and K among multiple GPUs. ``OCCUPIED`` gives each GPU all screened
+    integrals and a share of the occupied orbitals. ``AUXILIARY`` pools the memory: each GPU stores the screened
+    integrals for its share of the auxiliary functions. ``AUTO`` selects ``AUXILIARY`` when one GPU cannot hold all
+    integrals. -*/
+    options.add_str("CUEST_DF_PARTITION", "AUTO", "AUTO AUXILIARY OCCUPIED");
+    /*- How cuEST inverts the density-fitting metric. ``POWER`` forms the symmetric inverse square root.
+    ``QR`` uses the QR-based inverse, which sets up faster and shifts energies slightly. !expert -*/
+    options.add_str("CUEST_DF_FIT", "POWER", "POWER QR");
+    /*- Target size in MiB of the temporary tiles that build and contract the pooled integrals of the ``AUXILIARY``
+    partition. Zero chooses automatically. The stored integrals and cuEST scratch are extra. !expert -*/
+    options.add_int("CUEST_DF_BLOCK_MB", 0);
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries) -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
+    /*- Keep SCF DIIS history and projected error/Gram/extrapolation work on
+    the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
+    optimization, with DIIS_MAX_VECS between 1 and 128. !expert -*/
+    options.add_bool("CUEST_DIIS", false);
+    /*- Maximum explicit device-array storage for cuEST DIIS history and workspaces,
+    in decimal MB. !expert -*/
+    options.add_int("CUEST_DIIS_MAX_MEMORY_MB", 32000);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_SLICES", 5);
     /*- Tune # of Ozaki Moduli in emulated DF K computations (requires CUDA and cuEST libraries) -*/

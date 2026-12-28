@@ -63,9 +63,30 @@
 #include <regex>
 #include <tuple>
 #include <memory>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // In molecule.cc
 namespace psi {
+
+namespace {
+/// Calls work(first, count) for consecutive pieces of a long array, on all threads. Short arrays stay serial.
+template <typename Work>
+void for_chunks(size_t size, Work work) {
+    constexpr size_t CHUNK = 65536;
+    bool parallel = size > 4 * CHUNK;
+#ifdef _OPENMP
+    parallel = parallel && !omp_in_parallel();
+#endif
+    if (!parallel) {
+        work(0, size);
+        return;
+    }
+#pragma omp parallel for schedule(static)
+    for (size_t first = 0; first < size; first += CHUNK) work(first, std::min(CHUNK, size - first));
+}
+}  // namespace
 extern int str_to_int(const std::string &s);
 
 extern double str_to_double(const std::string &s);
@@ -335,12 +356,14 @@ void Matrix::copy(const Matrix *cp) {
         alloc();
     }
 
-// When here we are the same size
-#pragma omp parallel for
+    // When here we are the same size
+    if (this == cp) return;
     for (int h = 0; h < nirrep_; ++h) {
-        if (rowspi_[h] != 0 && colspi_[h ^ symmetry_] != 0)
-            memmove(&(matrix_[h][0][0]), &(cp->matrix_[h][0][0]),
-                    rowspi_[h] * (size_t)colspi_[h ^ symmetry_] * sizeof(double));
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        double *out = matrix_[h][0];
+        const double *in = cp->matrix_[h][0];
+        for_chunks(size, [=](size_t first, size_t count) { std::copy_n(in + first, count, out + first); });
     }
 }
 
@@ -1031,14 +1054,11 @@ void Matrix::identity() {
 }
 
 void Matrix::zero() {
-    size_t size;
-
     for (int h = 0; h < nirrep_; ++h) {
-        size = rowspi_[h] * ((size_t)colspi_[h ^ symmetry_]) * sizeof(double);
-
-        if (size) {
-            memset(&(matrix_[h][0][0]), 0, size);
-        }
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        double *out = matrix_[h][0];
+        for_chunks(size, [=](size_t first, size_t count) { std::fill_n(out + first, count, 0.0); });
     }
 }
 
@@ -1728,6 +1748,36 @@ double Matrix::vector_dot(const Matrix *const rhs) {
 }
 
 double Matrix::vector_dot(const SharedMatrix &rhs) { return vector_dot(rhs.get()); }
+
+std::vector<double> Matrix::vector_dots(const std::vector<SharedMatrix> &rhs) const {
+    // Partial sums are added in a fixed order, so the result does not depend on the thread schedule.
+    constexpr size_t CHUNK = 4096;
+    std::vector<double> sums(rhs.size(), 0.0);
+    for (const auto &other : rhs)
+        if (other->rowspi() != rowspi_ || other->colspi() != colspi_ || other->symmetry() != symmetry_)
+            throw PSIEXCEPTION("Matrix::vector_dots: Dimensions do not match!");
+    for (int h = 0; h < nirrep_; ++h) {
+        const size_t size = rowspi_[h] * (size_t)colspi_[h ^ symmetry_];
+        if (!size) continue;
+        const size_t chunks = (size + CHUNK - 1) / CHUNK;
+        std::vector<double> partial(chunks * rhs.size());
+        const double *left = matrix_[h][0];
+#pragma omp parallel for schedule(static) if (chunks > 16)
+        for (size_t c = 0; c < chunks; ++c) {
+            const size_t first = c * CHUNK, last = std::min(size, first + CHUNK);
+            for (size_t m = 0; m < rhs.size(); ++m) {
+                const double *right = rhs[m]->matrix_[h][0];
+                double sum = 0.0;
+#pragma omp simd reduction(+ : sum)
+                for (size_t i = first; i < last; ++i) sum += left[i] * right[i];
+                partial[c * rhs.size() + m] = sum;
+            }
+        }
+        for (size_t c = 0; c < chunks; ++c)
+            for (size_t m = 0; m < rhs.size(); ++m) sums[m] += partial[c * rhs.size() + m];
+    }
+    return sums;
+}
 
 void Matrix::diagonalize(Matrix &eigvectors, Vector &eigvalues, diagonalize_order nMatz /* = ascending*/) {
     if (symmetry_) {
@@ -3548,9 +3598,8 @@ namespace detail {
 /// allocate a block matrix -- analogous to libciomr's block_matrix
 double **matrix(int nrow, int ncol) {
     double **mat = (double **)malloc(sizeof(double *) * nrow);
-    const size_t size = sizeof(double) * nrow * (size_t)ncol;
-    mat[0] = (double *)malloc(size);
-    ::memset((void *)mat[0], 0, size);
+    // Fresh pages from calloc are already zero, so they take neither time nor memory until they are written.
+    mat[0] = (double *)calloc(nrow * (size_t)ncol, sizeof(double));
     for (int r = 1; r < nrow; ++r) mat[r] = mat[r - 1] + ncol;
     return mat;
 }

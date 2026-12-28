@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+#include "cuESTJK.h"
+
+#ifdef USING_cuEST
+#include "cuESTCommon.h"
+#include "cuESTDFBuffers.h"
+#include "cuESTDFKernels.h"
+#include "cuESTDFLayout.h"
+#include "psi4/libmints/matrix.h"
+#include "psi4/libmints/mintshelper.h"
+#include "psi4/liboptions/liboptions.h"
+#include "psi4/libpsi4util/PsiOutStream.h"
+#include "psi4/psi4-dec.h"
+
+#include <algorithm>
+#include <limits>
+#include <chrono>
+#include <cmath>
+
+namespace psi {
+
+using cuest_common::ScopedCudaDevice;
+using cuest_common::WorkspacePtr;
+using cuest_split::seconds_since;
+
+namespace {
+constexpr double GIB = 1073741824.0;
+
+/// Let every device write to the others over NVLink or PCIe. Without peer access
+/// CUDA stages these copies through host memory. Returns false if any pair must.
+bool enable_peer_access(int count) {
+    bool direct = true;
+    for (int slot = 0; slot < count; ++slot) {
+        const int device = cuest_common::device_context(slot).device_id;
+        ScopedCudaDevice guard(device);
+        for (int other = 0; other < count; ++other) {
+            const int peer = cuest_common::device_context(other).device_id;
+            if (peer == device) continue;
+            int supported = 0;
+            CHECK_CUDA(cudaDeviceCanAccessPeer(&supported, device, peer));
+            if (supported) {
+                const auto status = cudaDeviceEnablePeerAccess(peer, 0);
+                supported = status == cudaSuccess || status == cudaErrorPeerAccessAlreadyEnabled;
+                // Staged copies still work, so do not leave the error for a later check.
+                if (status != cudaSuccess) cudaGetLastError();
+            }
+            direct = direct && supported;
+        }
+    }
+    return direct;
+}
+
+/// Waits for a stream, so that a failure does not release buffers that the device still uses
+struct Drain {
+    cudaStream_t stream;
+    ~Drain() { cudaStreamSynchronize(stream); }
+};
+
+/// Shell pairs that cuEST keeps. Its overlap is exactly zero for the pairs that its pair list leaves out.
+cuest_split::ShellMask significant_shell_pairs(std::shared_ptr<BasisSet> basis) {
+    const auto overlap = MintsHelper(basis).ao_overlap();
+    const int nshell = basis->nshell();
+    cuest_split::ShellMask keep(size_t(nshell) * nshell);
+#pragma omp parallel for schedule(dynamic)
+    for (int p = 0; p < nshell; ++p) {
+        const auto& row = basis->shell(p);
+        for (int q = 0; q < nshell; ++q) {
+            const auto& column = basis->shell(q);
+            // Functions on one center can be orthogonal without being screened.
+            bool found = row.ncenter() == column.ncenter();
+            for (int i = 0; i < row.nfunction() && !found; ++i)
+                for (int j = 0; j < column.nfunction() && !found; ++j)
+                    found = overlap->get(row.function_index() + i, column.function_index() + j) != 0.0;
+            keep[size_t(p) * nshell + q] = found;
+        }
+    }
+    for (int p = 0; p < nshell; ++p)
+        for (int q = 0; q < p; ++q) {
+            auto &lower = keep[size_t(p) * nshell + q], &upper = keep[size_t(q) * nshell + p];
+            lower = upper = lower || upper;
+        }
+    return keep;
+}
+}  // namespace
+
+/// Fitted integrals B[Q, mu, nu] of the significant orbital pairs, divided over the devices by Q. The symmetric
+/// inverse square root of the metric is unique, so every device can transform a different part of the orbital pairs
+/// and send the fitted rows to their owners.
+struct cuESTJK::DFBlocks {
+    using DFBuffer = cuest_split::DeviceBuffer;
+    using PinnedMatrix = cuest_split::PinnedBuffer;
+
+    /// The factors of one device. A chunk holds consecutive groups in the order [Q, group, row, column].
+    using Factors = std::vector<DFBuffer>;
+
+    struct DFShard {
+        int first, rows;
+        Factors coulomb, weighted;
+        DFBuffer index, d, j, k, packed_d, packed_j, charges, cl, cr, packed_cl, packed_cr, expanded, wl, wr;
+        PinnedMatrix host_j, host_k;
+        double plan = 0.0, transform = 0.0, distribute = 0.0;
+        int calls = 0;
+    };
+
+    cuest_split::ScreenedLayout layout;
+    std::vector<cuest_split::IntegralTask> tasks;
+    /// Stored elements per Q that precede each chunk, and their total. One round of tasks fills a chunk.
+    std::vector<size_t> chunks;
+    std::vector<DFShard> shards;
+    PinnedMatrix density, left, right;
+    size_t tile_bytes;
+    double exchange_scale;
+
+    size_t factor_bytes() const { return layout.stored * shards.front().rows * sizeof(double); }
+    size_t available(int sharing) const;
+    void upload_index();
+    size_t stored_up_to(int region) const;
+    double estimate(const BasisSet& basis, size_t free, size_t reserve, int naux, int copies) const;
+    bool choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux, int copies,
+                       int least_rounds);
+    void fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, cuest_split::Exchange exchange,
+             double threshold, double condition, bool weighted, size_t tile_limit, int sharing);
+    void transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task, size_t naux,
+                   bool weighted, size_t tile_limit, int sharing);
+    cuest_common::TensorChunks view(const Factors& factors) const;
+    void contract(int slot, int occ, bool symmetric, bool build_j, bool build_k);
+    void finish(double* j, double* k);
+};
+
+std::vector<int> cuESTJK::df_block_sizes() const {
+    std::vector<int> sizes;
+    if (blocks_)
+        for (const auto& s : blocks_->shards) sizes.push_back(s.rows);
+    return sizes;
+}
+
+size_t cuESTJK::df_stored_pairs() const { return blocks_ ? blocks_->layout.stored : 0; }
+
+bool cuESTJK::initialize_df_blocks(int count) {
+    if (!auxiliary_ || auxiliary_->nbf() < 2) return false;
+    const int n = primary_->nbf(), nq = auxiliary_->nbf();
+    const int mb = options_.get_int("CUEST_DF_BLOCK_MB");
+    if (mb < 0) throw PSIEXCEPTION("CUEST_DF_BLOCK_MB must be nonnegative");
+    if (size_t(n) * n > std::numeric_limits<int>::max()) return false;
+    count = std::min(count, nq);
+    // HF carries beta = 1 with omega = 0, where the long-range operator vanishes.
+    const bool range = do_K_ && omega_beta_ != 0.0 && omega_ != 0.0;
+    const auto start = std::chrono::steady_clock::now();
+    auto blocks = std::make_shared<DFBlocks>();
+    blocks->exchange_scale = range ? 1.0 : omega_alpha_;
+    for (int slot = 0, first = 0; slot < count; ++slot) {
+        auto& s = blocks->shards.emplace_back();
+        s.first = first;
+        s.rows = nq / count + (slot < nq % count);
+        first += s.rows;
+    }
+
+    const int sharing = cuest_common::slots_on_device(count);
+    size_t free, total;
+    CHECK_CUDA(cudaMemGetInfo(&free, &total));
+    free = blocks->available(sharing);
+    // Leave room for J, K, the half-transformed integrals, XC and the rest of the wavefunction.
+    const size_t reserve = total / (10 * sharing);
+    const int copies = 1 + int(range && do_J_);
+    if (!blocks->choose_layout(primary_, free, reserve, nq, copies, mb ? 2 : 1)) {
+        outfile->Printf("    cuEST DF factors need %.1f GiB per device, but only %.1f GiB are available.\n",
+                        copies * blocks->factor_bytes() / GIB, (free - std::min(free, reserve)) / GIB);
+        return false;
+    }
+    const double layout_seconds = seconds_since(start);
+
+    const bool direct_copies = enable_peer_access(count);
+    // The dispatch counter reports completed J/K builds, not initialization.
+    const int dispatched = cuest_common::last_parallel_slots;
+    blocks->upload_index();
+    const size_t tile_limit = size_t(mb) << 20;
+    // A zero exchange fraction in a cached plan cannot be undone by the unweighted MO request. Use unit Coulomb
+    // factors and apply the functional fraction only in the K GEMM.
+    if (do_J_ || !range)
+        blocks->fit(primary_, auxiliary_, {1.0, 0.0, 0.0}, pq_threshold_, condition_, false, tile_limit, sharing);
+    if (range)
+        blocks->fit(primary_, auxiliary_, {omega_alpha_, omega_beta_, omega_}, pq_threshold_, condition_, true,
+                    tile_limit, sharing);
+    cuest_common::last_parallel_slots = dispatched;
+    blocks->tile_bytes = mb ? tile_limit : std::clamp<size_t>(blocks->available(sharing) / 4, 256ULL << 20, 4ULL << 30);
+    if (bench_) {
+        for (int slot = 0; slot < count; ++slot) {
+            const auto& s = blocks->shards[slot];
+            outfile->Printf("    cuEST DF setup slot %d plan %.6f s, transform %.6f s (%d calls), distribute %.6f s\n",
+                            slot, s.plan, s.transform, s.calls, s.distribute);
+        }
+        outfile->Printf("    cuEST DF setup copies between devices %s\n", direct_copies ? "direct" : "staged");
+        outfile->Printf("    cuEST DF setup layout %.6f s, %zu integral plans, total %.6f s\n", layout_seconds,
+                        copies * blocks->tasks.size(), seconds_since(start));
+    }
+    if (print_) {
+        outfile->Printf("    cuEST DF factors: %.1f%% of the orbital pairs in %zu groups, %.2f GiB per device\n",
+                        100.0 * blocks->layout.expanded / (double(n) * n), blocks->layout.groups.size(),
+                        copies * blocks->factor_bytes() / GIB);
+        for (int slot = 0; slot < count; ++slot) {
+            const auto& s = blocks->shards[slot];
+            outfile->Printf("    cuEST DF slot %d owns fitted Q [%d, %d) of %d\n", slot, s.first, s.first + s.rows, nq);
+        }
+    }
+    blocks_ = std::move(blocks);
+    return true;
+}
+
+/// Free bytes on the fullest device for each of the slots that share it
+size_t cuESTJK::DFBlocks::available(int sharing) const {
+    size_t least = std::numeric_limits<size_t>::max();
+    for (size_t slot = 0; slot < shards.size(); ++slot) {
+        size_t free, total;
+        ScopedCudaDevice guard(cuest_common::device_context(slot).device_id);
+        CHECK_CUDA(cudaMemGetInfo(&free, &total));
+        least = std::min(least, free / sharing);
+    }
+    return least;
+}
+
+/// Send every device the index lists that the kernels need: the pair of each stored element, the chunk and offset
+/// that supply each element with all columns, and the partners of all groups.
+void cuESTJK::DFBlocks::upload_index() {
+    const auto& groups = layout.groups;
+    const size_t n = layout.nbf, source = layout.stored, offset = source + layout.expanded,
+                 partners = offset + layout.expanded;
+    std::vector<int> index(partners + layout.partners.size(), -1), owner(n), chunk(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g) {
+        for (int r = 0; r < groups[g].rows; ++r) owner[groups[g].first + r] = g;
+        chunk[g] = std::upper_bound(chunks.begin(), chunks.end(), groups[g].stored) - chunks.begin() - 1;
+    }
+#pragma omp parallel for schedule(dynamic)
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        const int* list = &layout.partners[group.partners];
+        for (int c = 0; c < group.columns; ++c) {
+            // A stored element, or its mirror image in the group of the partner
+            const auto& other = groups[owner[list[c]]];
+            const int* others = &layout.partners[other.partners];
+            for (int r = 0; r < group.rows; ++r) {
+                const int row = group.first + r;
+                const size_t at = group.expanded + size_t(r) * group.columns + c;
+                if (c < group.lower) {
+                    const size_t stored = group.stored + size_t(r) * group.lower + c;
+                    const int pair = layout.ao[row] * n + layout.ao[list[c]];
+                    // Pairs within a group are stored in both orders.
+                    index[stored] = list[c] < group.first ? pair : ~pair;
+                    index[source + at] = chunk[g];
+                    index[offset + at] = stored - chunks[chunk[g]];
+                } else {
+                    const int* found = std::lower_bound(others, others + other.lower, row);
+                    if (found == others + other.lower || *found != row) continue;
+                    const size_t stored =
+                        other.stored + size_t(list[c] - other.first) * other.lower + (found - others);
+                    index[source + at] = chunk[owner[list[c]]];
+                    index[offset + at] = stored - chunks[chunk[owner[list[c]]]];
+                }
+            }
+        }
+    }
+    for (size_t c = 0; c < layout.partners.size(); ++c) index[partners + c] = layout.ao[layout.partners[c]];
+    for (size_t slot = 0; slot < shards.size(); ++slot) {
+        const int device = cuest_common::device_context(slot).device_id;
+        ScopedCudaDevice guard(device);
+        CHECK_CUDA(cudaMemcpy(shards[slot].index.reserve((index.size() + 1) / 2, device), index.data(),
+                              index.size() * sizeof(int), cudaMemcpyHostToDevice));
+    }
+}
+
+cuest_common::TensorChunks cuESTJK::DFBlocks::view(const Factors& factors) const {
+    cuest_common::TensorChunks result{};
+    for (size_t c = 0; c < factors.size(); ++c) {
+        result.data[c] = factors[c].data();
+        result.width[c] = chunks[c + 1] - chunks[c];
+    }
+    return result;
+}
+
+/// Seconds that the setup would take on H200s with the current layout and tasks, or infinity if a device would run
+/// out of memory. Every round gives each device one integral plan.
+double cuESTJK::DFBlocks::estimate(const BasisSet& basis, size_t free, size_t reserve, int naux, int copies) const {
+    constexpr double NEVER = std::numeric_limits<double>::infinity();
+    const size_t count = shards.size();
+    const double factors = factor_bytes(), metric = 8.0 * naux * naux;
+    if (copies * factors + reserve > free) return NEVER;
+    const auto held = [&](int region) { return double(stored_up_to(region)) * shards.front().rows * sizeof(double); };
+    double seconds = 0.0;
+    for (size_t t = 0; t < tasks.size(); t += count) {
+        // cuEST holds the metric and each pair once. To build a plan, it also needs either almost as much again for the
+        // pairs or five matrices for the factorization of the metric.
+        double pairs = 0.0;
+        size_t last = 0;
+        for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
+            pairs = std::max(pairs, 8.0 * naux * tasks[i].pairs);
+            last = std::max<size_t>(last, tasks[i].region);
+        }
+        const double before = (copies - 1) * factors + (t ? held(tasks[t - 1].region) : 0.0);
+        const double after = (copies - 1) * factors + held(last);
+        const double build = 0.52 * pairs + metric + std::max(0.5 * pairs, 5.0 * metric);
+        const double use = 0.52 * pairs + metric + 0.25 * reserve;
+        if (std::max(before + build, after + use) > free) return NEVER;
+        seconds += 4.6 * std::pow(naux / 18560.0, 2.65) + 4.5e-6 * naux * pairs / GIB;
+        // The transformation writes and reads a dense matrix of all functions in the plan for every coefficient pair,
+        // and multiplies it by the left vectors. Half of the memory that remains holds the output.
+        double slowest = 0.0;
+        const size_t limit = 0.5 * (free - after - 0.52 * pairs - metric) / sizeof(double) / naux;
+        for (size_t i = t; i < std::min(t + count, tasks.size()); ++i) {
+            const double functions = cuest_split::count_functions(basis, tasks[i]);
+            double dense = 0.0, products = 0.0;
+            for (const auto& pair : cuest_split::make_coefficient_pairs(basis, layout, tasks[i], limit)) {
+                dense += 16.0 * naux * functions * functions;
+                products += 2.0 * naux * functions * (functions * pair.rows + pair.outputs());
+            }
+            slowest = std::max(slowest, dense / 2.5e12 + products / 4.5e13);
+        }
+        seconds += slowest;
+    }
+    return seconds;
+}
+
+/// Stored elements per Q of the regions up to ``region``
+size_t cuESTJK::DFBlocks::stored_up_to(int region) const {
+    size_t end = 0;
+    for (const auto& group : layout.groups)
+        if (group.region <= region) end = group.stored + size_t(group.rows) * group.lower;
+    return end;
+}
+
+/// Find the layout and the integral plans that take the least time. Every plan repeats the factorization of the metric,
+/// but small plans take less memory and transform faster.
+bool cuESTJK::DFBlocks::choose_layout(std::shared_ptr<BasisSet> basis, size_t free, size_t reserve, int naux,
+                                      int copies, int least_rounds) {
+    constexpr int MAX_ROUNDS = 8;
+    static_assert(MAX_ROUNDS <= cuest_common::TensorChunks::MAX);
+    const int count = shards.size();
+    const auto significant = significant_shell_pairs(basis);
+    // Large groups contract faster. Small ones waste less memory.
+    for (const double padding : {0.25, 0.1, 0.03}) {
+        double best = std::numeric_limits<double>::infinity();
+        cuest_split::ScreenedLayout best_layout;
+        std::vector<cuest_split::IntegralTask> best_tasks;
+        const auto attempt = [&](int regions, double taper, bool single) {
+            // Later rounds find less free memory.
+            std::vector<double> fractions(regions);
+            for (int r = 0; r < regions; ++r) fractions[r] = std::pow(taper, r / count);
+            layout = cuest_split::make_screened_layout(
+                *basis, significant, cuest_split::divide_atoms(*basis, fractions), padding);
+            tasks = cuest_split::make_integral_tasks(*basis, significant, layout, single);
+            const double seconds = estimate(*basis, free, reserve, naux, copies);
+            // The estimate cannot tell similar times apart. Fewer plans come first.
+            if (seconds < 0.95 * best) {
+                best = seconds;
+                best_layout = layout;
+                best_tasks = tasks;
+            }
+        };
+        double previous = std::numeric_limits<double>::infinity();
+        for (int rounds = least_rounds; rounds <= MAX_ROUNDS; ++rounds) {
+            // One plan for each region covers its pairs with all earlier regions.
+            attempt(rounds * count, 1.0, false);
+            // Without room for the factors, no choice of plans can help.
+            if (rounds == least_rounds && copies * double(factor_bytes()) + reserve > free) break;
+            if (rounds > 1)
+                for (const double taper : {0.8, 0.6, 0.4}) attempt(rounds * count, taper, false);
+            // In a compact molecule every region is close to all others. Plans for two regions are smaller.
+            int regions = 3;
+            while ((regions + 1) * regions / 2 <= rounds * count) ++regions;
+            if (regions * (regions - 1) / 2 > (rounds - 1) * count) attempt(regions, 1.0, true);
+            // Stop once another round costs more than it saves.
+            if (std::isfinite(best) && best == previous) break;
+            previous = best;
+        }
+        if (std::isfinite(best)) {
+            layout = std::move(best_layout);
+            tasks = std::move(best_tasks);
+            chunks = {0};
+            for (size_t first = 0; first < tasks.size(); first += count) {
+                const size_t end = stored_up_to(tasks[std::min(first + count, tasks.size()) - 1].region);
+                if (end > chunks.back()) chunks.push_back(end);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// cuEST cannot divide an integral plan, but it can build one for some of the shells. Every device works on a
+// different task. A round of tasks finishes some regions, so their factors and the remaining plans share the memory.
+void cuESTJK::DFBlocks::fit(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
+                            cuest_split::Exchange exchange, double threshold, double condition, bool weighted,
+                            size_t tile_limit, int sharing) {
+    const size_t count = shards.size();
+    const auto part = weighted ? &DFShard::weighted : &DFShard::coulomb;
+    for (size_t first = 0; first < tasks.size(); first += count) {
+        const int active = std::min(count, tasks.size() - first);
+        std::vector<std::shared_ptr<cuest_split::DFPlan>> plans(active);
+        cuest_common::parallel_slots(active, [&](int slot) {
+            const auto begin = std::chrono::steady_clock::now();
+            const auto pairs = cuest_split::make_sub_pairs(primary, threshold, slot, tasks[first + slot].shells);
+            plans[slot] = cuest_split::make_df(pairs, auxiliary, exchange, condition);
+            shards[slot].plan += seconds_since(begin);
+        });
+        // Every destination must exist before the first device starts sending.
+        const size_t needed = stored_up_to(tasks[first + active - 1].region);
+        for (size_t c = (shards.front().*part).size(); chunks[c] < needed; ++c)
+            for (size_t slot = 0; slot < count; ++slot) {
+                auto& s = shards[slot];
+                (s.*part).emplace_back().reserve((chunks[c + 1] - chunks[c]) * s.rows,
+                                                 cuest_common::device_context(slot).device_id);
+            }
+        cuest_common::parallel_slots(active, [&](int slot) {
+            transform(slot, *plans[slot], tasks[first + slot], auxiliary->nbf(), weighted, tile_limit, sharing);
+            plans[slot].reset();
+        });
+    }
+}
+
+// Transform tiles for all fitted rows, then send the rows to their owners.
+void cuESTJK::DFBlocks::transform(int slot, const cuest_split::DFPlan& plan, const cuest_split::IntegralTask& task,
+                                  size_t naux, bool weighted, size_t tile_limit, int sharing) {
+    const auto start = std::chrono::steady_clock::now();
+    double distribute = 0.0;
+    const auto& src = cuest_common::device_context(slot);
+    ScopedCudaDevice guard(src.device_id);
+    const auto& primary = *plan.pairs->primary;
+
+    // Functions of the plan. Atoms without a selected shell hold one tight function.
+    size_t n = 0;
+    std::vector<int> position(layout.nbf, -1);
+    {
+        auto next = task.shells.begin();
+        for (int atom = 0; atom < primary.molecule()->natom(); ++atom) {
+            const size_t before = n;
+            for (; next != task.shells.end() && primary.shell(*next).ncenter() == atom; ++next)
+                for (int f = 0; f < primary.shell(*next).nfunction(); ++f)
+                    position[primary.shell(*next).function_index() + f] = n++;
+            if (n == before) ++n;
+        }
+    }
+
+    // Unit vectors as coefficients expose the fitted integrals through cuEST's public MO API.
+    size_t free, total;
+    CHECK_CUDA(cudaMemGetInfo(&free, &total));
+    free /= sharing;
+    const size_t limit = (tile_limit ? std::min(tile_limit, free / 2) : free / 2) / sizeof(double);
+    const auto work = cuest_split::make_coefficient_pairs(primary, layout, task, limit / naux);
+    size_t largest_output = 0, largest_source = 0, largest_vectors = 0;
+    for (const auto& pair : work) {
+        largest_output = std::max(largest_output, pair.outputs());
+        largest_source = std::max(largest_source, pair.source.size());
+        largest_vectors = std::max(largest_vectors, pair.rows + pair.right.size());
+    }
+    DFBuffer coefficients, ones, source, stage, packed;
+    double* const left = coefficients.reserve(largest_vectors * n, src.device_id);
+    double* const out = stage.reserve(largest_output * naux, src.device_id);
+    double* const pack = packed.reserve(largest_source * shards.front().rows, src.device_id);
+
+    cuestDFMOIntegralsComputeParameters_t params{};
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, &params));
+    auto release = [](void* p) { cuestParametersDestroy(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, p); };
+    std::unique_ptr<void, decltype(release)> param_guard(params, release);
+    auto op = weighted ? CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS_OPERATOR_WEIGHTING_FULL
+                       : CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS_OPERATOR_WEIGHTING_NONE;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params,
+        CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS_OPERATOR_WEIGHTING, &op, sizeof(op)));
+    CHECK_CUDA(cudaMemGetInfo(&free, &total));
+    free /= sharing;
+    // A small workspace forces repeated transformations even with a single output batch.
+    cuestWorkspaceDescriptor_t variable{0, std::min<size_t>(free / 4, 8ULL << 30)};
+    WorkspacePtr scratch;
+    const Drain drain{src.stream};
+    for (const auto& pair : work) {
+        std::vector<size_t> nonzero;
+        for (const auto& [row, function] : pair.left) nonzero.push_back(row * n + position[layout.ao[function]]);
+        double* const right = left + pair.rows * n;
+        for (size_t c = 0; c < pair.right.size(); ++c)
+            nonzero.push_back((pair.rows + c) * n + position[layout.ao[pair.right[c]]]);
+        auto* const at = reinterpret_cast<size_t*>(ones.reserve(nonzero.size(), src.device_id));
+        CHECK_CUDA(cudaMemcpy(at, nonzero.data(), nonzero.size() * sizeof(size_t), cudaMemcpyHostToDevice));
+        auto* const from = reinterpret_cast<int*>(source.reserve((pair.source.size() + 1) / 2, src.device_id));
+        CHECK_CUDA(cudaMemcpy(from, pair.source.data(), pair.source.size() * sizeof(int), cudaMemcpyHostToDevice));
+        const uint64_t rows = pair.rows, columns = pair.right.size();
+        CHECK_CUDA(cudaMemsetAsync(left, 0, (rows + columns) * n * sizeof(double), src.stream));
+        cuest_common::set_ones(left, at, nonzero.size(), src.stream);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaStreamSynchronize(src.stream));
+        cuestWorkspaceDescriptor_t desc{};
+        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(src.cuest, plan.plan, params, &variable, &desc, 1, &rows,
+                                                            &columns, left, right, out));
+        if (!scratch || desc.deviceBufferSizeInBytes > scratch->deviceBufferSizeInBytes ||
+            desc.hostBufferSizeInBytes > scratch->hostBufferSizeInBytes) {
+            scratch.reset();
+            scratch = cuest_common::allocateWorkspaceSafe(desc);
+        }
+        CHECK_CUEST(cuestDFMOIntegralsCompute(src.cuest, plan.plan, params, &variable, scratch.get(), 1, &rows,
+                                              &columns, left, right, out));
+        CHECK_CUDA(cudaStreamSynchronize(src.stream));
+        ++shards[slot].calls;
+        const auto transformed = std::chrono::steady_clock::now();
+        const size_t count = pair.source.size(), from_pitch = count * sizeof(double);
+        for (size_t i = 0; i < shards.size(); ++i) {
+            auto& s = shards[i];
+            const int dest = cuest_common::device_context(i).device_id;
+            cuest_common::gather_columns(pack, out + s.first * pair.outputs(), from, count, pair.outputs(), s.rows,
+                                         src.stream);
+            CHECK_CUDA(cudaGetLastError());
+            for (const auto& run : pair.runs) {
+                const size_t c = std::upper_bound(chunks.begin(), chunks.end(), run.stored) - chunks.begin() - 1;
+                const size_t pitch = (chunks[c + 1] - chunks[c]) * sizeof(double), width = run.count * sizeof(double);
+                double* const dst = (weighted ? s.weighted : s.coulomb)[c].data() + (run.stored - chunks[c]);
+                if (dest == src.device_id) {
+                    CHECK_CUDA(cudaMemcpy2DAsync(dst, pitch, pack + run.first, from_pitch, width, s.rows,
+                                                 cudaMemcpyDeviceToDevice, src.stream));
+                } else {
+                    cudaMemcpy3DPeerParms copy{};
+                    copy.srcDevice = src.device_id;
+                    copy.dstDevice = dest;
+                    copy.srcPtr = make_cudaPitchedPtr(pack + run.first, from_pitch, width, s.rows);
+                    copy.dstPtr = make_cudaPitchedPtr(dst, pitch, width, s.rows);
+                    copy.extent = make_cudaExtent(width, s.rows, 1);
+                    CHECK_CUDA(cudaMemcpy3DPeerAsync(&copy, src.stream));
+                }
+            }
+        }
+        CHECK_CUDA(cudaStreamSynchronize(src.stream));
+        distribute += seconds_since(transformed);
+    }
+    shards[slot].distribute += distribute;
+    shards[slot].transform += seconds_since(start) - distribute;
+}
+
+// Every device has its own host thread. A stream holds only some of the many small products, so a single thread would
+// wait for one device before it could supply the next.
+void cuESTJK::DFBlocks::contract(int slot, int occ, bool symmetric, bool build_j, bool build_k) {
+    const auto& ctx = cuest_common::device_context(slot);
+    const int dev = ctx.device_id;
+    ScopedCudaDevice guard(dev);
+    const Drain drain{ctx.stream};
+    auto& s = shards[slot];
+    const int n = layout.nbf, nn = n * n;
+    const double one = 1.0, zero = 0.0;
+    const size_t bytes = sizeof(double) * nn;
+    const int* index = reinterpret_cast<const int*>(s.index.data());
+    auto upload = [&](DFBuffer& buffer, const double* host, size_t elements) {
+        double* dst = buffer.reserve(elements, dev);
+        CHECK_CUDA(cudaMemcpyAsync(dst, host, elements * sizeof(double), cudaMemcpyHostToDevice, ctx.stream));
+        return dst;
+    };
+    if (build_j) {
+        // The orbitals give the density sooner than the host does.
+        double* d = s.d.reserve(nn, dev);
+        if (!symmetric || !build_k) {
+            upload(s.d, density.ptr.get(), nn);
+        } else if (occ) {
+            const double* c = upload(s.cl, left.ptr.get(), size_t(n) * occ);
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, occ, &one, c, occ, c, occ, &zero, d,
+                                     n));
+        } else {
+            CHECK_CUDA(cudaMemsetAsync(d, 0, bytes, ctx.stream));
+        }
+        // View a chunk as a column-major (row column) x Q matrix.
+        double* pd = s.packed_d.reserve(layout.stored, dev);
+        double* pj = s.packed_j.reserve(layout.stored, dev);
+        double* v = s.charges.reserve(s.rows, dev);
+        double* j = s.j.reserve(nn, dev);
+        cuest_common::pack_density(pd, d, index, layout.stored, n, ctx.stream);
+        for (size_t c = 0; c < s.coulomb.size(); ++c) {
+            const int size = chunks[c + 1] - chunks[c];
+            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_T, size, s.rows, &one, s.coulomb[c].data(), size,
+                                     pd + chunks[c], 1, c ? &one : &zero, v, 1));
+        }
+        for (size_t c = 0; c < s.coulomb.size(); ++c) {
+            const int size = chunks[c + 1] - chunks[c];
+            CHECK_CUBLAS(cublasDgemv(ctx.cublas, CUBLAS_OP_N, size, s.rows, &one, s.coulomb[c].data(), size, v, 1,
+                                     &zero, pj + chunks[c], 1));
+        }
+        CHECK_CUDA(cudaMemsetAsync(j, 0, bytes, ctx.stream));
+        cuest_common::unpack_symmetric(j, pj, index, layout.stored, n, ctx.stream);
+        CHECK_CUDA(cudaMemcpyAsync(s.host_j.reserve(nn), j, bytes, cudaMemcpyDeviceToHost, ctx.stream));
+    }
+    if (!build_k) {
+        CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+        return;
+    }
+    double* k = s.k.reserve(nn, dev);
+    if (occ == 0) {
+        CHECK_CUDA(cudaMemsetAsync(k, 0, bytes, ctx.stream));
+    } else {
+        const size_t nc = size_t(n) * occ, partners = layout.partners.size(), expanded = layout.expanded;
+        const int tile = std::clamp<size_t>(tile_bytes / ((nc + expanded) * sizeof(double)), 1,
+                                            std::min(s.rows, std::numeric_limits<int>::max() / occ));
+        // Coefficients of the partners of every group, one group after the other
+        const auto gather = [&](DFBuffer& full, DFBuffer& packed, const double* host) {
+            const double* c = upload(full, host, nc);
+            double* p = packed.reserve(partners * occ, dev);
+            cuest_common::gather_rows(p, c, index + layout.stored + 2 * expanded, partners, occ, ctx.stream);
+            return p;
+        };
+        const double* cl = gather(s.cl, s.packed_cl, left.ptr.get());
+        const double* cr = symmetric ? cl : gather(s.cr, s.packed_cr, right.ptr.get());
+        double* wl = s.wl.reserve(tile * nc, dev);
+        double* wr = symmetric ? wl : s.wr.reserve(tile * nc, dev);
+        double* rows = s.expanded.reserve(tile * expanded, dev);
+        const auto factors = view(s.weighted.empty() ? s.coulomb : s.weighted);
+        for (int q = 0; q < s.rows; q += tile) {
+            const int batch = std::min(tile, s.rows - q), depth = batch * occ;
+            cuest_common::expand_rows(rows, factors, index + layout.stored, index + layout.stored + expanded, expanded,
+                                      q, batch, ctx.stream);
+            // One GEMM per orbital basis function gives W[mu, Q, i], so a single product sums over both Q and i.
+            const auto transform = [&](const double* c, double* w) {
+                for (size_t g = 0; g < layout.groups.size(); ++g) {
+                    const auto& group = layout.groups[g];
+                    CHECK_CUBLAS(cublasDgemmStridedBatched(
+                        ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_N, occ, batch, group.columns, &one,
+                        c + group.partners * occ, occ, 0, rows + group.expanded, expanded, group.columns, &zero,
+                        w + size_t(group.first) * depth, occ, depth, group.rows));
+                }
+            };
+            transform(cl, wl);
+            if (!symmetric) transform(cr, wr);
+            // Only K carries the exchange fraction. Range-separated B already includes it.
+            if (symmetric) {
+                // The column-major upper triangle is the row-major lower triangle.
+                CHECK_CUBLAS(cublasDsyrk(ctx.cublas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T, n, depth, &exchange_scale,
+                                         wl, depth, q ? &one : &zero, k, n));
+            } else {
+                // Transposed for the row-major output
+                CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, depth, &exchange_scale, wr, depth,
+                                         wl, depth, q ? &one : &zero, k, n));
+            }
+        }
+        if (symmetric) cuest_common::mirror_lower(k, n, ctx.stream);
+    }
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaMemcpyAsync(s.host_k.reserve(nn), k, bytes, cudaMemcpyDeviceToHost, ctx.stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+}
+
+void cuESTJK::DFBlocks::finish(double* j, double* k) {
+    const size_t n = layout.nbf;
+#pragma omp parallel for schedule(static)
+    for (size_t row = 0; row < n; ++row) {
+        const auto sum = [&](PinnedMatrix DFShard::*part, size_t column) {
+            double value = 0.0;
+            for (const auto& shard : shards) value += (shard.*part).ptr.get()[row * n + column];
+            return value;
+        };
+        if (j)
+            for (size_t column = 0; column < n; ++column) j[row * n + column] = sum(&DFShard::host_j, column);
+        // K comes in the order of the groups.
+        if (k)
+            for (size_t column = 0; column < n; ++column)
+                k[layout.ao[row] * n + layout.ao[column]] = sum(&DFShard::host_k, column);
+    }
+}
+
+void cuESTJK::compute_df_blocks() {
+    auto& b = *blocks_;
+    const size_t n = b.layout.nbf;
+    // The devices make their own density from the orbitals, so the host can form D while they work.
+    const bool form_host_density = forms_density_later();
+    for (size_t i = 0; i < D_ao_.size(); ++i) {
+        const int occ = C_left_ao_[i]->ncol();
+        if (do_J_ && (!lr_symmetric_ || !do_K_)) std::copy_n(D_ao_[i]->get_pointer(), n * n, b.density.reserve(n * n));
+        if (do_K_ && occ) {
+            std::copy_n(C_left_ao_[i]->get_pointer(), n * occ, b.left.reserve(n * occ));
+            if (!lr_symmetric_) std::copy_n(C_right_ao_[i]->get_pointer(), n * occ, b.right.reserve(n * occ));
+        }
+        cuest_common::parallel_slots(
+            b.shards.size(), [&](int slot) { b.contract(slot, occ, lr_symmetric_, do_J_, do_K_); },
+            [&] {
+                if (i == 0 && form_host_density) form_D();
+                run_host_task();
+            });
+        b.finish(do_J_ ? J_ao_[i]->get_pointer() : nullptr, do_K_ ? K_ao_[i]->get_pointer() : nullptr);
+        cuest_common::last_parallel_slots = b.shards.size();
+    }
+}
+
+}  // namespace psi
+#endif

@@ -3,6 +3,7 @@ list(APPEND sources
   CompositeJK.cc
   cuESTJK.cc
   cuESTSplit.cc
+  cuest_diis.cc
   COSK.cc
   DirectDFJ.cc
   DirectJK.cc
@@ -26,7 +27,14 @@ list(APPEND sources
   soscf.cc
   v.cc
   wrapper.cc
+  cuESTDFBlocks.cc
+  cuESTDFLayout.cc
+  cuESTDFOccupied.cc
   )
+
+if(TARGET cuEST::cuEST)
+    list(APPEND sources cuESTDFKernels.cu)
+endif()
 
 psi4_add_module(lib fock sources)
 if (psi4_ENABLE_PRECOMPILE_HEADERS)

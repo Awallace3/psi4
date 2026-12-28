@@ -76,6 +76,8 @@
 
 #ifdef USING_cuEST
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTDFBuffers.h"
+#include "psi4/libfock/cuESTSplit.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cusolverDn.h>
@@ -392,6 +394,17 @@ void HF::initialize_gtfock_jk() {
 #endif
 }
 
+void HF::add_energy_weighted_density(Matrix& W, const Matrix& C, const Vector& eps, const Dimension& nocc) const {
+    for (int h = 0; h < nirrep_; ++h) {
+        const int nso = C.rowdim(h), nmo = C.coldim(h), occ = nocc[h];
+        if (!nso || !occ) continue;
+        std::vector<double> weighted(size_t(nso) * occ);
+        for (int m = 0; m < nso; ++m)
+            for (int i = 0; i < occ; ++i) weighted[size_t(m) * occ + i] = C.get(h, m, i) * eps.get(h, i);
+        C_DGEMM('N', 'T', nso, nso, occ, 1.0, weighted.data(), occ, C.get_pointer(h), nmo, 1.0, W.get_pointer(h), nso);
+    }
+}
+
 void HF::finalize() {
     // Clean memory off, handle diis closeout, etc
 
@@ -412,6 +425,7 @@ void HF::finalize() {
 
     // Sphalf_.reset();
     X_.reset();
+    cuest_pairs_.reset();
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         for (auto d_X : d_X_) {
@@ -1407,146 +1421,67 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
         cuest_common::ensure_cuest_initialized();
+        const auto& ctx = cuest_common::device_context(0);
+        cuest_common::ScopedCudaDevice device(ctx.device_id);
+        // cuSOLVER loses to LAPACK for small matrices. DSYEV_ascending switches at the same size.
+        constexpr int DEVICE_EIG_MIN = 512;
+        const double one = 1.0, zero = 0.0;
 
-        int max_nsopi = nsopi_.max();
-        int max_nmopi = nmopi_.max();
+        const size_t max_nso = nsopi_.max(), max_nmo = nmopi_.max();
+        cuest_split::DeviceBuffer fock, half, values, work;
+        fock.reserve(max_nso * max_nso, ctx.device_id);
+        half.reserve(max_nso * max_nmo, ctx.device_id);
 
-        double *d_F = nullptr;
-        cudaError_t err = cudaMalloc((void**)&d_F, max_nsopi * max_nsopi * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in diagonalize_F");
-        }
-        double* d_eps = nullptr;
-        err = cudaMalloc((void**)&d_eps, max_nmopi * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in diagonalize_F");
-        }
-        double* d_tmp = nullptr;
-        err = cudaMalloc((void**)&d_tmp, max_nsopi * max_nmopi * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in diagonalize_F");
-        }
-        err = cudaMemset(d_tmp, 0, max_nsopi * max_nmopi * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemset failed in diagonalize_F");
-        }
-
-        auto cu_diag_F_temp = std::make_shared<Matrix>(nirrep_, nmopi_, nmopi_);
-
-        // Form F' = X'FX
+        // Row-major Psi4 matrices are the transposes of what cuBLAS and cuSOLVER see.
         for (int h = 0; h < nirrep_; ++h) {
-            int nso = X_->rowspi()[h];
-            int nmo = X_->colspi()[h];
+            const int nso = X_->rowspi()[h];
+            const int nmo = X_->colspi()[h];
             if (nso == 0 || nmo == 0) continue;
+            const double* x = d_X_[h];
 
-            double* d_X = d_X_[h];
+            // F' = X' F X
+            cuest_common::upload(ctx, fock.data(), Fm->get_pointer(h), size_t(nso) * nso);
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_T, nso, nmo, nso, &one, fock.data(), nso, x,
+                                     nmo, &zero, half.data(), nso));
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_N, CUBLAS_OP_N, nmo, nmo, nso, &one, x, nmo, half.data(),
+                                     nso, &zero, fock.data(), nmo));
 
-            err = cudaMemcpy(d_F, Fm->get_pointer(h), nso * nso * sizeof(double), cudaMemcpyHostToDevice);
-            if (err != cudaSuccess) {
-                throw PSIEXCEPTION("cudaMemcpy failed in diagonalize_F");
+            // C' = eig(F'). cuSOLVER returns the eigenvectors as rows of the row-major matrix.
+            const size_t nn = size_t(nmo) * nmo;
+            auto vectors = CUBLAS_OP_T;
+            if (nmo >= DEVICE_EIG_MIN) {
+                double* eps = values.reserve(max_nmo + 1, ctx.device_id);
+                int* d_info = reinterpret_cast<int*>(eps + max_nmo);
+                int lwork = 0, info = 0;
+                CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR,
+                                                           CUBLAS_FILL_MODE_LOWER, nmo, fock.data(), nmo, eps, &lwork));
+                CHECK_CUSOLVER(cusolverDnDsyevd(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, nmo,
+                                                fock.data(), nmo, eps, work.reserve(lwork, ctx.device_id), lwork,
+                                                d_info));
+                CHECK_CUDA(cudaMemcpyAsync(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream));
+                CHECK_CUDA(cudaMemcpyAsync(epsm->pointer(h), eps, nmo * sizeof(double), cudaMemcpyDeviceToHost,
+                                           ctx.stream));
+                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+                if (info != 0) throw PSIEXCEPTION("cusolverDnDsyevd failed in diagonalize_F");
+            } else {
+                Matrix host_F(nmo, nmo), host_C(nmo, nmo);
+                Vector host_eps(nmo);
+                CHECK_CUDA(cudaMemcpyAsync(host_F.get_pointer(), fock.data(), nn * sizeof(double),
+                                           cudaMemcpyDeviceToHost, ctx.stream));
+                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+                host_F.diagonalize(host_C, host_eps);
+                std::copy_n(host_eps.pointer(), nmo, epsm->pointer(h));
+                CHECK_CUDA(cudaMemcpyAsync(fock.data(), host_C.get_pointer(), nn * sizeof(double),
+                                           cudaMemcpyHostToDevice, ctx.stream));
+                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+                vectors = CUBLAS_OP_N;
             }
 
-            // tmp = X' F (don't forget to switch the order for Fortran storage convention)
-            // tmp = X' F
-            double alpha = 1.0;
-            double beta = 0.0;
-            cublasStatus_t status = cublasDgemm(
-                cublas_handle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_T,
-                nso,
-                nmo,
-                nso,
-                &alpha,
-                d_F,
-                nso,
-                d_X,
-                nmo,
-                &beta,
-                d_tmp,
-                nso);
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                throw PSIEXCEPTION("cublasDgemm failed in diagonalize_F 1" + std::to_string(status));
-            }
-            // F' = tmp X = (X' F) X
-            // overwrite F with F' to feed into the diagonalization
-            status = cublasDgemm(
-                cublas_handle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                nmo,
-                nmo,
-                nso,
-                &alpha,
-                d_X,
-                nmo,
-                d_tmp,
-                nso,
-                &beta,
-                d_F,
-                nmo);
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                throw PSIEXCEPTION("cublasDgemm failed in diagonalize_F 2" + std::to_string(status));
-            }
-
-            err = cudaMemcpy(
-                cu_diag_F_temp->get_pointer(h),
-                d_F,
-                nmo * nmo * sizeof(double),
-                cudaMemcpyDeviceToHost);
-            if (err != cudaSuccess) {
-                throw PSIEXCEPTION("cudaMemcpyDeviceToHost failed in diagonalize_F");
-            }
+            // C = X C'
+            CHECK_CUBLAS(cublasDgemm(ctx.cublas, vectors, CUBLAS_OP_N, nmo, nso, nmo, &one, fock.data(), nmo, x, nmo,
+                                     &zero, half.data(), nmo));
+            cuest_common::download(ctx, Cm->get_pointer(h), half.data(), size_t(nso) * nmo);
         }
-
-        // TODO diagonalize on device to avoid the transfers above and below        
-        // Form C' = eig(F')
-        auto cu_diag_C_temp = std::make_shared<Matrix>(nirrep_, nmopi_, nmopi_);
-
-        cu_diag_F_temp->diagonalize(cu_diag_C_temp, epsm);
-
-        // Form C = XC', using F as temporary device storage
-        for (int h = 0; h < nirrep_; ++h) {
-            int nso = X_->rowspi()[h];
-            int nmo = X_->colspi()[h];
-            if (nso == 0 || nmo == 0) continue;
-
-            double* d_X = d_X_[h];
-
-            err = cudaMemcpy(d_tmp, cu_diag_C_temp->get_pointer(h), nmo * nmo * sizeof(double), cudaMemcpyHostToDevice);
-            if (err != cudaSuccess) {
-                throw PSIEXCEPTION("cudaMemcpy failed in diagonalize_F");
-            }
-
-            double alpha = 1.0;
-            double beta = 0.0;
-            cublasStatus_t status = cublasDgemm(
-                cublas_handle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                nmo,
-                nso,
-                nmo,
-                &alpha,
-                d_tmp,
-                nmo,
-                d_X,
-                nmo,
-                &beta,
-                d_F,
-                nmo);
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                throw PSIEXCEPTION("cublasDgemm failed in diagonalize_F 3" + std::to_string(status));
-            }
-            err = cudaMemcpy(Cm->get_pointer(h), d_F, nso * nmo * sizeof(double), cudaMemcpyDeviceToHost);
-            if (err != cudaSuccess) {
-                throw PSIEXCEPTION("cudaMemcpy failed in diagonalize_F");
-            }
-        }
-
-        cudaFree(d_F);
-        cudaFree(d_eps);
-        cudaFree(d_tmp);
 
         return;
     }
@@ -1561,6 +1496,52 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
 
     // Form C = XC'
     Cm->gemm(false, false, 1.0, X_, diag_C_temp, 0.0);
+}
+
+void HF::prepare_cuest() {
+#ifdef USING_cuEST
+    constexpr int MIN_FUNCTIONS = 512;
+    const auto type = options_.get_str("SCF_TYPE");
+    if (!options_.get_bool("USE_CUEST") || basisset_->nbf() < MIN_FUNCTIONS ||
+        (type.find("DF") == std::string::npos && type.find("GRIDK") == std::string::npos))
+        return;
+    const int count = cuest_common::active_device_count(options_);
+    auto pairs = std::make_shared<std::vector<std::shared_ptr<cuest_split::Pairs>>>(count);
+    cuest_pairs_ = pairs;
+    cuest_common::run_ahead(count, [pairs, basis = basisset_, threshold = options_.get_double("INTS_TOLERANCE")](
+                                       int slot) { (*pairs)[slot] = cuest_split::make_pairs(basis, threshold, slot); });
+#endif
+}
+
+void HF::form_density(const SharedMatrix& C, const Dimension& nocc, SharedMatrix& D) {
+#ifdef USING_cuEST
+    // Moving the matrices takes longer than multiplying them on the host, unless there are many orbitals too.
+    // On an H200 with eight cores the two are equal at about 3e8 multiplications.
+    constexpr double DEVICE_MIN_WORK = 1.0e9;
+    if (options_.get_bool("USE_CUEST") && nirrep_ == 1 &&
+        double(nsopi_[0]) * nsopi_[0] * nocc[0] >= DEVICE_MIN_WORK) {
+        cuest_common::ensure_cuest_initialized();
+        const auto& ctx = cuest_common::device_context(0);
+        const int nso = nsopi_[0], nmo = nmopi_[0];
+        const double one = 1.0, zero = 0.0;
+        cuest_split::DeviceBuffer c, d;
+        c.reserve(size_t(nso) * nmo, ctx.device_id);
+        d.reserve(size_t(nso) * nso, ctx.device_id);
+        cuest_common::upload(ctx, c.data(), C->get_pointer(), size_t(nso) * nmo);
+        // The rows of C are the columns that cuBLAS sees, so the occupied orbitals are its first rows.
+        CHECK_CUBLAS(cublasDgemm(ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, nso, nso, nocc[0], &one, c.data(), nmo, c.data(),
+                                 nmo, &zero, d.data(), nso));
+        cuest_common::download(ctx, D->get_pointer(), d.data(), size_t(nso) * nso);
+        return;
+    }
+#endif
+    D->zero();
+    for (int h = 0; h < nirrep_; ++h) {
+        const int nso = nsopi_[h], nmo = nmopi_[h];
+        if (nso == 0 || nmo == 0) continue;
+        double** Cp = C->pointer(h);
+        C_DGEMM('N', 'T', nso, nso, nocc[h], 1.0, Cp[0], nmo, Cp[0], nmo, 0.0, D->pointer(h)[0], nso);
+    }
 }
 
 void HF::reset_occupation() {
