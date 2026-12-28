@@ -148,6 +148,19 @@ wavefunction afterwards:
     r.diagnostics          # per-node response/localization/PFIT diagnostics
     r.resources            # the cumulative resource ledger
 
+Anisotropic coefficients come from the same refined tensors, without another
+response calculation::
+
+    d = r.anisotropic_dispersion()        # or r.anisotropic_dispersion(other_molecule)
+    d.coefficients[7][a, b, t, u, J]      # C7 of sites a, b; t, u = 00,10,11c,11s,20,...
+    d.missing[8]                          # rank quadruples absent at this site rank
+    d.energies(frames_a, origins_a, frames_b, origins_b)  # undamped, {n: [a, b]}
+
+They multiply Stone's S functions in the local axes of the two sites, the
+definition of CamCASP's ``casimir`` program.  With rank-2 sites C6 and C7 are
+complete, and the isotropic part of C8 is.  The rest of C8 and all higher orders
+lack the terms that need rank 3 or 4.
+
 Refined and unrefined tensors remain distinct under ``refined_tensors`` and
 ``local_tensors``.  The narrative written to the output file is controlled by
 |globals__atomic_property_print| |w---w| 0 silent, 1 each stage with its
