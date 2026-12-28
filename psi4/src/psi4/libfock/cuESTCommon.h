@@ -237,6 +237,8 @@ inline WorkspacePtr allocateWorkspaceSafe(const cuestWorkspaceDescriptor_t& desc
         void* devicePtr = nullptr;
         cudaError_t err = cudaMalloc(&devicePtr, desc.deviceBufferSizeInBytes);
         if (err != cudaSuccess) {
+            // CUDA would report this error again to a later calculation.
+            cudaGetLastError();
             size_t free_bytes = 0, total_bytes = 0;
             std::ostringstream msg;
             msg << label << ": failed to allocate " << desc.deviceBufferSizeInBytes

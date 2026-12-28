@@ -104,6 +104,7 @@ extern brianInt brianRestrictionType;
 #include <cuda_runtime.h>
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libfock/cuESTSplit.h"
+#include "psi4/libfock/cuESTDFBuffers.h"
 extern cuestHandle_t cuest_handle;
 #endif
 
@@ -2073,6 +2074,12 @@ SharedMatrix MintsHelper::potential_grad(SharedMatrix D) {
     // Potential derivs
     int natom = basisset_->molecule()->natom();
     auto V = std::make_shared<Matrix>("Potential Gradient", natom, 3);
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST")) {
+        V->copy(cuest_potential_grad(*D));
+        return V;
+    }
+#endif
 #ifdef USING_BrianQC
     if (brianEnable) {
         int densityCount = (brianRestrictionType == BRIAN_RESTRICTION_TYPE_RHF) ? 1 : 2;
@@ -2157,6 +2164,12 @@ SharedMatrix MintsHelper::potential_grad(SharedMatrix D) {
 SharedMatrix MintsHelper::kinetic_grad(SharedMatrix D) {
     // Kinetic
     SharedMatrix kinetic_mat(new Matrix("Kinetic Gradient", basisset_->molecule()->natom(), 3));
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST")) {
+        kinetic_mat->copy(cuest_kinetic_grad(*D));
+        return kinetic_mat;
+    }
+#endif
 #ifdef USING_BrianQC
     if (brianEnable) {
         int densityCount = (brianRestrictionType == BRIAN_RESTRICTION_TYPE_RHF) ? 1 : 2;
@@ -2185,6 +2198,12 @@ SharedMatrix MintsHelper::kinetic_grad(SharedMatrix D) {
 SharedMatrix MintsHelper::overlap_grad(SharedMatrix D) {
     // Overlap
     SharedMatrix overlap_mat(new Matrix("Overlap Gradient", basisset_->molecule()->natom(), 3));
+#ifdef USING_cuEST
+    if (options_.get_bool("USE_CUEST")) {
+        overlap_mat->copy(cuest_overlap_grad(*D));
+        return overlap_mat;
+    }
+#endif
 #ifdef USING_BrianQC
     if (brianEnable) {
         int densityCount = (brianRestrictionType == BRIAN_RESTRICTION_TYPE_RHF) ? 1 : 2;
@@ -4450,6 +4469,83 @@ const MintsHelper::CuestPlan& MintsHelper::cuest_plan() {
     CHECK_CUEST(cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, params));
     cuest_plan_ = built;
     return *cuest_plan_;
+}
+
+namespace {
+auto cuest_parameters(cuestParametersType_t type) {
+    void* params = nullptr;
+    CHECK_CUEST(cuestParametersCreate(type, &params));
+    auto release = [type](void* p) { cuestParametersDestroy(type, p); };
+    return std::unique_ptr<void, decltype(release)>(params, release);
+}
+
+cuest_split::DeviceBuffer on_device(const cuest_common::DeviceContext& ctx, const double* host, size_t elements) {
+    cuest_split::DeviceBuffer buffer;
+    cuest_common::upload(ctx, buffer.reserve(elements, ctx.device_id), host, elements);
+    return buffer;
+}
+}  // namespace
+
+SharedMatrix MintsHelper::cuest_overlap_grad(const Matrix& D) {
+    const auto plan = cuest_oeint_plan();
+    const auto& ctx = cuest_common::device_context(0);
+    auto out = std::make_shared<Matrix>("Overlap Gradient", basisset_->molecule()->natom(), 3);
+    const auto density = on_device(ctx, D.get_pointer(), D.size());
+    cuest_split::DeviceBuffer gradient;
+    double* const g = gradient.reserve(out->size(), ctx.device_id);
+    const auto params = cuest_parameters(CUEST_OVERLAPDERIVATIVECOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t desc{};
+    CHECK_CUEST(cuestOverlapDerivativeComputeWorkspaceQuery(ctx.cuest, plan, params.get(), &desc, density.data(), g));
+    const auto scratch = cuest_common::allocateWorkspaceSafe(desc);
+    CHECK_CUEST(cuestOverlapDerivativeCompute(ctx.cuest, plan, params.get(), scratch.get(), density.data(), g));
+    cuest_common::download(ctx, out->get_pointer(), g, out->size());
+    return out;
+}
+
+SharedMatrix MintsHelper::cuest_kinetic_grad(const Matrix& D) {
+    const auto plan = cuest_oeint_plan();
+    const auto& ctx = cuest_common::device_context(0);
+    auto out = std::make_shared<Matrix>("Kinetic Gradient", basisset_->molecule()->natom(), 3);
+    const auto density = on_device(ctx, D.get_pointer(), D.size());
+    cuest_split::DeviceBuffer gradient;
+    double* const g = gradient.reserve(out->size(), ctx.device_id);
+    const auto params = cuest_parameters(CUEST_KINETICDERIVATIVECOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t desc{};
+    CHECK_CUEST(cuestKineticDerivativeComputeWorkspaceQuery(ctx.cuest, plan, params.get(), &desc, density.data(), g));
+    const auto scratch = cuest_common::allocateWorkspaceSafe(desc);
+    CHECK_CUEST(cuestKineticDerivativeCompute(ctx.cuest, plan, params.get(), scratch.get(), density.data(), g));
+    cuest_common::download(ctx, out->get_pointer(), g, out->size());
+    return out;
+}
+
+SharedMatrix MintsHelper::cuest_potential_grad(const Matrix& D) {
+    const auto plan = cuest_oeint_plan();
+    const auto& ctx = cuest_common::device_context(0);
+    const auto mol = basisset_->molecule();
+    const int natom = mol->natom();
+    std::vector<double> xyz, q;
+    for (int i = 0; i < natom; ++i) {
+        q.push_back(-mol->Z(i));
+        for (double x : {mol->x(i), mol->y(i), mol->z(i)}) xyz.push_back(x);
+    }
+    const auto density = on_device(ctx, D.get_pointer(), D.size());
+    const auto points = on_device(ctx, xyz.data(), xyz.size()), charges = on_device(ctx, q.data(), q.size());
+    cuest_split::DeviceBuffer gradient;
+    double* const basis = gradient.reserve(6 * natom, ctx.device_id);
+    double* const nuclei = basis + 3 * natom;
+    const auto params = cuest_parameters(CUEST_POTENTIALDERIVATIVECOMPUTE_PARAMETERS);
+    cuestWorkspaceDescriptor_t desc{};
+    CHECK_CUEST(cuestPotentialDerivativeComputeWorkspaceQuery(ctx.cuest, plan, params.get(), &desc, natom, points.data(),
+                                                              charges.data(), density.data(), basis, nuclei));
+    const auto scratch = cuest_common::allocateWorkspaceSafe(desc);
+    // Dividing the charges among the devices made cuEST 0.3 fail. One device needs only milliseconds.
+    CHECK_CUEST(cuestPotentialDerivativeCompute(ctx.cuest, plan, params.get(), scratch.get(), natom, points.data(),
+                                                charges.data(), density.data(), basis, nuclei));
+    std::vector<double> parts(6 * natom);
+    cuest_common::download(ctx, parts.data(), basis, parts.size());
+    auto out = std::make_shared<Matrix>("Potential Gradient", natom, 3);
+    for (int i = 0; i < 3 * natom; ++i) out->get_pointer()[i] = parts[i] + parts[3 * natom + i];
+    return out;
 }
 
 cuestAOPairList_t MintsHelper::cuest_pair_list() { return cuest_plan().pairs->list; }

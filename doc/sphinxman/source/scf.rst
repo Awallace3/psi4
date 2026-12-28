@@ -828,9 +828,16 @@ regions so that plans and stored integrals fit in memory together. Every
 iteration, each device contracts its integrals with the density for J and with
 the occupied orbitals for K, and the host adds up the results. The contractions
 use double precision. Range-separated functionals need a second set of
-integrals. Gradients still require a plan with all integrals on the first device,
-so molecules beyond the memory of one GPU are limited to energies.
+integrals.
 ``CUEST_DF_BLOCK_MB`` limits the temporary tiles. Zero selects automatic sizing.
+
+On several devices, |PSIfour| computes the gradients of the density-fitted J and K
+energies with its own GPU integrals. Each device takes a share of the auxiliary
+functions and of the orbital pairs, so more GPUs also give gradients of larger
+molecules. If memory is short, the gradient frees the integrals of the SCF, and a
+later J or K build computes them again. A single device uses the gradient of cuEST
+where its memory suffices. cuEST also takes over for orbital shells beyond *f* and
+auxiliary shells beyond *h*. ``CUEST_DF_GRADIENT`` selects one of the two.
 
 ``CUEST_DF_FIT`` selects how cuEST factorizes the auxiliary metric. The default
 is ``POWER``. ``QR`` is faster to set up on one or several GPUs. The two differ by

@@ -21,14 +21,11 @@ namespace psi {
 
 using cuest_common::ScopedCudaDevice;
 using cuest_common::WorkspacePtr;
+using cuest_split::Drain;
+using cuest_split::GIB;
 using cuest_split::seconds_since;
 
-namespace {
-constexpr double GIB = 1073741824.0;
-
-/// Let every device write to the others over NVLink or PCIe. Without peer access
-/// CUDA stages these copies through host memory. Returns false if any pair must.
-bool enable_peer_access(int count) {
+bool cuest_split::enable_peer_access(int count) {
     bool direct = true;
     for (int slot = 0; slot < count; ++slot) {
         const int device = cuest_common::device_context(slot).device_id;
@@ -50,12 +47,7 @@ bool enable_peer_access(int count) {
     return direct;
 }
 
-/// Waits for a stream, so that a failure does not release buffers that the device still uses
-struct Drain {
-    cudaStream_t stream;
-    ~Drain() { cudaStreamSynchronize(stream); }
-};
-
+namespace {
 /// Shell pairs that cuEST keeps. Its overlap is exactly zero for the pairs that its pair list leaves out.
 cuest_split::ShellMask significant_shell_pairs(std::shared_ptr<BasisSet> basis) {
     const auto overlap = MintsHelper(basis).ao_overlap();
@@ -169,7 +161,7 @@ bool cuESTJK::initialize_df_blocks(int count) {
     }
     const double layout_seconds = seconds_since(start);
 
-    const bool direct_copies = enable_peer_access(count);
+    const bool direct_copies = cuest_split::enable_peer_access(count);
     // The dispatch counter reports completed J/K builds, not initialization.
     const int dispatched = cuest_common::last_parallel_slots;
     blocks->upload_index();

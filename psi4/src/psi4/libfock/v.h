@@ -101,6 +101,7 @@ class PSI_API VBase {
     };
     using CuestValues = std::map<std::string, double>;
     using CuestMatrices = std::vector<SharedMatrix>;
+    CuestTile cuest_tile(int slot);
     template<class Evaluate> void compute_cuest_tiles(CuestMatrices& ret, Evaluate evaluate);
     /// Create the full-grid plan unless it exists
     void ensure_cuest_xc_plan();
@@ -227,7 +228,9 @@ class RV : public VBase {
     /// Compute the density on each device's grid points, or turn the weighted functional derivatives into matrices.
     void cuest_rks_grid(bool density);
     /// Replace the density on the host by the weighted functional derivatives.
-    void cuest_rks_functional();
+    void cuest_rks_functional(bool keep_energy = false);
+    /// Gradient of the semilocal functional from the points of all devices
+    SharedMatrix cuest_rks_gradient();
     bool functional_pending_ = false;
     void cuest_rks_potential(SharedMatrix& out);
     bool use_cuest_rks_shards() const;
@@ -268,6 +271,8 @@ class RV : public VBase {
 class UV : public VBase {
 #ifdef USING_cuEST
     void compute_cuest_tile(const CuestTile&, CuestMatrices&, CuestValues&);
+    /// Gradient from the points of one device. The first device adds the nonlocal correlation.
+    SharedMatrix cuest_gradient_tile(const CuestTile&);
 #endif
    protected:
    public:

@@ -65,9 +65,12 @@ class PSI_API cuESTJK : public JK {
     std::shared_ptr<DFBlocks> blocks_;
     bool initialize_df_blocks(int count);
     void compute_df_blocks();
+    /// Free the integrals for a gradient that needs the memory. The next build or plan computes them again.
+    void release_integrals();
+    void restore_integrals();
+    bool released_ = false;
     struct DFOccupied;
     std::shared_ptr<DFOccupied> occupied_;
-    /// Split DF work over devices by auxiliary function instead of occupied orbital?
     /// Whether the devices share one set of fitted integrals instead of holding a full plan each
     bool pools_df_integrals() const;
     /// Whether the devices make the density from the orbitals and the host forms D in the meantime
@@ -114,6 +117,11 @@ class PSI_API cuESTJK : public JK {
     bool uses_directj() const { return directj_; }
 
     cuestDFIntPlan_t cuest_df_plan();
+    /// Gradient of tr(D J[D]) / 2 + scale * sum_s sum_ij (i_s j_s|i_s j_s) at fixed orbitals from all devices. The
+    /// exchange operator is that of the functional. Returns nothing where cuEST should differentiate cuest_df_plan
+    /// instead: on a single device, unless the caller asks for it, and for shells or metrics that this does not support.
+    SharedMatrix shared_gradient(const Matrix& density, const std::vector<SharedMatrix>& occupied, double scale,
+                                 bool one_device = false);
     /// Fitted auxiliary rows on each device in the auxiliary partition
     std::vector<int> df_block_sizes() const;
     /// Pairs of orbital functions for which the auxiliary partition stores integrals

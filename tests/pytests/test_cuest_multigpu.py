@@ -17,6 +17,8 @@ symmetry c1
 no_reorient
 no_com
 """
+CHAIN = "\n".join(f"O 0 0 {z}\nH 0 0.78 {z + 0.6}\nH 0.1 -0.78 {z + 0.6}" for z in (0, 3, 6, 9))
+CHAIN += "\nsymmetry c1\nno_reorient\nno_com"
 ROUTES = [("DF", "DF")] + [(j + "+GRIDK", k) for j in ("DFJ", "DIRECTJ") for k in ("GRID_RAW", "GRID_FIT")]
 FUNCTIONALS = ["pbe", "b3lyp", "r2scan", "wb97m-v"]
 
@@ -353,6 +355,55 @@ def test_gradient_occupied(slots, fit):
     select(0, slots)
     psi4.set_options({"cuest_df_fit": fit})
     check("gradient", psi4.gradient("hf", molecule=mol).np, ref)
+
+
+@pytest.mark.parametrize("partition,block_mb", [("occupied", 0), ("auxiliary", 0), ("auxiliary", 1)])
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("method", ["hf", "svwn", "pbe", "b3lyp", "m06-2x", "wb97m-v"])
+def test_gradient_devices(slots, method, unrestricted, partition, block_mb):
+    """All devices together give the gradient of one, also from several rounds of pooled plans."""
+    # One hole on every water: pbe does not converge for a hole that is shared by the chain.
+    mol = psi4.geometry(f"{'4 5' if unrestricted else '0 1'}\n{CHAIN}")
+    psi4.set_options({"reference": "uhf" if unrestricted else "rhf", "guess": "sad"})
+    select(1, 1)
+    ref, wfn = psi4.gradient(method, molecule=mol, return_wfn=True)
+    ref = ref.np.copy()
+    core.clean()
+    select(0, slots)
+    psi4.set_options({"cuest_df_partition": partition, "cuest_df_block_mb": block_mb})
+    got, wfn = psi4.gradient(method, molecule=mol, return_wfn=True)
+    check("gradient", got.np, ref, 1.e-8)
+    if partition == "auxiliary":
+        assert core._cuest_df_partition(wfn.jk()) == "AUXILIARY"
+
+    # The gradient may free the integrals. A later J/K build restores them.
+    jk = wfn.jk()
+    fresh = core.JK.build_JK(wfn.basisset(), wfn.get_basisset("DF_BASIS_SCF"))
+    fresh.set_do_J(True)
+    fresh.set_do_K(True)
+    fresh.initialize()
+    c = wfn.Ca_subset("AO", "OCC")
+    for builder in (jk, fresh):
+        builder.C_clear()
+        builder.C_left_add(c)
+        builder.compute()
+    check("J", jk.J()[0].np, fresh.J()[0].np)
+
+
+@pytest.mark.parametrize("method,basis", [
+    ("hf", "cc-pvtz"), ("b3lyp", "cc-pvdz"), ("svwn", "cc-pvdz"), ("wb97m-v", "cc-pvdz")])
+def test_gradient_codes(slots, method, basis):
+    """Our own integrals give the gradient of cuEST for the same orbitals."""
+    mol = psi4.geometry("1 2\nO 0 0 0\nH 0 .76 .59\nH 0 -.76 .59\nF 2.7 .1 .3\nH 3.5 .2 -.1\nsymmetry c1")
+    psi4.set_options({"basis": basis, "reference": "uhf", "guess": "sad",
+                      "df_basis_scf": basis + "-jkfit"})
+    select(1, 1)
+    _, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+    gradients = {}
+    for code in ("CUEST", "PSI4"):
+        psi4.set_options({"cuest_df_gradient": code})
+        gradients[code] = psi4.gradient(method, ref_wfn=wfn).np.copy()
+    check("gradient", gradients["PSI4"], gradients["CUEST"], 1.e-9)
 
 
 def compare_energy_and_fock(slots, mol, method, route, energy_tol=1.e-11, fock_tol=1.e-10):

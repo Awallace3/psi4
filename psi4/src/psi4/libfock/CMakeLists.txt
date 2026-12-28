@@ -28,12 +28,14 @@ list(APPEND sources
   v.cc
   wrapper.cc
   cuESTDFBlocks.cc
+  cuESTDFGradient.cc
   cuESTDFLayout.cc
   cuESTDFOccupied.cc
+  cuESTIntegrals.cc
   )
 
 if(TARGET cuEST::cuEST)
-    list(APPEND sources cuESTDFKernels.cu)
+    list(APPEND sources cuESTDFKernels.cu cuESTIntegrals.cu)
 endif()
 
 psi4_add_module(lib fock sources)
