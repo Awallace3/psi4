@@ -978,9 +978,18 @@ SharedVector Wavefunction::epsilon_subset_helper(SharedVector epsilon, const Dim
 SharedMatrix Wavefunction::matrix_subset_helper(SharedMatrix M, SharedMatrix C, const std::string &basis,
                                                 const std::string matrix_basename, bool MO_as_overlap) const {
     if (basis == "AO") {
-        auto temp = std::vector<double>(AO2SO_->max_ncol() * AO2SO_->max_nrow());
         std::string m2_name = matrix_basename + " (AO basis)";
         auto M2 = std::make_shared<Matrix>(m2_name, basisset_->nbf(), basisset_->nbf());
+        if (AO2SO_->nirrep() == 1) {
+            // Without symmetry the AO and SO bases are the same.
+            const size_t n = basisset_->nbf();
+            const double *from = M->get_pointer();
+            double *to = M2->get_pointer();
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < n * n; ++i) to[i] = from[i];
+            return M2;
+        }
+        auto temp = std::vector<double>(AO2SO_->max_ncol() * AO2SO_->max_nrow());
         int symm = M->symmetry();
         for (int h = 0; h < AO2SO_->nirrep(); ++h) {
             int nao = AO2SO_->rowspi()[0];
