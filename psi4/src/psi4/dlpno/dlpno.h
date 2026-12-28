@@ -537,6 +537,11 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     virtual void preflight_ccsdt() {}
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)
     double lccsd_t_iterations();
+    double lccsd_t_iterations_none();  // BENCH ONLY
+    double lccsd_t_iterations_color();  // BENCH ONLY
+    double lccsd_t_iterations_defer();  // BENCH ONLY
+    double compute_t_iteration_energy_defer();  // BENCH ONLY
+    double lccsd_t_iterations_ref();  // BENCH ONLY
 
     void print_header();
 
