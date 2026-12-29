@@ -383,17 +383,11 @@ bool BasisSetOrthogonalization::compute_orthog_trans_cuest() {
     double *d_scale = eps + n, *d_norm = eps + 2 * n;
     int* d_info = reinterpret_cast<int*>(eps + 3 * n);
 
-    int lwork = 0, info = 0;
-    CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n,
-                                               u.data(), n, eps, &lwork));
-    CHECK_CUSOLVER(cusolverDnDsyevd(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, u.data(), n, eps,
-                                    work.reserve(lwork, ctx.device_id), lwork, d_info));
-    eigval_ = std::make_shared<Vector>(normalized_overlap_->colspi());
-    CHECK_CUDA(cudaMemcpyAsync(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream));
-    CHECK_CUDA(cudaMemcpyAsync(eigval_->pointer(), eps, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream));
-    CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+    const int info = cuest_split::eigensolve(ctx, n, u.data(), eps, d_info, work);
     work.storage.reset();
-    if (info != 0) throw PSIEXCEPTION("BasisSetOrthogonalization: cusolverDnDsyevd failed for the overlap matrix.");
+    if (info != 0) throw PSIEXCEPTION("BasisSetOrthogonalization: cusolverDnXsyevd failed for the overlap matrix.");
+    eigval_ = std::make_shared<Vector>(normalized_overlap_->colspi());
+    CHECK_CUDA(cudaMemcpy(eigval_->pointer(), eps, n * sizeof(double), cudaMemcpyDeviceToHost));
     analyze_overlap_eig();
 
     if (orthog_method_ == Automatic) choose_method();

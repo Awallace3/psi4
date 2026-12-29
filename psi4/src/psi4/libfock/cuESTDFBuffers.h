@@ -5,7 +5,9 @@
 #include "cuESTCommon.h"
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace psi::cuest_split {
 
@@ -27,6 +29,33 @@ struct DeviceBuffer {
         return data();
     }
 };
+
+/// Eigenvalues `eps` and eigenvectors of the symmetric n x n device matrix `a`, which the eigenvectors replace.
+/// Returns the solver status. The workspace of cusolverDnDsyevd overflows its int at n = 23,170; this interface is
+/// 64-bit.
+inline int eigensolve(const cuest_common::DeviceContext& ctx, int64_t n, double* a, double* eps, int* d_info,
+                      DeviceBuffer& work) {
+    struct Destroy {
+        void operator()(cusolverDnParams* p) const noexcept { cusolverDnDestroyParams(p); }
+    };
+    cusolverDnParams_t handle = nullptr;
+    CHECK_CUSOLVER(cusolverDnCreateParams(&handle));
+    const std::unique_ptr<cusolverDnParams, Destroy> params(handle);
+
+    size_t device_bytes = 0, host_bytes = 0;
+    CHECK_CUSOLVER(cusolverDnXsyevd_bufferSize(ctx.cusolver, params.get(), CUSOLVER_EIG_MODE_VECTOR,
+                                               CUBLAS_FILL_MODE_LOWER, n, CUDA_R_64F, a, n, CUDA_R_64F, eps,
+                                               CUDA_R_64F, &device_bytes, &host_bytes));
+    std::vector<char> host_work(host_bytes);
+    double* device_work = work.reserve((device_bytes + sizeof(double) - 1) / sizeof(double), ctx.device_id);
+    CHECK_CUSOLVER(cusolverDnXsyevd(ctx.cusolver, params.get(), CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n,
+                                    CUDA_R_64F, a, n, CUDA_R_64F, eps, CUDA_R_64F, device_work, device_bytes,
+                                    host_work.data(), host_bytes, d_info));
+    int info = 0;
+    CHECK_CUDA(cudaMemcpyAsync(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
+    return info;
+}
 
 /// Page-locked host allocation that every device can copy to or from.
 struct PinnedBuffer {

@@ -1452,17 +1452,9 @@ void HF::diagonalize_F(const SharedMatrix& Fm, SharedMatrix& Cm, std::shared_ptr
             if (nmo >= DEVICE_EIG_MIN) {
                 double* eps = values.reserve(max_nmo + 1, ctx.device_id);
                 int* d_info = reinterpret_cast<int*>(eps + max_nmo);
-                int lwork = 0, info = 0;
-                CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR,
-                                                           CUBLAS_FILL_MODE_LOWER, nmo, fock.data(), nmo, eps, &lwork));
-                CHECK_CUSOLVER(cusolverDnDsyevd(ctx.cusolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, nmo,
-                                                fock.data(), nmo, eps, work.reserve(lwork, ctx.device_id), lwork,
-                                                d_info));
-                CHECK_CUDA(cudaMemcpyAsync(&info, d_info, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream));
-                CHECK_CUDA(cudaMemcpyAsync(epsm->pointer(h), eps, nmo * sizeof(double), cudaMemcpyDeviceToHost,
-                                           ctx.stream));
-                CHECK_CUDA(cudaStreamSynchronize(ctx.stream));
-                if (info != 0) throw PSIEXCEPTION("cusolverDnDsyevd failed in diagonalize_F");
+                const int info = cuest_split::eigensolve(ctx, nmo, fock.data(), eps, d_info, work);
+                if (info != 0) throw PSIEXCEPTION("cusolverDnXsyevd failed in diagonalize_F");
+                CHECK_CUDA(cudaMemcpy(epsm->pointer(h), eps, nmo * sizeof(double), cudaMemcpyDeviceToHost));
             } else {
                 Matrix host_F(nmo, nmo), host_C(nmo, nmo);
                 Vector host_eps(nmo);
