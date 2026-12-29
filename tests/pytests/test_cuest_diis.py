@@ -25,6 +25,10 @@ def matrices(arrays):
     return [psi4.core.Matrix.from_array(a) for a in arrays]
 
 
+def triangle(n):
+    return n * (n + 1) // 2
+
+
 @pytest.mark.parametrize("location, nbf, nmo", [("gpu", 8, 5), ("host", 104, 96)])
 @pytest.mark.parametrize("nspin", [1, 2])
 @pytest.mark.parametrize("engines", [{"diis"}, {"adiis"}, {"ediis"},
@@ -37,12 +41,17 @@ def test_cuest_diis_history(nspin, engines, location, nbf, nmo):
                 closed_shell=nspin == 1, engines=engines)
     gpu = CuestDIIS(3, "device parity", closed_shell=nspin == 1, engines=engines)
     rng = np.random.default_rng(50023)
+
+    def draw(n, sign):
+        a = rng.normal(size=(n, n))
+        return a + sign * a.T if location == "host" else a  # Host history keeps one triangle.
+
     for step in range(7):  # Full, replacement, and oldest-added wraparound.
-        entry = {"target": matrices([rng.normal(size=(nbf, nbf)) for _ in range(nspin)])}
+        entry = {"target": matrices([draw(nbf, 1) for _ in range(nspin)])}
         if "diis" in engines:
-            entry["error"] = matrices([rng.normal(size=(nmo, nmo)) * (step+1) for _ in range(nspin)])
+            entry["error"] = matrices([draw(nmo, -1) * (step+1) for _ in range(nspin)])
         if engines & {"adiis", "ediis"}:
-            entry["densities"] = matrices([rng.normal(size=(nbf, nbf)) for _ in range(nspin)])
+            entry["densities"] = matrices([draw(nbf, 1) for _ in range(nspin)])
         if "ediis" in engines:
             entry["energy"] = [-1.0 - step * 0.01]
         host.add_entry(entry)
@@ -162,7 +171,7 @@ def test_cuest_diis_memory_and_cleanup():
     assert gpu.backend.capacity() == 10  # Never fewer vectors than requested.
     stats = gpu.backend.stats()
     assert stats["allocated_device_bytes"] <= 1000000
-    assert stats["history_device_bytes"] == 0 and stats["history_host_bytes"] == 6 * 64**2 * 8
+    assert stats["history_device_bytes"] == 0 and stats["history_host_bytes"] == 6 * triangle(64) * 8
     gpu.delete_diis_file()
     stats = gpu.backend.stats()
     assert stats["allocated_device_bytes"] == stats["history_host_bytes"] == 0
@@ -296,9 +305,9 @@ def test_cuest_diis_scf(unrestricted, gridk, initial, location):
     assert stats["device_bytes_retained_after_cleanup"] == stats["allocated_device_bytes"] == 0
     assert stats["peak_allocated_device_bytes"] <= stats["memory_limit_bytes"]
     n = wfn.basisset().nbf()
-    # Host history downloads each error; device history downloads each extrapolated Fock matrix.
-    downloads = stats["entries_added"] if location == "host" else stats["extrapolations"]
-    assert stats["matrix_device_to_host_bytes"] == downloads * n*n*(2 if unrestricted else 1)*8
+    # Host history downloads a triangle of each error; device history downloads each extrapolated Fock matrix.
+    downloaded = (stats["entries_added"] * triangle(n) if location == "host" else stats["extrapolations"] * n*n)
+    assert stats["matrix_device_to_host_bytes"] == downloaded * (2 if unrestricted else 1)*8
     assert (stats["peak_history_host_bytes"] > 0) == (location == "host")
     assert stats["history_host_bytes"] == 0
     assert stats["matrix_host_to_device_bytes"] == (

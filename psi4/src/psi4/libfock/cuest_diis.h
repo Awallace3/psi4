@@ -12,7 +12,8 @@ namespace psi {
 /// GPU history and projected commutators; only small Gram matrices/coefficient
 /// vectors cross the host boundary. SCF still supplies host F/D and consumes F.
 /// If the GPU cannot hold all requested vectors, the whole history stays in
-/// host memory and only the commutators use the GPU.
+/// host memory and only the commutators use the GPU. It then keeps lower
+/// triangles, so F and D must be symmetric and the errors antisymmetric.
 class PSI_API CuestDIIS {
    public:
     CuestDIIS(int max_vectors, int memory_mb, bool errors, bool densities, bool oldest);

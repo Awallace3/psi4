@@ -843,7 +843,9 @@ orbital gradients and extrapolated Fock matrices there. It helps large systems
 on one or several GPUs. It requires C1 symmetry and an RHF, RKS, UHF or UKS
 reference. If ``DIIS_MAX_VECS`` vectors need more than
 ``CUEST_DIIS_MAX_MEMORY_MB`` or the free GPU memory, the whole history stays in
-host memory and the GPU only forms the gradients. If the workspace for those
+host memory and the GPU only forms the gradients. For :math:`N` basis functions,
+that takes about :math:`12 N^2` bytes per vector and spin (:math:`8 N^2` without
+ADIIS or EDIIS). If the workspace for those
 does not fit either, DIIS runs on the CPU. The number of vectors never changes.
 
 For restricted Kohn--Sham calculations without VV10, the devices evaluate

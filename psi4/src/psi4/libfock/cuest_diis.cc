@@ -68,7 +68,10 @@ class DeviceArray {
 };
 /// Doubles handled at once in the host loops, small enough to stay in cache
 constexpr std::size_t host_block = 8192;
-/// One history entry in host memory: all spins of the Fock matrix, density and error
+/// Elements before row `n` of a packed lower triangle, and so the size of one with n rows
+constexpr std::size_t packed(std::size_t n) { return n*(n + 1)/2; }
+/// One history entry in host memory: all spins of the Fock matrix, density and error. F and D are symmetric and the
+/// error is antisymmetric, so only the lower triangles are kept, row by row.
 struct HostEntry {
     std::unique_ptr<double[]> f, d, e;
 };
@@ -148,7 +151,7 @@ struct CuestDIIS::Impl {
     }
     /// Device storage for one SCF shape
     struct Sizes {
-        std::size_t n2, nx, ao, er, fixed_bytes, entry_bytes, metadata_bytes, budget, available;
+        std::size_t n2, nx, ao, er, fixed_bytes, entry_bytes, host_entry_bytes, metadata_bytes, budget, available;
         bool holds(std::size_t vectors) const {
             const auto needed = fixed_bytes + metadata_bytes;
             return available > needed && (available - needed) / entry_bytes >= vectors;
@@ -167,6 +170,8 @@ struct CuestDIIS::Impl {
         // Fixed S/X, F/D/current error, and two reusable AO transform panels.
         z.fixed_bytes = multiply(3*z.n2 + z.nx + 2*z.ao + z.er, sizeof(double));
         z.entry_bytes = multiply(z.ao + (keep_error ? z.er : 0) + (keep_density ? z.ao : 0), sizeof(double));
+        z.host_entry_bytes = multiply(spins*(packed(n)*(keep_density ? 2 : 1) + (keep_error ? packed(r) : 0)),
+                                      sizeof(double));
         z.metadata_bytes = multiply(multiply(requested, 4), sizeof(double));
         z.budget = multiply(static_cast<std::size_t>(memory_mb), 1000000);
         std::size_t free = 0, total = 0;
@@ -225,7 +230,7 @@ struct CuestDIIS::Impl {
         if (on_host)
             outfile->Printf("    cuEST DIIS: %d history vectors do not fit on the GPU, so they stay in host memory "
                             "(up to %.3f GiB); %.3f GiB device workspace (limit %.3f GiB).\n", cap,
-                            z.entry_bytes*cap/bytes_per_gib, bytes/bytes_per_gib, z.budget/bytes_per_gib);
+                            z.host_entry_bytes*cap/bytes_per_gib, bytes/bytes_per_gib, z.budget/bytes_per_gib);
         else
             outfile->Printf("    cuEST DIIS: %d history vectors, %.3f GiB device history/workspace "
                             "(limit %.3f GiB).\n", cap, bytes/bytes_per_gib, z.budget/bytes_per_gib);
@@ -296,47 +301,56 @@ struct CuestDIIS::Impl {
     }
     /// Copy the current entry into host slot `pivot`.
     void store_on_host(const std::vector<SharedMatrix>& focks, const std::vector<SharedMatrix>& densities) {
+        const std::size_t ao = packed(nbf), er = packed(nmo);
         if (static_cast<std::size_t>(pivot) == host.size()) {
             host.emplace_back();
             try {
-                host.back().f.reset(new double[ao_stride]);
-                if (keep_density) host.back().d.reset(new double[ao_stride]);
-                if (keep_error) host.back().e.reset(new double[error_stride]);
+                host.back().f.reset(new double[nspin*ao]);
+                if (keep_density) host.back().d.reset(new double[nspin*ao]);
+                if (keep_error) host.back().e.reset(new double[nspin*er]);
             } catch (const std::bad_alloc&) {
                 throw PSIEXCEPTION("cuEST DIIS: not enough host memory for the history. Lower DIIS_MAX_VECS.");
             }
-            counters["history_host_bytes"] +=
-                (std::size_t(ao_stride)*(keep_density ? 2 : 1) + (keep_error ? error_stride : 0))*sizeof(double);
+            counters["history_host_bytes"] += (ao*(keep_density ? 2 : 1) + (keep_error ? er : 0))*nspin*sizeof(double);
             counters["peak_history_host_bytes"] =
                 std::max(counters["peak_history_host_bytes"], counters["history_host_bytes"]);
         }
         auto& entry = host[pivot];
-        const std::size_t n2 = std::size_t(nbf)*nbf;
-        const auto copy = [&](const std::vector<SharedMatrix>& matrices, double* out) {
+        const auto pack = [&](const std::vector<SharedMatrix>& matrices, double* out) {
             for (int spin = 0; spin < nspin; ++spin) {
                 const double* in = matrices[spin]->pointer()[0];
-#pragma omp parallel for schedule(static)
-                for (std::size_t start = 0; start < n2; start += host_block)
-                    std::copy(in + start, in + std::min(start + host_block, n2), out + spin*n2 + start);
+#pragma omp parallel for schedule(guided)
+                for (int row = nbf - 1; row >= 0; --row)
+                    std::copy_n(in + std::size_t(row)*nbf, row + 1, out + spin*ao + packed(row));
             }
         };
-        copy(focks, entry.f.get());
-        if (keep_density) copy(densities, entry.d.get());
-        if (keep_error) {
-            cuest_common::download(cuest_common::device_context(0), entry.e.get(), ptr(error), error_stride);
-            counters["error_matrix_device_to_host_bytes"] += double(error_stride)*sizeof(double);
-            counters["matrix_device_to_host_bytes"] += double(error_stride)*sizeof(double);
+        pack(focks, entry.f.get());
+        if (keep_density) pack(densities, entry.d.get());
+        if (!keep_error) return;
+        for (int spin = 0; spin < nspin; ++spin) {
+            // cuBLAS sees the lower triangle by rows as the upper one by columns.
+            blas_check(cublasDtrttp(blas, CUBLAS_FILL_MODE_UPPER, nmo, ptr(error) + std::size_t(spin)*nmo*nmo, nmo,
+                                    ptr(work1)));
+            cuest_common::download(cuest_common::device_context(0), entry.e.get() + spin*er, ptr(work1), er);
         }
+        counters["error_matrix_device_to_host_bytes"] += double(nspin*er)*sizeof(double);
+        counters["matrix_device_to_host_bytes"] += double(nspin*er)*sizeof(double);
     }
-    /// Dot products of one new vector with the same part of every stored entry
-    void host_gram_row(std::unique_ptr<double[]> HostEntry::*part, const double* current, std::size_t length,
-                       double* out) const {
+    /// Dot products of one new vector with the same part of every stored entry. Elements off the diagonal count twice.
+    void host_gram_row(std::unique_ptr<double[]> HostEntry::*part, const double* current, int rows, double* out) const {
+        const std::size_t length = nspin*packed(rows);
 #pragma omp parallel for schedule(static) reduction(+ : out[:count])
         for (std::size_t start = 0; start < length; start += host_block) {
             const auto size = std::min(host_block, length - start);
             for (int i = 0; i < count; ++i)
-                out[i] += C_DDOT(size, (host[i].*part).get() + start, 1, current + start, 1);
+                out[i] += 2.*C_DDOT(size, (host[i].*part).get() + start, 1, current + start, 1);
         }
+        for (int i = 0; i < count; ++i)
+            for (int spin = 0; spin < nspin; ++spin)
+                for (int row = 0; row < rows; ++row) {
+                    const auto diagonal = spin*packed(rows) + packed(row) + row;
+                    out[i] -= (host[i].*part)[diagonal]*current[diagonal];
+                }
     }
     std::vector<double> commit_on_host(const std::vector<SharedMatrix>& focks,
                                        const std::vector<SharedMatrix>& densities) {
@@ -345,14 +359,37 @@ struct CuestDIIS::Impl {
         std::vector<double> values(((keep_error ? 1 : 0) + (keep_density ? 2 : 0))*std::size_t(count), 0.);
         double* row = values.data();
         if (keep_error) {
-            host_gram_row(&HostEntry::e, entry.e.get(), error_stride, row);
+            host_gram_row(&HostEntry::e, entry.e.get(), nmo, row);
             row += count;
         }
         if (keep_density) {
-            host_gram_row(&HostEntry::d, entry.f.get(), ao_stride, row);          // Q[:,pivot]
-            host_gram_row(&HostEntry::f, entry.d.get(), ao_stride, row + count);  // Q[pivot,:]
+            host_gram_row(&HostEntry::d, entry.f.get(), nbf, row);          // Q[:,pivot]
+            host_gram_row(&HostEntry::f, entry.d.get(), nbf, row + count);  // Q[pivot,:]
         }
         return values;
+    }
+    /// Form the extrapolated Fock matrices from the packed history.
+    void extrapolate_on_host(const std::vector<double>& coefficients, const std::vector<SharedMatrix>& targets) const {
+        constexpr int tile = 64;
+        for (int spin = 0; spin < nspin; ++spin) {
+            double* const* out = targets[spin]->pointer();
+#pragma omp parallel
+            {
+#pragma omp for schedule(guided)
+                for (int row = nbf - 1; row >= 0; --row) {
+                    const auto start = spin*packed(nbf) + packed(row);
+                    std::fill_n(out[row], row + 1, 0.);
+                    for (int i = 0; i < count; ++i)
+                        C_DAXPY(row + 1, coefficients[i], host[i].f.get() + start, 1, out[row], 1);
+                }
+                // Mirror the lower triangle tile by tile, because one of the two sides strides across rows.
+#pragma omp for schedule(dynamic)
+                for (int low = 0; low < nbf; low += tile)
+                    for (int left = 0; left <= low; left += tile)
+                        for (int row = low; row < std::min(low + tile, nbf); ++row)
+                            for (int col = left; col < std::min(left + tile, row); ++col) out[col][row] = out[row][col];
+            }
+        }
     }
     void commit(const std::vector<SharedMatrix>& focks, const std::vector<SharedMatrix>& densities) {
         if (count < cap) pivot = count++;
@@ -473,17 +510,7 @@ void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::
         throw PSIEXCEPTION("cuEST DIIS: invalid extrapolation shape or coefficients.");
     for (const auto& target : targets) check_matrix(target, p.nbf, p.nbf);
     if (p.host_history) {
-        const std::size_t n2 = std::size_t(p.nbf)*p.nbf;
-        for (int spin = 0; spin < p.nspin; ++spin) {
-            double* out = targets[spin]->pointer()[0];
-#pragma omp parallel for schedule(static)
-            for (std::size_t start = 0; start < n2; start += host_block) {
-                const auto size = std::min(host_block, n2 - start);
-                std::fill_n(out + start, size, 0.);
-                for (int i = 0; i < p.count; ++i)
-                    C_DAXPY(size, coefficients[i], p.host[i].f.get() + spin*n2 + start, 1, out + start, 1);
-            }
-        }
+        p.extrapolate_on_host(coefficients, targets);
         p.counters["extrapolations"] += 1.;
         pending.done = true;
         return;
