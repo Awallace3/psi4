@@ -31,14 +31,18 @@ if [[ $role == worker ]]; then
     ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader | tr -d ' ')
     echo "GPU=$gpu ECC=$ecc pin=$pin job=$SLURM_JOB_ID"
     [[ $gpu == *H200* && $ecc == 0 ]]
-    # Do not accept a manager-side TMPDIR inherited from sbatch --export.
-    base=${SLURM_TMPDIR:-/tmp}
-    [[ -d $base && $base != /storage/* ]] || base=/tmp
-    TMPDIR=$(mktemp -d "$base/j8-$SLURM_JOB_ID.XXXXXXXX")
-    [[ $(stat -f -c %T "$TMPDIR") =~ ^(xfs|ext2/ext3|ext4|tmpfs|btrfs)$ ]]
+    # Phoenix can remove the private /tmp bind mount during Embers grace.
+    source "$driver/pool_scratch.sh"
+    j8_scratch /storage/scratch1/3/awallace43/jacs8-qca-embers
+    [[ $(stat -f -c %T "$TMPDIR") == lustre ]]
+    echo "job=$SLURM_JOB_ID scratch=$TMPDIR" | tee "$FSAPT_LOG_DIR/scratch.log"
+    trap 'exit 74' USR1
+    owner=$BASHPID
+    j8_watch "$owner" </dev/null 2>>"$FSAPT_LOG_DIR/scratch.log" &
+    watcher=$!
     nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total --format=csv,nounits -l 2 > "$FSAPT_LOG_DIR/gpu.csv" &
     sampler=$!
-    trap 'kill "$sampler" 2>/dev/null || :' EXIT
+    trap 'kill "$sampler" "$watcher" 2>/dev/null || :; rmdir -- "$TMPDIR" 2>/dev/null || :' EXIT
     export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 else
     [[ $(hostname -s) == login-phoenix-gnr-2 && -z ${SLURM_JOB_ID:-} ]]
