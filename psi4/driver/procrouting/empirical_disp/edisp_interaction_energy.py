@@ -1,0 +1,240 @@
+#
+# @BEGIN LICENSE
+#
+# Psi4: an open-source quantum chemistry software package
+#
+# Copyright (c) 2007-2025 The Psi4 Developers.
+#
+# The copyrights for code used from other parties are included in
+# the corresponding files.
+#
+# This file is part of Psi4.
+#
+# Psi4 is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Lesser General Public License as published by
+# the Free Software Foundation, version 3.
+#
+# Psi4 is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License along
+# with Psi4; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+#
+# @END LICENSE
+#
+
+import numpy as np
+
+from psi4 import core
+
+from ...p4util.exceptions import ValidationError
+from . import empirical_dispersion
+
+
+def _sapt_dispersion_parameters(disp_label, functional, mode):
+    """Return the QCEngine name and level for a monomer functional and summation rule."""
+    from qcengine.programs.empirical_dispersion_resources import dashcoeff
+
+    functional = functional.lower()
+    if mode == f"g{disp_label.lower()}_supermolecular":
+        # Grimme's functional-specific model, not a SAPT refit.
+        return functional, "d4bjeeqatm" if disp_label == "D4" else "d3bj2b"
+    if mode not in ("intermolecular", "supermolecular"):
+        raise ValidationError(f"Unsupported SAPT {disp_label} summation rule: {mode}")
+
+    suffix = "(i)" if mode == "intermolecular" else "(s)"
+    level = "d4bjeeqtwo" if disp_label == "D4" else "d3mbj2b"
+    if functional == "hf":
+        # The legacy two-body HF record is not a SAPT0-D4 fit. In particular,
+        # do not fall back to the old unsuffixed SAPT0 record for (S).
+        name = "sapt0-d4" + suffix if disp_label == "D4" else "hf"
+    else:
+        name = f"sapt({functional}){suffix}"
+    if name not in dashcoeff[level]["definitions"]:
+        raise ValidationError(f"{name.upper()} requires a QCEngine version with the {name.upper()} two-body fit.")
+    return name, level
+
+
+def _sapt_dft_dispersion_interaction_energy(
+    sapt_dimer: core.Molecule,
+    monomerA: core.Molecule,
+    monomerB: core.Molecule,
+    dimer_wfn: core.Wavefunction,
+    functional_name: str,
+    d_type: str,
+    data: dict[str, object],
+    *,
+    disp_label: str,
+    supermolecular_text: str,
+    gd_supermolecular_text: str,
+) -> dict[str, object]:
+    """Compute SAPT(DFT) empirical dispersion interaction terms.
+
+    Parameters
+    ----------
+    sapt_dimer : core.Molecule
+        Dimer molecule used for the SAPT(DFT) dispersion evaluation.
+    monomerA : core.Molecule
+        Monomer A molecule.
+    monomerB : core.Molecule
+        Monomer B molecule.
+    dimer_wfn : core.Wavefunction
+        Dimer wavefunction object used to store/read pairwise variables.
+    functional_name : str
+        Monomer functional, or HF for SAPT0.
+    d_type : str
+        Dispersion mode selector (e.g., ``supermolecular``).
+    data : dict[str, object]
+        Result dictionary updated in place.
+    disp_label : str
+        Label prefix for output keys (e.g., ``D3`` or ``D4``).
+    supermolecular_text : str
+        Header text for the regular supermolecular branch.
+    gd_supermolecular_text : str
+        Header text for the standard Grimme supermolecular branch.
+
+    Returns
+    -------
+    dict[str, object]
+        Updated ``data`` dictionary containing dispersion terms.
+    """
+
+    if core.has_option_changed("SCF", "DFT_DISPERSION_PARAMETERS"):
+        modified_disp_params = core.get_option("SCF", "DFT_DISPERSION_PARAMETERS")
+    else:
+        modified_disp_params = None
+
+    name, level = _sapt_dispersion_parameters(disp_label, functional_name, d_type)
+    _disp_functor = empirical_dispersion.EmpiricalDispersion(
+        name_hint=name,
+        level_hint=level,
+        param_tweaks=modified_disp_params,
+        save_pairwise_disp=True,
+    )
+    if d_type != "intermolecular":
+        header = supermolecular_text if d_type == "supermolecular" else gd_supermolecular_text
+        core.print_out("         " + header.center(58) + "\n\n")
+        dimer_disp = _disp_functor.compute_energy(sapt_dimer, dimer_wfn)
+        monA_disp = _disp_functor.compute_energy(monomerA)
+        monB_disp = _disp_functor.compute_energy(monomerB)
+        data[f"{disp_label} DIMER"] = dimer_disp
+        data[f"{disp_label} MONOMER A"] = monA_disp
+        data[f"{disp_label} MONOMER B"] = monB_disp
+        data[f"{disp_label} IE"] = dimer_disp - monA_disp - monB_disp
+        data['FSAPT_EMPIRICAL_DISP'] = dimer_wfn.variable("PAIRWISE DISPERSION CORRECTION ANALYSIS")
+    else:
+        monAs = np.array([i for i in range(monomerA.natom()) if monomerA.Z(i) > 0])
+        monBs = np.array([i for i in range(monomerB.natom()) if monomerB.Z(i) > 0])
+        E_disp = 0.0
+        _ = _disp_functor.compute_energy(sapt_dimer, dimer_wfn)
+        pairwise_energies = dimer_wfn.variable("PAIRWISE DISPERSION CORRECTION ANALYSIS").np
+        FSAPT_EMPIRICAL_DISP = np.zeros_like(pairwise_energies)
+        for A in monAs:
+            for B in monBs:
+                # account for A-B and B-A with factor of 2
+                E_disp += 2 * pairwise_energies[A, B]
+                FSAPT_EMPIRICAL_DISP[A, B] = pairwise_energies[A, B]
+                FSAPT_EMPIRICAL_DISP[B, A] = pairwise_energies[A, B]
+        data[f"{disp_label} IE"] = E_disp
+        data['FSAPT_EMPIRICAL_DISP'] = FSAPT_EMPIRICAL_DISP
+    _disp_functor.print_out()
+    return data
+
+
+def sapt_dft_d4_interaction_energy(
+    sapt_dimer: core.Molecule,
+    monomerA: core.Molecule,
+    monomerB: core.Molecule,
+    dimer_wfn: core.Wavefunction,
+    dftd4_functional_name: str,
+    d4_type: str,
+    data: dict[str, object],
+) -> dict[str, object]:
+    """Compute SAPT(DFT) D4 interaction energy contributions.
+
+    Parameters
+    ----------
+    sapt_dimer : core.Molecule
+        Dimer molecule used for the SAPT(DFT) dispersion evaluation.
+    monomerA : core.Molecule
+        Monomer A molecule.
+    monomerB : core.Molecule
+        Monomer B molecule.
+    dimer_wfn : core.Wavefunction
+        Dimer wavefunction object used to store/read pairwise variables.
+    dftd4_functional_name : str
+        Monomer functional, or HF for SAPT0.
+    d4_type : str
+        D4 mode selector (e.g., ``supermolecular``, ``intermolecular``, or ``gd4_supermolecular``).
+    data : dict[str, object]
+        Result dictionary updated in place.
+
+    Returns
+    -------
+    dict[str, object]
+        Updated ``data`` dictionary containing D4 terms.
+    """
+
+    return _sapt_dft_dispersion_interaction_energy(
+        sapt_dimer,
+        monomerA,
+        monomerB,
+        dimer_wfn,
+        dftd4_functional_name,
+        d4_type,
+        data,
+        disp_label="D4",
+        supermolecular_text="Supermolecular D4 Interaction Energy E_IE = E_IJ - E_I - E_J",
+        gd_supermolecular_text="Supermolecular GD4(BJ)+ATM Interaction Energy E_IE = E_IJ - E_I - E_J",
+    )
+
+
+def sapt_dft_d3_interaction_energy(
+    sapt_dimer: core.Molecule,
+    monomerA: core.Molecule,
+    monomerB: core.Molecule,
+    dimer_wfn: core.Wavefunction,
+    dftd3_functional_name: str,
+    d3_type: str,
+    data: dict[str, object],
+) -> dict[str, object]:
+    """Compute SAPT(DFT) D3 interaction energy contributions.
+
+    Parameters
+    ----------
+    sapt_dimer : core.Molecule
+        Dimer molecule used for the SAPT(DFT) dispersion evaluation.
+    monomerA : core.Molecule
+        Monomer A molecule.
+    monomerB : core.Molecule
+        Monomer B molecule.
+    dimer_wfn : core.Wavefunction
+        Dimer wavefunction object used to store/read pairwise variables.
+    dftd3_functional_name : str
+        Monomer functional, or HF for SAPT0.
+    d3_type : str
+        D3 mode selector (e.g., ``supermolecular``, ``intermolecular``, or ``gd3_supermolecular``).
+    data : dict[str, object]
+        Result dictionary updated in place.
+
+    Returns
+    -------
+    dict[str, object]
+        Updated ``data`` dictionary containing D3 terms.
+    """
+
+    return _sapt_dft_dispersion_interaction_energy(
+        sapt_dimer,
+        monomerA,
+        monomerB,
+        dimer_wfn,
+        dftd3_functional_name,
+        d3_type,
+        data,
+        disp_label="D3",
+        supermolecular_text="Supermolecular -D3MBJ Interaction Energy E_IE = E_IJ - E_I - E_J",
+        gd_supermolecular_text="Supermolecular GD3(BJ) Interaction Energy E_IE = E_IJ - E_I - E_J",
+    )
