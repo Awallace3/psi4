@@ -232,9 +232,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- AO collocation screening threshold for all Grid-K modes. !expert -*/
     options.add_double("CUEST_GRIDK_COLLOCATION_THRESHOLD", 1.0e-18);
     /*- Variable device scratch budget for all Grid-K modes, in decimal MB. Must
-    be positive. Smaller values make cuEST tile more and may run slower; they do
-    not change the result. This is not a cap on total device memory: plans, AO
-    matrices and fixed SDK workspace come on top. !expert -*/
+    be positive. When not set, grows by 1 MB per 10 basis functions above 2560
+    functions. Smaller values make cuEST tile more and run slower, or fail for
+    large systems; they do not change the result. This is not a cap on total
+    device memory: plans, AO matrices and fixed SDK workspace come on top.
+    !expert -*/
     options.add_int("CUEST_GRIDK_WORKSPACE_MB", 256);
     /*- Absolute analytic overlap eigenvalue cutoff for the cuEST exchange fit
     (GRID or GRID_FIT). Must be positive. Independent of |scf__s_tolerance|;

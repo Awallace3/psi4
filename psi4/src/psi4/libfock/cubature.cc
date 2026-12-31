@@ -4119,6 +4119,8 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
             // All nuclear centers take part in partitioning on every slot.
             // A zero-weight shell removes only this atom's integration points.
             if (cuest_shards_ > 1) {
+                // Points cost less at the edge of the molecule, so other work on the first slot counts atom by atom.
+                assigned_points[0] += cuest_atom_load_;
                 auto lightest = std::min_element(assigned_points.begin(), assigned_points.end());
                 *lightest += std::accumulate(nangpts.begin(), nangpts.end(), uint64_t{0});
                 if (lightest - assigned_points.begin() != cuest_slot_) {
@@ -4610,11 +4612,12 @@ void BlockOPoints::print(std::string out, int print) {
     }
 }
 DFTGrid::DFTGrid(std::shared_ptr<Molecule> molecule, std::shared_ptr<BasisSet> primary, Options &options,
-                 bool use_cuest, int slot, int shards)
+                 bool use_cuest, int slot, int shards, uint64_t atom_load)
     : MolecularGrid(molecule), primary_(primary), options_(options) {
 #ifdef USING_cuEST
     cuest_slot_ = slot;
     cuest_shards_ = shards;
+    cuest_atom_load_ = atom_load;
 #endif
     std::map<std::string, std::string> str_opts_map;
     std::map<std::string, int> int_opts_map;

@@ -1267,6 +1267,8 @@ class PSI_API MemDFJK : public JK {
 class PSI_API CompositeJK : public JK {
    protected:
     bool cuest_components_ = false;
+    /// Do the devices make this build's densities from the orbitals?
+    bool device_density_ = false;
     bool requested_k_ = true;  // full-range request, distinct from combined K storage
 
     /// The number of threads to be used for integral computation
@@ -1310,6 +1312,8 @@ class PSI_API CompositeJK : public JK {
     bool C1() const override { return true; }
     /// Setup integrals, files, etc
     void preiterations() override;
+    /// Form D, or leave that to compute_JK
+    void compute_D() override;
     /// Compute J/K for current C/D
     void compute_JK() override;
     /// Delete integrals, files, etc

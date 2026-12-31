@@ -4,7 +4,13 @@
 #ifdef USING_cuEST
 #include "SplitJK.h"
 #include <cuest.h>
+#include <cstdint>
+#include <functional>
 #include <limits>
+
+namespace psi {
+class DFTGrid;
+}
 
 namespace psi::cuest_split {
 
@@ -59,17 +65,21 @@ std::shared_ptr<DFPlan> make_df(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet
 size_t df_plan_bytes(std::shared_ptr<Pairs> pairs, std::shared_ptr<BasisSet> auxiliary, Exchange exchange,
                      double condition, bool qr);
 std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
+/// The grid must come from the main thread, because its constructor uses the global timers.
+std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, std::shared_ptr<DFTGrid>, Options&, Exchange, bool fit,
+                                     int print);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
+/// Variable scratch for grid exchange in decimal MB: the option if set, otherwise enough for nbf functions
+int gridk_workspace_mb(Options&, int nbf);
 void configure_math(Options&);
 
-// Execute sequential operators on the same uploaded density and max(J,K) scratch.
 using Matrices = std::vector<SharedMatrix>;
-void build(const Matrices& densities, bool symmetric, Operation* j, Matrices& coulomb, Operation* k, Matrices& exchange,
-           bool bench, int slot = 0);
-
 using Operations = std::vector<std::shared_ptr<Operation>>;
+/// Build J and K. The calling thread runs host_work, if any, while the devices are busy. With orbitals, the devices
+/// make the densities from them, so the host may still be forming its own as host_work.
 void build_distributed(const Matrices& densities, bool symmetric, const Operations& j, Matrices& coulomb,
-                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench);
+                       const Operations& k, Matrices& exchange, const Operations& raw_shards, bool bench,
+                       std::function<void()> host_work = {}, const Matrices& orbitals = {});
 
 class Component final : public SplitJK {
     std::string type_;
@@ -78,7 +88,12 @@ class Component final : public SplitJK {
 
    public:
     Component(std::shared_ptr<BasisSet> primary, Options& options, std::string type, bool fit);
-    void initialize(std::shared_ptr<Pairs>, std::shared_ptr<BasisSet> aux, Exchange, int print, int count);
+    /// Prepare the operators of count devices. With several devices, each plan waits for its first use.
+    /// The first device also spends as much time on other work as exchange takes on atom_load grid points per atom.
+    void initialize(double threshold, std::shared_ptr<BasisSet> aux, Exchange, int print, int count,
+                    uint64_t atom_load = 0);
+    /// Cost of one Coulomb build in grid points of exchange per atom
+    uint64_t coulomb_load() const;
     void finalize() { ops_.clear(); raw_shards_.clear(); }
     const Operations& operations() const { return ops_; }
     const Operations& raw_shards() const { return raw_shards_; }

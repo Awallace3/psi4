@@ -326,7 +326,8 @@ def test_fixed_mo(slots, direct):
 
 
 @pytest.mark.parametrize("unrestricted", [False, True])
-@pytest.mark.parametrize("method,route,mode", [("hf", *r) for r in ROUTES] + [(m, "DF", "DF") for m in FUNCTIONALS])
+@pytest.mark.parametrize("method,route,mode", [("hf", *r) for r in ROUTES] + [(m, "DF", "DF") for m in FUNCTIONALS]
+                         + [(m, "DIRECTJ+GRIDK", k) for m in ("b3lyp", "wb97m-v") for k in ("GRID_RAW", "GRID_FIT")])
 def test_scf(slots, method, route, mode, unrestricted):
     mol = psi4.geometry(("1 2\n" if unrestricted else "") + WATER)
     reference = ("u" if unrestricted else "r") + ("hf" if method == "hf" else "ks")
