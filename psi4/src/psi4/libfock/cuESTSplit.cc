@@ -145,10 +145,13 @@ void configure_math(Options& options) {
     cuest_common::configure_math_mode(options.get_bool("CUEST_MIXED_PRECISION"));
 }
 
-static size_t gridk_workspace_bytes(Options& options) {
+int gridk_workspace_mb(Options& options, int nbf) {
     const auto mb = options.get_int("CUEST_GRIDK_WORKSPACE_MB");
     if (mb <= 0) throw PSIEXCEPTION("CUEST_GRIDK_WORKSPACE_MB must be positive.");
-    return static_cast<size_t>(mb) * size_t(1000000);
+    if (options["CUEST_GRIDK_WORKSPACE_MB"].has_changed()) return mb;
+    // cuEST needs up to about 25 kB per function, and is several times slower with only that much.
+    constexpr int functions_per_mb = 10;
+    return std::max(mb, nbf / functions_per_mb);
 }
 
 struct Direct final : Operation {
@@ -277,16 +280,21 @@ struct Grid final : Operation {
     void compute(bool symmetric, cuestWorkspace_t* scratch, const double* d, double* g) override {
         // Response and SAPT densities are signed and nonsymmetric. Never
         // symmetrize D to reach the cheaper SCF kernel.
-        if (symmetric) {
-            CHECK_CUEST(cuestGridKSymmetricExchangeCompute(pairs->handle, cuest_gridk_plan_,
-                                                           cuest_gridk_exchange_params_, &variable, scratch, 1, d, g));
-        } else {
-            CHECK_CUEST(cuestGridKNonsymmetricExchangeCompute(
-                pairs->handle, cuest_gridk_plan_, cuest_gridk_nonsym_exchange_params_, &variable, scratch, 1, d, g));
-        }
+        const auto status =
+            symmetric ? cuestGridKSymmetricExchangeCompute(pairs->handle, cuest_gridk_plan_,
+                                                           cuest_gridk_exchange_params_, &variable, scratch, 1, d, g)
+                      : cuestGridKNonsymmetricExchangeCompute(pairs->handle, cuest_gridk_plan_,
+                                                              cuest_gridk_nonsym_exchange_params_, &variable, scratch,
+                                                              1, d, g);
+        // The workspace query accepts a budget that is too small. Only this call rejects it, without a reason.
+        if (status == CUEST_STATUS_EXCEPTION)
+            throw PSIEXCEPTION("cuEST grid exchange failed. CUEST_GRIDK_WORKSPACE_MB (" +
+                               std::to_string(variable.deviceBufferSizeInBytes / 1000000) +
+                               ") may be too small for " + std::to_string(pairs->primary->nbf()) + " functions.");
+        CHECK_CUEST(status);
     }
     void initialize(Options& options, Exchange exchange, bool fit, int print) {
-        variable.deviceBufferSizeInBytes = gridk_workspace_bytes(options);
+        variable.deviceBufferSizeInBytes = size_t(1000000) * gridk_workspace_mb(options, pairs->primary->nbf());
         if (!(options.get_double("CUEST_GRIDK_COLLOCATION_THRESHOLD") >= 0))
             throw PSIEXCEPTION("CUEST_GRIDK_COLLOCATION_THRESHOLD must be nonnegative.");
         if (fit) {
@@ -595,7 +603,7 @@ void build_distributed(const Matrices& densities, bool symmetric, const Operatio
 void Component::print_header() const {
     if (type_ == "GRIDK")
         outfile->Printf("    cuEST Grid-K: %s; scratch budget %d MB\n", fit_ ? "overlap fit" : "raw",
-                        options_.get_int("CUEST_GRIDK_WORKSPACE_MB"));
+                        gridk_workspace_mb(options_, primary_->nbf()));
 }
 
 void Component::build_G_component(Matrices& densities, Matrices& result, std::vector<std::shared_ptr<TwoBodyAOInt>>&) {

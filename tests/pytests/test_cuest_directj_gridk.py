@@ -431,6 +431,18 @@ def test_cuest_gridk_fit_cutoff_independent_of_s_tolerance(water):
     assert np.max(np.abs(fitted_k() - default)) > 1.e-6
 
 
+def test_cuest_gridk_names_too_small_workspace(water, make_jk):
+    """cuEST needs scratch for each function and reports only a generic error without it."""
+    mol = psi4.geometry("symmetry c1\n" + "\n".join(
+        f"O 0 0 {z}\nH 0 0.78 {z + 0.6}\nH 0 -0.78 {z + 0.6}" for z in (0.0, 3.2, 6.4, 9.6)))
+    primary = psi4.core.BasisSet.build(mol, "ORBITAL", "def2-qzvpp")
+    aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", "", "JKFIT", "def2-qzvpp")
+    psi4.set_options({"cuest_k_build": "grid_raw", "cuest_gridk_workspace_mb": 1})
+    jk = make_jk(primary, aux)
+    with pytest.raises(RuntimeError, match=r"CUEST_GRIDK_WORKSPACE_MB \(1\) may be too small for 468 functions"):
+        _compute(jk, _pairs(primary.nbf(), True))
+
+
 def test_cuest_gridk_workspace_does_not_change_result(water):
     """The scratch budget only changes tiling inside cuEST, never K."""
     _, primary, aux = water

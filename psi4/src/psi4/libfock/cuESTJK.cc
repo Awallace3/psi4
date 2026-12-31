@@ -317,8 +317,8 @@ void cuESTJK::print_header() const {
         outfile->Printf("    Pseudoinverse cutoff:  %11.1E\n", condition_);
         outfile->Printf("    Threshold PQ:          %11.1E\n", pq_threshold_);
         if (gridk) {
-            outfile->Printf("    Grid-K scratch budget: %8lld MB\n",
-                            static_cast<long long>(options_.get_int("CUEST_GRIDK_WORKSPACE_MB")));
+            outfile->Printf("    Grid-K scratch budget: %8d MB\n",
+                            cuest_split::gridk_workspace_mb(options_, primary_->nbf()));
         }
         outfile->Printf("\n");
     }

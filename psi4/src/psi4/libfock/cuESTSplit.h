@@ -69,6 +69,8 @@ std::shared_ptr<Operation> make_direct(std::shared_ptr<Pairs>, Options&);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, std::shared_ptr<DFTGrid>, Options&, Exchange, bool fit,
                                      int print);
 std::shared_ptr<Operation> make_grid(std::shared_ptr<Pairs>, Options&, Exchange, bool fit, int print, int shards = 1);
+/// Variable scratch for grid exchange in decimal MB: the option if set, otherwise enough for nbf functions
+int gridk_workspace_mb(Options&, int nbf);
 void configure_math(Options&);
 
 using Matrices = std::vector<SharedMatrix>;
