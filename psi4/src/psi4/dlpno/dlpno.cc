@@ -2376,7 +2376,7 @@ void DLPNO::compute_qia_cuest() {
         (plan_persistent + jhalf_bytes) <= (eff_budget / 8)) {
         auto cache = std::make_unique<CuestDfPlanCache>();
         cache->mo_ints = std::move(dfp.local_mo_ints);
-        cache->d_Jhalf = dfp.local_d_Jhalf.release_raw();
+        cache->d_Jhalf = dfp.local_d_Jhalf.release();
         cache->naux = naux;
         cache->pq_tol = dfp.pq_tol;
         cache->condition = dfp.df_cond;
