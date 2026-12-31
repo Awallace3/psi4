@@ -405,10 +405,12 @@ def test_cuest_dlpno_mp2_qchunked_parity_water_and_decane(tmp_path):
 
     _, d_scf = _run_scf(_DECANE, "def2-svp", use_cuest=False, freeze_core=True)
     d_cpu = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=False, freeze_core=True)
-    d_gpu = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=True, df_ints_gpu=True, freeze_core=True)
+    d_gpu = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=True, df_ints_gpu=True,
+                              pno_gpu=False, lmp2_gpu=False, freeze_core=True)
     out_d = tmp_path / "decane_qchunk.out"
     psi4.core.set_output_file(str(out_d), False)
-    d_qc = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=True, df_ints_gpu=True, freeze_core=True,
+    d_qc = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=True, df_ints_gpu=True,
+                             pno_gpu=False, lmp2_gpu=False, freeze_core=True,
                              extra_opts={"dlpno_cuest_df_q_chunk_atoms": 8})
     txt_d = out_d.read_text(errors="replace")
     assert "Q-chunked stored" in txt_d and "chunks=4" in txt_d
@@ -416,18 +418,28 @@ def test_cuest_dlpno_mp2_qchunked_parity_water_and_decane(tmp_path):
         assert compare_values(d_cpu[key], d_qc[key], 1e-9, f"decane q-chunk vs cpu {key}")
         assert compare_values(d_gpu[key], d_qc[key], 1e-11, f"decane q-chunk vs gpu {key}")
 
+    # Regime B auto-speedup: host-sparse integral-direct with >= 2 LMO tiles auto-switches to Q-chunked stored.
+    out_rb = tmp_path / "decane_regime_b.out"
+    psi4.core.set_output_file(str(out_rb), False)
+    d_rb = _run_dlpno_on_ref(d_scf, "def2-svp", use_cuest=True, df_ints_gpu=True,
+                             pno_gpu=False, lmp2_gpu=False, ints_direct=True,
+                             gpu_mem_mb=256, freeze_core=True)
+    txt_rb = out_rb.read_text(errors="replace")
+    assert "Q-chunked stored" in txt_rb
+    for key in ("total", "corr", "os", "ss"):
+        assert compare_values(d_cpu[key], d_rb[key], 1e-9, f"decane regime-b auto q-chunk {key}")
+        assert compare_values(d_gpu[key], d_rb[key], 1e-11, f"decane regime-b vs gpu {key}")
+
 
 @uusing("cuest")
 @uusing("cuda_cc8")
 def test_cuest_dlpno_mp2_high_am_br_and_jqz_direct_fallback(tmp_path):
-    # Verify high-AM primary (G) and RI (H on Br/O, I on Br) bases with both default direct
-    # mode and multi-chunk Q-chunked stored mode (including counterpoise ghost atoms) on
-    # Br/jun-cc-pVTZ (H RI), HBr+@H2O/jun-cc-pVTZ (ghost), H2O/jun-cc-pVQZ (G primary + H RI),
-    # and HBr/jun-cc-pVQZ (G primary + I RI).
+    # High-AM RI shells (H on Br/jTZ and O/jQZ, I (L=6) on Br/jQZ) and counterpoise ghost centers:
+    # verify both unconstrained auto direct=true and forced multi-chunk Q-chunked stored parity.
     hbr = """
     0 1
-    Br 0.000000 0.000000 0.000000
-    H  0.000000 0.000000 1.414000
+    Br  0.000000  0.000000  0.000000
+    H   0.000000  0.000000  1.414000
     units angstrom
     symmetry c1
     no_reorient
@@ -437,16 +449,16 @@ def test_cuest_dlpno_mp2_high_am_br_and_jqz_direct_fallback(tmp_path):
     0 1
     Br  0.000000  0.000000  0.000000
     H   0.000000  0.000000  1.414000
-    @O  0.000000  0.000000  3.400000
-    @H  0.000000 -0.757000  3.987000
-    @H  0.000000  0.757000  3.987000
+    @O  0.000000  0.000000  4.200000
+    @H  0.000000 -0.757000  4.787000
+    @H  0.000000  0.757000  4.787000
     units angstrom
     symmetry c1
     no_reorient
     no_com
     """
 
-    # 1. HBr / jun-cc-pVTZ (Br has H shell in jun-cc-pVTZ-ri): auto direct + forced 2 chunks.
+    # 1. HBr / jun-cc-pVTZ (Br has H (L=5) RI shells): auto direct + forced 2 chunks.
     _, hbr_jtz_scf = _run_scf(hbr, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
     hbr_jtz_cpu = _run_dlpno_on_ref(hbr_jtz_scf, "jun-cc-pvtz", use_cuest=False, freeze_core=True)
     hbr_jtz_auto = _run_dlpno_on_ref(hbr_jtz_scf, "jun-cc-pvtz", use_cuest=True, df_ints_gpu=True,

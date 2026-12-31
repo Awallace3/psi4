@@ -2860,7 +2860,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("DLPNO_CUEST_TRIPLES", true);
         /*- Optional GPU device memory cap in MiB for DLPNO cuEST stages (0 = auto from cudaMemGetInfo) -*/
         options.add_int("DLPNO_GPU_MEMORY_MB", 0);
-        /*- Max active RI atoms per chunk for cuEST Q-chunked stored DF integral fallback (0 = auto on fallback, >0 = force chunked stored mode with at most N active RI atoms per chunk, -1 = disable fallback) !expert -*/
+        /*- Max active RI atoms per chunk for cuEST Q-chunked stored DF integral mode (0 = auto on fallback and multi-tile direct speedup, >0 = force Q-chunked stored with at most N active RI atoms per chunk, -1 = disable Q-chunking) !expert -*/
         options.add_int("DLPNO_CUEST_DF_Q_CHUNK_ATOMS", 0);
 
         /*- SUBSECTION DOI Grid Options -*/

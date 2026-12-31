@@ -1596,6 +1596,8 @@ class DlpnoCublasMathGuard {
 
    public:
     DlpnoCublasMathGuard() {
+        CHECK_CUBLAS(cublasSetStream(cublas_handle, stream_handle));
+        CHECK_CUSOLVER(cusolverDnSetStream(cusolver_handle, stream_handle));
         CHECK_CUBLAS(cublasGetMathMode(cublas_handle, &prev_mode_));
         if (prev_mode_ != CUBLAS_DEFAULT_MATH) {
             CHECK_CUBLAS(cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH));
@@ -1611,252 +1613,259 @@ class DlpnoCublasMathGuard {
     DlpnoCublasMathGuard& operator=(const DlpnoCublasMathGuard&) = delete;
 };
 
-    // Build J^{+1/2} on GPU from host full_metric_ (symmetric naux x naux) within budget.
-    void build_jhalf_on_gpu(
-        const SharedMatrix& full_metric,
-        size_t naux,
-        double condition,
-        size_t plan_persistent,
-        size_t budget,
-        size_t free_bytes,
-        DlpnoCuestDeviceBuf<double>& d_Jhalf,
-        int& n_dropped_eigs,
-        bool print_mem_row = true) {
-        const size_t jhalf_bytes = naux * naux * sizeof(double);
-        d_Jhalf = DlpnoCuestDeviceBuf<double>(naux * naux, "DLPNO J^{+1/2}");
-        n_dropped_eigs = 0;
+struct AcquiredDfPlan {
+    std::unique_ptr<cuESTMOInts> local_mo_ints;
+    DlpnoCuestDeviceBuf<double> local_d_Jhalf;
+    cuESTMOInts* mo_ints = nullptr;
+    double* jhalf_ptr = nullptr;
+    size_t budget = 0;
+    size_t free_bytes = 0;
+    double pq_tol = 0.0;
+    double df_cond = 0.0;
+    double t_plan_s = 0.0;
+    double t_metric_s = 0.0;
+    int n_dropped_eigs = 0;
+    bool reused_cache = false;
+    bool plan_failed = false;
+    std::string fail_reason;
+};
 
-        int lwork = 0;
-        CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
-            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-            static_cast<int>(naux), d_Jhalf.get(), static_cast<int>(naux), d_Jhalf.get(), &lwork));
+size_t compute_df_gpu_budget(const Options& options, size_t* out_free_bytes, const char* stage_label) {
+    const int cap_mb = options.get_int("DLPNO_GPU_MEMORY_MB");
+    if (cap_mb < 0) throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
 
-        const size_t metric_peak =
-            plan_persistent + 3 * jhalf_bytes + 2 * naux * sizeof(double) +
-            static_cast<size_t>(lwork) * sizeof(double) + sizeof(int);
-        if (metric_peak > budget) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (Metric J^1/2): required " << metric_peak
-                << " B exceeds GPU budget " << budget << " B (plan_persistent=" << plan_persistent
-                << " B, naux=" << naux << ", free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!cuest_common::device_memory(&free_bytes, &total_bytes)) {
+        throw PSIEXCEPTION(std::string(stage_label) + ": failed to query GPU memory via cudaMemGetInfo.");
+    }
+    if (out_free_bytes) *out_free_bytes = free_bytes;
+    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
+    const size_t avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
+    const size_t cap_bytes = (cap_mb > 0) ? (static_cast<size_t>(cap_mb) << 20) : 0;
+    return (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+}
+
+AcquiredDfPlan acquire_df_plan(
+    std::unique_ptr<CuestDfPlanCache>& cache_slot,
+    const std::shared_ptr<BasisSet>& primary,
+    const std::shared_ptr<BasisSet>& auxiliary,
+    Options& options,
+    size_t naux,
+    const char* stage_label,
+    bool allow_plan_failure) {
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+
+    const int cap_mb = options.get_int("DLPNO_GPU_MEMORY_MB");
+    if (cap_mb < 0) throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
+
+    AcquiredDfPlan out;
+    size_t total_bytes = 0;
+    if (!cuest_common::device_memory(&out.free_bytes, &total_bytes)) {
+        throw PSIEXCEPTION(std::string(stage_label) + ": failed to query GPU memory via cudaMemGetInfo.");
+    }
+    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
+    size_t avail_free = (out.free_bytes > headroom) ? (out.free_bytes - headroom) : (out.free_bytes / 2);
+    const size_t cap_bytes = (cap_mb > 0) ? (static_cast<size_t>(cap_mb) << 20) : 0;
+    out.budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+    out.pq_tol = std::min(options.get_double("INTS_TOLERANCE"), options.get_double("DLPNO_AO_INTS_TOL"));
+    out.df_cond = options.get_double("DF_FITTING_CONDITION");
+    const size_t jhalf_bytes = naux * naux * sizeof(double);
+
+    if (cache_slot && cache_slot->mo_ints && cache_slot->d_Jhalf &&
+        cache_slot->primary == primary.get() && cache_slot->auxiliary == auxiliary.get() &&
+        cache_slot->naux == naux && cache_slot->pq_tol == out.pq_tol && cache_slot->condition == out.df_cond) {
+        const size_t held = cache_slot->mo_ints->persistent_device_bytes() + jhalf_bytes;
+        const size_t adj_budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free + held) : (avail_free + held);
+        if (held <= adj_budget) {
+            out.reused_cache = true;
+            out.budget = adj_budget;
+            out.mo_ints = cache_slot->mo_ints.get();
+            out.jhalf_ptr = cache_slot->d_Jhalf;
+            out.n_dropped_eigs = cache_slot->n_dropped_eigs;
+            return out;
         }
+    }
 
-        if (print_mem_row) {
-            cuest_common::print_memory_row("Metric J^1/2", jhalf_bytes,
-                                           2 * jhalf_bytes + static_cast<size_t>(lwork) * sizeof(double));
+    if (cache_slot) {
+        cache_slot.reset();
+        if (cuest_common::device_memory(&out.free_bytes, &total_bytes)) {
+            avail_free = (out.free_bytes > headroom) ? (out.free_bytes - headroom) : (out.free_bytes / 2);
+            out.budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
         }
+    }
 
-        DlpnoCuestDeviceBuf<double> d_U(naux * naux, "DLPNO metric eigenvectors");
-        DlpnoCuestDeviceBuf<double> d_W(naux, "DLPNO metric eigenvalues");
-        DlpnoCuestDeviceBuf<double> d_work(static_cast<size_t>(lwork), "DLPNO syevd scratch");
-        DlpnoCuestDeviceBuf<int> d_info(1, "DLPNO syevd info");
+    timer_on("cuEST DF Ints: Plan");
+    auto t_plan0 = clock::now();
+    try {
+        out.local_mo_ints = std::make_unique<cuESTMOInts>(primary, auxiliary, options, out.budget, out.pq_tol);
+    } catch (const PsiException& e) {
+        timer_off("cuEST DF Ints: Plan");
+        if (allow_plan_failure) {
+            out.plan_failed = true;
+            out.fail_reason = e.what();
+            return out;
+        }
+        throw;
+    }
+    out.t_plan_s = secs_since(t_plan0);
+    timer_off("cuEST DF Ints: Plan");
+    out.mo_ints = out.local_mo_ints.get();
+    return out;
+}
 
-        CHECK_CUDA(cudaMemcpyAsync(d_U.get(), full_metric->pointer()[0], jhalf_bytes,
-                                   cudaMemcpyHostToDevice, stream_handle));
-        // Zero cuSOLVER workspace so sytrd4_gpu padding reads remain initcheck-clean.
-        CHECK_CUDA(cudaMemsetAsync(d_W.get(), 0, naux * sizeof(double), stream_handle));
-        CHECK_CUDA(cudaMemsetAsync(d_work.get(), 0, static_cast<size_t>(lwork) * sizeof(double), stream_handle));
-        CHECK_CUDA(cudaMemsetAsync(d_info.get(), 0, sizeof(int), stream_handle));
-        CHECK_CUSOLVER(cusolverDnDsyevd(
-            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-            static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
-            d_W.get(), d_work.get(), lwork, d_info.get()));
+void ensure_df_jhalf(AcquiredDfPlan& dfp, const SharedMatrix& full_metric, size_t naux) {
+    if (dfp.reused_cache && dfp.jhalf_ptr) return;
+    using clock = std::chrono::steady_clock;
+    auto secs_since = [](clock::time_point t0) {
+        return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+    timer_on("cuEST DF Ints: Metric J^1/2");
+    auto t_metric0 = clock::now();
+    dfp.local_d_Jhalf = DlpnoCuestDeviceBuf<double>(naux * naux, "DLPNO J^{+1/2}");
+    dfp.n_dropped_eigs = cuest_moints::compute_metric_power_gpu(
+        full_metric, +0.5, dfp.df_cond, dfp.mo_ints->persistent_device_bytes(), dfp.budget, dfp.free_bytes,
+        dfp.local_d_Jhalf.get(), /*print_mem_row=*/true);
+    dfp.t_metric_s = secs_since(t_metric0);
+    timer_off("cuEST DF Ints: Metric J^1/2");
+    dfp.jhalf_ptr = dfp.local_d_Jhalf.get();
+}
 
-        int h_info = 0;
-        std::vector<double> h_W(naux);
-        CHECK_CUDA(cudaMemcpyAsync(&h_info, d_info.get(), sizeof(int), cudaMemcpyDeviceToHost, stream_handle));
-        CHECK_CUDA(cudaMemcpyAsync(h_W.data(), d_W.get(), naux * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
-        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+struct DfmoTilePlan {
+    size_t tile = 0;
+    size_t slab = 0;
+    size_t chosen_var = 0;
+    size_t queried_temp = 0;
+    size_t min_queried_temp = std::numeric_limits<size_t>::max();
+    size_t extra_elems = 0;
+};
 
-        const char* force_syev_env = std::getenv("PSI4_DLPNO_FORCE_SYEV_FALLBACK");
-        const bool force_syev_fb = (force_syev_env != nullptr && force_syev_env[0] == '1');
-        if (h_info != 0 || force_syev_fb) {
-            outfile->Printf("    DLPNO cuEST DF Ints: cusolverDnDsyevd returned info=%d; falling back to host LAPACK.\n",
-                            h_info);
-            auto U_host = std::make_shared<Matrix>("DLPNO metric eigvecs (host fallback)", naux, naux);
-            auto W_host = std::make_shared<Vector>("DLPNO metric eigvals (host fallback)", naux);
-            full_metric->diagonalize(U_host, W_host, ascending);
-            std::memcpy(h_W.data(), W_host->pointer(), naux * sizeof(double));
-            std::vector<double> h_U_colmaj(naux * naux);
-            double** up = U_host->pointer();
-            for (size_t c = 0; c < naux; ++c) {
-                for (size_t r = 0; r < naux; ++r) {
-                    h_U_colmaj[r + c * naux] = up[r][c];
+template <typename ExtraElemsFn>
+DfmoTilePlan plan_dfmo_tiles(
+    cuESTMOInts& mo_ints,
+    size_t n_left,
+    size_t n_right,
+    size_t per_row_bytes,
+    size_t avail_rem,
+    size_t reserve_bytes,
+    ExtraElemsFn&& extra_elems_fn) {
+    DfmoTilePlan out;
+    if (avail_rem <= reserve_bytes || avail_rem - reserve_bytes < 2 * per_row_bytes) return out;
+
+    const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, n_right));
+    const size_t max_tile_by_dev = std::max<size_t>(1, (avail_rem / per_row_bytes) - 1);
+    const size_t init_tile = std::min({n_left, max_tile_by_int, max_tile_by_dev});
+
+    std::vector<size_t> var_candidates;
+    const size_t raw[] = {
+        std::min<size_t>(2000000000ULL, avail_rem / 2),
+        std::min<size_t>(2000000000ULL, avail_rem / 3),
+        256ULL << 20, 64ULL << 20, 16ULL << 20, 4ULL << 20, 1ULL << 20,
+    };
+    for (size_t v : raw) {
+        if (v > 0 && v <= avail_rem && std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
+            var_candidates.push_back(v);
+        }
+    }
+    if (var_candidates.empty() && avail_rem > 0) var_candidates.push_back(avail_rem);
+
+    for (size_t var_try : var_candidates) {
+        auto fits = [&](size_t cand, size_t& req_temp_out, size_t& slab_out, size_t& extra_out) -> bool {
+            if ((cand + 1) * per_row_bytes + reserve_bytes > avail_rem) return false;
+            cuestWorkspaceDescriptor_t desc{};
+            bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {n_right}, var_try, &desc);
+            size_t req_temp = desc.deviceBufferSizeInBytes;
+            if (ok && n_left % cand != 0) {
+                cuestWorkspaceDescriptor_t last_desc{};
+                ok = mo_ints.try_query_3c_ints_workspace({n_left % cand}, {n_right}, var_try, &last_desc);
+                if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
+            }
+            if (!ok) return false;
+            out.min_queried_temp = std::min(out.min_queried_temp, req_temp);
+            if (req_temp + reserve_bytes >= avail_rem) return false;
+            const size_t post_ws = avail_rem - req_temp - reserve_bytes;
+            const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
+            const size_t s = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_row_bytes)});
+            const size_t extra = extra_elems_fn(cand, s);
+            if ((cand + s) * per_row_bytes + extra * sizeof(double) <= post_ws) {
+                req_temp_out = req_temp;
+                slab_out = s;
+                extra_out = extra;
+                return true;
+            }
+            return false;
+        };
+
+        size_t best_t = 0, best_rt = 0, best_sl = 0, best_ex = 0;
+        size_t rt = 0, sl = 0, ex = 0;
+        if (fits(init_tile, rt, sl, ex)) {
+            best_t = init_tile; best_rt = rt; best_sl = sl; best_ex = ex;
+        } else if (init_tile > 1) {
+            size_t lo = 1, hi = init_tile - 1;
+            while (lo <= hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (fits(mid, rt, sl, ex)) {
+                    best_t = mid; best_rt = rt; best_sl = sl; best_ex = ex;
+                    lo = mid + 1;
+                } else {
+                    if (mid == 1) break;
+                    hi = mid - 1;
                 }
             }
-            CHECK_CUDA(cudaMemcpyAsync(d_U.get(), h_U_colmaj.data(), jhalf_bytes,
-                                       cudaMemcpyHostToDevice, stream_handle));
-            CHECK_CUDA(cudaStreamSynchronize(stream_handle));
-        }
-
-        d_work.reset();
-        d_info.reset();
-
-        const double lam_max = (naux > 0) ? h_W[naux - 1] : 0.0;
-        const double thresh = condition * lam_max;
-        std::vector<double> h_S(naux, 0.0);
-        for (size_t k = 0; k < naux; ++k) {
-            if (h_W[k] > thresh && h_W[k] > 0.0) {
-                h_S[k] = std::sqrt(h_W[k]);
-            } else {
-                ++n_dropped_eigs;
+            if (best_t == 0 && fits(1, rt, sl, ex)) {
+                best_t = 1; best_rt = rt; best_sl = sl; best_ex = ex;
             }
         }
-
-        DlpnoCuestDeviceBuf<double> d_S(naux, "DLPNO sqrt eigenvalues");
-        DlpnoCuestDeviceBuf<double> d_US(naux * naux, "DLPNO scaled eigenvectors");
-        CHECK_CUDA(cudaMemcpyAsync(d_S.get(), h_S.data(), naux * sizeof(double), cudaMemcpyHostToDevice, stream_handle));
-
-        CHECK_CUBLAS(cublasDdgmm(
-            cublas_handle, CUBLAS_SIDE_RIGHT, static_cast<int>(naux), static_cast<int>(naux),
-            d_U.get(), static_cast<int>(naux), d_S.get(), 1, d_US.get(), static_cast<int>(naux)));
-
-        const double one = 1.0, zero = 0.0;
-        CHECK_CUBLAS(cublasDgemm(
-            cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
-            static_cast<int>(naux), static_cast<int>(naux), static_cast<int>(naux),
-            &one, d_US.get(), static_cast<int>(naux), d_U.get(), static_cast<int>(naux),
-            &zero, d_Jhalf.get(), static_cast<int>(naux)));
-        CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+        if (best_t > 0) {
+            out.tile = best_t;
+            out.slab = best_sl;
+            out.chosen_var = var_try;
+            out.queried_temp = best_rt;
+            out.extra_elems = best_ex;
+            return out;
+        }
     }
+    return out;
+}
 
-    // RAII parameter guard for cuEST parameter handles used by Q-chunked stored DFMO.
-    template <typename T>
-    class DlpnoCuestParamGuard {
-        cuestParametersType_t type_;
-        T handle_ = nullptr;
+template <typename OnSliceFn>
+void stream_d2h_q_slices(
+    const double* d_R_slab,
+    size_t naux,
+    size_t M_sub,
+    size_t stage_elems,
+    DlpnoCuestPinnedBuf<double> h_R[2],
+    DlpnoCuestEvent ev_d2h[2],
+    const char* label0,
+    const char* label1,
+    OnSliceFn&& on_slice) {
+    const size_t q_chunk = std::max<size_t>(1, stage_elems / std::max<size_t>(1, M_sub));
+    const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
+    const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
+    h_R[0].ensure(max_slice_el, label0);
+    if (n_slices > 1) h_R[1].ensure(max_slice_el, label1);
 
-       public:
-        explicit DlpnoCuestParamGuard(cuestParametersType_t type) : type_(type) {
-            CHECK_CUEST(cuestParametersCreate(type_, reinterpret_cast<void**>(&handle_)));
-        }
-        ~DlpnoCuestParamGuard() noexcept {
-            if (handle_) cuestParametersDestroy(type_, handle_);
-        }
-        DlpnoCuestParamGuard(const DlpnoCuestParamGuard&) = delete;
-        DlpnoCuestParamGuard& operator=(const DlpnoCuestParamGuard&) = delete;
-        T get() const { return handle_; }
+    auto launch = [&](size_t si, int slot) {
+        const size_t q_beg = si * q_chunk;
+        const size_t q_cnt = std::min(q_chunk, naux - q_beg);
+        CHECK_CUDA(cudaMemcpyAsync(
+            h_R[slot].get(), d_R_slab + q_beg * M_sub,
+            q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+        ev_d2h[slot].record(stream_handle);
     };
 
-    // RAII wrapper for a standalone cuEST AO pair list reused across auxiliary chunks.
-    struct DlpnoCuestPairList {
-        cuest_common::WorkspacePtr ws;
-        cuestAOPairList_t handle = nullptr;
-        size_t persistent_bytes = 0;
-
-        ~DlpnoCuestPairList() noexcept {
-            if (handle) {
-                cuestAOPairListDestroy(handle);
-                handle = nullptr;
-            }
-            ws.reset();
-        }
-        DlpnoCuestPairList() = default;
-        DlpnoCuestPairList(const DlpnoCuestPairList&) = delete;
-        DlpnoCuestPairList& operator=(const DlpnoCuestPairList&) = delete;
-    };
-
-    // RAII wrapper for an auxiliary sub-basis holding all RI shells on active atoms [atom_beg, atom_end)
-    // and one tightest s-shell on each inactive atom (satisfying cuEST's numAtoms and non-empty center rules).
-    struct DlpnoCuestAuxSubBasis {
-        cuest_common::WorkspacePtr ws;
-        cuestAOBasis_t handle = nullptr;
-        size_t persistent_bytes = 0;
-        std::vector<int> global_q;
-        size_t active_c_beg = 0;
-        size_t active_c_end = 0;
-
-        size_t naux_chunk() const { return global_q.size(); }
-        size_t n_active() const { return active_c_end - active_c_beg; }
-
-        void reset() noexcept {
-            if (handle) {
-                cuestAOBasisDestroy(handle);
-                handle = nullptr;
-            }
-            ws.reset();
-            persistent_bytes = 0;
-            global_q.clear();
-            active_c_beg = 0;
-            active_c_end = 0;
-        }
-
-        ~DlpnoCuestAuxSubBasis() noexcept { reset(); }
-        DlpnoCuestAuxSubBasis() = default;
-        DlpnoCuestAuxSubBasis(const DlpnoCuestAuxSubBasis&) = delete;
-        DlpnoCuestAuxSubBasis& operator=(const DlpnoCuestAuxSubBasis&) = delete;
-    };
-
-    // RAII wrapper for a per-chunk stored (direct=false) cuEST DF integral plan.
-    struct DlpnoCuestStoredDfPlan {
-        cuest_common::WorkspacePtr ws;
-        cuestDFIntPlan_t handle = nullptr;
-        size_t persistent_bytes = 0;
-
-        ~DlpnoCuestStoredDfPlan() noexcept {
-            if (handle) {
-                cuestDFIntPlanDestroy(handle);
-                handle = nullptr;
-            }
-            ws.reset();
-        }
-        DlpnoCuestStoredDfPlan() = default;
-        DlpnoCuestStoredDfPlan(const DlpnoCuestStoredDfPlan&) = delete;
-        DlpnoCuestStoredDfPlan& operator=(const DlpnoCuestStoredDfPlan&) = delete;
-    };
-
-    bool try_query_dfmo_ws_for_plan(cuestDFIntPlan_t plan, size_t nleft, size_t nright,
-                                    size_t var_bytes, cuestWorkspaceDescriptor_t* out_desc) {
-        if (!plan || !out_desc || nleft == 0 || nright == 0 || var_bytes == 0) return false;
-        DlpnoCuestParamGuard<cuestDFMOIntegralsComputeParameters_t> params(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS);
-        cuestWorkspaceDescriptor_t var_desc{};
-        var_desc.hostBufferSizeInBytes = 0;
-        var_desc.deviceBufferSizeInBytes = var_bytes;
-        cuestWorkspaceDescriptor_t temp_desc{};
-        const uint64_t nl = static_cast<uint64_t>(nleft);
-        const uint64_t nr = static_cast<uint64_t>(nright);
-        cuestStatus_t status = cuestDFMOIntegralsComputeWorkspaceQuery(
-            cuest_handle, plan, params.get(), &var_desc, &temp_desc, 1, &nl, &nr, nullptr, nullptr, nullptr);
-        if (status == CUEST_STATUS_SUCCESS) {
-            *out_desc = temp_desc;
-            return true;
-        }
-        if (status == CUEST_STATUS_EXCEPTION || status == CUEST_STATUS_INVALID_ARGUMENT ||
-            status == CUEST_STATUS_INVALID_SIZE) {
-            return false;
-        }
-        CHECK_CUEST(status);
-        return false;
+    launch(0, 0);
+    for (size_t si = 0; si < n_slices; ++si) {
+        const int cur_s = static_cast<int>(si & 1);
+        if (si + 1 < n_slices) launch(si + 1, cur_s ^ 1);
+        CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
+        const size_t q_beg = si * q_chunk;
+        const size_t q_end = std::min(naux, q_beg + q_chunk);
+        on_slice(q_beg, q_end, h_R[cur_s].get());
     }
-
-    void compute_dfmo_for_plan(cuestDFIntPlan_t plan, size_t nleft, size_t nright,
-                               const double* d_Cleft, const double* d_Cright, double* d_out,
-                               size_t var_bytes, size_t max_temp_bytes) {
-        DlpnoCuestParamGuard<cuestDFMOIntegralsComputeParameters_t> params(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS);
-        cuestWorkspaceDescriptor_t var_desc{};
-        var_desc.hostBufferSizeInBytes = 0;
-        var_desc.deviceBufferSizeInBytes = var_bytes;
-        cuestWorkspaceDescriptor_t temp_desc{};
-        const uint64_t nl = static_cast<uint64_t>(nleft);
-        const uint64_t nr = static_cast<uint64_t>(nright);
-        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(
-            cuest_handle, plan, params.get(), &var_desc, &temp_desc, 1, &nl, &nr, d_Cleft, d_Cright, d_out));
-        auto temp_ws = cuest_common::allocateWorkspaceSafe(
-            temp_desc, max_temp_bytes, "cuEST Q-chunked DFMO transform scratch");
-        CHECK_CUEST(cuestDFMOIntegralsCompute(
-            cuest_handle, plan, params.get(), &var_desc, temp_ws.get(), 1, &nl, &nr, d_Cleft, d_Cright, d_out));
-    }
-
-    size_t query_syevd_metric_peak(size_t naux_c, size_t held_bytes) {
-        const size_t jhalf_bytes = naux_c * naux_c * sizeof(double);
-        int lwork = 0;
-        CHECK_CUSOLVER(cusolverDnDsyevd_bufferSize(
-            cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-            static_cast<int>(naux_c), nullptr, static_cast<int>(naux_c), nullptr, &lwork));
-        return held_bytes + 3 * jhalf_bytes + 2 * naux_c * sizeof(double) +
-               static_cast<size_t>(lwork) * sizeof(double) + sizeof(int);
-    }
+}
 
 }  // namespace
 
@@ -2066,27 +2075,12 @@ void DLPNO::compute_qia_cuest() {
     const bool mixed_precision = options_.get_bool("CUEST_MIXED_PRECISION");
     cuest_common::configure_math_mode(mixed_precision);
     DlpnoCublasMathGuard cublas_fp64_guard;
-    CHECK_CUBLAS(cublasSetStream(cublas_handle, stream_handle));
-    CHECK_CUSOLVER(cusolverDnSetStream(cusolver_handle, stream_handle));
-
-    const int cap_mb = options_.get_int("DLPNO_GPU_MEMORY_MB");
-    if (cap_mb < 0) {
-        throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
-    }
-
-    size_t free_bytes = 0, total_bytes = 0;
-    if (!cuest_common::device_memory(&free_bytes, &total_bytes)) {
-        throw PSIEXCEPTION("DLPNO cuEST DF Ints: failed to query GPU memory via cudaMemGetInfo.");
-    }
-    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
-    size_t avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
-    const size_t cap_bytes = (cap_mb > 0) ? (static_cast<size_t>(cap_mb) << 20) : 0;
-    size_t budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
 
     const int q_chunk_atoms_opt = options_.get_int("DLPNO_CUEST_DF_Q_CHUNK_ATOMS");
     if (q_chunk_atoms_opt < -1) {
         throw PSIEXCEPTION("DLPNO_CUEST_DF_Q_CHUNK_ATOMS must be >= -1.");
     }
+    const double pq_tol = std::min(options_.get_double("INTS_TOLERANCE"), options_.get_double("DLPNO_AO_INTS_TOL"));
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/PAO basis (cuEST GPU) <==\n\n");
     cuest_common::print_memory_header();
@@ -2095,97 +2089,49 @@ void DLPNO::compute_qia_cuest() {
         compute_metric();
     }
 
-    // 1. Build (or reuse cached) global cuESTMOInts plan and J^{+1/2} on (primary, DF_BASIS_MP2) within budget.
-    const double pq_tol = std::min(options_.get_double("INTS_TOLERANCE"), options_.get_double("DLPNO_AO_INTS_TOL"));
-    const double df_cond = options_.get_double("DF_FITTING_CONDITION");
-    const size_t jhalf_bytes = naux * naux * sizeof(double);
-
-    // Explicit forced RI-atom Q-chunked stored mode bypasses the full-basis plan altogether.
-    if (q_chunk_atoms_opt > 0) {
-        cuest_df_cache_.reset();
-        if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
-            avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
-            budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+    auto run_qchunked = [&](const char* reason, size_t max_chunk_atoms) {
+        if (reason) {
+            outfile->Printf("    DLPNO cuEST DF Ints: %s; switching to RI-atom Q-chunked stored mode.\n", reason);
         }
-        compute_qia_cuest_qchunked(budget, free_bytes, pq_tol, df_cond, mixed_precision,
-                                   static_cast<size_t>(q_chunk_atoms_opt));
-        timer_off("(mn|K) -> (ia|K)");
-        return;
-    }
-
-    auto fallback_to_qchunked = [&](const char* reason) {
-        outfile->Printf("    DLPNO cuEST DF Ints: %s; switching to RI-atom Q-chunked stored mode.\n", reason);
         cuest_df_cache_.reset();
-        size_t fb_free = free_bytes, fb_total = total_bytes;
-        if (cuest_common::device_memory(&fb_free, &fb_total)) {
-            const size_t fb_headroom = std::min<size_t>(512ULL << 20, fb_total / 10);
-            const size_t fb_avail = (fb_free > fb_headroom) ? (fb_free - fb_headroom) : (fb_free / 2);
-            const size_t fb_budget = (cap_bytes > 0) ? std::min(cap_bytes, fb_avail) : fb_avail;
-            compute_qia_cuest_qchunked(fb_budget, fb_free, pq_tol, df_cond, mixed_precision, /*max_chunk_atoms=*/0);
-        } else {
-            compute_qia_cuest_qchunked(budget, free_bytes, pq_tol, df_cond, mixed_precision, /*max_chunk_atoms=*/0);
-        }
+        const size_t fb_budget = compute_df_gpu_budget(options_, nullptr, "DLPNO cuEST DF Ints (Q-chunked)");
+        compute_qia_cuest_qchunked(fb_budget, pq_tol, mixed_precision, max_chunk_atoms);
         timer_off("(mn|K) -> (ia|K)");
     };
 
-    std::unique_ptr<cuESTMOInts> local_mo_ints;
-    DlpnoCuestDeviceBuf<double> local_d_Jhalf;
-    cuESTMOInts* mo_ints_ptr = nullptr;
-    double* jhalf_ptr = nullptr;
-    double t_plan_s = 0.0;
-    double t_metric_s = 0.0;
-    int n_dropped_eigs = 0;
-    bool reused_df_cache = false;
-
-    if (cuest_df_cache_ && cuest_df_cache_->mo_ints && cuest_df_cache_->d_Jhalf &&
-        cuest_df_cache_->primary == basisset_.get() && cuest_df_cache_->auxiliary == ribasis_.get() &&
-        cuest_df_cache_->naux == naux && cuest_df_cache_->pq_tol == pq_tol &&
-        cuest_df_cache_->condition == df_cond) {
-        const size_t held = cuest_df_cache_->mo_ints->persistent_device_bytes() + jhalf_bytes;
-        const size_t adj_budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free + held) : (avail_free + held);
-        if (held <= adj_budget) {
-            reused_df_cache = true;
-            budget = adj_budget;
-            mo_ints_ptr = cuest_df_cache_->mo_ints.get();
-            jhalf_ptr = cuest_df_cache_->d_Jhalf;
-            n_dropped_eigs = cuest_df_cache_->n_dropped_eigs;
-        }
+    if (q_chunk_atoms_opt > 0) {
+        run_qchunked(nullptr, static_cast<size_t>(q_chunk_atoms_opt));
+        return;
     }
-    if (!reused_df_cache) {
-        if (cuest_df_cache_) {
-            cuest_df_cache_.reset();
-            if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
-                avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
-                budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
-            }
-        }
-        timer_on("cuEST DF Ints: Plan");
-        auto t_plan0 = clock::now();
-        local_mo_ints = std::make_unique<cuESTMOInts>(basisset_, ribasis_, options_, budget, pq_tol);
-        t_plan_s = ms_since(t_plan0);
-        timer_off("cuEST DF Ints: Plan");
-        mo_ints_ptr = local_mo_ints.get();
 
-        const size_t plan_persistent_chk = mo_ints_ptr->persistent_device_bytes();
-        if (plan_persistent_chk + jhalf_bytes > budget) {
-            if (q_chunk_atoms_opt == 0) {
-                local_mo_ints.reset();
-                fallback_to_qchunked("full plan + J^1/2 exceeds GPU budget");
-                return;
-            }
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (Metric J^1/2): required " << (plan_persistent_chk + jhalf_bytes)
-                << " B exceeds GPU budget " << budget << " B (plan_persistent=" << plan_persistent_chk
-                << " B, J^1/2=" << jhalf_bytes << " B, free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
+    // 1. Build (or reuse cached) global cuESTMOInts plan; defer J^{+1/2} until tile planning confirms single-plan.
+    const size_t jhalf_bytes = naux * naux * sizeof(double);
+    AcquiredDfPlan dfp = acquire_df_plan(
+        cuest_df_cache_, basisset_, ribasis_, options_, naux, "DLPNO cuEST DF Ints",
+        /*allow_plan_failure=*/(q_chunk_atoms_opt == 0));
+    if (dfp.plan_failed) {
+        run_qchunked("full cuEST DF plan exceeded GPU budget", 0);
+        return;
     }
-    cuESTMOInts& mo_ints = *mo_ints_ptr;
+    cuESTMOInts& mo_ints = *dfp.mo_ints;
     const size_t plan_persistent = mo_ints.persistent_device_bytes();
-    const size_t eff_budget = budget;
+    const size_t eff_budget = dfp.budget;
+    const size_t free_bytes = dfp.free_bytes;
 
-    // 2. Check fixed footprint and plan LMO tiles BEFORE running cuSOLVER on full J^{1/2}
-    //    so a fallback to Q-chunked stored mode (e.g. >5K bf DFMO scratch or direct high-AM RI) wastes no work.
+    if (plan_persistent + jhalf_bytes > eff_budget) {
+        if (q_chunk_atoms_opt == 0) {
+            dfp.local_mo_ints.reset();
+            run_qchunked("full plan + J^1/2 exceeds GPU budget", 0);
+            return;
+        }
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DF Ints (Metric J^1/2): required " << (plan_persistent + jhalf_bytes)
+            << " B exceeds GPU budget " << eff_budget << " B (plan_persistent=" << plan_persistent
+            << " B, J^1/2=" << jhalf_bytes << " B, free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
+
+    // 2. Check fixed footprint and size LMO tiles BEFORE running cuSOLVER on full J^{1/2}.
     const size_t cleft_bytes = naocc * nbf * sizeof(double);
     const size_t cright_bytes = nbf * nbf * sizeof(double);
     const size_t fixed_bytes = plan_persistent + jhalf_bytes + cleft_bytes + cright_bytes;
@@ -2193,8 +2139,8 @@ void DLPNO::compute_qia_cuest() {
 
     if (fixed_bytes + 2 * per_lmo_bytes > eff_budget) {
         if (q_chunk_atoms_opt == 0) {
-            local_mo_ints.reset();
-            fallback_to_qchunked("minimum 1-LMO footprint exceeds GPU budget");
+            dfp.local_mo_ints.reset();
+            run_qchunked("minimum 1-LMO footprint exceeds GPU budget", 0);
             return;
         }
         std::ostringstream msg;
@@ -2205,167 +2151,68 @@ void DLPNO::compute_qia_cuest() {
         throw PSIEXCEPTION(msg.str());
     }
 
-    // 3. Size LMO tile count under GPU budget using binary search + bounded d_R_slab + 256 MiB double-buffered D2H
-    //    (removing the old 1 GiB host-staging ceiling on tile_lmo and halving per-LMO VRAM cost via slabbed unfit).
+    // 3. Size LMO tile count under GPU budget using binary search + bounded d_R_slab + 256 MiB double-buffered D2H.
     const size_t full_rem_budget = eff_budget - fixed_bytes;
     const bool want_gpu_qia = options_.get_bool("DLPNO_CUEST_PNO_TRANSFORM");
     const size_t gpu_qia_bytes = naocc * naux * nbf * sizeof(double);
-    const size_t max_tile_by_int =
-        std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, nbf));
+    auto no_extra = [](size_t, size_t) -> size_t { return 0; };
 
-    auto plan_tiles = [&](size_t avail_rem,
-                          size_t& out_tile, size_t& out_slab, size_t& out_var,
-                          size_t& out_temp, size_t& out_min_temp) -> bool {
-        out_tile = 0;
-        out_slab = 0;
-        out_var = 0;
-        out_temp = 0;
-        out_min_temp = std::numeric_limits<size_t>::max();
-        if (avail_rem < 2 * per_lmo_bytes) return false;
-
-        const size_t max_tile_by_dev = std::max<size_t>(1, (avail_rem / per_lmo_bytes) - 1);
-        const size_t init_tile = std::min({naocc, max_tile_by_int, max_tile_by_dev});
-
-        std::vector<size_t> var_candidates;
-        const size_t raw_candidates[] = {
-            std::min<size_t>(2000000000ULL, avail_rem / 2),
-            std::min<size_t>(2000000000ULL, avail_rem / 3),
-            256ULL << 20,
-            64ULL << 20,
-            16ULL << 20,
-            4ULL << 20,
-            1ULL << 20,
-        };
-        for (size_t v : raw_candidates) {
-            if (v > 0 && v <= avail_rem &&
-                std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
-                var_candidates.push_back(v);
-            }
-        }
-        if (var_candidates.empty() && avail_rem > 0) {
-            var_candidates.push_back(avail_rem);
-        }
-
-        for (size_t var_try : var_candidates) {
-            auto fits = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
-                if ((cand + 1) * per_lmo_bytes > avail_rem) return false;
-                cuestWorkspaceDescriptor_t desc{};
-                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
-                size_t req_temp = desc.deviceBufferSizeInBytes;
-                if (ok && naocc % cand != 0) {
-                    cuestWorkspaceDescriptor_t last_desc{};
-                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {nbf}, var_try, &last_desc);
-                    if (ok) {
-                        req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
-                    }
-                }
-                if (!ok) return false;
-                out_min_temp = std::min(out_min_temp, req_temp);
-                if (req_temp >= avail_rem) return false;
-                const size_t post_ws = avail_rem - req_temp;
-                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
-                const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_lmo_bytes)});
-                const size_t tile_dev_bytes = (cand + s_i) * per_lmo_bytes;
-                if (tile_dev_bytes <= post_ws) {
-                    req_temp_out = req_temp;
-                    slab_out = s_i;
-                    return true;
-                }
-                return false;
-            };
-
-            size_t best_tile = 0, best_temp = 0, best_slab = 0;
-            size_t rt = 0, sl = 0;
-            if (fits(init_tile, rt, sl)) {
-                best_tile = init_tile;
-                best_temp = rt;
-                best_slab = sl;
-            } else if (init_tile > 1) {
-                size_t lo = 1, hi = init_tile - 1;
-                while (lo <= hi) {
-                    const size_t mid = lo + (hi - lo) / 2;
-                    if (fits(mid, rt, sl)) {
-                        best_tile = mid;
-                        best_temp = rt;
-                        best_slab = sl;
-                        lo = mid + 1;
-                    } else {
-                        if (mid == 1) break;
-                        hi = mid - 1;
-                    }
-                }
-                if (best_tile == 0 && fits(1, rt, sl)) {
-                    best_tile = 1;
-                    best_temp = rt;
-                    best_slab = sl;
-                }
-            }
-            if (best_tile > 0) {
-                out_tile = best_tile;
-                out_slab = best_slab;
-                out_var = var_try;
-                out_temp = best_temp;
-                return true;
-            }
-        }
-        return false;
-    };
-
-    size_t tile_lmo = 0;
-    size_t slab_lmo = 0;
-    size_t chosen_var_bytes = 0;
-    size_t queried_temp_bytes = 0;
-    size_t min_queried_temp = std::numeric_limits<size_t>::max();
+    DfmoTilePlan tp;
     bool use_gpu_qia = false;
     size_t rem_budget = full_rem_budget;
 
-    if (want_gpu_qia && gpu_qia_bytes <= budget / 2 && full_rem_budget > gpu_qia_bytes) {
-        size_t qia_rem = full_rem_budget - gpu_qia_bytes;
-        if (plan_tiles(qia_rem, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp)) {
+    if (want_gpu_qia && gpu_qia_bytes <= eff_budget / 2 && full_rem_budget > gpu_qia_bytes) {
+        const size_t qia_rem = full_rem_budget - gpu_qia_bytes;
+        DfmoTilePlan cand = plan_dfmo_tiles(mo_ints, naocc, nbf, per_lmo_bytes, qia_rem, 0, no_extra);
+        if (cand.tile > 0) {
+            tp = cand;
             use_gpu_qia = true;
             rem_budget = qia_rem;
         }
     }
     if (!use_gpu_qia) {
-        plan_tiles(full_rem_budget, tile_lmo, slab_lmo, chosen_var_bytes, queried_temp_bytes, min_queried_temp);
+        tp = plan_dfmo_tiles(mo_ints, naocc, nbf, per_lmo_bytes, full_rem_budget, 0, no_extra);
         rem_budget = full_rem_budget;
     }
 
-    if (tile_lmo == 0) {
+    if (tp.tile == 0) {
         if (q_chunk_atoms_opt == 0) {
-            local_mo_ints.reset();
-            const char* reason = (min_queried_temp == std::numeric_limits<size_t>::max())
+            dfp.local_mo_ints.reset();
+            const char* reason = (tp.min_queried_temp == std::numeric_limits<size_t>::max())
                                      ? "DFMO workspace query rejected full plan (e.g. high-AM RI in direct mode)"
                                      : "1-LMO DFMO tile exceeded GPU budget";
-            fallback_to_qchunked(reason);
+            run_qchunked(reason, 0);
             return;
         }
         std::ostringstream msg;
-        msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << budget
+        msg << "DLPNO cuEST DF Ints: even a 1-LMO tile does not fit inside GPU budget " << eff_budget
             << " B (fixed=" << fixed_bytes << " B, 1-LMO B+R=" << (2 * per_lmo_bytes) << " B";
-        if (min_queried_temp != std::numeric_limits<size_t>::max()) {
-            msg << ", min DFMO scratch=" << min_queried_temp << " B";
+        if (tp.min_queried_temp != std::numeric_limits<size_t>::max()) {
+            msg << ", min DFMO scratch=" << tp.min_queried_temp << " B";
         }
         msg << ", free=" << free_bytes
             << " B; consider CUEST_INTS_DIRECT=true or a larger DLPNO_GPU_MEMORY_MB).";
         throw PSIEXCEPTION(msg.str());
     }
 
-    // 4. Form J^{+1/2} on GPU (if not cached) and upload transposed coefficient matrices [naocc, nbf] and [nbf, nbf].
-    if (!reused_df_cache) {
-        if (q_chunk_atoms_opt == 0 && query_syevd_metric_peak(naux, plan_persistent) > eff_budget) {
-            local_mo_ints.reset();
-            fallback_to_qchunked("full J^1/2 eigensolve exceeds GPU budget");
-            return;
-        }
-        timer_on("cuEST DF Ints: Metric J^1/2");
-        auto t_metric0 = clock::now();
-        build_jhalf_on_gpu(full_metric_, naux, df_cond,
-                           plan_persistent, eff_budget, free_bytes, local_d_Jhalf, n_dropped_eigs);
-        t_metric_s = ms_since(t_metric0);
-        timer_off("cuEST DF Ints: Metric J^1/2");
-        jhalf_ptr = local_d_Jhalf.get();
+    // Regime B auto-speedup: when qia is already host-sparse and integral-direct requires >= 2 LMO tiles,
+    // Q-chunked stored avoids recomputing 3-center ERIs across tiles with zero PNO gather penalty.
+    const size_t planned_tiles = (naocc + tp.tile - 1) / tp.tile;
+    if (q_chunk_atoms_opt == 0 && !use_gpu_qia && mo_ints.integral_direct() && planned_tiles >= 2) {
+        dfp.local_mo_ints.reset();
+        run_qchunked("integral-direct requires multiple LMO tiles in host-sparse mode", 0);
+        return;
     }
+
+    // 4. Form J^{+1/2} on GPU (if not cached) and upload transposed coefficient matrices [naocc, nbf] and [nbf, nbf].
+    if (!dfp.reused_cache && q_chunk_atoms_opt == 0 &&
+        cuest_moints::query_metric_power_peak_bytes(naux, plan_persistent) > eff_budget) {
+        dfp.local_mo_ints.reset();
+        run_qchunked("full J^1/2 eigensolve exceeds GPU budget", 0);
+        return;
+    }
+    ensure_df_jhalf(dfp, full_metric_, naux);
+    double* jhalf_ptr = dfp.jhalf_ptr;
 
     SharedMatrix C_lmoT = C_lmo_->transpose();
     SharedMatrix C_paoT = C_pao_->transpose();
@@ -2375,6 +2222,10 @@ void DLPNO::compute_qia_cuest() {
                                cudaMemcpyHostToDevice, stream_handle));
     CHECK_CUDA(cudaMemcpyAsync(d_Cright.get(), C_paoT->pointer()[0], cright_bytes,
                                cudaMemcpyHostToDevice, stream_handle));
+    const size_t tile_lmo = tp.tile;
+    const size_t slab_lmo = tp.slab;
+    const size_t chosen_var_bytes = tp.chosen_var;
+    const size_t queried_temp_bytes = tp.queried_temp;
 
     const size_t b_tile_elems = naux * tile_lmo * nbf;
     const size_t r_slab_elems = naux * slab_lmo * nbf;
@@ -2476,54 +2327,31 @@ void DLPNO::compute_qia_cuest() {
                 gpu_qia_->scatter_tile_from_device(d_R_slab.get(), i_start + i_off, cur_i);
                 CHECK_CUDA(cudaStreamSynchronize(stream_handle));
             } else {
-                const size_t q_chunk = std::max<size_t>(1, QIA_STAGE_ELEMS / std::max<size_t>(1, M_sub));
-                const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
-                const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
-                h_R[0].ensure(max_slice_el, "DLPNO qia pinned h_R0");
-                if (n_slices > 1) h_R[1].ensure(max_slice_el, "DLPNO qia pinned h_R1");
-
-                auto launch_slice = [&](size_t si, int slot) {
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_cnt = std::min(q_chunk, naux - q_beg);
-                    CHECK_CUDA(cudaMemcpyAsync(
-                        h_R[slot].get(), d_R_slab.get() + q_beg * M_sub,
-                        q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
-                    ev_d2h[slot].record(stream_handle);
-                };
-
-                launch_slice(0, 0);
-                for (size_t si = 0; si < n_slices; ++si) {
-                    const int cur_s = static_cast<int>(si & 1);
-                    const int nxt_s = cur_s ^ 1;
-                    if (si + 1 < n_slices) {
-                        launch_slice(si + 1, nxt_s);
-                    }
-                    CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
-
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_end = std::min(naux, q_beg + q_chunk);
-                    const double* h_R_ptr = h_R[cur_s].get();
+                stream_d2h_q_slices(
+                    d_R_slab.get(), naux, M_sub, QIA_STAGE_ELEMS, h_R, ev_d2h,
+                    "DLPNO qia pinned h_R0", "DLPNO qia pinned h_R1",
+                    [&](size_t q_beg, size_t q_end, const double* h_R_ptr) {
 #pragma omp parallel for schedule(static)
-                    for (size_t q = q_beg; q < q_end; ++q) {
-                        const int centerQ = q_to_center[q];
-                        const auto& lmo_dense = (*target_lmos_dense)[centerQ];
-                        const auto& pao_list = (*target_paos_ext)[centerQ];
-                        const size_t npao_q = pao_list.size();
-                        if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
+                        for (size_t q = q_beg; q < q_end; ++q) {
+                            const int centerQ = q_to_center[q];
+                            const auto& lmo_dense = (*target_lmos_dense)[centerQ];
+                            const auto& pao_list = (*target_paos_ext)[centerQ];
+                            const size_t npao_q = pao_list.size();
+                            if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
 
-                        double** qia_q = (*target_qia)[q]->pointer();
-                        const double* q_base = h_R_ptr + (q - q_beg) * M_sub;
-                        for (size_t ii = 0; ii < cur_i; ++ii) {
-                            const int i_local = lmo_dense[i_start + i_off + ii];
-                            if (i_local == -1) continue;
-                            double* dst = qia_q[i_local];
-                            const double* src = q_base + ii * nbf;
-                            for (size_t u_local = 0; u_local < npao_q; ++u_local) {
-                                dst[u_local] = src[pao_list[u_local]];
+                            double** qia_q = (*target_qia)[q]->pointer();
+                            const double* q_base = h_R_ptr + (q - q_beg) * M_sub;
+                            for (size_t ii = 0; ii < cur_i; ++ii) {
+                                const int i_local = lmo_dense[i_start + i_off + ii];
+                                if (i_local == -1) continue;
+                                double* dst = qia_q[i_local];
+                                const double* src = q_base + ii * nbf;
+                                for (size_t u_local = 0; u_local < npao_q; ++u_local) {
+                                    dst[u_local] = src[pao_list[u_local]];
+                                }
                             }
                         }
-                    }
-                }
+                    });
             }
             tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
             timer_off("cuEST DF Ints: D2H + Scatter");
@@ -2544,15 +2372,15 @@ void DLPNO::compute_qia_cuest() {
     }
 
     // Cache cuESTMOInts plan + J^{+1/2} for CCSD / CCSD(T) reuse in compute_qij_qab_cuest() when budget-safe.
-    if (!reused_df_cache && algorithm_ != DLPNOMethod::MP2 &&
+    if (!dfp.reused_cache && algorithm_ != DLPNOMethod::MP2 &&
         (plan_persistent + jhalf_bytes) <= (eff_budget / 8)) {
         auto cache = std::make_unique<CuestDfPlanCache>();
-        cache->mo_ints = std::move(local_mo_ints);
-        cache->d_Jhalf = local_d_Jhalf.release();
+        cache->mo_ints = std::move(dfp.local_mo_ints);
+        cache->d_Jhalf = dfp.local_d_Jhalf.release_raw();
         cache->naux = naux;
-        cache->pq_tol = pq_tol;
-        cache->condition = df_cond;
-        cache->n_dropped_eigs = n_dropped_eigs;
+        cache->pq_tol = dfp.pq_tol;
+        cache->condition = dfp.df_cond;
+        cache->n_dropped_eigs = dfp.n_dropped_eigs;
         cache->primary = basisset_.get();
         cache->auxiliary = ribasis_.get();
         cuest_df_cache_ = std::move(cache);
@@ -2561,21 +2389,20 @@ void DLPNO::compute_qia_cuest() {
     outfile->Printf(
         "\n    cuEST DF Ints summary: plan=%.3fs%s, J^1/2=%.3fs%s, transform=%.3fs, unfit=%.3fs, d2h+scatter=%.3fs\n"
         "      tiles=%zu (tile_lmo=%zu/%zu, slab=%zu), direct=%s, mode=%s, qia=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
-        t_plan_s, reused_df_cache ? " (cached)" : "",
-        t_metric_s, reused_df_cache ? " (cached)" : "",
+        dfp.t_plan_s, dfp.reused_cache ? " (cached)" : "",
+        dfp.t_metric_s, dfp.reused_cache ? " (cached)" : "",
         t_transform_s, t_unfit_s, t_scatter_s,
         n_tiles, tile_lmo, naocc, slab_lmo,
         mo_ints.integral_direct() ? "true" : "false",
         mixed_precision ? "mixed" : "FP64",
         use_gpu_qia ? "GPU-resident" : (use_host_superset ? "host-sparse(superset)" : "host-sparse"),
-        n_dropped_eigs,
+        dfp.n_dropped_eigs,
         static_cast<double>(eff_budget) / (1024.0 * 1024.0 * 1024.0));
 
     timer_off("(mn|K) -> (ia|K)");
 }
 
-void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double pq_tol, double df_cond,
-                                       bool mixed_precision, size_t max_chunk_atoms) {
+void DLPNO::compute_qia_cuest_qchunked(size_t budget, double pq_tol, bool mixed_precision, size_t max_chunk_atoms) {
     using clock = std::chrono::steady_clock;
     auto secs_since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
@@ -2584,69 +2411,11 @@ void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double 
     const size_t nbf = static_cast<size_t>(basisset_->nbf());
     const size_t naux = static_cast<size_t>(ribasis_->nbf());
     const size_t naocc = static_cast<size_t>(C_lmo_->ncol());
-    const int natom = molecule_->natom();
 
-    cuest_common::configure_math_mode(mixed_precision);
-
-    // 1. Precompute tightest s-shell per RI atom for inactive atoms in each chunk.
-    std::vector<int> dummy_s_shell(natom, -1);
-    for (int A = 0; A < natom; ++A) {
-        const int ns = ribasis_->nshell_on_center(A);
-        if (ns <= 0) {
-            throw PSIEXCEPTION("DLPNO cuEST DF Ints (Q-chunked): auxiliary basis has an atom with 0 shells.");
-        }
-        double best_exp = -1.0;
-        for (int q = 0; q < ns; ++q) {
-            const int sidx = ribasis_->shell_on_center(A, q);
-            const GaussianShell& gs = ribasis_->shell(sidx);
-            if (gs.am() == 0 && gs.nprimitive() > 0 && gs.exp(0) > best_exp) {
-                best_exp = gs.exp(0);
-                dummy_s_shell[A] = sidx;
-            }
-        }
-        if (dummy_s_shell[A] < 0) {
-            throw PSIEXCEPTION("DLPNO cuEST DF Ints (Q-chunked): auxiliary atom lacks an s-shell (L=0).");
-        }
-    }
-
-    // 2. Build reusable global AO pair list once and upload C_lmo^T, C_pao^T once.
-    cuestAOBasis_t cuest_primary = basisset_->cuest_basis();
-    DlpnoCuestPairList pair_list;
-    {
-        DlpnoCuestParamGuard<cuestAOPairListParameters_t> pair_params(CUEST_AOPAIRLIST_PARAMETERS);
-        cuestWorkspaceDescriptor_t pers_desc{}, temp_desc{};
-        CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(
-            cuest_handle, cuest_primary, static_cast<uint64_t>(natom),
-            molecule_->geometry().pointer()[0], pq_tol, pair_params.get(),
-            &pers_desc, &temp_desc, nullptr));
-        const size_t pl_peak = pers_desc.deviceBufferSizeInBytes + temp_desc.deviceBufferSizeInBytes;
-        if (pl_peak > budget) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (Q-chunked): AO pair list (" << pl_peak
-                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
-        cuest_common::print_memory_row("AO pair list (Q-chunk)", pers_desc.deviceBufferSizeInBytes,
-                                       temp_desc.deviceBufferSizeInBytes);
-        pair_list.ws = cuest_common::allocateWorkspaceSafe(pers_desc, budget, "DLPNO Q-chunk AO pair list");
-        auto pl_tmp = cuest_common::allocateWorkspaceSafe(temp_desc, budget, "DLPNO Q-chunk AO pair list scratch");
-        CHECK_CUEST(cuestAOPairListCreate(
-            cuest_handle, cuest_primary, static_cast<uint64_t>(natom),
-            molecule_->geometry().pointer()[0], pq_tol, pair_params.get(),
-            pair_list.ws.get(), pl_tmp.get(), &pair_list.handle));
-        pair_list.persistent_bytes = pers_desc.deviceBufferSizeInBytes;
-    }
+    cuESTQChunkedMOInts qchunk(basisset_, ribasis_, options_, full_metric_, budget, pq_tol, max_chunk_atoms);
 
     const size_t cleft_bytes = naocc * nbf * sizeof(double);
     const size_t cright_bytes = nbf * nbf * sizeof(double);
-    const size_t base_fixed = pair_list.persistent_bytes + cleft_bytes + cright_bytes;
-    if (base_fixed >= budget) {
-        std::ostringstream msg;
-        msg << "DLPNO cuEST DF Ints (Q-chunked): base buffers (" << base_fixed
-            << " B = pair_list + coeffs) exceed GPU budget " << budget << " B (free=" << free_bytes << " B).";
-        throw PSIEXCEPTION(msg.str());
-    }
-
     SharedMatrix C_lmoT = C_lmo_->transpose();
     SharedMatrix C_paoT = C_pao_->transpose();
     DlpnoCuestDeviceBuf<double> d_Cleft(naocc * nbf, "DLPNO Q-chunk C_lmo^T");
@@ -2657,11 +2426,7 @@ void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double 
                                cudaMemcpyHostToDevice, stream_handle));
     CHECK_CUDA(cudaStreamSynchronize(stream_handle));
 
-    const size_t chunk_budget = budget - base_fixed;
-    const size_t max_tile_by_int =
-        std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, nbf));
-
-    // 3. Pre-allocate host-sparse qia_ (or armed host superset for DLPNOCCSD).
+    // Pre-allocate sparse host containers (or armed host superset for DLPNOCCSD).
     const bool use_host_superset = (qia_host_superset_ != nullptr);
     std::vector<int> q_to_center(naux);
     for (size_t q = 0; q < naux; ++q) {
@@ -2690,452 +2455,47 @@ void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double 
         qia_memory_ = alloc_doubles;
     }
 
-    // Stored (direct=false) DFIntPlan parameters: supports L_aux <= 8 (H/I shells) and bounded DFMO scratch.
-    DlpnoCuestParamGuard<cuestDFIntPlanParameters_t> dfint_params(CUEST_DFINTPLAN_PARAMETERS);
-    const int32_t integral_direct_zero = 0;
-    const cuestDFIntPlanParametersFittingAlgorithm_t fitting_algorithm =
-        CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
-    const int32_t fitting_relative = 1;
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT,
-                                         &integral_direct_zero, sizeof(int32_t)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM,
-                                         &fitting_algorithm, sizeof(fitting_algorithm)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_RELATIVE_CONDITIONING,
-                                         &fitting_relative, sizeof(int32_t)));
-    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params.get(),
-                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF,
-                                         &df_cond, sizeof(double)));
-
-    auto build_aux_subbasis = [&](int atom_beg, int atom_end, DlpnoCuestAuxSubBasis& out) {
-        out.reset();
-        DlpnoCuestParamGuard<cuestAOShellParameters_t> shell_params(CUEST_AOSHELL_PARAMETERS);
-        std::vector<cuestAOShell_t> shells;
-        std::vector<uint64_t> shells_per_atom(natom, 0);
-        struct ShellCleaner {
-            std::vector<cuestAOShell_t>& v;
-            ~ShellCleaner() noexcept {
-                for (auto& s : v) {
-                    if (s) cuestAOShellDestroy(s);
-                }
-            }
-        } cleaner{shells};
-
-        for (int A = 0; A < natom; ++A) {
-            if (A == atom_beg) out.active_c_beg = out.global_q.size();
-            if (A >= atom_beg && A < atom_end) {
-                const int ns = ribasis_->nshell_on_center(A);
-                shells_per_atom[A] = static_cast<uint64_t>(ns);
-                for (int q = 0; q < ns; ++q) {
-                    const GaussianShell& gs = ribasis_->shell(ribasis_->shell_on_center(A, q));
-                    cuestAOShell_t cs = nullptr;
-                    CHECK_CUEST(cuestAOShellCreate(cuest_handle, gs.is_pure() ? 1 : 0,
-                                                   static_cast<uint64_t>(gs.am()),
-                                                   static_cast<uint64_t>(gs.nprimitive()),
-                                                   gs.exps(), gs.coefs(), shell_params.get(), &cs));
-                    shells.push_back(cs);
-                    const int q0 = gs.function_index();
-                    const int nf = gs.nfunction();
-                    for (int f = 0; f < nf; ++f) {
-                        out.global_q.push_back(q0 + f);
-                    }
-                }
-            } else {
-                shells_per_atom[A] = 1;
-                const GaussianShell& gs = ribasis_->shell(dummy_s_shell[A]);
-                cuestAOShell_t cs = nullptr;
-                CHECK_CUEST(cuestAOShellCreate(cuest_handle, gs.is_pure() ? 1 : 0,
-                                               static_cast<uint64_t>(gs.am()),
-                                               static_cast<uint64_t>(gs.nprimitive()),
-                                               gs.exps(), gs.coefs(), shell_params.get(), &cs));
-                shells.push_back(cs);
-                out.global_q.push_back(gs.function_index());
-            }
-            if (A == atom_end - 1) out.active_c_end = out.global_q.size();
-        }
-
-        DlpnoCuestParamGuard<cuestAOBasisParameters_t> basis_params(CUEST_AOBASIS_PARAMETERS);
-        cuestWorkspaceDescriptor_t pers_desc{}, temp_desc{};
-        CHECK_CUEST(cuestAOBasisCreateWorkspaceQuery(
-            cuest_handle, static_cast<uint64_t>(natom), shells_per_atom.data(), shells.data(),
-            basis_params.get(), &pers_desc, &temp_desc, nullptr));
-        if (pers_desc.deviceBufferSizeInBytes + temp_desc.deviceBufferSizeInBytes > chunk_budget) {
-            throw PSIEXCEPTION("DLPNO cuEST DF Ints (Q-chunked): auxiliary sub-basis exceeds chunk GPU budget.");
-        }
-        out.ws = cuest_common::allocateWorkspaceSafe(pers_desc, chunk_budget, "DLPNO Q-chunk aux basis");
-        auto tmp_ws = cuest_common::allocateWorkspaceSafe(temp_desc, chunk_budget, "DLPNO Q-chunk aux basis scratch");
-        CHECK_CUEST(cuestAOBasisCreate(
-            cuest_handle, static_cast<uint64_t>(natom), shells_per_atom.data(), shells.data(),
-            basis_params.get(), out.ws.get(), tmp_ws.get(), &out.handle));
-        out.persistent_bytes = pers_desc.deviceBufferSizeInBytes;
-    };
-
-    // Probe whether a stored DF plan for [atom_beg, atom_beg + cnt) fits inside chunk_budget
-    // with sufficient headroom for J_chunk^{+1/2}, d_B, d_R_slab, and DFMO transform scratch.
-    auto probe_chunk_plan = [&](int atom_beg, int cnt) -> bool {
-        DlpnoCuestAuxSubBasis sub;
-        try {
-            build_aux_subbasis(atom_beg, atom_beg + cnt, sub);
-        } catch (const PsiException&) {
-            return false;
-        }
-        cuestWorkspaceDescriptor_t pdesc{}, tdesc{};
-        cuestStatus_t st = cuestDFIntPlanCreateWorkspaceQuery(
-            cuest_handle, cuest_primary, sub.handle, pair_list.handle, dfint_params.get(),
-            &pdesc, &tdesc, nullptr);
-        if (st == CUEST_STATUS_INVALID_SIZE || st == CUEST_STATUS_EXCEPTION) {
-            return false;
-        }
-        CHECK_CUEST(st);
-
-        const size_t b_pers = sub.persistent_bytes;
-        const size_t p_pers = pdesc.deviceBufferSizeInBytes;
-        const size_t p_temp = tdesc.deviceBufferSizeInBytes;
-        if (b_pers + p_pers + p_temp > chunk_budget) return false;
-
-        const size_t naux_c = sub.naux_chunk();
-        const size_t n_act = sub.n_active();
-        const size_t jhalf_c_bytes = naux_c * naux_c * sizeof(double);
-        const size_t min_lmo_bytes = (naux_c + n_act) * nbf * sizeof(double);
-        if (b_pers + p_pers + jhalf_c_bytes + min_lmo_bytes >= chunk_budget) return false;
-
-        // Also ensure cuSOLVER syevd for J_chunk fits cleanly on top of held persistent memory.
-        const size_t metric_peak = query_syevd_metric_peak(naux_c, base_fixed + b_pers + p_pers);
-        if (metric_peak > budget) return false;
-
-        // When cnt > 1, reserve at least 25% of chunk_budget (post-plan_temp) for DFMO tiles & scratch.
-        if (cnt > 1 && (b_pers + p_pers + jhalf_c_bytes) > (chunk_budget * 3) / 4) return false;
-
-        return true;
-    };
-
     constexpr size_t QIA_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot
     DlpnoCuestPinnedBuf<double> h_R[2];
-    DlpnoCuestEvent ev_d2h[2], ev_t0, ev_t1, ev_u0, ev_u1;
+    DlpnoCuestEvent ev_d2h[2];
 
-    double t_plan_s = 0.0;
-    double t_metric_s = 0.0;
-    double t_transform_s = 0.0;
-    double t_unfit_s = 0.0;
-    double t_scatter_s = 0.0;
-    size_t n_chunks = 0;
-    size_t total_tiles = 0;
-    size_t max_chunk_naux_seen = 0;
-    int total_dropped_eigs = 0;
-    const double one = 1.0, zero = 0.0;
-    double** Jf = full_metric_->pointer();
+    cuESTQChunkedMOInts::Raw3cRequest req{};
+    req.n_left = naocc;
+    req.n_right = nbf;
+    req.d_Cleft = d_Cleft.get();
+    req.d_Cright = d_Cright.get();
+    req.on_slab = [&](const cuESTQChunkedMOInts::RawSlabView& slab) {
+        const size_t M_sub = slab.n_left_slab * slab.n_right;
+        stream_d2h_q_slices(
+            slab.d_raw, slab.n_active_q, M_sub, QIA_STAGE_ELEMS, h_R, ev_d2h,
+            "DLPNO Q-chunk pinned h_R0", "DLPNO Q-chunk pinned h_R1",
+            [&](size_t a_beg, size_t a_end, const double* h_R_ptr) {
+#pragma omp parallel for schedule(static)
+                for (size_t a = a_beg; a < a_end; ++a) {
+                    const size_t q = static_cast<size_t>(slab.active_global_q[a]);
+                    const int centerQ = q_to_center[q];
+                    const auto& lmo_dense = (*target_lmos_dense)[centerQ];
+                    const auto& pao_list = (*target_paos_ext)[centerQ];
+                    const size_t npao_q = pao_list.size();
+                    if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
 
-    int atom_beg = 0;
-    int prev_cnt = (max_chunk_atoms > 0) ? static_cast<int>(max_chunk_atoms) : natom;
-
-    while (atom_beg < natom) {
-        const int rem_atoms = natom - atom_beg;
-        const int cap_atoms = (max_chunk_atoms > 0) ? std::min(rem_atoms, static_cast<int>(max_chunk_atoms)) : rem_atoms;
-
-        // Binary search largest atom count in [1, cap_atoms] whose stored DF plan fits chunk_budget.
-        int chosen_cnt = 0;
-        const int try_hi = std::min(cap_atoms, std::max(1, prev_cnt));
-        if (probe_chunk_plan(atom_beg, try_hi)) {
-            chosen_cnt = try_hi;
-            // If previous chunk was smaller than cap_atoms, see if we can grow.
-            if (try_hi < cap_atoms) {
-                int lo = try_hi + 1, hi = cap_atoms;
-                while (lo <= hi) {
-                    const int mid = lo + (hi - lo) / 2;
-                    if (probe_chunk_plan(atom_beg, mid)) {
-                        chosen_cnt = mid;
-                        lo = mid + 1;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-            }
-        } else {
-            int lo = 1, hi = try_hi - 1;
-            while (lo <= hi) {
-                const int mid = lo + (hi - lo) / 2;
-                if (probe_chunk_plan(atom_beg, mid)) {
-                    chosen_cnt = mid;
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-        }
-
-        if (chosen_cnt == 0) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (Q-chunked): even a 1-RI-atom chunk does not fit inside GPU budget "
-                << budget << " B (chunk_budget=" << chunk_budget << " B, free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
-
-        // Build chunk plan + J_chunk^{+1/2} and negotiate LMO tiles; if DFMO scratch doesn't fit, halve chosen_cnt.
-        int active_cnt = chosen_cnt;
-        while (true) {
-            DlpnoCuestAuxSubBasis chunk_aux;
-            DlpnoCuestStoredDfPlan chunk_plan;
-            DlpnoCuestDeviceBuf<double> d_Jhalf_chunk;
-
-            timer_on("cuEST DF Ints: Plan");
-            auto t_p0 = clock::now();
-            build_aux_subbasis(atom_beg, atom_beg + active_cnt, chunk_aux);
-            cuestWorkspaceDescriptor_t pdesc{}, tdesc{};
-            CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(
-                cuest_handle, cuest_primary, chunk_aux.handle, pair_list.handle, dfint_params.get(),
-                &pdesc, &tdesc, nullptr));
-            chunk_plan.ws = cuest_common::allocateWorkspaceSafe(pdesc, chunk_budget, "DLPNO Q-chunk DF plan");
-            {
-                auto tmp_ws = cuest_common::allocateWorkspaceSafe(tdesc, chunk_budget, "DLPNO Q-chunk DF plan scratch");
-                CHECK_CUEST(cuestDFIntPlanCreate(
-                    cuest_handle, cuest_primary, chunk_aux.handle, pair_list.handle, dfint_params.get(),
-                    chunk_plan.ws.get(), tmp_ws.get(), &chunk_plan.handle));
-            }
-            chunk_plan.persistent_bytes = pdesc.deviceBufferSizeInBytes;
-            t_plan_s += secs_since(t_p0);
-            timer_off("cuEST DF Ints: Plan");
-
-            const size_t naux_c = chunk_aux.naux_chunk();
-            const size_t n_act = chunk_aux.n_active();
-            const size_t jhalf_c_bytes = naux_c * naux_c * sizeof(double);
-            const size_t held_in_chunk = chunk_aux.persistent_bytes + chunk_plan.persistent_bytes + jhalf_c_bytes;
-            const size_t per_lmo_B = naux_c * nbf * sizeof(double);
-            const size_t per_lmo_R = n_act * nbf * sizeof(double);
-
-            if (held_in_chunk + per_lmo_B + per_lmo_R >= chunk_budget) {
-                if (active_cnt > 1) {
-                    active_cnt = std::max(1, active_cnt / 2);
-                    continue;
-                }
-                std::ostringstream msg;
-                msg << "DLPNO cuEST DF Ints (Q-chunked): even a 1-RI-atom / 1-LMO tile does not fit inside GPU budget "
-                    << budget << " B (free=" << free_bytes << " B).";
-                throw PSIEXCEPTION(msg.str());
-            }
-
-            // Plan LMO tiles on this stored chunk plan.
-            const size_t avail_rem = chunk_budget - held_in_chunk;
-            const size_t max_tile_by_dev = std::max<size_t>(1, avail_rem / std::max<size_t>(1, per_lmo_B));
-            const size_t init_tile = std::min({naocc, max_tile_by_int, max_tile_by_dev});
-
-            std::vector<size_t> var_candidates;
-            const size_t raw_vars[] = {
-                std::min<size_t>(2000000000ULL, avail_rem / 2),
-                std::min<size_t>(2000000000ULL, avail_rem / 3),
-                256ULL << 20,
-                64ULL << 20,
-                16ULL << 20,
-                4ULL << 20,
-                1ULL << 20,
-            };
-            for (size_t v : raw_vars) {
-                if (v > 0 && v <= avail_rem &&
-                    std::find(var_candidates.begin(), var_candidates.end(), v) == var_candidates.end()) {
-                    var_candidates.push_back(v);
-                }
-            }
-            if (var_candidates.empty() && avail_rem > 0) var_candidates.push_back(avail_rem);
-
-            size_t tile_lmo = 0, slab_lmo = 0, chosen_var = 0, queried_temp = 0;
-            for (size_t var_try : var_candidates) {
-                auto fits_c = [&](size_t cand, size_t& rt_out, size_t& sl_out) -> bool {
-                    if (cand * per_lmo_B + per_lmo_R > avail_rem) return false;
-                    cuestWorkspaceDescriptor_t desc{};
-                    bool ok = try_query_dfmo_ws_for_plan(chunk_plan.handle, cand, nbf, var_try, &desc);
-                    size_t req_temp = desc.deviceBufferSizeInBytes;
-                    if (ok && naocc % cand != 0) {
-                        cuestWorkspaceDescriptor_t ldesc{};
-                        ok = try_query_dfmo_ws_for_plan(chunk_plan.handle, naocc % cand, nbf, var_try, &ldesc);
-                        if (ok) req_temp = std::max(req_temp, ldesc.deviceBufferSizeInBytes);
-                    }
-                    if (!ok || req_temp >= avail_rem) return false;
-                    const size_t post_ws = avail_rem - req_temp;
-                    const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
-                    const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / std::max<size_t>(1, per_lmo_R))});
-                    if (cand * per_lmo_B + s_i * per_lmo_R <= post_ws) {
-                        rt_out = req_temp;
-                        sl_out = s_i;
-                        return true;
-                    }
-                    return false;
-                };
-                size_t bt = 0, brt = 0, bsl = 0, rt = 0, sl = 0;
-                if (fits_c(init_tile, rt, sl)) {
-                    bt = init_tile;
-                    brt = rt;
-                    bsl = sl;
-                } else if (init_tile > 1) {
-                    size_t lo = 1, hi = init_tile - 1;
-                    while (lo <= hi) {
-                        const size_t mid = lo + (hi - lo) / 2;
-                        if (fits_c(mid, rt, sl)) {
-                            bt = mid;
-                            brt = rt;
-                            bsl = sl;
-                            lo = mid + 1;
-                        } else {
-                            if (mid == 1) break;
-                            hi = mid - 1;
+                    double** qia_q = (*target_qia)[q]->pointer();
+                    const double* q_base = h_R_ptr + (a - a_beg) * M_sub;
+                    for (size_t ii = 0; ii < slab.n_left_slab; ++ii) {
+                        const int i_local = lmo_dense[slab.left_start + ii];
+                        if (i_local == -1) continue;
+                        double* dst = qia_q[i_local];
+                        const double* src = q_base + ii * nbf;
+                        for (size_t u_local = 0; u_local < npao_q; ++u_local) {
+                            dst[u_local] = src[pao_list[u_local]];
                         }
                     }
-                    if (bt == 0 && fits_c(1, rt, sl)) {
-                        bt = 1;
-                        brt = rt;
-                        bsl = sl;
-                    }
                 }
-                if (bt > 0) {
-                    tile_lmo = bt;
-                    slab_lmo = bsl;
-                    chosen_var = var_try;
-                    queried_temp = brt;
-                    break;
-                }
-            }
+            });
+    };
 
-            if (tile_lmo == 0) {
-                if (active_cnt > 1) {
-                    active_cnt = std::max(1, active_cnt / 2);
-                    continue;
-                }
-                std::ostringstream msg;
-                msg << "DLPNO cuEST DF Ints (Q-chunked): even a 1-RI-atom / 1-LMO tile does not fit inside GPU budget "
-                    << budget << " B (chunk_budget=" << chunk_budget << " B, free=" << free_bytes << " B).";
-                throw PSIEXCEPTION(msg.str());
-            }
-
-            // Slice exact SPD submatrix J_chunk from full_metric_ and build J_chunk^{+1/2} on GPU.
-            timer_on("cuEST DF Ints: Metric J^1/2");
-            auto t_m0 = clock::now();
-            auto J_chunk = std::make_shared<Matrix>("DLPNO Q-chunk metric", naux_c, naux_c);
-            double** Jc = J_chunk->pointer();
-#pragma omp parallel for schedule(static)
-            for (size_t a = 0; a < naux_c; ++a) {
-                const double* src = Jf[chunk_aux.global_q[a]];
-                double* dst = Jc[a];
-                for (size_t b = 0; b < naux_c; ++b) {
-                    dst[b] = src[chunk_aux.global_q[b]];
-                }
-            }
-            int chunk_dropped = 0;
-            build_jhalf_on_gpu(J_chunk, naux_c, df_cond,
-                               base_fixed + chunk_aux.persistent_bytes + chunk_plan.persistent_bytes,
-                               budget, free_bytes, d_Jhalf_chunk, chunk_dropped, /*print_mem_row=*/(n_chunks == 0));
-            total_dropped_eigs += chunk_dropped;
-            t_metric_s += secs_since(t_m0);
-            timer_off("cuEST DF Ints: Metric J^1/2");
-
-            if (n_chunks == 0) {
-                cuest_common::print_memory_row("DF plan (Q-chunk 0)", chunk_plan.persistent_bytes,
-                                               tdesc.deviceBufferSizeInBytes);
-                cuest_common::print_memory_row("DFMO tile (Q-chunk 0)",
-                                               tile_lmo * per_lmo_B + slab_lmo * per_lmo_R, queried_temp);
-            }
-
-            // Allocate tile buffers and transform all LMOs for this chunk.
-            DlpnoCuestDeviceBuf<double> d_B(naux_c * tile_lmo * nbf, "DLPNO Q-chunk fitted d_B");
-            DlpnoCuestDeviceBuf<double> d_R_slab(n_act * slab_lmo * nbf, "DLPNO Q-chunk active d_R");
-            const size_t max_temp_cap = avail_rem - tile_lmo * per_lmo_B - slab_lmo * per_lmo_R;
-            const double* jhalf_active_cols = d_Jhalf_chunk.get() + chunk_aux.active_c_beg * naux_c;
-
-            for (size_t i_start = 0; i_start < naocc; i_start += tile_lmo) {
-                const size_t n_i = std::min(tile_lmo, naocc - i_start);
-                const size_t M_full = n_i * nbf;
-                ++total_tiles;
-
-                auto t_tile0 = clock::now();
-                double tile_unfit_s = 0.0;
-                timer_on("cuEST DF Ints: DFMO Transform");
-                ev_t0.record(stream_handle);
-                compute_dfmo_for_plan(chunk_plan.handle, n_i, nbf,
-                                      d_Cleft.get() + i_start * nbf, d_Cright.get(),
-                                      d_B.get(), chosen_var, max_temp_cap);
-                ev_t1.record(stream_handle);
-                timer_off("cuEST DF Ints: DFMO Transform");
-
-                for (size_t i_off = 0; i_off < n_i; i_off += slab_lmo) {
-                    const size_t cur_i = std::min(slab_lmo, n_i - i_off);
-                    const size_t M_sub = cur_i * nbf;
-
-                    timer_on("cuEST DF Ints: Metric Unfit");
-                    ev_u0.record(stream_handle);
-                    // Column-major: R_active[M_sub, n_act] = B_sub[M_sub, naux_c] (lda=M_full) * Jhalf_chunk[naux_c, active_cols].
-                    CHECK_CUBLAS(cublasDgemm(
-                        cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                        static_cast<int>(M_sub), static_cast<int>(n_act), static_cast<int>(naux_c),
-                        &one, d_B.get() + i_off * nbf, static_cast<int>(M_full),
-                        jhalf_active_cols, static_cast<int>(naux_c),
-                        &zero, d_R_slab.get(), static_cast<int>(M_sub)));
-                    ev_u1.record(stream_handle);
-                    timer_off("cuEST DF Ints: Metric Unfit");
-
-                    timer_on("cuEST DF Ints: D2H + Scatter");
-                    const size_t q_slice = std::max<size_t>(1, QIA_STAGE_ELEMS / std::max<size_t>(1, M_sub));
-                    const size_t n_slices = (n_act + q_slice - 1) / q_slice;
-                    const size_t max_slice_el = std::min(n_act, q_slice) * M_sub;
-                    h_R[0].ensure(max_slice_el, "DLPNO Q-chunk pinned h_R0");
-                    if (n_slices > 1) h_R[1].ensure(max_slice_el, "DLPNO Q-chunk pinned h_R1");
-
-                    auto launch_slice = [&](size_t si, int slot) {
-                        const size_t a_beg = si * q_slice;
-                        const size_t a_cnt = std::min(q_slice, n_act - a_beg);
-                        CHECK_CUDA(cudaMemcpyAsync(
-                            h_R[slot].get(), d_R_slab.get() + a_beg * M_sub,
-                            a_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
-                        ev_d2h[slot].record(stream_handle);
-                    };
-
-                    launch_slice(0, 0);
-                    for (size_t si = 0; si < n_slices; ++si) {
-                        const int cur_s = static_cast<int>(si & 1);
-                        const int nxt_s = cur_s ^ 1;
-                        if (si + 1 < n_slices) launch_slice(si + 1, nxt_s);
-                        CHECK_CUDA(cudaEventSynchronize(ev_d2h[cur_s].get()));
-
-                        const size_t a_beg = si * q_slice;
-                        const size_t a_end = std::min(n_act, a_beg + q_slice);
-                        const double* h_R_ptr = h_R[cur_s].get();
-#pragma omp parallel for schedule(static)
-                        for (size_t a = a_beg; a < a_end; ++a) {
-                            const size_t q = static_cast<size_t>(chunk_aux.global_q[chunk_aux.active_c_beg + a]);
-                            const int centerQ = q_to_center[q];
-                            const auto& lmo_dense = (*target_lmos_dense)[centerQ];
-                            const auto& pao_list = (*target_paos_ext)[centerQ];
-                            const size_t npao_q = pao_list.size();
-                            if (npao_q == 0 || (*target_lmos_ext)[centerQ].empty()) continue;
-
-                            double** qia_q = (*target_qia)[q]->pointer();
-                            const double* q_base = h_R_ptr + (a - a_beg) * M_sub;
-                            for (size_t ii = 0; ii < cur_i; ++ii) {
-                                const int i_local = lmo_dense[i_start + i_off + ii];
-                                if (i_local == -1) continue;
-                                double* dst = qia_q[i_local];
-                                const double* src = q_base + ii * nbf;
-                                for (size_t u_local = 0; u_local < npao_q; ++u_local) {
-                                    dst[u_local] = src[pao_list[u_local]];
-                                }
-                            }
-                        }
-                    }
-                    tile_unfit_s += DlpnoCuestEvent::elapsed_sec(ev_u0, ev_u1);
-                    timer_off("cuEST DF Ints: D2H + Scatter");
-                }
-                CHECK_CUDA(cudaEventSynchronize(ev_t1.get()));
-                const double tile_tr_s = DlpnoCuestEvent::elapsed_sec(ev_t0, ev_t1);
-                t_transform_s += tile_tr_s;
-                t_unfit_s += tile_unfit_s;
-                t_scatter_s += std::max(0.0, secs_since(t_tile0) - tile_tr_s - tile_unfit_s);
-            }
-
-            ++n_chunks;
-            max_chunk_naux_seen = std::max(max_chunk_naux_seen, naux_c);
-            prev_cnt = active_cnt;
-            atom_beg += active_cnt;
-            break;
-        }
-    }
+    cuESTQChunkedMOInts::Stats stats{};
+    qchunk.stream_raw_3c_ints(req, cleft_bytes + cright_bytes, &stats);
 
     if (use_host_superset) {
         qia_host_superset_->populated = true;
@@ -3143,7 +2503,7 @@ void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double 
         if (!slice_qia_from_host_superset(/*consume=*/false)) {
             throw PSIEXCEPTION("DLPNO cuEST DF Ints (Q-chunked): internal error slicing Crude qia_ from host superset.");
         }
-        t_scatter_s += secs_since(t_sl0);
+        stats.callback_s += secs_since(t_sl0);
     }
 
     outfile->Printf(
@@ -3151,11 +2511,11 @@ void DLPNO::compute_qia_cuest_qchunked(size_t budget, size_t free_bytes, double 
         "unfit=%.3fs, d2h+scatter=%.3fs\n"
         "      tiles=%zu, max_chunk_naux=%zu/%zu, direct=false, mode=%s, qia=%s, dropped_metric_eigs=%d, "
         "budget=%.2f GiB\n\n",
-        n_chunks, t_plan_s, t_metric_s, t_transform_s, t_unfit_s, t_scatter_s,
-        total_tiles, max_chunk_naux_seen, naux,
+        stats.n_chunks, stats.plan_s, stats.metric_s, stats.transform_s, stats.unfit_s, stats.callback_s,
+        stats.total_tiles, stats.max_chunk_naux, naux,
         mixed_precision ? "mixed" : "FP64",
         use_host_superset ? "host-sparse(superset)" : "host-sparse",
-        total_dropped_eigs,
+        stats.dropped_metric_eigs,
         static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -3265,21 +2625,12 @@ void DLPNO::compute_qij_qab_cuest() {
     const bool mixed_precision = options_.get_bool("CUEST_MIXED_PRECISION");
     cuest_common::configure_math_mode(mixed_precision);
     DlpnoCublasMathGuard cublas_fp64_guard;
-    CHECK_CUBLAS(cublasSetStream(cublas_handle, stream_handle));
-    CHECK_CUSOLVER(cusolverDnSetStream(cusolver_handle, stream_handle));
 
-    const int cap_mb = options_.get_int("DLPNO_GPU_MEMORY_MB");
-    if (cap_mb < 0) {
-        throw PSIEXCEPTION("DLPNO_GPU_MEMORY_MB must be >= 0.");
+    const int q_chunk_atoms_opt = options_.get_int("DLPNO_CUEST_DF_Q_CHUNK_ATOMS");
+    if (q_chunk_atoms_opt < -1) {
+        throw PSIEXCEPTION("DLPNO_CUEST_DF_Q_CHUNK_ATOMS must be >= -1.");
     }
-    size_t free_bytes = 0, total_bytes = 0;
-    if (!cuest_common::device_memory(&free_bytes, &total_bytes)) {
-        throw PSIEXCEPTION("DLPNO cuEST DF Ints (qij+qab): failed to query GPU memory via cudaMemGetInfo.");
-    }
-    const size_t headroom = std::min<size_t>(512ULL << 20, total_bytes / 10);
-    size_t avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
-    const size_t cap_bytes = (cap_mb > 0) ? (static_cast<size_t>(cap_mb) << 20) : 0;
-    size_t budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
+    const double pq_tol = std::min(options_.get_double("INTS_TOLERANCE"), options_.get_double("DLPNO_AO_INTS_TOL"));
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals (Q|ij) & (Q|ab) (cuEST GPU) <==\n\n");
     cuest_common::print_memory_header();
@@ -3288,89 +2639,151 @@ void DLPNO::compute_qij_qab_cuest() {
         compute_metric();
     }
 
-    // 2. Reuse cached cuESTMOInts plan + J^{+1/2} from compute_qia_cuest() when valid, or build fresh.
-    const double pq_tol = std::min(options_.get_double("INTS_TOLERANCE"), options_.get_double("DLPNO_AO_INTS_TOL"));
-    const double df_cond = options_.get_double("DF_FITTING_CONDITION");
+    auto run_qij_qab_qchunked = [&](const char* reason, size_t max_chunk_atoms) {
+        if (reason) {
+            outfile->Printf(
+                "    DLPNO cuEST DF Ints (qij+qab): %s; switching to RI-atom Q-chunked stored mode.\n", reason);
+        }
+        df_cache.reset();
+        const size_t fb_budget = compute_df_gpu_budget(options_, nullptr, "DLPNO cuEST DF Ints (qij+qab Q-chunked)");
+        compute_qij_qab_cuest_qchunked(fb_budget, pq_tol, mixed_precision, max_chunk_atoms, q_to_center, u_prefix,
+                                       qab_doubles);
+    };
+
+    if (q_chunk_atoms_opt > 0) {
+        run_qij_qab_qchunked(nullptr, static_cast<size_t>(q_chunk_atoms_opt));
+        return;
+    }
+
+    // 2. Reuse cached cuESTMOInts plan (and J^{+1/2} if cached), or build fresh; defer J^{+1/2} until tile planning.
     const size_t jhalf_bytes = naux * naux * sizeof(double);
-
-    std::unique_ptr<cuESTMOInts> local_mo_ints;
-    DlpnoCuestDeviceBuf<double> local_d_Jhalf;
-    cuESTMOInts* mo_ints_ptr = nullptr;
-    double* jhalf_ptr = nullptr;
-    double t_plan_s = 0.0;
-    double t_metric_s = 0.0;
-    int n_dropped_eigs = 0;
-    bool reused_df_cache = false;
-
-    if (df_cache && df_cache->mo_ints && df_cache->d_Jhalf &&
-        df_cache->primary == basisset_.get() && df_cache->auxiliary == ribasis_.get() &&
-        df_cache->naux == naux && df_cache->pq_tol == pq_tol && df_cache->condition == df_cond) {
-        const size_t held = df_cache->mo_ints->persistent_device_bytes() + jhalf_bytes;
-        const size_t adj_budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free + held) : (avail_free + held);
-        if (held <= adj_budget) {
-            reused_df_cache = true;
-            budget = adj_budget;
-            mo_ints_ptr = df_cache->mo_ints.get();
-            jhalf_ptr = df_cache->d_Jhalf;
-            n_dropped_eigs = df_cache->n_dropped_eigs;
-        }
+    AcquiredDfPlan dfp = acquire_df_plan(
+        df_cache, basisset_, ribasis_, options_, naux, "DLPNO cuEST DF Ints (qij+qab)",
+        /*allow_plan_failure=*/(q_chunk_atoms_opt == 0));
+    if (dfp.plan_failed) {
+        run_qij_qab_qchunked("full cuEST DF plan exceeded GPU budget", 0);
+        return;
     }
-    if (!reused_df_cache) {
-        if (df_cache) {
-            df_cache.reset();
-            if (cuest_common::device_memory(&free_bytes, &total_bytes)) {
-                avail_free = (free_bytes > headroom) ? (free_bytes - headroom) : (free_bytes / 2);
-                budget = (cap_bytes > 0) ? std::min(cap_bytes, avail_free) : avail_free;
-            }
-        }
-        timer_on("cuEST DF Ints: Plan");
-        auto t_plan0 = clock::now();
-        local_mo_ints = std::make_unique<cuESTMOInts>(basisset_, ribasis_, options_, budget, pq_tol);
-        t_plan_s = secs_since(t_plan0);
-        timer_off("cuEST DF Ints: Plan");
-        mo_ints_ptr = local_mo_ints.get();
-
-        const size_t plan_persistent_chk = mo_ints_ptr->persistent_device_bytes();
-        if (plan_persistent_chk + jhalf_bytes > budget) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (qij+qab): plan + J^1/2 (" << (plan_persistent_chk + jhalf_bytes)
-                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
-
-        timer_on("cuEST DF Ints: Metric J^1/2");
-        auto t_metric0 = clock::now();
-        build_jhalf_on_gpu(full_metric_, naux, df_cond,
-                           plan_persistent_chk, budget, free_bytes, local_d_Jhalf, n_dropped_eigs);
-        t_metric_s = secs_since(t_metric0);
-        timer_off("cuEST DF Ints: Metric J^1/2");
-        jhalf_ptr = local_d_Jhalf.get();
-    }
-    cuESTMOInts& mo_ints = *mo_ints_ptr;
+    cuESTMOInts& mo_ints = *dfp.mo_ints;
     const size_t plan_persistent = mo_ints.persistent_device_bytes();
+    const size_t budget = dfp.budget;
+    const size_t free_bytes = dfp.free_bytes;
+
+    if (plan_persistent + jhalf_bytes > budget) {
+        if (q_chunk_atoms_opt == 0) {
+            dfp.local_mo_ints.reset();
+            run_qij_qab_qchunked("full plan + J^1/2 exceeds GPU budget", 0);
+            return;
+        }
+        std::ostringstream msg;
+        msg << "DLPNO cuEST DF Ints (qij+qab): plan + J^1/2 (" << (plan_persistent + jhalf_bytes)
+            << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+        throw PSIEXCEPTION(msg.str());
+    }
 
     const double one = 1.0, zero = 0.0;
     constexpr size_t DF_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot (512 MiB double-buffered)
+    auto no_extra = [](size_t, size_t) -> size_t { return 0; };
 
-    auto build_var_candidates = [](size_t avail_rem) {
-        std::vector<size_t> out;
-        const size_t raw[] = {
-            std::min<size_t>(2000000000ULL, avail_rem / 2),
-            std::min<size_t>(2000000000ULL, avail_rem / 3),
-            256ULL << 20,
-            64ULL << 20,
-            16ULL << 20,
-            4ULL << 20,
-            1ULL << 20,
-        };
-        for (size_t v : raw) {
-            if (v > 0 && v <= avail_rem && std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
+    // Pre-plan both (Q|ij) and (Q|ab) tiles before running J^{+1/2} or transforms so fallback/Regime-B wastes no work.
+    const size_t clmo_bytes = naocc * nbf * sizeof(double);
+    const size_t fixed_ij = plan_persistent + jhalf_bytes + clmo_bytes;
+    const size_t per_i_bytes = naux * naocc * sizeof(double);
+    DfmoTilePlan tp_ij{};
+    if (naocc > 0) {
+        if (fixed_ij + 2 * per_i_bytes > budget) {
+            if (q_chunk_atoms_opt == 0) {
+                dfp.local_mo_ints.reset();
+                run_qij_qab_qchunked("minimum 1-LMO (qij) footprint exceeds GPU budget", 0);
+                return;
+            }
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qij): minimum 1-LMO footprint (" << (fixed_ij + 2 * per_i_bytes)
+                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+        tp_ij = plan_dfmo_tiles(mo_ints, naocc, naocc, per_i_bytes, budget - fixed_ij, 0, no_extra);
+        if (tp_ij.tile == 0) {
+            if (q_chunk_atoms_opt == 0) {
+                dfp.local_mo_ints.reset();
+                run_qij_qab_qchunked("1-LMO (qij) DFMO tile did not fit or was rejected by cuEST", 0);
+                return;
+            }
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qij): even a 1-LMO tile does not fit inside GPU budget " << budget
+                << " B (remaining=" << (budget - fixed_ij) << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+    }
+
+    const size_t cpao_bytes = nbf * nbf * sizeof(double);
+    const size_t qcenter_bytes = naux * sizeof(int);
+    const size_t fixed_ab = plan_persistent + jhalf_bytes + cpao_bytes + qcenter_bytes;
+    const size_t per_u_b_bytes = naux * nbf * sizeof(double);
+    auto max_compact_elems_for_schedule = [&](size_t cand_u, size_t s_u) -> size_t {
+        size_t mx = 0;
+        for (size_t u0 = 0; u0 < nbf; u0 += cand_u) {
+            const size_t u1_tile = std::min(nbf, u0 + cand_u);
+            for (size_t s0 = u0; s0 < u1_tile; s0 += s_u) {
+                const size_t s1 = std::min(u1_tile, s0 + s_u);
+                size_t cur = 0;
+                for (int Qatom = 0; Qatom < natom; ++Qatom) {
+                    cur += atom_to_ribf_[Qatom].size() *
+                           static_cast<size_t>(u_prefix[Qatom][s1] - u_prefix[Qatom][s0]);
+                }
+                mx = std::max(mx, cur);
             }
         }
-        if (out.empty() && avail_rem > 0) out.push_back(avail_rem);
-        return out;
+        return mx;
     };
+    DfmoTilePlan tp_ab{};
+    if (qab_doubles > 0) {
+        const size_t min_compact_1u = max_compact_elems_for_schedule(1, 1) * sizeof(double);
+        if (fixed_ab + 2 * per_u_b_bytes + min_compact_1u + (4ULL << 20) > budget) {
+            if (q_chunk_atoms_opt == 0) {
+                dfp.local_mo_ints.reset();
+                run_qij_qab_qchunked("minimum 1-PAO (qab) footprint exceeds GPU budget", 0);
+                return;
+            }
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qab): minimum 1-PAO footprint ("
+                << (fixed_ab + 2 * per_u_b_bytes + min_compact_1u)
+                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+        tp_ab = plan_dfmo_tiles(mo_ints, nbf, nbf, per_u_b_bytes, budget - fixed_ab, 8ULL << 20,
+                                max_compact_elems_for_schedule);
+        if (tp_ab.tile == 0) {
+            if (q_chunk_atoms_opt == 0) {
+                dfp.local_mo_ints.reset();
+                run_qij_qab_qchunked("1-PAO (qab) DFMO tile did not fit or was rejected by cuEST", 0);
+                return;
+            }
+            std::ostringstream msg;
+            msg << "DLPNO cuEST DF Ints (qab): even a 1-PAO tile does not fit inside GPU budget " << budget
+                << " B (remaining=" << (budget - fixed_ab) << " B).";
+            throw PSIEXCEPTION(msg.str());
+        }
+    }
+
+    // Regime B auto-speedup: when integral-direct would recompute 3-center ERIs across >= 2 tiles for qij or qab,
+    // Q-chunked stored evaluates all 3-center ERIs once and reuses each chunk plan for both qij and qab.
+    const size_t planned_ij_tiles = (naocc > 0) ? ((naocc + tp_ij.tile - 1) / tp_ij.tile) : 0;
+    const size_t planned_ab_tiles = (qab_doubles > 0) ? ((nbf + tp_ab.tile - 1) / tp_ab.tile) : 0;
+    if (q_chunk_atoms_opt == 0 && mo_ints.integral_direct() && (planned_ij_tiles >= 2 || planned_ab_tiles >= 2)) {
+        dfp.local_mo_ints.reset();
+        run_qij_qab_qchunked("integral-direct requires multiple orbital tiles", 0);
+        return;
+    }
+
+    if (!dfp.reused_cache && q_chunk_atoms_opt == 0 &&
+        cuest_moints::query_metric_power_peak_bytes(naux, plan_persistent) > budget) {
+        dfp.local_mo_ints.reset();
+        run_qij_qab_qchunked("full J^1/2 eigensolve exceeds GPU budget", 0);
+        return;
+    }
+    ensure_df_jhalf(dfp, full_metric_, naux);
+    double* jhalf_ptr = dfp.jhalf_ptr;
 
     // ---- Part A: (Q | i j) ----
     double t_qij_s = 0.0;
@@ -3380,88 +2793,15 @@ void DLPNO::compute_qij_qab_cuest() {
         auto t_qij0 = clock::now();
 
         SharedMatrix C_lmoT = C_lmo_->transpose();
-        const size_t clmo_bytes = naocc * nbf * sizeof(double);
-        const size_t fixed_ij = plan_persistent + jhalf_bytes + clmo_bytes;
-        const size_t per_i_bytes = naux * naocc * sizeof(double);
-
-        if (fixed_ij + 2 * per_i_bytes > budget) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (qij): minimum 1-LMO footprint (" << (fixed_ij + 2 * per_i_bytes)
-                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
-
         DlpnoCuestDeviceBuf<double> d_Clmo(naocc * nbf, "DLPNO qij C_lmo^T");
         CHECK_CUDA(cudaMemcpyAsync(d_Clmo.get(), C_lmoT->pointer()[0], clmo_bytes,
                                    cudaMemcpyHostToDevice, stream_handle));
 
         const size_t rem_ij = budget - fixed_ij;
-        const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, naocc));
-        const size_t max_tile_by_dev = std::max<size_t>(1, (rem_ij / per_i_bytes) - 1);
-        const size_t init_tile_i = std::min({naocc, max_tile_by_dev, max_tile_by_int});
-
-        size_t tile_i = 0, slab_i = 0, chosen_var_ij = 0, queried_temp_ij = 0;
-        for (size_t var_try : build_var_candidates(rem_ij)) {
-            auto fits_ij = [&](size_t cand, size_t& req_temp_out, size_t& slab_out) -> bool {
-                if ((cand + 1) * per_i_bytes > rem_ij) return false;
-                cuestWorkspaceDescriptor_t desc{};
-                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {naocc}, var_try, &desc);
-                size_t req_temp = desc.deviceBufferSizeInBytes;
-                if (ok && naocc % cand != 0) {
-                    cuestWorkspaceDescriptor_t last_desc{};
-                    ok = mo_ints.try_query_3c_ints_workspace({naocc % cand}, {naocc}, var_try, &last_desc);
-                    if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
-                }
-                if (!ok || req_temp >= rem_ij) return false;
-                const size_t post_ws = rem_ij - req_temp;
-                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
-                const size_t s_i = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_i_bytes)});
-                if ((cand + s_i) * per_i_bytes <= post_ws) {
-                    req_temp_out = req_temp;
-                    slab_out = s_i;
-                    return true;
-                }
-                return false;
-            };
-            size_t best_t = 0, best_rt = 0, best_sl = 0, rt = 0, sl = 0;
-            if (fits_ij(init_tile_i, rt, sl)) {
-                best_t = init_tile_i;
-                best_rt = rt;
-                best_sl = sl;
-            } else if (init_tile_i > 1) {
-                size_t lo = 1, hi = init_tile_i - 1;
-                while (lo <= hi) {
-                    const size_t mid = lo + (hi - lo) / 2;
-                    if (fits_ij(mid, rt, sl)) {
-                        best_t = mid;
-                        best_rt = rt;
-                        best_sl = sl;
-                        lo = mid + 1;
-                    } else {
-                        if (mid == 1) break;
-                        hi = mid - 1;
-                    }
-                }
-                if (best_t == 0 && fits_ij(1, rt, sl)) {
-                    best_t = 1;
-                    best_rt = rt;
-                    best_sl = sl;
-                }
-            }
-            if (best_t > 0) {
-                tile_i = best_t;
-                slab_i = best_sl;
-                chosen_var_ij = var_try;
-                queried_temp_ij = best_rt;
-                break;
-            }
-        }
-        if (tile_i == 0) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (qij): even a 1-LMO tile does not fit inside GPU budget " << budget
-                << " B (remaining=" << rem_ij << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
+        const size_t tile_i = tp_ij.tile;
+        const size_t slab_i = tp_ij.slab;
+        const size_t chosen_var_ij = tp_ij.chosen_var;
+        const size_t queried_temp_ij = tp_ij.queried_temp;
 
         const size_t ij_b_elems = naux * tile_i * naocc;
         const size_t ij_r_elems = naux * slab_i * naocc;
@@ -3491,52 +2831,31 @@ void DLPNO::compute_qij_qab_cuest() {
                     &one, d_B_ij.get() + i_off * naocc, static_cast<int>(M_full), jhalf_ptr, static_cast<int>(naux),
                     &zero, d_R_ij_slab.get(), static_cast<int>(M_sub)));
 
-                const size_t q_chunk = std::max<size_t>(1, DF_STAGE_ELEMS / std::max<size_t>(1, M_sub));
-                const size_t n_slices = (naux + q_chunk - 1) / q_chunk;
-                const size_t max_slice_el = std::min(naux, q_chunk) * M_sub;
-                h_R_ij[0].ensure(max_slice_el, "DLPNO qij pinned h_R0");
-                if (n_slices > 1) h_R_ij[1].ensure(max_slice_el, "DLPNO qij pinned h_R1");
-
-                auto launch_ij = [&](size_t si, int slot) {
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_cnt = std::min(q_chunk, naux - q_beg);
-                    CHECK_CUDA(cudaMemcpyAsync(
-                        h_R_ij[slot].get(), d_R_ij_slab.get() + q_beg * M_sub,
-                        q_cnt * M_sub * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
-                    ev_ij_d2h[slot].record(stream_handle);
-                };
-
-                launch_ij(0, 0);
-                for (size_t si = 0; si < n_slices; ++si) {
-                    const int cur_s = static_cast<int>(si & 1);
-                    const int nxt_s = cur_s ^ 1;
-                    if (si + 1 < n_slices) launch_ij(si + 1, nxt_s);
-                    CHECK_CUDA(cudaEventSynchronize(ev_ij_d2h[cur_s].get()));
-
-                    const size_t q_beg = si * q_chunk;
-                    const size_t q_end = std::min(naux, q_beg + q_chunk);
-                    const double* h_ptr = h_R_ij[cur_s].get();
+                stream_d2h_q_slices(
+                    d_R_ij_slab.get(), naux, M_sub, DF_STAGE_ELEMS, h_R_ij, ev_ij_d2h,
+                    "DLPNO qij pinned h_R0", "DLPNO qij pinned h_R1",
+                    [&](size_t q_beg, size_t q_end, const double* h_ptr) {
 #pragma omp parallel for schedule(static)
-                    for (size_t q = q_beg; q < q_end; ++q) {
-                        const int centerQ = q_to_center[q];
-                        const auto& lmo_list = riatom_to_lmos_ext_[centerQ];
-                        const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerQ];
-                        const size_t nlmo_q = lmo_list.size();
-                        if (nlmo_q == 0) continue;
+                        for (size_t q = q_beg; q < q_end; ++q) {
+                            const int centerQ = q_to_center[q];
+                            const auto& lmo_list = riatom_to_lmos_ext_[centerQ];
+                            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerQ];
+                            const size_t nlmo_q = lmo_list.size();
+                            if (nlmo_q == 0) continue;
 
-                        double** qij_q = qij_[q]->pointer();
-                        const double* q_base = h_ptr + (q - q_beg) * M_sub;
-                        for (size_t ii = 0; ii < cur_i; ++ii) {
-                            const int i_loc = lmo_dense[i_start + i_off + ii];
-                            if (i_loc == -1) continue;
-                            double* dst = qij_q[i_loc];
-                            const double* src = q_base + ii * naocc;
-                            for (size_t j_loc = 0; j_loc < nlmo_q; ++j_loc) {
-                                dst[j_loc] = src[lmo_list[j_loc]];
+                            double** qij_q = qij_[q]->pointer();
+                            const double* q_base = h_ptr + (q - q_beg) * M_sub;
+                            for (size_t ii = 0; ii < cur_i; ++ii) {
+                                const int i_loc = lmo_dense[i_start + i_off + ii];
+                                if (i_loc == -1) continue;
+                                double* dst = qij_q[i_loc];
+                                const double* src = q_base + ii * naocc;
+                                for (size_t j_loc = 0; j_loc < nlmo_q; ++j_loc) {
+                                    dst[j_loc] = src[lmo_list[j_loc]];
+                                }
                             }
                         }
-                    }
-                }
+                    });
             }
         }
         t_qij_s = secs_since(t_qij0);
@@ -3554,37 +2873,6 @@ void DLPNO::compute_qij_qab_cuest() {
         timer_on("(mn|K)->(ab|K)");
 
         SharedMatrix C_paoT = C_pao_->transpose();
-        const size_t cpao_bytes = nbf * nbf * sizeof(double);
-        const size_t qcenter_bytes = naux * sizeof(int);
-        const size_t fixed_ab = plan_persistent + jhalf_bytes + cpao_bytes + qcenter_bytes;
-        const size_t per_u_b_bytes = naux * nbf * sizeof(double);
-
-        auto max_compact_elems_for_schedule = [&](size_t cand_u, size_t s_u) -> size_t {
-            size_t mx = 0;
-            for (size_t u0 = 0; u0 < nbf; u0 += cand_u) {
-                const size_t u1_tile = std::min(nbf, u0 + cand_u);
-                for (size_t s0 = u0; s0 < u1_tile; s0 += s_u) {
-                    const size_t s1 = std::min(u1_tile, s0 + s_u);
-                    size_t cur = 0;
-                    for (int Qatom = 0; Qatom < natom; ++Qatom) {
-                        cur += atom_to_ribf_[Qatom].size() *
-                               static_cast<size_t>(u_prefix[Qatom][s1] - u_prefix[Qatom][s0]);
-                    }
-                    mx = std::max(mx, cur);
-                }
-            }
-            return mx;
-        };
-
-        const size_t min_compact_1u = max_compact_elems_for_schedule(1, 1) * sizeof(double);
-        if (fixed_ab + 2 * per_u_b_bytes + min_compact_1u + (4ULL << 20) > budget) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (qab): minimum 1-PAO footprint ("
-                << (fixed_ab + 2 * per_u_b_bytes + min_compact_1u)
-                << " B) exceeds GPU budget " << budget << " B (free=" << free_bytes << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
-
         DlpnoCuestDeviceBuf<double> d_Cpao(nbf * nbf, "DLPNO qab C_pao^T");
         DlpnoCuestDeviceBuf<int> d_q_to_center(naux, "DLPNO qab q_to_center");
         CHECK_CUDA(cudaMemcpyAsync(d_Cpao.get(), C_paoT->pointer()[0], cpao_bytes,
@@ -3593,81 +2881,11 @@ void DLPNO::compute_qij_qab_cuest() {
                                    cudaMemcpyHostToDevice, stream_handle));
 
         const size_t rem_ab = budget - fixed_ab;
-        const size_t max_tile_by_int = std::max<size_t>(1, static_cast<size_t>(INT_MAX) / std::max<size_t>(1, nbf));
-        const size_t max_tile_by_dev = std::max<size_t>(1, (rem_ab / per_u_b_bytes) - 1);
-        const size_t init_tile_u = std::min({nbf, max_tile_by_dev, max_tile_by_int});
-
-        size_t tile_u = 0, slab_u = 0, chosen_var_ab = 0, queried_temp_ab = 0, max_compact_elems = 0;
-        for (size_t var_try : build_var_candidates(rem_ab)) {
-            auto fits_ab = [&](size_t cand, size_t& req_temp_out, size_t& c_elems_out, size_t& slab_out) -> bool {
-                if ((cand + 1) * per_u_b_bytes + (8ULL << 20) > rem_ab) return false;
-                cuestWorkspaceDescriptor_t desc{};
-                bool ok = mo_ints.try_query_3c_ints_workspace({cand}, {nbf}, var_try, &desc);
-                size_t req_temp = desc.deviceBufferSizeInBytes;
-                if (ok && nbf % cand != 0) {
-                    cuestWorkspaceDescriptor_t last_desc{};
-                    ok = mo_ints.try_query_3c_ints_workspace({nbf % cand}, {nbf}, var_try, &last_desc);
-                    if (ok) req_temp = std::max(req_temp, last_desc.deviceBufferSizeInBytes);
-                }
-                if (!ok || req_temp + (8ULL << 20) >= rem_ab) return false;
-                const size_t post_ws = rem_ab - req_temp - (8ULL << 20);
-                const size_t slab_budget = std::min<size_t>(1ULL << 30, post_ws / 6);
-                const size_t s_u = std::min({cand, max_tile_by_int, std::max<size_t>(1, slab_budget / per_u_b_bytes)});
-                const size_t c_elems = max_compact_elems_for_schedule(cand, s_u);
-                const size_t tile_bytes = (cand + s_u) * per_u_b_bytes + c_elems * sizeof(double);
-                if (tile_bytes <= post_ws) {
-                    req_temp_out = req_temp;
-                    c_elems_out = c_elems;
-                    slab_out = s_u;
-                    return true;
-                }
-                return false;
-            };
-
-            size_t best_u = 0, best_rt = 0, best_ce = 0, best_su = 0;
-            size_t rt = 0, ce = 0, su = 0;
-            if (fits_ab(init_tile_u, rt, ce, su)) {
-                best_u = init_tile_u;
-                best_rt = rt;
-                best_ce = ce;
-                best_su = su;
-            } else if (init_tile_u > 1) {
-                size_t lo = 1, hi = init_tile_u - 1;
-                while (lo <= hi) {
-                    const size_t mid = lo + (hi - lo) / 2;
-                    if (fits_ab(mid, rt, ce, su)) {
-                        best_u = mid;
-                        best_rt = rt;
-                        best_ce = ce;
-                        best_su = su;
-                        lo = mid + 1;
-                    } else {
-                        if (mid == 1) break;
-                        hi = mid - 1;
-                    }
-                }
-                if (best_u == 0 && fits_ab(1, rt, ce, su)) {
-                    best_u = 1;
-                    best_rt = rt;
-                    best_ce = ce;
-                    best_su = su;
-                }
-            }
-            if (best_u > 0) {
-                tile_u = best_u;
-                slab_u = best_su;
-                chosen_var_ab = var_try;
-                queried_temp_ab = best_rt;
-                max_compact_elems = best_ce;
-                break;
-            }
-        }
-        if (tile_u == 0) {
-            std::ostringstream msg;
-            msg << "DLPNO cuEST DF Ints (qab): even a 1-PAO tile does not fit inside GPU budget " << budget
-                << " B (remaining=" << rem_ab << " B).";
-            throw PSIEXCEPTION(msg.str());
-        }
+        const size_t tile_u = tp_ab.tile;
+        const size_t slab_u = tp_ab.slab;
+        const size_t chosen_var_ab = tp_ab.chosen_var;
+        const size_t queried_temp_ab = tp_ab.queried_temp;
+        const size_t max_compact_elems = tp_ab.extra_elems;
         qab_tile_u_chosen = tile_u;
         qab_slab_u_chosen = slab_u;
 
@@ -3855,13 +3073,275 @@ void DLPNO::compute_qij_qab_cuest() {
         "    cuEST DF Ints (qij+qab) summary: plan=%.3fs%s, J^1/2=%.3fs%s, qij=%.3fs (%zu tiles), "
         "qab(transform=%.3fs, unfit=%.3fs, gather+d2h=%.3fs, %zu tiles, tile_u=%zu/%zu, slab_u=%zu)\n"
         "      direct=%s, mode=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
-        t_plan_s, reused_df_cache ? " (cached)" : "",
-        t_metric_s, reused_df_cache ? " (cached)" : "",
+        dfp.t_plan_s, dfp.reused_cache ? " (cached)" : "",
+        dfp.t_metric_s, dfp.reused_cache ? " (cached)" : "",
         t_qij_s, qij_tiles,
         t_qab_transform_s, t_qab_unfit_s, t_qab_gather_s, qab_tiles, qab_tile_u_chosen, nbf, qab_slab_u_chosen,
         mo_ints.integral_direct() ? "true" : "false",
         mixed_precision ? "mixed" : "FP64",
-        n_dropped_eigs,
+        dfp.n_dropped_eigs,
+        static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0));
+}
+
+void DLPNO::compute_qij_qab_cuest_qchunked(size_t budget, double pq_tol, bool mixed_precision, size_t max_chunk_atoms,
+                                           const std::vector<int>& q_to_center,
+                                           const std::vector<std::vector<int>>& u_prefix, size_t qab_doubles) {
+    const size_t nbf = static_cast<size_t>(basisset_->nbf());
+    const size_t naux = static_cast<size_t>(ribasis_->nbf());
+    const size_t naocc = static_cast<size_t>(C_lmo_->ncol());
+    const int natom = molecule_->natom();
+
+    cuESTQChunkedMOInts qchunk(basisset_, ribasis_, options_, full_metric_, budget, pq_tol, max_chunk_atoms);
+
+    constexpr size_t DF_STAGE_ELEMS = 32ULL << 20;  // 256 MiB per pinned staging slot
+    size_t caller_held_bytes = 0;
+
+    DlpnoCuestDeviceBuf<double> d_Clmo;
+    DlpnoCuestDeviceBuf<double> d_Cpao;
+    DlpnoCuestDeviceBuf<int> d_center_pair_off;
+    DlpnoCuestDeviceBuf<int> d_center_pair_cnt;
+
+    if (naocc > 0) {
+        SharedMatrix C_lmoT = C_lmo_->transpose();
+        const size_t clmo_bytes = naocc * nbf * sizeof(double);
+        d_Clmo.ensure(naocc * nbf, "DLPNO Q-chunk qij C_lmo^T");
+        CHECK_CUDA(cudaMemcpyAsync(d_Clmo.get(), C_lmoT->pointer()[0], clmo_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+        caller_held_bytes += clmo_bytes;
+    }
+    if (qab_doubles > 0) {
+        SharedMatrix C_paoT = C_pao_->transpose();
+        const size_t cpao_bytes = nbf * nbf * sizeof(double);
+        d_Cpao.ensure(nbf * nbf, "DLPNO Q-chunk qab C_pao^T");
+        d_center_pair_off.ensure(natom, "DLPNO Q-chunk qab center_pair_off");
+        d_center_pair_cnt.ensure(natom, "DLPNO Q-chunk qab center_pair_cnt");
+        CHECK_CUDA(cudaMemcpyAsync(d_Cpao.get(), C_paoT->pointer()[0], cpao_bytes,
+                                   cudaMemcpyHostToDevice, stream_handle));
+        caller_held_bytes += cpao_bytes + 2 * static_cast<size_t>(natom) * sizeof(int);
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream_handle));
+
+    DlpnoCuestPinnedBuf<double> h_R_ij[2];
+    DlpnoCuestEvent ev_ij_d2h[2];
+    DlpnoCuestPinnedBuf<double> h_compact[2];
+    DlpnoCuestEvent ev_ab_d2h[2];
+
+    std::vector<int> h_center_pair_off(natom, 0);
+    std::vector<int> h_center_pair_cnt(natom, 0);
+    std::vector<int> h_active_q_to_center;
+    std::vector<size_t> h_active_q_out_off;
+    std::vector<int> h_pair_u_local, h_pair_v;
+
+    std::vector<cuESTQChunkedMOInts::Raw3cRequest> reqs;
+    if (naocc > 0) {
+        cuESTQChunkedMOInts::Raw3cRequest req_ij{};
+        req_ij.n_left = naocc;
+        req_ij.n_right = naocc;
+        req_ij.d_Cleft = d_Clmo.get();
+        req_ij.d_Cright = d_Clmo.get();
+        req_ij.on_slab = [&](const cuESTQChunkedMOInts::RawSlabView& slab) {
+            const size_t M_sub = slab.n_left_slab * slab.n_right;
+            stream_d2h_q_slices(
+                slab.d_raw, slab.n_active_q, M_sub, DF_STAGE_ELEMS, h_R_ij, ev_ij_d2h,
+                "DLPNO Q-chunk qij h_R0", "DLPNO Q-chunk qij h_R1",
+                [&](size_t a_beg, size_t a_end, const double* h_ptr) {
+#pragma omp parallel for schedule(static)
+                    for (size_t a = a_beg; a < a_end; ++a) {
+                        const size_t q = static_cast<size_t>(slab.active_global_q[a]);
+                        const int centerQ = q_to_center[q];
+                        const auto& lmo_list = riatom_to_lmos_ext_[centerQ];
+                        const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerQ];
+                        const size_t nlmo_q = lmo_list.size();
+                        if (nlmo_q == 0) continue;
+
+                        double** qij_q = qij_[q]->pointer();
+                        const double* q_base = h_ptr + (a - a_beg) * M_sub;
+                        for (size_t ii = 0; ii < slab.n_left_slab; ++ii) {
+                            const int i_loc = lmo_dense[slab.left_start + ii];
+                            if (i_loc == -1) continue;
+                            double* dst = qij_q[i_loc];
+                            const double* src = q_base + ii * naocc;
+                            for (size_t j_loc = 0; j_loc < nlmo_q; ++j_loc) {
+                                dst[j_loc] = src[lmo_list[j_loc]];
+                            }
+                        }
+                    }
+                });
+        };
+        reqs.push_back(std::move(req_ij));
+    }
+
+    if (qab_doubles > 0) {
+        cuESTQChunkedMOInts::Raw3cRequest req_ab{};
+        req_ab.n_left = nbf;
+        req_ab.n_right = nbf;
+        req_ab.d_Cleft = d_Cpao.get();
+        req_ab.d_Cright = d_Cpao.get();
+        req_ab.extra_device_bytes_fn = [&](int atom_beg, int atom_end, size_t cand_u, size_t s_u) -> size_t {
+            size_t max_compact_elems = 0;
+            size_t max_slab_pairs = 0;
+            size_t n_act_chunk = 0;
+            for (int Qatom = atom_beg; Qatom < atom_end; ++Qatom) {
+                n_act_chunk += atom_to_ribf_[Qatom].size();
+            }
+            for (size_t u0 = 0; u0 < nbf; u0 += cand_u) {
+                const size_t u1_tile = std::min(nbf, u0 + cand_u);
+                for (size_t s0 = u0; s0 < u1_tile; s0 += s_u) {
+                    const size_t s1 = std::min(u1_tile, s0 + s_u);
+                    size_t cur_elems = 0;
+                    size_t cur_pairs = 0;
+                    for (int Qatom = atom_beg; Qatom < atom_end; ++Qatom) {
+                        const size_t cnt = static_cast<size_t>(u_prefix[Qatom][s1] - u_prefix[Qatom][s0]);
+                        cur_pairs += cnt;
+                        cur_elems += atom_to_ribf_[Qatom].size() * cnt;
+                    }
+                    max_compact_elems = std::max(max_compact_elems, cur_elems);
+                    max_slab_pairs = std::max(max_slab_pairs, cur_pairs);
+                }
+            }
+            return max_compact_elems * sizeof(double) + 2 * max_slab_pairs * sizeof(int) +
+                   n_act_chunk * (sizeof(int) + sizeof(size_t));
+        };
+        req_ab.skip_left_tile_fn = [&](int atom_beg, int atom_end, size_t u_start, size_t n_u) -> bool {
+            const size_t u_end = u_start + n_u;
+            for (int Qatom = atom_beg; Qatom < atom_end; ++Qatom) {
+                if (u_prefix[Qatom][u_end] > u_prefix[Qatom][u_start]) return false;
+            }
+            return true;
+        };
+        req_ab.on_slab = [&](const cuESTQChunkedMOInts::RawSlabView& slab) {
+            const size_t s_start = slab.left_start;
+            const size_t cur_u = slab.n_left_slab;
+            const size_t s_end = s_start + cur_u;
+
+            std::fill(h_center_pair_off.begin(), h_center_pair_off.end(), 0);
+            std::fill(h_center_pair_cnt.begin(), h_center_pair_cnt.end(), 0);
+            h_pair_u_local.clear();
+            h_pair_v.clear();
+
+            for (int Qatom = slab.active_atom_beg; Qatom < slab.active_atom_end; ++Qatom) {
+                const int beg = u_prefix[Qatom][s_start];
+                const int end = u_prefix[Qatom][s_end];
+                const int cnt = end - beg;
+                h_center_pair_off[Qatom] = static_cast<int>(h_pair_u_local.size());
+                h_center_pair_cnt[Qatom] = cnt;
+                for (int idx = beg; idx < end; ++idx) {
+                    const auto& uv = riatom_to_pao_pairs_[Qatom][idx];
+                    h_pair_u_local.push_back(uv.first - static_cast<int>(s_start));
+                    h_pair_v.push_back(uv.second);
+                }
+            }
+
+            h_active_q_to_center.resize(slab.n_active_q);
+            h_active_q_out_off.resize(slab.n_active_q);
+            size_t slab_compact_elems = 0;
+            for (size_t a = 0; a < slab.n_active_q; ++a) {
+                const int centerQ = q_to_center[slab.active_global_q[a]];
+                h_active_q_to_center[a] = centerQ;
+                h_active_q_out_off[a] = slab_compact_elems;
+                slab_compact_elems += static_cast<size_t>(h_center_pair_cnt[centerQ]);
+            }
+            if (slab_compact_elems == 0) return;
+
+            DlpnoCuestDeviceBuf<double> d_compact_out(slab_compact_elems, "DLPNO Q-chunk qab d_compact_out");
+            DlpnoCuestDeviceBuf<int> d_active_q_to_center(slab.n_active_q, "DLPNO Q-chunk qab active_q_to_center");
+            DlpnoCuestDeviceBuf<size_t> d_active_q_out_off(slab.n_active_q, "DLPNO Q-chunk qab active_q_out_off");
+            DlpnoCuestDeviceBuf<int> d_pair_u_local(h_pair_u_local.size(), "DLPNO Q-chunk qab pair_u_local");
+            DlpnoCuestDeviceBuf<int> d_pair_v(h_pair_v.size(), "DLPNO Q-chunk qab pair_v");
+
+            CHECK_CUDA(cudaMemcpyAsync(d_center_pair_off.get(), h_center_pair_off.data(), natom * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_center_pair_cnt.get(), h_center_pair_cnt.data(), natom * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_active_q_to_center.get(), h_active_q_to_center.data(),
+                                       slab.n_active_q * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_active_q_out_off.get(), h_active_q_out_off.data(),
+                                       slab.n_active_q * sizeof(size_t), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_pair_u_local.get(), h_pair_u_local.data(),
+                                       h_pair_u_local.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+            CHECK_CUDA(cudaMemcpyAsync(d_pair_v.get(), h_pair_v.data(),
+                                       h_pair_v.size() * sizeof(int), cudaMemcpyHostToDevice, stream_handle));
+
+            gather_qab_tile_from_device(
+                static_cast<int>(slab.n_active_q), static_cast<int>(cur_u), static_cast<int>(nbf),
+                slab.d_raw, d_active_q_to_center.get(),
+                d_center_pair_off.get(), d_center_pair_cnt.get(),
+                d_pair_u_local.get(), d_pair_v.get(),
+                d_active_q_out_off.get(), d_compact_out.get());
+
+            struct QabD2HSlice {
+                size_t a0, a1, base_off, elems;
+            };
+            std::vector<QabD2HSlice> slices;
+            size_t as = 0;
+            while (as < slab.n_active_q) {
+                size_t ae = as;
+                size_t sel = 0;
+                const size_t base_off = h_active_q_out_off[as];
+                while (ae < slab.n_active_q) {
+                    const size_t cnt = static_cast<size_t>(h_center_pair_cnt[h_active_q_to_center[ae]]);
+                    if (ae > as && sel + cnt > DF_STAGE_ELEMS) break;
+                    sel += cnt;
+                    ++ae;
+                }
+                if (sel > 0) slices.push_back({as, ae, base_off, sel});
+                as = ae;
+            }
+
+            size_t max_slice_el = 0;
+            for (const auto& sl : slices) max_slice_el = std::max(max_slice_el, sl.elems);
+            h_compact[0].ensure(max_slice_el, "DLPNO Q-chunk qab h_compact0");
+            if (slices.size() > 1) h_compact[1].ensure(max_slice_el, "DLPNO Q-chunk qab h_compact1");
+
+            if (!slices.empty()) {
+                CHECK_CUDA(cudaMemcpyAsync(h_compact[0].get(), d_compact_out.get() + slices[0].base_off,
+                                           slices[0].elems * sizeof(double), cudaMemcpyDeviceToHost, stream_handle));
+                ev_ab_d2h[0].record(stream_handle);
+            }
+            for (size_t si = 0; si < slices.size(); ++si) {
+                const int cur_s = static_cast<int>(si & 1);
+                const int nxt_s = cur_s ^ 1;
+                if (si + 1 < slices.size()) {
+                    CHECK_CUDA(cudaMemcpyAsync(h_compact[nxt_s].get(), d_compact_out.get() + slices[si + 1].base_off,
+                                               slices[si + 1].elems * sizeof(double), cudaMemcpyDeviceToHost,
+                                               stream_handle));
+                    ev_ab_d2h[nxt_s].record(stream_handle);
+                }
+                CHECK_CUDA(cudaEventSynchronize(ev_ab_d2h[cur_s].get()));
+                const auto& sl = slices[si];
+                const double* h_cptr = h_compact[cur_s].get();
+#pragma omp parallel for schedule(static)
+                for (size_t a = sl.a0; a < sl.a1; ++a) {
+                    const int centerQ = h_active_q_to_center[a];
+                    const int cnt = h_center_pair_cnt[centerQ];
+                    if (cnt <= 0) continue;
+                    const size_t q = static_cast<size_t>(slab.active_global_q[a]);
+                    const int uv_beg = u_prefix[centerQ][s_start];
+                    std::memcpy(qab_[q]->pointer()[0] + uv_beg, h_cptr + (h_active_q_out_off[a] - sl.base_off),
+                                static_cast<size_t>(cnt) * sizeof(double));
+                }
+            }
+        };
+        reqs.push_back(std::move(req_ab));
+    }
+
+    cuESTQChunkedMOInts::Stats stats{};
+    if (!reqs.empty()) {
+        timer_on("(mn|K)->(ij|K)+(ab|K) Q-chunked");
+        qchunk.stream_raw_3c_ints(reqs, caller_held_bytes, &stats);
+        timer_off("(mn|K)->(ij|K)+(ab|K) Q-chunked");
+    }
+
+    outfile->Printf("    * PAO/PAO Integral Memory After Screening: %.3f [GiB]\n\n",
+                    qab_doubles * std::pow(2.0, -30) * sizeof(double));
+    outfile->Printf(
+        "    cuEST DF Ints (qij+qab) summary (Q-chunked stored): chunks=%zu, plan=%.3fs, J^1/2=%.3fs, "
+        "transform=%.3fs, unfit=%.3fs, gather+d2h=%.3fs\n"
+        "      tiles=%zu, max_chunk_naux=%zu/%zu, direct=false, mode=%s, dropped_metric_eigs=%d, budget=%.2f GiB\n\n",
+        stats.n_chunks, stats.plan_s, stats.metric_s, stats.transform_s, stats.unfit_s, stats.callback_s,
+        stats.total_tiles, stats.max_chunk_naux, naux,
+        mixed_precision ? "mixed" : "FP64",
+        stats.dropped_metric_eigs,
         static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0));
 }
 #endif  // USING_cuEST
