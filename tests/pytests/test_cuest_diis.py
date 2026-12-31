@@ -58,7 +58,10 @@ def test_cuest_diis_history(nspin, engines, location, nbf, nmo):
         gpu.add_entry(entry)
         if step == 0:
             allocation_calls = gpu.backend.stats()["allocation_calls"]
-        assert gpu.backend.stats()["allocation_calls"] == allocation_calls
+        if location == "host":  # Only the small coefficient buffers stay on the GPU between updates.
+            assert gpu.backend.stats()["allocated_device_bytes"] < 1000
+        else:
+            assert gpu.backend.stats()["allocation_calls"] == allocation_calls
         # Original host objects may be reused immediately; GPU history is owned.
         for key in ("target", "error", "densities"):
             for value in entry.get(key, []):
@@ -217,7 +220,7 @@ def test_cuest_diis_history_gram_rejection_recovery(filled, poison, n):
     for _ in range(filled):
         gpu.add_entry({key: matrices([np.eye(n)]) for key in ("target", "densities")})
     assert bool(gpu.backend.stats()["history_host_bytes"]) == (n == 160)
-    before = gpu.backend.stats()["allocated_device_bytes"]
+    before = gpu.backend.stats()["peak_allocated_device_bytes"]
     bad = {key: matrices([np.eye(n)]) for key in ("target", "densities")}
     bad[poison][0].np[:] = np.nan
     with pytest.raises(RuntimeError, match="nonfinite Gram"):

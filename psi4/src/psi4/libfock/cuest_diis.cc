@@ -145,6 +145,19 @@ struct CuestDIIS::Impl {
         counters["allocated_device_bytes"] = bytes;
         counters["peak_allocated_device_bytes"] = std::max(counters["peak_allocated_device_bytes"], double(bytes));
     }
+    void allocate_workspace() {
+        const auto n2 = multiply(nbf, nbf);
+        allocate(s, n2); allocate(x, multiply(nbf, nmo)); allocate(f, ao_stride); allocate(d, ao_stride);
+        allocate(error, error_stride); allocate(work1, n2); allocate(work2, n2);
+    }
+    /// With the history on the host, J/K and the diagonalization get this memory back until the next update.
+    void release_idle_workspace() {
+        if (!host_history) return;
+        cuda_check(cudaStreamSynchronize(stream_handle));
+        for (auto* a : {&s, &x, &f, &d, &error, &work1, &work2}) a->release();
+        fixed_ready = error_ready = false;
+        counters["allocated_device_bytes"] = live_bytes();
+    }
     void rollback() noexcept {
         try { release(); }
         catch (...) { counters.find("cleanup_failed")->second = 1.; }
@@ -186,10 +199,13 @@ struct CuestDIIS::Impl {
         if (nbf) {
             if (n != nbf || r != nmo || spins != nspin)
                 throw PSIEXCEPTION("cuEST DIIS shape changed; reset the subspace before changing basis/spin dimensions.");
+            if (s.capacity_bytes()) return;
+            try { allocate_workspace(); }
+            catch (...) { rollback(); throw; }
             return;
         }
         const auto z = sizes(n, r, spins);
-        const auto n2 = z.n2, nx = z.nx, ao = z.ao, er = z.er;
+        const auto ao = z.ao, er = z.er;
         const auto fixed_bytes = z.fixed_bytes, metadata_bytes = z.metadata_bytes;
         if (!z.holds(0))
             throw PSIEXCEPTION("cuEST DIIS memory limit/free device memory cannot hold its fixed workspace. "
@@ -199,8 +215,8 @@ struct CuestDIIS::Impl {
         const auto device_history_bytes = on_host ? 0 : multiply(z.entry_bytes, requested);
         cap = requested;
         try {
-            allocate(s, n2); allocate(x, nx); allocate(f, ao); allocate(d, ao); allocate(error, er);
-            allocate(work1, n2); allocate(work2, n2);
+            nbf = n; nmo = r; nspin = spins; ao_stride = ao; error_stride = er;
+            allocate_workspace();
             if (!on_host) {
                 allocate(history_f, multiply(ao, cap));
                 if (keep_error) allocate(history_e, multiply(er, cap));
@@ -208,7 +224,6 @@ struct CuestDIIS::Impl {
             }
             allocate(small, 3*static_cast<std::size_t>(requested));
             allocate(coeff, requested);
-            nbf = n; nmo = r; nspin = spins; ao_stride = ao; error_stride = er;
             e.assign(multiply(cap, cap), 0.); q.assign(keep_density ? multiply(cap, cap) : 0, 0.);
             if (live_bytes() != fixed_bytes + device_history_bytes + metadata_bytes)
                 throw PSIEXCEPTION("cuEST DIIS retained unexpected buffer capacities; resetting the subspace.");
@@ -471,6 +486,7 @@ double CuestDIIS::scf_update(const std::vector<SharedMatrix>& focks, const std::
     p.error_ready = true;
     const double result = p.norm(rms);
     if (save) p.commit_checked(focks, densities);
+    p.release_idle_workspace();
     p.counters["gradient_updates"] += 1.;
     pending.done = true;
     return result;
@@ -498,6 +514,7 @@ void CuestDIIS::add_entry(const std::vector<SharedMatrix>& errors, const std::ve
         p.norm(true);  // Reject nonfinite errors before touching the history.
     }
     p.commit_checked(targets, densities);
+    p.release_idle_workspace();
     pending.done = true;
 }
 void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::vector<SharedMatrix>& targets) {
