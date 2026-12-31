@@ -91,6 +91,7 @@ void export_wavefunction(py::module& m) {
 #ifdef USING_cuEST
     py::class_<CuestDIIS, std::shared_ptr<CuestDIIS>>(m, "CuestDIIS")
         .def(py::init<int, int, bool, bool, bool>())
+        .def("workspace_fits", &CuestDIIS::workspace_fits)
         .def("scf_update", &CuestDIIS::scf_update)
         .def("add_entry", &CuestDIIS::add_entry)
         .def("extrapolate", &CuestDIIS::extrapolate)

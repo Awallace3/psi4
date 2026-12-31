@@ -3,7 +3,8 @@
 The NVIDIA cuEST example motivates resident history and incremental Gram
 updates. We intentionally retain conditioned least-squares and A/EDIIS
 blending instead of copying its illustrative unconditioned matrix inverse.
-No full-history host matrices or ADIIS difference matrices are retained.
+No ADIIS difference matrices are retained. The history moves to host memory as
+a whole when the GPU cannot hold every requested vector.
 """
 import numpy as np
 
@@ -67,8 +68,8 @@ class CuestDIIS(DIIS):
             self.stats_record["cleanup_failed"] = 1
 
     def _record_entry(self, nspin, energy=None):
-        # Only scalar energy bookkeeping lives on host. Targets, errors and
-        # densities stay in native device storage, including for A/EDIIS.
+        # Only scalar energy bookkeeping lives in Python. Targets, errors and
+        # densities stay in native storage, including for A/EDIIS.
         entry = {}
         if "ediis" in self.engines:
             if energy is None or not np.isfinite(energy):

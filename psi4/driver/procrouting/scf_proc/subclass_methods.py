@@ -30,11 +30,19 @@ def _cuest_orbital_gradient(self, save_fock, max_diis_vectors, unrestricted):
             raise ValidationError("Cannot change CUEST_DIIS during an SCF; reset the DIIS manager first.")
         return None
     validate_cuest_diis(self)
+    if getattr(self, "_cuest_diis_stats", {}).get("cpu_fallback"):
+        return None
     if not self.initialized_diis_manager_:
         self._cuest_diis_stats = {}
-        self.diis_manager_ = CuestDIIS(
+        manager = CuestDIIS(
             max_diis_vectors, "cuEST HF DIIS vector", closed_shell=not unrestricted,
             engines=diis_engine_helper(self), stats=self._cuest_diis_stats)
+        orthogonalizer = self._diis_orthogonalizer()
+        if not manager.backend.workspace_fits(orthogonalizer.rows(), orthogonalizer.cols(), 1 + unrestricted):
+            core.print_out("    cuEST DIIS: the workspace does not fit on the GPU, so DIIS runs on the CPU.\n")
+            self._cuest_diis_stats["cpu_fallback"] = 1
+            return None
+        self.diis_manager_ = manager
         self.initialized_diis_manager_ = True
     if not getattr(self.diis_manager_, "is_cuest_diis", False):
         raise ValidationError("Cannot change CUEST_DIIS during an SCF; reset the DIIS manager first.")

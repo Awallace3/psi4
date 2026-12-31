@@ -8,12 +8,14 @@
 #ifdef USING_cuEST
 #include "cuESTCommon.h"
 #include "psi4/libmints/matrix.h"
+#include "psi4/libqt/qt.h"
 #include "psi4/libpsi4util/PsiOutStream.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <new>
 
 extern cudaStream_t stream_handle;
 namespace psi {
@@ -64,6 +66,15 @@ class DeviceArray {
         bytes_ = 0;
     }
 };
+/// Doubles handled at once in the host loops, small enough to stay in cache
+constexpr std::size_t host_block = 8192;
+/// Elements before row `n` of a packed lower triangle, and so the size of one with n rows
+constexpr std::size_t packed(std::size_t n) { return n*(n + 1)/2; }
+/// One history entry in host memory: all spins of the Fock matrix, density and error. F and D are symmetric and the
+/// error is antisymmetric, so only the lower triangles are kept, row by row.
+struct HostEntry {
+    std::unique_ptr<double[]> f, d, e;
+};
 struct PendingWork {
     bool done = false;
     ~PendingWork() { if (!done) cudaStreamSynchronize(stream_handle); }
@@ -75,9 +86,11 @@ struct CuestDIIS::Impl {
     int nbf = 0, nmo = 0, nspin = 0, ao_stride = 0, error_stride = 0;
     std::size_t iteration = 0;
     bool keep_error, keep_density, oldest, fixed_ready = false, error_ready = false;
+    bool host_history = false;  // The GPU cannot hold every requested vector.
     int fail_allocation_after = -1;  // Private fault-injection seam, never enabled by SCF.
     cublasHandle_t blas = nullptr;
     DeviceArray s, x, f, d, error, work1, work2, history_f, history_d, history_e, small, coeff;
+    std::vector<HostEntry> host;
     std::vector<double> e, q;
     std::map<std::string, double> counters;
 
@@ -87,6 +100,7 @@ struct CuestDIIS::Impl {
             throw PSIEXCEPTION("cuEST DIIS requires 1 to 128 vectors, positive memory, and a DIIS or A/EDIIS engine.");
         counters["cleanup_failed"] = counters["allocated_device_bytes"] = 0.;
         counters["peak_allocated_device_bytes"] = counters["allocation_calls"] = 0.;
+        counters["history_host_bytes"] = counters["peak_history_host_bytes"] = 0.;
         cuest_common::ensure_cuest_initialized();
         blas_check(cublasCreate(&blas));
         try { blas_check(cublasSetStream(blas, stream_handle)); }
@@ -102,8 +116,9 @@ struct CuestDIIS::Impl {
         for (auto* a : {&s, &x, &f, &d, &error, &work1, &work2, &history_f,
                         &history_d, &history_e, &small, &coeff}) a->release();
         nbf = nmo = nspin = ao_stride = error_stride = cap = count = 0;
-        pivot = -1; iteration = 0; fixed_ready = error_ready = false;
-        e.clear(); q.clear();
+        pivot = -1; iteration = 0; fixed_ready = error_ready = host_history = false;
+        e.clear(); q.clear(); host.clear();
+        counters["history_host_bytes"] = 0;
         counters["allocated_device_bytes"] = 0;
         counters["history_device_bytes"] = 0;
         counters["fixed_workspace_device_bytes"] = 0;
@@ -130,54 +145,87 @@ struct CuestDIIS::Impl {
         counters["allocated_device_bytes"] = bytes;
         counters["peak_allocated_device_bytes"] = std::max(counters["peak_allocated_device_bytes"], double(bytes));
     }
+    void allocate_workspace() {
+        const auto n2 = multiply(nbf, nbf);
+        allocate(s, n2); allocate(x, multiply(nbf, nmo)); allocate(f, ao_stride); allocate(d, ao_stride);
+        allocate(error, error_stride); allocate(work1, n2); allocate(work2, n2);
+    }
+    /// With the history on the host, J/K and the diagonalization get this memory back until the next update.
+    void release_idle_workspace() {
+        if (!host_history) return;
+        cuda_check(cudaStreamSynchronize(stream_handle));
+        for (auto* a : {&s, &x, &f, &d, &error, &work1, &work2}) a->release();
+        fixed_ready = error_ready = false;
+        counters["allocated_device_bytes"] = live_bytes();
+    }
     void rollback() noexcept {
         try { release(); }
         catch (...) { counters.find("cleanup_failed")->second = 1.; }
+    }
+    /// Device storage for one SCF shape
+    struct Sizes {
+        std::size_t n2, nx, ao, er, fixed_bytes, entry_bytes, host_entry_bytes, metadata_bytes, budget, available;
+        bool holds(std::size_t vectors) const {
+            const auto needed = fixed_bytes + metadata_bytes;
+            return available > needed && (available - needed) / entry_bytes >= vectors;
+        }
+    };
+    Sizes sizes(int n, int r, int spins) const {
+        if (n <= 0 || r <= 0 || r > n || spins < 1 || spins > 2)
+            throw PSIEXCEPTION("cuEST DIIS: invalid SCF dimensions.");
+        Sizes z{};
+        z.n2 = multiply(n, n);
+        z.nx = multiply(n, r);
+        z.ao = multiply(z.n2, spins);
+        z.er = multiply(multiply(r, r), spins);
+        if (z.ao > std::numeric_limits<int>::max() || z.er > std::numeric_limits<int>::max())
+            throw PSIEXCEPTION("cuEST DIIS exceeds cuBLAS vector-length limits.");
+        // Fixed S/X, F/D/current error, and two reusable AO transform panels.
+        z.fixed_bytes = multiply(3*z.n2 + z.nx + 2*z.ao + z.er, sizeof(double));
+        z.entry_bytes = multiply(z.ao + (keep_error ? z.er : 0) + (keep_density ? z.ao : 0), sizeof(double));
+        z.host_entry_bytes = multiply(spins*(packed(n)*(keep_density ? 2 : 1) + (keep_error ? packed(r) : 0)),
+                                      sizeof(double));
+        z.metadata_bytes = multiply(multiply(requested, 4), sizeof(double));
+        z.budget = multiply(static_cast<std::size_t>(memory_mb), 1000000);
+        std::size_t free = 0, total = 0;
+        cuda_check(cudaMemGetInfo(&free, &total));
+        // Leave headroom for the rest of SCF/desktop; this is a DIIS-only budget,
+        // not a reservation or guarantee for subsequent JK/diagonalization.
+        z.available = std::min(z.budget, free - free/10);
+        return z;
     }
     void initialize(int n, int r, int spins) {
         require_valid();
         if (nbf) {
             if (n != nbf || r != nmo || spins != nspin)
                 throw PSIEXCEPTION("cuEST DIIS shape changed; reset the subspace before changing basis/spin dimensions.");
+            if (s.capacity_bytes()) return;
+            try { allocate_workspace(); }
+            catch (...) { rollback(); throw; }
             return;
         }
-        if (n <= 0 || r <= 0 || r > n || spins < 1 || spins > 2)
-            throw PSIEXCEPTION("cuEST DIIS: invalid SCF dimensions.");
-        const auto n2 = multiply(n, n), r2 = multiply(r, r), nx = multiply(n, r);
-        const auto ao = multiply(n2, spins), er = multiply(r2, spins);
-        if (ao > std::numeric_limits<int>::max() || er > std::numeric_limits<int>::max())
-            throw PSIEXCEPTION("cuEST DIIS exceeds cuBLAS vector-length limits.");
-        // Fixed S/X, F/D/current error, and two reusable AO transform panels.
-        const auto fixed = 3*n2 + nx + 2*ao + er;
-        const auto per_entry = ao + (keep_error ? er : 0) + (keep_density ? ao : 0);
-        const auto fixed_bytes = multiply(fixed, sizeof(double));
-        const auto entry_bytes = multiply(per_entry, sizeof(double));
-        const auto metadata_bytes = multiply(multiply(requested, 4), sizeof(double));
-        const auto budget = multiply(static_cast<std::size_t>(memory_mb), 1000000);
-        std::size_t free = 0, total = 0;
-        cuda_check(cudaMemGetInfo(&free, &total));
-        // Leave headroom for the rest of SCF/desktop; this is a DIIS-only budget,
-        // not a reservation or guarantee for subsequent JK/diagonalization.
-        const auto available = std::min(budget, free - free/10);
-        if (available <= fixed_bytes || available - fixed_bytes <= metadata_bytes)
+        const auto z = sizes(n, r, spins);
+        const auto ao = z.ao, er = z.er;
+        const auto fixed_bytes = z.fixed_bytes, metadata_bytes = z.metadata_bytes;
+        if (!z.holds(0))
             throw PSIEXCEPTION("cuEST DIIS memory limit/free device memory cannot hold its fixed workspace. "
                                "Increase CUEST_DIIS_MAX_MEMORY_MB or retain host DIIS.");
-        const auto slots = (available - fixed_bytes - metadata_bytes) / entry_bytes;
-        cap = static_cast<int>(std::min<std::size_t>(requested, slots));
-        if (cap < std::min(2, requested))
-            throw PSIEXCEPTION("cuEST DIIS memory limit/free device memory cannot hold two history entries. "
-                               "Increase CUEST_DIIS_MAX_MEMORY_MB or retain host DIIS.");
+        // A shortened history can stop an SCF from converging, so keep every vector on the host instead.
+        const bool on_host = !z.holds(requested);
+        const auto device_history_bytes = on_host ? 0 : multiply(z.entry_bytes, requested);
+        cap = requested;
         try {
-            allocate(s, n2); allocate(x, nx); allocate(f, ao); allocate(d, ao); allocate(error, er);
-            allocate(work1, n2); allocate(work2, n2);
-            allocate(history_f, multiply(ao, cap));
-            if (keep_error) allocate(history_e, multiply(er, cap));
-            if (keep_density) allocate(history_d, multiply(ao, cap));
+            nbf = n; nmo = r; nspin = spins; ao_stride = ao; error_stride = er;
+            allocate_workspace();
+            if (!on_host) {
+                allocate(history_f, multiply(ao, cap));
+                if (keep_error) allocate(history_e, multiply(er, cap));
+                if (keep_density) allocate(history_d, multiply(ao, cap));
+            }
             allocate(small, 3*static_cast<std::size_t>(requested));
             allocate(coeff, requested);
-            nbf = n; nmo = r; nspin = spins; ao_stride = ao; error_stride = er;
             e.assign(multiply(cap, cap), 0.); q.assign(keep_density ? multiply(cap, cap) : 0, 0.);
-            if (live_bytes() != fixed_bytes + entry_bytes*cap + metadata_bytes)
+            if (live_bytes() != fixed_bytes + device_history_bytes + metadata_bytes)
                 throw PSIEXCEPTION("cuEST DIIS retained unexpected buffer capacities; resetting the subspace.");
         } catch (...) {
             // A still-live backend must not retain grow-only buffers from a
@@ -185,17 +233,22 @@ struct CuestDIIS::Impl {
             rollback();
             throw;
         }
-        const auto bytes = fixed_bytes + entry_bytes*cap + metadata_bytes;
+        host_history = on_host;
+        const auto bytes = fixed_bytes + device_history_bytes + metadata_bytes;
         counters["allocated_device_bytes"] = bytes;
         counters["peak_allocated_device_bytes"] = std::max(counters["peak_allocated_device_bytes"], double(bytes));
-        counters["history_device_bytes"] = entry_bytes*cap;
+        counters["history_device_bytes"] = device_history_bytes;
         counters["fixed_workspace_device_bytes"] = fixed_bytes + metadata_bytes;
         counters["effective_max_vectors"] = cap;
         counters["requested_max_vectors"] = requested;
-        counters["memory_limit_bytes"] = budget;
-        outfile->Printf("    cuEST DIIS: %d/%d history vectors, %.3f GiB device history/workspace "
-                        "(limit %.3f GiB).\n", cap, requested,
-                        bytes/bytes_per_gib, budget/bytes_per_gib);
+        counters["memory_limit_bytes"] = z.budget;
+        if (on_host)
+            outfile->Printf("    cuEST DIIS: %d history vectors do not fit on the GPU, so they stay in host memory "
+                            "(up to %.3f GiB); %.3f GiB device workspace (limit %.3f GiB).\n", cap,
+                            z.host_entry_bytes*cap/bytes_per_gib, bytes/bytes_per_gib, z.budget/bytes_per_gib);
+        else
+            outfile->Printf("    cuEST DIIS: %d history vectors, %.3f GiB device history/workspace "
+                            "(limit %.3f GiB).\n", cap, bytes/bytes_per_gib, z.budget/bytes_per_gib);
     }
     void upload(const SharedMatrix& matrix, double* out) {
         const auto bytes = multiply(matrix->size(), sizeof(double));
@@ -232,15 +285,7 @@ struct CuestDIIS::Impl {
         counters["scalar_device_to_host_bytes"] += sizeof(int) + sizeof(double);
         return std::abs(value);
     }
-    void commit() {
-        if (count < cap) pivot = count++;
-        else if (oldest) pivot = iteration % cap;
-        else {
-            pivot = 0;
-            for (int i = 1; i < cap; ++i)
-                if (e[i*cap+i] > e[pivot*cap+pivot]) pivot = i;
-        }
-        ++iteration;
+    std::vector<double> commit_on_device() {
         const auto copy = [&](DeviceArray& dst, DeviceArray& src, int stride) {
             cuda_check(cudaMemcpyAsync(ptr(dst) + std::size_t(pivot)*stride, ptr(src),
                 std::size_t(stride)*sizeof(double), cudaMemcpyDeviceToDevice, stream_handle));
@@ -267,9 +312,113 @@ struct CuestDIIS::Impl {
         cuda_check(cudaStreamSynchronize(stream_handle));
         pending.done = true;
         counters["scalar_device_to_host_bytes"] += values.size()*sizeof(double);
+        return values;
+    }
+    /// Copy the current entry into host slot `pivot`.
+    void store_on_host(const std::vector<SharedMatrix>& focks, const std::vector<SharedMatrix>& densities) {
+        const std::size_t ao = packed(nbf), er = packed(nmo);
+        if (static_cast<std::size_t>(pivot) == host.size()) {
+            host.emplace_back();
+            try {
+                host.back().f.reset(new double[nspin*ao]);
+                if (keep_density) host.back().d.reset(new double[nspin*ao]);
+                if (keep_error) host.back().e.reset(new double[nspin*er]);
+            } catch (const std::bad_alloc&) {
+                throw PSIEXCEPTION("cuEST DIIS: not enough host memory for the history. Lower DIIS_MAX_VECS.");
+            }
+            counters["history_host_bytes"] += (ao*(keep_density ? 2 : 1) + (keep_error ? er : 0))*nspin*sizeof(double);
+            counters["peak_history_host_bytes"] =
+                std::max(counters["peak_history_host_bytes"], counters["history_host_bytes"]);
+        }
+        auto& entry = host[pivot];
+        const auto pack = [&](const std::vector<SharedMatrix>& matrices, double* out) {
+            for (int spin = 0; spin < nspin; ++spin) {
+                const double* in = matrices[spin]->pointer()[0];
+#pragma omp parallel for schedule(guided)
+                for (int row = nbf - 1; row >= 0; --row)
+                    std::copy_n(in + std::size_t(row)*nbf, row + 1, out + spin*ao + packed(row));
+            }
+        };
+        pack(focks, entry.f.get());
+        if (keep_density) pack(densities, entry.d.get());
+        if (!keep_error) return;
+        for (int spin = 0; spin < nspin; ++spin) {
+            // cuBLAS sees the lower triangle by rows as the upper one by columns.
+            blas_check(cublasDtrttp(blas, CUBLAS_FILL_MODE_UPPER, nmo, ptr(error) + std::size_t(spin)*nmo*nmo, nmo,
+                                    ptr(work1)));
+            cuest_common::download(cuest_common::device_context(0), entry.e.get() + spin*er, ptr(work1), er);
+        }
+        counters["error_matrix_device_to_host_bytes"] += double(nspin*er)*sizeof(double);
+        counters["matrix_device_to_host_bytes"] += double(nspin*er)*sizeof(double);
+    }
+    /// Dot products of one new vector with the same part of every stored entry. Elements off the diagonal count twice.
+    void host_gram_row(std::unique_ptr<double[]> HostEntry::*part, const double* current, int rows, double* out) const {
+        const std::size_t length = nspin*packed(rows);
+#pragma omp parallel for schedule(static) reduction(+ : out[:count])
+        for (std::size_t start = 0; start < length; start += host_block) {
+            const auto size = std::min(host_block, length - start);
+            for (int i = 0; i < count; ++i)
+                out[i] += 2.*C_DDOT(size, (host[i].*part).get() + start, 1, current + start, 1);
+        }
+        for (int i = 0; i < count; ++i)
+            for (int spin = 0; spin < nspin; ++spin)
+                for (int row = 0; row < rows; ++row) {
+                    const auto diagonal = spin*packed(rows) + packed(row) + row;
+                    out[i] -= (host[i].*part)[diagonal]*current[diagonal];
+                }
+    }
+    std::vector<double> commit_on_host(const std::vector<SharedMatrix>& focks,
+                                       const std::vector<SharedMatrix>& densities) {
+        store_on_host(focks, densities);
+        const auto& entry = host[pivot];
+        std::vector<double> values(((keep_error ? 1 : 0) + (keep_density ? 2 : 0))*std::size_t(count), 0.);
+        double* row = values.data();
+        if (keep_error) {
+            host_gram_row(&HostEntry::e, entry.e.get(), nmo, row);
+            row += count;
+        }
+        if (keep_density) {
+            host_gram_row(&HostEntry::d, entry.f.get(), nbf, row);          // Q[:,pivot]
+            host_gram_row(&HostEntry::f, entry.d.get(), nbf, row + count);  // Q[pivot,:]
+        }
+        return values;
+    }
+    /// Form the extrapolated Fock matrices from the packed history.
+    void extrapolate_on_host(const std::vector<double>& coefficients, const std::vector<SharedMatrix>& targets) const {
+        constexpr int tile = 64;
+        for (int spin = 0; spin < nspin; ++spin) {
+            double* const* out = targets[spin]->pointer();
+#pragma omp parallel
+            {
+#pragma omp for schedule(guided)
+                for (int row = nbf - 1; row >= 0; --row) {
+                    const auto start = spin*packed(nbf) + packed(row);
+                    std::fill_n(out[row], row + 1, 0.);
+                    for (int i = 0; i < count; ++i)
+                        C_DAXPY(row + 1, coefficients[i], host[i].f.get() + start, 1, out[row], 1);
+                }
+                // Mirror the lower triangle tile by tile, because one of the two sides strides across rows.
+#pragma omp for schedule(dynamic)
+                for (int low = 0; low < nbf; low += tile)
+                    for (int left = 0; left <= low; left += tile)
+                        for (int row = low; row < std::min(low + tile, nbf); ++row)
+                            for (int col = left; col < std::min(left + tile, row); ++col) out[col][row] = out[row][col];
+            }
+        }
+    }
+    void commit(const std::vector<SharedMatrix>& focks, const std::vector<SharedMatrix>& densities) {
+        if (count < cap) pivot = count++;
+        else if (oldest) pivot = iteration % cap;
+        else {
+            pivot = 0;
+            for (int i = 1; i < cap; ++i)
+                if (e[i*cap+i] > e[pivot*cap+pivot]) pivot = i;
+        }
+        ++iteration;
+        const auto values = host_history ? commit_on_host(focks, densities) : commit_on_device();
         if (!std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); }))
             throw PSIEXCEPTION("cuEST DIIS: nonfinite Gram matrix.");
-        offset = 0;
+        int offset = 0;
         if (keep_error) {
             for (int i = 0; i < count; ++i) e[i*cap+pivot] = e[pivot*cap+i] = values[offset+i];
             offset += count;
@@ -281,8 +430,8 @@ struct CuestDIIS::Impl {
             }
         counters["entries_added"] += 1.;
     }
-    void commit_checked() {
-        try { commit(); }
+    void commit_checked(const std::vector<SharedMatrix>& focks, const std::vector<SharedMatrix>& densities) {
+        try { commit(focks, densities); }
         catch (...) {
             // An overwritten history slot cannot be recovered without another
             // full GPU copy. Fail closed by dropping the complete subspace.
@@ -336,7 +485,8 @@ double CuestDIIS::scf_update(const std::vector<SharedMatrix>& focks, const std::
     }
     p.error_ready = true;
     const double result = p.norm(rms);
-    if (save) p.commit_checked();
+    if (save) p.commit_checked(focks, densities);
+    p.release_idle_workspace();
     p.counters["gradient_updates"] += 1.;
     pending.done = true;
     return result;
@@ -363,7 +513,8 @@ void CuestDIIS::add_entry(const std::vector<SharedMatrix>& errors, const std::ve
         p.error_ready = true;
         p.norm(true);  // Reject nonfinite errors before touching the history.
     }
-    p.commit_checked();
+    p.commit_checked(targets, densities);
+    p.release_idle_workspace();
     pending.done = true;
 }
 void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::vector<SharedMatrix>& targets) {
@@ -375,6 +526,12 @@ void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::
         !std::all_of(coefficients.begin(), coefficients.end(), [](double v) { return std::isfinite(v); }))
         throw PSIEXCEPTION("cuEST DIIS: invalid extrapolation shape or coefficients.");
     for (const auto& target : targets) check_matrix(target, p.nbf, p.nbf);
+    if (p.host_history) {
+        p.extrapolate_on_host(coefficients, targets);
+        p.counters["extrapolations"] += 1.;
+        pending.done = true;
+        return;
+    }
     cuda_check(cudaMemcpyAsync(p.ptr(p.coeff), coefficients.data(), coefficients.size()*sizeof(double),
                               cudaMemcpyHostToDevice, stream_handle));
     p.counters["scalar_host_to_device_bytes"] += coefficients.size()*sizeof(double);
@@ -389,6 +546,7 @@ void CuestDIIS::extrapolate(const std::vector<double>& coefficients, const std::
     p.counters["extrapolations"] += 1.;
     pending.done = true;
 }
+bool CuestDIIS::workspace_fits(int nbf, int nmo, int nspin) const { return impl_->sizes(nbf, nmo, nspin).holds(0); }
 std::vector<double> CuestDIIS::error_gram() const {
     if (!impl_->keep_error) throw PSIEXCEPTION("cuEST DIIS: error history was not enabled.");
     return impl_->gram(impl_->e);

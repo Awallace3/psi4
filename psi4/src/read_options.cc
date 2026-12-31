@@ -187,11 +187,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Whether to allow GPU calculations to use mixed precision emulation (requires CUDA and cuEST libraries) -*/
     options.add_bool("CUEST_MIXED_PRECISION", true);
     /*- Keep SCF DIIS history and projected error/Gram/extrapolation work on
-    the GPU. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
+    the GPU. History that does not fit stays in host memory. Requires USE_CUEST, C1 RHF/RKS or UHF/UKS and INTERNAL orbital
     optimization, with DIIS_MAX_VECS between 1 and 128. !expert -*/
     options.add_bool("CUEST_DIIS", false);
     /*- Maximum explicit device-array storage for cuEST DIIS history and workspaces,
-    in decimal MB. !expert -*/
+    in decimal MB. If DIIS_MAX_VECS vectors need more, the whole history stays in host memory. !expert -*/
     options.add_int("CUEST_DIIS_MAX_MEMORY_MB", 32000);
     /*- Tune # of Ozaki Slices in emulated DF K computations (requires CUDA and cuEST libraries) -*/
     options.add_int("CUEST_DFK_SLICES", 5);
